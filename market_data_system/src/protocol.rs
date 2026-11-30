@@ -160,7 +160,7 @@ pub fn parse_kline_interval(label: &str) -> Option<u64> {
         "1M" => 2_592_000_000,
         other => other.strip_suffix("ms")?.parse().ok()?,
     };
-    Some(millis)
+    (millis > 0).then_some(millis)
 }
 
 /// The Binance label for a millisecond interval.
@@ -599,6 +599,20 @@ mod tests {
         }
         assert_eq!(Some(2_500), parse_kline_interval("2500ms"));
         assert_eq!("2500ms", kline_label(2_500));
+    }
+
+    #[test]
+    fn kline_intervals_reject_zero_malformed_and_overflowing_values() {
+        for label in [
+            "0ms",
+            "ms",
+            "-1ms",
+            "1.5m",
+            "nope",
+            "18446744073709551616ms",
+        ] {
+            assert_eq!(None, parse_kline_interval(label), "{label}");
+        }
     }
 
     #[test]

@@ -5,6 +5,8 @@
 //! Each interval folds the same fills; the `1m` row is therefore identical to
 //! a rollup of the traded `1s` children, and `5m` to a rollup of `1m` children.
 
+use std::collections::HashSet;
+
 use super::BarRow;
 use super::FIVE_MIN_MS;
 use super::HistoryTrade;
@@ -27,6 +29,9 @@ pub struct Builder {
     sealed_1s_emitted: bool,
     sealed_1m_emitted: bool,
     sealed_5m_emitted: bool,
+    /// Windows touched out of order. Their aggregate cannot be updated by
+    /// appending the late fill; the runtime re-derives them from exact inputs.
+    dirty: HashSet<(u64, u64)>,
 }
 
 impl Builder {
@@ -42,6 +47,7 @@ impl Builder {
             sealed_1s_emitted: false,
             sealed_1m_emitted: false,
             sealed_5m_emitted: false,
+            dirty: HashSet::new(),
         }
     }
 
@@ -53,18 +59,73 @@ impl Builder {
         self.last_ts_us
     }
 
-    /// Folds a trade and returns the rows to upsert, labelled by interval ms.
+    pub fn knows_window(&self, interval_ms: u64, window_us: u64) -> bool {
+        let row = match interval_ms {
+            SEC_MS => &self.open_1s,
+            MIN_MS => &self.open_1m,
+            FIVE_MIN_MS => &self.open_5m,
+            _ => return false,
+        };
+        row.trades > 0 && row.ts_us == window_us
+    }
+
+    pub fn needs_revision(&self, interval_ms: u64, window_us: u64) -> bool {
+        self.dirty.contains(&(interval_ms, window_us))
+    }
+
+    /// Whether event time has moved past this window. Wall-clock sealing is
+    /// still handled by `seal_due`; this predicate labels an old late window.
+    pub fn window_closed(&self, interval_ms: u64, window_us: u64) -> bool {
+        let width_us = match interval_ms {
+            SEC_MS => SEC_US,
+            MIN_MS => MIN_US,
+            FIVE_MIN_MS => FIVE_MIN_US,
+            _ => return false,
+        };
+        window_us.saturating_add(width_us) <= self.last_ts_us
+    }
+
+    /// Replaces a current open aggregate after an exact spool-backed revision.
+    /// Old windows only need their dirty marker cleared; a later out-of-order
+    /// trade will take the revision path again.
+    pub fn restore_row(&mut self, interval_ms: u64, row: &BarRow) {
+        self.dirty.remove(&(interval_ms, row.ts_us));
+        let open = match interval_ms {
+            SEC_MS => &mut self.open_1s,
+            MIN_MS => &mut self.open_1m,
+            FIVE_MIN_MS => &mut self.open_5m,
+            _ => return,
+        };
+        if open.trades > 0 && open.ts_us == row.ts_us {
+            *open = row.clone();
+        }
+    }
+
+    /// Folds an in-order trade and returns the rows to upsert, labelled by
+    /// interval ms. An out-of-order trade deliberately returns no rows: doing
+    /// so would close the future window and replace it with a partial late
+    /// aggregate. The runtime re-derives all affected windows from the spool.
     pub fn on_trade(&mut self, trade: HistoryTrade) -> Vec<(u64, BarRow)> {
         let ts_us = trade.ts_ms.saturating_mul(1_000);
-        self.last_ts_us = self.last_ts_us.max(ts_us);
         let window_1s = ts_us / SEC_US * SEC_US;
         let window_1m = ts_us / MIN_US * MIN_US;
         let window_5m = ts_us / FIVE_MIN_US * FIVE_MIN_US;
+        let out_of_order = self.last_ts_us > 0 && ts_us < self.last_ts_us;
+        self.last_ts_us = self.last_ts_us.max(ts_us);
+
+        if out_of_order {
+            for (interval_ms, window_us) in [
+                (SEC_MS, window_1s),
+                (MIN_MS, window_1m),
+                (FIVE_MIN_MS, window_5m),
+            ] {
+                self.dirty.insert((interval_ms, window_us));
+            }
+            return Vec::new();
+        }
 
         let mut rows = Vec::with_capacity(6);
         if self.open_1s.trades == 0 {
-            // First trade in this symbol: start at the taker's window, not at
-            // the zero-initialized placeholder.
             self.open_1s = BarRow::new(window_1s);
         } else if self.open_1s.ts_us != window_1s {
             let mut sealed = self.open_1s.clone();
@@ -95,8 +156,6 @@ impl Builder {
         self.sealed_1s_emitted = false;
         self.sealed_1m_emitted = false;
         self.sealed_5m_emitted = false;
-        // A late trade into a sealed window reopens it; P1 adds the audit row
-        // and revision counter for this case.
         self.open_1s.sealed = false;
         self.open_1m.sealed = false;
         self.open_5m.sealed = false;
@@ -206,5 +265,27 @@ mod tests {
             .1;
         assert_eq!(row.taker_base, matchengine_raft::order_book::Fixed::ZERO);
         assert_eq!(row.volume, decimal::parse("2").unwrap());
+    }
+
+    #[test]
+    fn late_trade_does_not_close_the_future_window() {
+        let mut builder = Builder::new("eurusd".to_string(), 0, 0);
+        let base = 1_735_689_600_000;
+        builder.on_trade(trade(base + 60_000, "1.1", "2", 1));
+
+        let late = builder.on_trade(trade(base + 1_000, "9.9", "5", 2));
+        assert!(late.is_empty(), "late rows require exact re-derivation");
+        assert!(builder.needs_revision(SEC_MS, (base + 1_000) * 1_000));
+        assert!(builder.knows_window(MIN_MS, (base + 60_000) * 1_000));
+
+        let rows = builder.on_trade(trade(base + 61_000, "1.2", "3", 3));
+        let minute = rows
+            .iter()
+            .find(|(interval, row)| *interval == MIN_MS && row.ts_us == (base + 60_000) * 1_000)
+            .expect("future minute remains open");
+        assert_eq!(minute.1.trades, 2);
+        assert_eq!(minute.1.volume, decimal::parse("5").unwrap());
+        assert_eq!(minute.1.open, decimal::parse("1.1").unwrap());
+        assert_eq!(minute.1.close, decimal::parse("1.2").unwrap());
     }
 }

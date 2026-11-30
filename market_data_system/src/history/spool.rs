@@ -6,6 +6,7 @@
 //! replays from the newest bar cursor; a replacement pod with an empty spool
 //! falls back to the bar row's own cursor.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::HistoryTrade;
@@ -27,17 +29,21 @@ type Writer = (u64, BufWriter<File>);
 pub struct TradeSpool {
     dir: PathBuf,
     days: u64,
+    /// Writer-specific files let replicas share an RWX spool PVC without
+    /// interleaving buffered JSON writes. Replay reads every writer's files.
+    writer_id: String,
     writers: HashMap<String, Writer>,
     last_sync: Instant,
 }
 
 impl TradeSpool {
-    pub fn open(dir: impl Into<PathBuf>, days: u64) -> std::io::Result<Self> {
+    pub fn open(dir: impl Into<PathBuf>, days: u64, writer_id: &str) -> std::io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
             days: days.max(1),
+            writer_id: writer_file_id(writer_id),
             writers: HashMap::new(),
             last_sync: Instant::now(),
         })
@@ -50,7 +56,7 @@ impl TradeSpool {
     fn path(&self, symbol: &str, day: u64) -> PathBuf {
         self.dir
             .join(history_table_name(symbol))
-            .join(format!("{day}.trades"))
+            .join(format!("{day}-{}.trades", self.writer_id))
     }
 
     pub fn append(&mut self, trade: &HistoryTrade) -> std::io::Result<()> {
@@ -99,18 +105,78 @@ impl TradeSpool {
         symbol: &str,
         after: Option<(u64, u32)>,
     ) -> std::io::Result<Vec<HistoryTrade>> {
+        let trades = self.read_symbol(symbol, None, None, None)?;
+        Ok(trades
+            .into_iter()
+            .filter(|trade| {
+                let position = (trade.log_index, trade.ordinal);
+                after.is_none_or(|cursor| position > cursor)
+            })
+            .collect())
+    }
+
+    /// Exact retained inputs in `[from_ms, to_ms)`, deduplicated by engine
+    /// position and ordered by log position for replay. Window re-derivation
+    /// separately folds them in event-time order.
+    pub fn replay_range(
+        &self,
+        symbol: &str,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> std::io::Result<Vec<HistoryTrade>> {
+        self.read_symbol(symbol, Some(from_ms), Some(to_ms), None)
+    }
+
+    /// Same as `replay_range`, bounded by the trade currently being ingested.
+    /// Startup replay must not fold queued future positions into an early row
+    /// and then apply those positions a second time.
+    pub fn replay_range_until(
+        &mut self,
+        symbol: &str,
+        from_ms: u64,
+        to_ms: u64,
+        through: (u64, u32),
+    ) -> std::io::Result<Vec<HistoryTrade>> {
+        // The live append immediately before this command may still be in the
+        // BufWriter. Make it visible to the exact-window read without forcing a
+        // full fsync on every revision.
+        let writer_key = history_table_name(symbol);
+        if let Some((_, writer)) = self.writers.get_mut(&writer_key) {
+            writer.flush()?;
+        }
+        self.read_symbol(symbol, Some(from_ms), Some(to_ms), Some(through))
+    }
+
+    fn read_symbol(
+        &self,
+        symbol: &str,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+        through: Option<(u64, u32)>,
+    ) -> std::io::Result<Vec<HistoryTrade>> {
         let dir = self.dir.join(history_table_name(symbol));
         let mut files = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|value| value.to_str()) == Some("trades") {
-                    files.push(path);
+                if path.extension().and_then(|value| value.to_str()) != Some("trades") {
+                    continue;
                 }
+                if let (Some(from), Some(to)) = (from_ms, to_ms) {
+                    let Some(day) = spool_file_day(&path) else {
+                        continue;
+                    };
+                    let file_start = day.saturating_mul(DAY_MS);
+                    let file_end = file_start.saturating_add(DAY_MS);
+                    if file_end <= from || file_start >= to {
+                        continue;
+                    }
+                }
+                files.push(path);
             }
         }
         files.sort();
-        let mut trades = Vec::new();
+        let mut by_position: BTreeMap<(u64, u32), HistoryTrade> = BTreeMap::new();
         for path in files {
             let content = std::fs::read_to_string(path)?;
             for line in content.lines() {
@@ -119,13 +185,18 @@ impl TradeSpool {
                 }
                 let trade: HistoryTrade =
                     serde_json::from_str(line).map_err(std::io::Error::other)?;
-                let position = (trade.log_index, trade.ordinal);
-                if after.is_none_or(|cursor| position > cursor) {
-                    trades.push(trade);
+                if from_ms.is_some_and(|from| trade.ts_ms < from)
+                    || to_ms.is_some_and(|to| trade.ts_ms >= to)
+                    || through.is_some_and(|cursor| (trade.log_index, trade.ordinal) > cursor)
+                {
+                    continue;
                 }
+                by_position
+                    .entry((trade.log_index, trade.ordinal))
+                    .or_insert(trade);
             }
         }
-        Ok(trades)
+        Ok(by_position.into_values().collect())
     }
 
     /// Remove spool files older than the configured retention window.
@@ -146,12 +217,7 @@ impl TradeSpool {
                 Err(_) => continue,
             };
             for file in files.flatten() {
-                let name = file.file_name();
-                let name = name.to_string_lossy();
-                let Some(day) = name
-                    .strip_suffix(".trades")
-                    .and_then(|v| v.parse::<u64>().ok())
-                else {
+                let Some(day) = spool_file_day(&file.path()) else {
                     continue;
                 };
                 if day < cutoff {
@@ -169,6 +235,41 @@ pub enum SpoolCommand {
     Append(HistoryTrade),
     Sync,
     Prune(u64),
+    ReplayRange {
+        symbol: String,
+        from_ms: u64,
+        to_ms: u64,
+        through: (u64, u32),
+        reply: oneshot::Sender<std::io::Result<Vec<HistoryTrade>>>,
+    },
+}
+
+fn writer_file_id(writer_id: &str) -> String {
+    let mut result: String = writer_id
+        .chars()
+        .take(64)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if result.is_empty() {
+        result.push_str("writer");
+    }
+    result
+}
+
+fn spool_file_day(path: &std::path::Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".trades")?;
+    stem.split_once('-')
+        .map(|(day, _)| day)
+        .unwrap_or(stem)
+        .parse()
+        .ok()
 }
 
 /// Takes ownership of an opened spool and runs it on a blocking thread. When
@@ -192,6 +293,16 @@ pub fn actor(mut spool: TradeSpool) -> (mpsc::Sender<SpoolCommand>, JoinHandle<(
                     if let Err(error) = spool.prune(now_ms) {
                         tracing::warn!(%error, "trade spool prune failed");
                     }
+                }
+                SpoolCommand::ReplayRange {
+                    symbol,
+                    from_ms,
+                    to_ms,
+                    through,
+                    reply,
+                } => {
+                    let result = spool.replay_range_until(&symbol, from_ms, to_ms, through);
+                    let _ = reply.send(result);
                 }
             }
         }
@@ -224,7 +335,7 @@ mod tests {
     fn spool_appends_replays_and_prunes() {
         let dir = std::env::temp_dir().join(format!("md-spool-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut spool = TradeSpool::open(&dir, 2).unwrap();
+        let mut spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
         spool.append(&trade("eurusd", 100, 1, 0)).unwrap();
         spool.append(&trade("eurusd", 100, 2, 0)).unwrap();
         spool.append(&trade("eurusd", 103, 3, 0)).unwrap();
@@ -234,6 +345,42 @@ mod tests {
         assert_eq!(spool.replay("eurusd", Some((1, 0))).unwrap().len(), 2);
         spool.prune(105 * DAY_MS).unwrap();
         assert_eq!(spool.replay("eurusd", None).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_spool_deduplicates_writers_and_reads_exact_ranges() {
+        let dir = std::env::temp_dir().join(format!("md-spool-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut first = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        let mut second = TradeSpool::open(&dir, 2, "writer-b").unwrap();
+        let early = trade("eurusd", 100, 1, 0);
+        let mut late = trade("eurusd", 100, 2, 0);
+        late.ts_ms += 2_000;
+        first.append(&early).unwrap();
+        second.append(&early).unwrap();
+        second.append(&late).unwrap();
+        first.sync().unwrap();
+        second.sync().unwrap();
+
+        let replayed = first.replay("eurusd", None).unwrap();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].log_index, 1);
+        assert_eq!(replayed[1].log_index, 2);
+        let range = first
+            .replay_range("eurusd", 100 * DAY_MS, 100 * DAY_MS + 4_000)
+            .unwrap();
+        assert_eq!(range.len(), 2);
+        assert_eq!(range[0].log_index, 1);
+        let through_second = first
+            .replay_range_until("eurusd", 100 * DAY_MS, 100 * DAY_MS + 4_000, (2, 0))
+            .unwrap();
+        assert_eq!(through_second.len(), 2);
+        let through_first = first
+            .replay_range_until("eurusd", 100 * DAY_MS, 100 * DAY_MS + 4_000, (1, 0))
+            .unwrap();
+        assert_eq!(through_first.len(), 1);
+        assert_eq!(through_first[0].log_index, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

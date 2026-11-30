@@ -41,6 +41,7 @@ use crate::history::query::KlineWindow;
 use crate::history::runtime;
 use crate::history::state;
 use crate::history::tdengine::HistoryStore;
+use crate::history::tdengine::tdengine_interval;
 use crate::protocol;
 use crate::session;
 use crate::session::ConnectionGuard;
@@ -403,27 +404,35 @@ struct KlinesQuery {
     time_zone: Option<String>,
 }
 
+/// Validates a historical interval without touching the store. The stream
+/// protocol accepts arbitrary positive millisecond windows, but TDengine can
+/// only serve the materialized series and the explicit rollup windows.
+fn parse_history_interval(label: &str) -> Result<u64, &'static str> {
+    let interval_ms = protocol::parse_kline_interval(label).ok_or("invalid interval")?;
+    // Week/month anchors are phase P5; answering them from a fixed-width grid
+    // would silently produce wrong windows.
+    if interval_ms >= 604_800_000 {
+        return Err("1w/1M are not implemented by the historical store yet");
+    }
+    if !is_materialized(interval_ms) && tdengine_interval(interval_ms).is_none() {
+        return Err("invalid interval");
+    }
+    Ok(interval_ms)
+}
+
 /// Binance-compatible `GET /klines`, served from TDengine rather than from a
 /// process-local ring. A reader that joins mid-day therefore sees the morning.
 #[get("/klines")]
 async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpResponse {
-    let Some(store) = state.history.as_ref() else {
-        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
-    };
     let Some(spec) = state.config.symbol(&params.symbol) else {
         return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
     };
-    let Some(interval_ms) = protocol::parse_kline_interval(&params.interval) else {
-        return HttpResponse::BadRequest().json(json!({"error": -1120, "msg": "invalid interval"}));
+    let interval_ms = match parse_history_interval(&params.interval) {
+        Ok(interval_ms) => interval_ms,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"error": -1120, "msg": message}));
+        }
     };
-    // Week/month anchors are phase P5; answering them from a fixed-width grid
-    // would silently produce wrong windows.
-    if interval_ms >= 604_800_000 {
-        return HttpResponse::BadRequest().json(json!({
-            "error": -1120,
-            "msg": "1w/1M are not implemented by the historical store yet"
-        }));
-    }
     if params
         .time_zone
         .as_deref()
@@ -434,6 +443,9 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             "msg": "timeZone anchoring is not implemented by the historical store yet"
         }));
     }
+    let Some(store) = state.history.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
     let limit = params.limit.unwrap_or(500).clamp(1, 1_000);
     // Prefer 5m rows for targets that are whole multiples of 5 minutes, but
     // keep old 1s/1m-only deployments working when bars_5m is still empty.
@@ -588,21 +600,18 @@ async fn open_gap_header(store: &HistoryStore, symbol: &str, start_us: u64, end_
 /// repair. This is the internal counterpart to the Binance-shaped `/klines`.
 #[get("/bars")]
 async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpResponse {
-    let Some(store) = state.history.as_ref() else {
-        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
-    };
     let Some(spec) = state.config.symbol(&params.symbol) else {
         return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
     };
-    let Some(interval_ms) = protocol::parse_kline_interval(&params.interval) else {
-        return HttpResponse::BadRequest().json(json!({"error": -1120, "msg": "invalid interval"}));
+    let interval_ms = match parse_history_interval(&params.interval) {
+        Ok(interval_ms) => interval_ms,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"error": -1120, "msg": message}));
+        }
     };
-    if interval_ms >= 604_800_000 {
-        return HttpResponse::BadRequest().json(json!({
-            "error": -1120,
-            "msg": "1w/1M are not implemented by the historical store yet"
-        }));
-    }
+    let Some(store) = state.history.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
     let limit = params.limit.unwrap_or(1_000).clamp(1, 10_000);
     let durable = match state::read_state(store, &spec.symbol).await {
         Ok(value) => value.unwrap_or_default(),
@@ -898,4 +907,19 @@ async fn connect(
     // session runs on this Actix worker's current-thread runtime.
     actix_web::rt::spawn(session::run(session, stream, ctx, guard));
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_intervals_are_validated_without_a_store() {
+        for label in ["1s", "1m", "5m", "3m", "15m", "1h", "3d"] {
+            assert!(parse_history_interval(label).is_ok(), "{label}");
+        }
+        for label in ["0ms", "2500ms", "2m", "1w", "1M"] {
+            assert!(parse_history_interval(label).is_err(), "{label}");
+        }
+    }
 }

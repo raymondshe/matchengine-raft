@@ -576,6 +576,9 @@ fn snapshot_payload(
     snapshot_levels: usize,
     history_snapshot_bars: usize,
 ) -> Vec<Vec<u8>> {
+    if state.depth_stale && !matches!(kind, StreamKind::BookTicker) {
+        return vec![protocol::resync_payload(symbol, "awaiting_snapshot", 0)];
+    }
     match kind {
         StreamKind::BookTicker => state
             .bbo

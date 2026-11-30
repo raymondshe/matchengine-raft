@@ -6,6 +6,7 @@
 //! `FrameSource` stream is the seam where an Aeron subscriber plugs in without
 //! touching the assembler, hub or WebSocket layers.
 
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +27,129 @@ use matchengine_raft::market_data::request::SnapshotRequest;
 
 /// One decoded feed item or a transport error.
 pub type Item = io::Result<MarketMessage>;
+
+/// Why a source can no longer prove that its sequenced tape is complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceErrorKind {
+    /// A transport/poll failure may have dropped frames.
+    Loss,
+    /// The transport disconnected or is about to reconnect.
+    Reconnect,
+    /// The transport reconnected; a fresh snapshot is still required.
+    Reconnected,
+    /// A frame could not be decoded, so its position is unknown.
+    Decode,
+}
+
+impl SourceErrorKind {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Loss => "source_loss",
+            Self::Reconnect => "source_reconnect",
+            Self::Reconnected => "source_reconnected",
+            Self::Decode => "decode_error",
+        }
+    }
+}
+
+/// Typed source-loss signal carried by the existing `io::Result` stream.
+///
+/// Keeping the transport-neutral [`Item`] alias unchanged lets wrappers such as
+/// the JSONL archiver forward errors without a parallel control channel. The
+/// feed recovers the type through `io::Error::get_ref` and `Error::downcast_ref`.
+#[derive(Debug, Clone)]
+pub struct SourceError {
+    kind: SourceErrorKind,
+    source: &'static str,
+    message: String,
+    symbol_id: Option<u32>,
+    stream_id: Option<u16>,
+}
+
+impl SourceError {
+    pub fn loss(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Loss, source, message)
+    }
+
+    pub fn reconnect(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Reconnect, source, message)
+    }
+
+    pub fn reconnected(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Reconnected, source, message)
+    }
+
+    pub fn decode(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Decode, source, message)
+    }
+
+    fn new(kind: SourceErrorKind, source: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            source,
+            message: message.into(),
+            symbol_id: None,
+            stream_id: None,
+        }
+    }
+
+    pub fn with_symbol_id(mut self, symbol_id: u32) -> Self {
+        self.symbol_id = Some(symbol_id);
+        self
+    }
+
+    pub fn with_stream_id(mut self, stream_id: u16) -> Self {
+        self.stream_id = Some(stream_id);
+        self
+    }
+
+    pub fn kind(&self) -> SourceErrorKind {
+        self.kind
+    }
+
+    pub fn source(&self) -> &'static str {
+        self.source
+    }
+
+    pub fn symbol_id(&self) -> Option<u32> {
+        self.symbol_id
+    }
+
+    pub fn stream_id(&self) -> Option<u16> {
+        self.stream_id
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        let kind = match self.kind {
+            SourceErrorKind::Decode => io::ErrorKind::InvalidData,
+            SourceErrorKind::Reconnect | SourceErrorKind::Reconnected => {
+                io::ErrorKind::ConnectionAborted
+            }
+            SourceErrorKind::Loss => io::ErrorKind::ConnectionReset,
+        };
+        io::Error::new(kind, self)
+    }
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.source,
+            self.kind.reason(),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+impl From<SourceError> for io::Error {
+    fn from(error: SourceError) -> Self {
+        error.into_io_error()
+    }
+}
 
 /// Non-blocking handle used by WebSocket sessions and the feed to ask the
 /// engine for a fresh depth snapshot on stream 2010.
@@ -147,6 +271,26 @@ enum ReadOutcome {
     Reopen,
 }
 
+fn decode_jsonl_line(line: &str) -> Result<MarketMessage, SourceError> {
+    serde_json::from_str::<JsonlRecord>(line)
+        .map(|record| record.message)
+        .map_err(|error| {
+            // A syntactically valid record can still fail field decoding; keep
+            // its symbol id when available so the feed can reject a misrouted
+            // loss signal instead of stale-ing another symbol.
+            let symbol_id = serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .and_then(|value| value.get("symbol_id")?.as_u64())
+                .and_then(|value| u32::try_from(value).ok());
+            let mut signal =
+                SourceError::decode("jsonl", format!("invalid market-data JSONL line: {error}"));
+            if let Some(symbol_id) = symbol_id {
+                signal = signal.with_symbol_id(symbol_id);
+            }
+            signal
+        })
+}
+
 async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Item>) -> ReadOutcome {
     let file = match File::open(path).await {
         Ok(file) => file,
@@ -155,6 +299,7 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
             return ReadOutcome::Reopen;
         }
         Err(error) => {
+            let error = SourceError::loss("jsonl", format!("open failed: {error}")).into_io_error();
             if tx.send(Err(error)).await.is_err() {
                 return ReadOutcome::Closed;
             }
@@ -174,11 +319,27 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 match reader.get_ref().metadata().await {
                     Ok(metadata) if metadata.len() < *position => {
+                        let error = SourceError::reconnect(
+                            "jsonl",
+                            "file truncated or replaced; replaying from the beginning",
+                        )
+                        .into_io_error();
+                        if tx.send(Err(error)).await.is_err() {
+                            return ReadOutcome::Closed;
+                        }
                         *position = 0;
                         return ReadOutcome::Reopen;
                     }
                     Ok(_) => continue,
-                    Err(_) => return ReadOutcome::Reopen,
+                    Err(error) => {
+                        let error =
+                            SourceError::loss("jsonl", format!("metadata read failed: {error}"))
+                                .into_io_error();
+                        if tx.send(Err(error)).await.is_err() {
+                            return ReadOutcome::Closed;
+                        }
+                        return ReadOutcome::Reopen;
+                    }
                 }
             }
             Ok(bytes) => {
@@ -187,24 +348,48 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
                 if trimmed.is_empty() {
                     continue;
                 }
-                let item = serde_json::from_str::<JsonlRecord>(trimmed)
-                    .map(|record| record.message)
-                    .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("invalid market-data JSONL line: {error}"),
-                        )
-                    });
+                let item = decode_jsonl_line(trimmed).map_err(SourceError::into_io_error);
                 if tx.send(item).await.is_err() {
                     return ReadOutcome::Closed;
                 }
             }
             Err(error) => {
+                let error =
+                    SourceError::loss("jsonl", format!("read failed: {error}")).into_io_error();
                 if tx.send(Err(error)).await.is_err() {
                     return ReadOutcome::Closed;
                 }
                 return ReadOutcome::Reopen;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_errors_survive_the_io_result_boundary() {
+        let error = SourceError::decode("jsonl", "bad frame")
+            .with_symbol_id(7)
+            .with_stream_id(2003)
+            .into_io_error();
+        let signal = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<SourceError>())
+            .expect("typed source error");
+        assert_eq!(SourceErrorKind::Decode, signal.kind());
+        assert_eq!("jsonl", signal.source());
+        assert_eq!(Some(7), signal.symbol_id());
+        assert_eq!(Some(2003), signal.stream_id());
+    }
+
+    #[test]
+    fn malformed_jsonl_is_an_explicit_decode_error() {
+        let error = decode_jsonl_line("{not-json").unwrap_err();
+        assert_eq!(SourceErrorKind::Decode, error.kind());
+        assert_eq!("jsonl", error.source());
+        assert_eq!(None, error.symbol_id());
     }
 }

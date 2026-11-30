@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-11-28. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-11-30. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -77,6 +77,15 @@ P0 defect priority; the historical-bar store (#9 in this queue) is P2 here.
   starting observability work or relying on alerts/dashboards.
 
 ## History
+
+- **2026-11-30** — Market-data audit blockers remediated. `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`
+  now keeps MDS-B01–B04 and MDS-SQL05 in its remediated-history section rather than the active
+  findings. The fixes reject zero/unsupported historical intervals, force boundary-checked resync
+  after source loss, re-derive late history windows from exact retained fills, and prevent durable
+  cursors advancing beyond successful per-interval writes. Writer spools use a bounded 1 Gi RWX PVC;
+  operator pruning is scoped to market-data claims so shard PVCs are untouched. Malformed/non-2xx
+  TDengine responses no longer acknowledge writes. Market-data, control-plane and Aeron tests,
+  fmt and clippy pass; live TDengine remains unrun and the changes are not committed or deployed.
 
 Completed work is summarised here; detailed evidence, measurements and implementation notes remain
 in git history and the linked docs. For the full history, check out `TODO.md` from an earlier commit

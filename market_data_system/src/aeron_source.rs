@@ -29,6 +29,7 @@ use crate::config::AeronSpec;
 use crate::source::BoxedSource;
 use crate::source::Item;
 use crate::source::SnapshotRequester;
+use crate::source::SourceError;
 
 /// Streams published by the engine: 2001 TRADE .. 2007 BAR.
 const STREAM_COUNT: u16 = 7;
@@ -70,6 +71,7 @@ pub async fn aeron_source_with_requester(
             tx,
             request_rx,
             ready_tx,
+            symbol_id,
         )
     });
 
@@ -83,6 +85,7 @@ pub async fn aeron_source_with_requester(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     channel: String,
     stream_base: u16,
@@ -91,6 +94,7 @@ fn run(
     tx: mpsc::Sender<Item>,
     request_rx: std::sync::mpsc::Receiver<SnapshotRequest>,
     ready: oneshot::Sender<io::Result<()>>,
+    symbol_id: u32,
 ) {
     match setup(channel, stream_base, dir.as_deref(), embedded, tx) {
         Ok((driver, aeron, subscriptions, tx, channel, request_stream, client_dir)) => {
@@ -107,6 +111,7 @@ fn run(
                 request_rx,
                 embedded,
                 dir,
+                symbol_id,
             );
         }
         Err(error) => {
@@ -266,6 +271,18 @@ fn resubscribe_client(
     }
 }
 
+fn decode_aeron_frame(
+    stream: u16,
+    symbol_id: u32,
+    payload: &[u8],
+) -> Result<matchengine_raft::market_data::MarketMessage, SourceError> {
+    wire::decode(payload).map_err(|error| {
+        SourceError::decode("aeron", format!("stream {stream}: {error}"))
+            .with_symbol_id(symbol_id)
+            .with_stream_id(stream)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn poll_loop(
     mut driver: Option<EmbeddedDriver>,
@@ -279,6 +296,7 @@ fn poll_loop(
     request_rx: std::sync::mpsc::Receiver<SnapshotRequest>,
     embedded: bool,
     dir: Option<String>,
+    symbol_id: u32,
 ) {
     let _ = driver.as_ref();
     let mut request_publication: Option<AeronExclusivePublication> = None;
@@ -343,12 +361,12 @@ fn poll_loop(
         }
 
         let mut received = 0usize;
-        for subscription in &subscriptions {
+        for (offset, subscription) in subscriptions.iter().enumerate() {
+            let stream = stream_base.saturating_add(offset as u16);
             let result = subscription.poll_fn(
                 |buffer, _header| {
-                    let item = wire::decode(buffer).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-                    });
+                    let item = decode_aeron_frame(stream, symbol_id, buffer)
+                        .map_err(SourceError::into_io_error);
                     // The bounded channel is the backpressure point; a slow
                     // assembler slows this thread and Aeron flow control follows.
                     let _ = tx.blocking_send(item);
@@ -358,7 +376,12 @@ fn poll_loop(
             match result {
                 Ok(count) => received += usize::try_from(count).unwrap_or(0),
                 Err(error) => {
-                    let _ = tx.blocking_send(Err(io::Error::other(format!("Aeron poll: {error}"))));
+                    let error =
+                        SourceError::loss("aeron", format!("poll stream {stream} failed: {error}"))
+                            .with_symbol_id(symbol_id)
+                            .with_stream_id(stream)
+                            .into_io_error();
+                    let _ = tx.blocking_send(Err(error));
                 }
             }
         }
@@ -379,6 +402,15 @@ fn poll_loop(
                 retry_secs = retry_after.as_secs(),
                 "Aeron feed idle; restarting media driver and client"
             );
+            let error = SourceError::reconnect(
+                "aeron",
+                "feed idle; rebuilding subscriptions may have missed frames",
+            )
+            .with_symbol_id(symbol_id)
+            .into_io_error();
+            if tx.blocking_send(Err(error)).is_err() {
+                return;
+            }
             request_publication = None;
             if embedded {
                 for subscription in subscriptions.drain(..) {
@@ -437,5 +469,19 @@ fn poll_loop(
             // so a Tokio timer cannot be awaited here.
             std::thread::sleep(Duration::from_micros(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::SourceErrorKind;
+
+    #[test]
+    fn malformed_aeron_frame_is_an_explicit_decode_error() {
+        let error = decode_aeron_frame(2003, 7, &[1, 2, 3]).expect_err("malformed wire frame");
+        assert_eq!(SourceErrorKind::Decode, error.kind());
+        assert_eq!(Some(7), error.symbol_id());
+        assert_eq!(Some(2003), error.stream_id());
     }
 }

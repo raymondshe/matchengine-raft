@@ -19,8 +19,7 @@ use super::decimal;
 
 #[derive(Debug, Deserialize)]
 struct RestResponse {
-    #[serde(default)]
-    code: i32,
+    code: Option<i32>,
     #[serde(default)]
     desc: String,
     #[serde(default)]
@@ -65,14 +64,25 @@ impl HistoryStore {
             .await
             .map_err(|error| io::Error::other(format!("TDengine request: {error}")))?;
         let status = response.status();
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "TDengine HTTP error {status} (statement: {})",
+                statement.chars().take(180).collect::<String>()
+            )));
+        }
         let body: RestResponse = response
             .json()
             .await
             .map_err(|error| io::Error::other(format!("TDengine response ({status}): {error}")))?;
-        if body.code != 0 {
+        let Some(code) = body.code else {
             return Err(io::Error::other(format!(
-                "TDengine SQL error {}: {} (statement: {})",
-                body.code,
+                "TDengine response missing code (statement: {})",
+                statement.chars().take(180).collect::<String>()
+            )));
+        };
+        if code != 0 {
+            return Err(io::Error::other(format!(
+                "TDengine SQL error {code}: {} (statement: {})",
                 body.desc,
                 statement.chars().take(180).collect::<String>()
             )));
@@ -183,8 +193,19 @@ impl HistoryStore {
             .send()
             .await
             .map_err(|error| io::Error::other(format!("TDengine drop: {error}")))?;
-        let body: RestResponse = response.json().await.map_err(io::Error::other)?;
-        if body.code != 0 {
+        let status = response.status();
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "TDengine drop HTTP error {status}"
+            )));
+        }
+        let body: RestResponse = response.json().await.map_err(|error| {
+            io::Error::other(format!("TDengine drop response ({status}): {error}"))
+        })?;
+        let Some(code) = body.code else {
+            return Err(io::Error::other("TDengine drop response missing code"));
+        };
+        if code != 0 {
             return Err(io::Error::other(format!(
                 "TDengine drop error: {}",
                 body.desc
@@ -306,6 +327,19 @@ impl HistoryStore {
              AND seq >= {since} ORDER BY seq DESC, ts DESC LIMIT {limit}"
         ))
         .await
+    }
+
+    /// Newest stored row, used to reconcile the first live/replayed trade after
+    /// a restart with rows that may have succeeded before another interval
+    /// failed. A missing row is normal for a new symbol.
+    pub async fn latest_bar(&self, interval_ms: u64, symbol: &str) -> io::Result<Option<BarRow>> {
+        let table = self.bar_table(interval_ms, symbol)?;
+        let rows = self
+            .query_bars(&format!(
+                "SELECT {COLUMNS} FROM {table} ORDER BY ts DESC LIMIT 1"
+            ))
+            .await?;
+        Ok(rows.into_iter().next())
     }
 
     /// Last stored open time, for "most recent N bars" requests.
@@ -550,6 +584,93 @@ fn valid_identifier(name: &str) -> io::Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn respond_once(status: &str, body: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status = status.to_string();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            use tokio::io::AsyncWriteExt;
+
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let size = stream.read(&mut chunk).await.unwrap();
+                if size == 0 {
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..size]);
+                if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let header = String::from_utf8_lossy(&buffer[..header_end]);
+            let length = header.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            if let Some(length) = length {
+                while buffer.len() < header_end + length {
+                    let size = stream.read(&mut chunk).await.unwrap();
+                    if size == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..size]);
+                }
+            }
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn malformed_success_responses_are_not_durable_acknowledgements() {
+        for (status, body, expected) in [
+            ("200 OK", "{}", "missing code"),
+            ("200 OK", r#"{"desc":"no code"}"#, "missing code"),
+            ("500 Internal Server Error", r#"{"code":0}"#, "HTTP error"),
+            ("200 OK", r#"{"code":1,"desc":"failed"}"#, "SQL error 1"),
+        ] {
+            let url = respond_once(status, body).await;
+            let config = HistoryConfig {
+                url,
+                ..HistoryConfig::default()
+            };
+            let store = HistoryStore::new(&config).unwrap();
+            let error = store
+                .sql("INSERT INTO bars_1s_eurusd VALUES (0)")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        let url = respond_once("200 OK", r#"{"code":0,"desc":"Success","data":[]}"#).await;
+        let config = HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        };
+        let store = HistoryStore::new(&config).unwrap();
+        assert!(
+            store
+                .sql("SELECT SERVER_VERSION()")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn timestamp_parser_matches_rest_format() {

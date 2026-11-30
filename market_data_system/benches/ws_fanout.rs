@@ -4,13 +4,20 @@
 //! WebSocket clients to `eurusd@bookTicker`, and publishes one BBO update per
 //! tick. Reports aggregate frames/s and per-client frames/s. This measures the
 //! shared-hub serialize-once + per-connection send cost; it does not include
-//! Aeron ingestion.
+//! Aeron ingestion. The default uses terminal conflation; `--exact` disables
+//! terminal conflation and its frame budget and waits for every client to drain.
 //!
 //! ```text
 //! cargo run --manifest-path market_data_system/Cargo.toml \
 //!   --release --bench ws_fanout -- --clients 64 --updates 10000
 //! ```
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -61,6 +68,21 @@ struct Options {
     clients: usize,
     updates: u64,
     rate: u64,
+    /// Exact fan-out disables both terminal conflation and the frame budget.
+    exact: bool,
+}
+
+#[derive(Default)]
+struct ClientStats {
+    errors: AtomicU64,
+    eofs: AtomicU64,
+    close_codes: Mutex<BTreeMap<u16, u64>>,
+}
+
+impl ClientStats {
+    fn record_close(&self, code: u16) {
+        *self.close_codes.lock().unwrap().entry(code).or_default() += 1;
+    }
 }
 
 fn options() -> Options {
@@ -68,6 +90,7 @@ fn options() -> Options {
         clients: 64,
         updates: 10_000,
         rate: 50_000,
+        exact: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -79,8 +102,11 @@ fn options() -> Options {
             "--clients" => options.clients = value().parse().expect("clients"),
             "--updates" => options.updates = value().parse().expect("updates"),
             "--rate" => options.rate = value().parse().expect("rate"),
+            "--exact" => options.exact = true,
             "--bench" => {}
-            other => panic!("unknown argument {other:?}; use --clients, --updates, --rate"),
+            other => {
+                panic!("unknown argument {other:?}; use --clients, --updates, --rate, --exact")
+            }
         }
     }
     assert!(options.clients > 0, "clients must be positive");
@@ -98,6 +124,15 @@ async fn main() {
     config.queue = 4_096;
     config.broadcast_capacity = 4_096;
     config.snapshot_levels = 20;
+    // Match the standalone terminal defaults unless raw fan-out is requested.
+    config.terminal_conflation_ms = if options.exact { 0 } else { 100 };
+    config.terminal_max_frames_per_second = if options.exact { 0 } else { 2_000 };
+    let mode = if options.exact {
+        "exact (terminal_conflation_ms=0, terminal_max_frames_per_second=0)"
+    } else {
+        "terminal/default (terminal_conflation_ms=100, terminal_max_frames_per_second=2000)"
+    };
+    println!("ws_fanout mode: {mode}");
     let spec: SymbolSpec = config.symbols[0].clone();
     let running = start(config, vec![(spec, source)])
         .await
@@ -108,6 +143,8 @@ async fn main() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    let client_stats = Arc::new(ClientStats::default());
+    let completed_clients = Arc::new(AtomicUsize::new(0));
     let mut clients = Vec::with_capacity(options.clients);
     for _ in 0..options.clients {
         let url = format!("ws://{}/ws", running.addr);
@@ -119,10 +156,40 @@ async fn main() {
         ))
         .await
         .expect("subscribe");
+        if options.exact {
+            // A fixed sleep is not a subscription barrier at thousands of
+            // connections. Wait until the server has registered this receiver
+            // before any timed update can be offered.
+            loop {
+                match ws.next().await.expect("subscription acknowledgment") {
+                    Ok(Message::Text(text)) => {
+                        let value: serde_json::Value =
+                            serde_json::from_str(&text).expect("subscription response JSON");
+                        if value["id"].as_u64() == Some(1) {
+                            assert!(
+                                value.get("result").is_some_and(serde_json::Value::is_null),
+                                "subscription failed: {text}"
+                            );
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        panic!("connection closed before subscription acknowledgment: {frame:?}")
+                    }
+                    Err(error) => panic!("subscription acknowledgment error: {error}"),
+                    Ok(_) => {}
+                }
+            }
+        }
         let stop_rx = stop_rx.clone();
+        let stats = client_stats.clone();
+        let completed = completed_clients.clone();
+        let expected_frames = options.updates;
+        let exact = options.exact;
         clients.push(tokio::spawn(async move {
             let mut stop_rx = stop_rx;
             let mut frames = 0u64;
+            let mut completion_recorded = false;
             loop {
                 tokio::select! {
                     changed = stop_rx.changed() => {
@@ -138,11 +205,31 @@ async fn main() {
                                 .is_some_and(|u| u > 1)
                             {
                                 frames += 1;
+                                if exact
+                                    && !completion_recorded
+                                    && frames >= expected_frames
+                                {
+                                    completed.fetch_add(1, Ordering::Relaxed);
+                                    completion_recorded = true;
+                                }
                             }
                         }
-                        Some(Ok(_)) => {}
-                        Some(Err(error)) => panic!("websocket error: {error}"),
-                        None => break,
+                        Some(Ok(Message::Close(Some(frame)))) => {
+                            stats.record_close(u16::from(frame.code));
+                            break;
+                        }
+                        Some(Ok(Message::Close(None))) | Some(Ok(_)) => {}
+                        Some(Err(error)) => {
+                            let number = stats.errors.fetch_add(1, Ordering::Relaxed);
+                            if number < 10 {
+                                eprintln!("client websocket error: {error}");
+                            }
+                            break;
+                        }
+                        None => {
+                            stats.eofs.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
                     }
                 }
             }
@@ -162,21 +249,57 @@ async fn main() {
     }
     let elapsed = started.elapsed();
     drop(tx);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Exact mode waits until every client has counted every offered update (or
+    // a bounded deadline expires). Conflated mode keeps the original short
+    // quiet-period drain because its delivery count is intentionally lossy.
+    let drain_started = Instant::now();
+    let mut drain_timed_out = false;
+    if options.exact {
+        while completed_clients.load(Ordering::Relaxed) < options.clients
+            && drain_started.elapsed() < Duration::from_secs(30)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drain_timed_out = completed_clients.load(Ordering::Relaxed) < options.clients;
+    } else {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let drain_elapsed = drain_started.elapsed();
+    let completed = completed_clients.load(Ordering::Relaxed);
     let _ = stop_tx.send(true);
 
     let mut received = 0u64;
+    let mut join_errors = 0u64;
     for client in clients {
-        received += client.await.expect("client task");
+        match client.await {
+            Ok(frames) => received += frames,
+            Err(error) => {
+                join_errors += 1;
+                if join_errors <= 10 {
+                    eprintln!("client task error: {error}");
+                }
+            }
+        }
     }
     let per_client = received as f64 / options.clients as f64;
     let frame_rate = received as f64 / elapsed.as_secs_f64();
+    let end_to_end_rate = received as f64 / (elapsed + drain_elapsed).as_secs_f64();
     let offered = options.updates as f64 / elapsed.as_secs_f64();
+    let errors = client_stats.errors.load(Ordering::Relaxed);
+    let eofs = client_stats.eofs.load(Ordering::Relaxed);
+    let close_codes = client_stats.close_codes.lock().unwrap().clone();
     println!(
-        "ws_fanout: {} clients, {} updates, {:?}, offered {:.0}/s",
-        options.clients, options.updates, elapsed, offered
+        "ws_fanout [{mode}]: {} clients, {} updates, feed wall {:?}, drain {:?}, offered {:.0}/s",
+        options.clients, options.updates, elapsed, drain_elapsed, offered
     );
-    println!("  received {received} frames ({per_client:.1}/client), {frame_rate:.0} frames/s");
+    println!(
+        "  received {received} frames ({per_client:.1}/client), {frame_rate:.0} frames/s (feed window), {end_to_end_rate:.0} frames/s (feed+drain)"
+    );
+    println!(
+        "  exact clients complete {completed}/{}, drain timed out={drain_timed_out}, client errors={errors}, EOFs={eofs}, join errors={join_errors}, close codes={close_codes:?}",
+        options.clients
+    );
 
     running.shutdown().await;
 }

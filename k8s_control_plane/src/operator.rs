@@ -3,7 +3,7 @@
 //! The operator is the only component that applies rendered workloads. It watches the six
 //! catalog CRDs, renders each shard and market-data service through the same deterministic
 //! renderer as the manager, server-side-applies the desired StatefulSet/Deployment/Services/
-//! PDB/NetworkPolicy/ConfigMap, prunes managed objects that are no longer desired, labels the
+//! PDB/NetworkPolicy/ConfigMap/PVC, prunes managed objects that are no longer desired, labels the
 //! dedicated-shard leader pod for the leader Service, and writes status/route conditions back
 //! through the CRD status subresource.
 
@@ -364,10 +364,11 @@ pub enum WorkloadKind {
     Deployment,
     HorizontalPodAutoscaler,
     Ingress,
+    PersistentVolumeClaim,
 }
 
 impl WorkloadKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::ConfigMap,
         Self::Service,
         Self::PodDisruptionBudget,
@@ -376,6 +377,7 @@ impl WorkloadKind {
         Self::Deployment,
         Self::HorizontalPodAutoscaler,
         Self::Ingress,
+        Self::PersistentVolumeClaim,
     ];
 
     fn from_kind(kind: &str) -> Option<Self> {
@@ -388,6 +390,7 @@ impl WorkloadKind {
             "Deployment" => Some(Self::Deployment),
             "HorizontalPodAutoscaler" => Some(Self::HorizontalPodAutoscaler),
             "Ingress" => Some(Self::Ingress),
+            "PersistentVolumeClaim" => Some(Self::PersistentVolumeClaim),
             _ => None,
         }
     }
@@ -417,6 +420,9 @@ impl WorkloadKind {
                 "horizontalpodautoscalers",
             ),
             Self::Ingress => ("networking.k8s.io", "v1", "Ingress", "ingresses"),
+            Self::PersistentVolumeClaim => {
+                ("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims")
+            }
         };
         ApiResource {
             group: group.to_string(),
@@ -789,8 +795,15 @@ async fn prune_objects(
     namespace: Option<&str>,
 ) -> Result<usize> {
     let mut pruned = 0;
-    let selector = format!("app.kubernetes.io/managed-by={MANAGED_BY}");
     for kind in WorkloadKind::ALL {
+        // Shard data PVCs share the operator's managed-by label but are owned
+        // by shard retention, not workload pruning. Only market-data spool
+        // claims carry MARKET_DATA_LABEL and may be pruned as workloads.
+        let selector = if kind == WorkloadKind::PersistentVolumeClaim {
+            format!("app.kubernetes.io/managed-by={MANAGED_BY},{MARKET_DATA_LABEL}")
+        } else {
+            format!("app.kubernetes.io/managed-by={MANAGED_BY}")
+        };
         let list_api = match namespace {
             Some(namespace) => Api::<DynamicObject>::namespaced_with(
                 client.clone(),
@@ -810,6 +823,18 @@ async fn prune_objects(
             let Some(namespace) = object.metadata.namespace.clone() else {
                 continue;
             };
+            if kind == WorkloadKind::PersistentVolumeClaim {
+                let labels = object.metadata.labels.as_ref();
+                let spool = labels
+                    .and_then(|labels| labels.get(MARKET_DATA_LABEL))
+                    .is_some_and(|service| !service.is_empty());
+                let shard = labels
+                    .and_then(|labels| labels.get("matching.io/shard"))
+                    .is_some();
+                if !spool || shard {
+                    continue;
+                }
+            }
             let key = WorkloadKey {
                 kind,
                 namespace: namespace.clone(),
@@ -4597,6 +4622,234 @@ mod tests {
             .unwrap();
         assert!(keys.iter().any(|key| key.kind == WorkloadKind::StatefulSet));
         assert!(keys.iter().any(|key| key.kind == WorkloadKind::ConfigMap));
+    }
+
+    #[tokio::test]
+    async fn history_writer_spool_pvc_is_applicable_and_pruning_is_market_data_scoped() {
+        use crate::model::MarketDataHistory;
+        use std::io::Read;
+        use std::io::Write;
+        use tokio::sync::mpsc;
+
+        let mut catalog = demo_catalog();
+        let mut service = market_data_service();
+        service.spec.history = Some(MarketDataHistory {
+            url: "http://tdengine.match-eu-1.svc.cluster.local:6041".to_string(),
+            read_only: false,
+            database: "market_bars".to_string(),
+            seal_lag_ms: 1_500,
+            lease_prefix: None,
+        });
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service.clone());
+        let objects = render_market_data_service(&catalog, &service.name, None).unwrap();
+        let keys: Vec<WorkloadKey> = objects
+            .iter()
+            .map(workload_key)
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let pvc = objects
+            .iter()
+            .find(|object| object["kind"] == "PersistentVolumeClaim")
+            .expect("history writer renders a spool PVC")
+            .clone();
+        let key = keys
+            .iter()
+            .find(|key| key.kind == WorkloadKind::PersistentVolumeClaim)
+            .expect("PVC has a supported workload key")
+            .clone();
+        assert_eq!(key.name, "btc-marketdata-history-spool");
+        assert_eq!(key.namespace, "match-eu-1");
+        assert!(WorkloadKind::ALL.contains(&WorkloadKind::PersistentVolumeClaim));
+        let resource = key.kind.api_resource();
+        assert_eq!(resource.api_version, "v1");
+        assert_eq!(resource.plural, "persistentvolumeclaims");
+        assert_eq!(pvc["metadata"]["labels"][MARKET_DATA_LABEL], service.name);
+        let shard_pvc = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": "fx-eu-01-data",
+                "namespace": "match-eu-1",
+                "labels": {
+                    "app.kubernetes.io/managed-by": MANAGED_BY,
+                    "matching.io/shard": "fx-eu-01",
+                },
+            },
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+        let response_pvc = pvc.clone();
+        let response_shard = shard_pvc.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let requests_tx = requests_tx.clone();
+                let response_pvc = response_pvc.clone();
+                let response_shard = response_shard.clone();
+                tokio::task::spawn_blocking(move || {
+                    let Ok(mut stream) = stream.into_std() else {
+                        return;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0_u8; 16_384];
+                    let header_end = loop {
+                        let Ok(size) = stream.read(&mut chunk) else {
+                            return;
+                        };
+                        if size == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..size]);
+                        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break position + 4;
+                        }
+                    };
+                    let header = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let request_line = header.lines().next().unwrap_or_default().to_string();
+                    let length = header.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    });
+                    if let Some(length) = length {
+                        while buffer.len() < header_end + length {
+                            let Ok(size) = stream.read(&mut chunk) else {
+                                return;
+                            };
+                            if size == 0 {
+                                return;
+                            }
+                            buffer.extend_from_slice(&chunk[..size]);
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&buffer[header_end..]).to_string();
+                    let _ = requests_tx.send((request_line.clone(), body));
+                    let method = request_line.split_whitespace().next().unwrap_or_default();
+                    let path = request_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .split('?')
+                        .next()
+                        .unwrap_or_default();
+                    let response = if method == "PATCH" && path.contains("/persistentvolumeclaims/")
+                    {
+                        response_pvc
+                    } else if method == "GET" && path.contains("/persistentvolumeclaims") {
+                        // Model Kubernetes label filtering: an unscoped managed-by
+                        // query would expose the shard PVC and recreate the bug.
+                        let item = if request_line.contains("market-data") {
+                            response_pvc
+                        } else {
+                            response_shard
+                        };
+                        serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "PersistentVolumeClaimList",
+                            "metadata": {},
+                            "items": [item],
+                        })
+                    } else if method == "GET" {
+                        serde_json::json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": []})
+                    } else {
+                        serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                    };
+                    let body = response.to_string();
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                });
+            }
+        });
+
+        let config = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = Client::try_from(config).unwrap();
+        apply_object(&client, &key, &pvc).await.unwrap();
+        let patch = requests_rx.recv().await.unwrap();
+        assert!(patch.0.starts_with("PATCH "), "{patch:?}");
+        assert!(patch.0.contains(
+            "/api/v1/namespaces/match-eu-1/persistentvolumeclaims/btc-marketdata-history-spool"
+        ));
+        assert!(patch.1.contains("PersistentVolumeClaim"), "{patch:?}");
+
+        // A failed market-data render removes the PVC from `desired`. Its
+        // managed market-data label must make the existing prune guard skip it.
+        let failed_market_data = BTreeSet::from([service.name]);
+        let pruned = prune_objects(
+            &client,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &failed_market_data,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned, 0);
+        let mut failed_render_requests = Vec::new();
+        while let Ok(request) = requests_rx.try_recv() {
+            failed_render_requests.push(request);
+        }
+        for (request, _) in &failed_render_requests {
+            assert!(
+                !request.starts_with("DELETE "),
+                "failed render must not prune the spool PVC: {request}"
+            );
+            if request.starts_with("GET ") && request.contains("/persistentvolumeclaims") {
+                assert!(request.contains("managed-by"), "{request}");
+                assert!(request.contains("market-data"), "{request}");
+            }
+        }
+
+        // Once the service is actually removed, the spool PVC is pruned. The
+        // managed shard data PVC must never be selected or deleted.
+        let pruned = prune_objects(
+            &client,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pruned, 1);
+        let mut spool_deleted = false;
+        while let Ok((request, _)) = requests_rx.try_recv() {
+            if request.starts_with("GET ") && request.contains("/persistentvolumeclaims") {
+                assert!(request.contains("managed-by"), "{request}");
+                assert!(request.contains("market-data"), "{request}");
+            }
+            if request.starts_with("DELETE ") {
+                assert!(
+                    request.contains("btc-marketdata-history-spool"),
+                    "only the market-data spool PVC may be pruned: {request}"
+                );
+                assert!(
+                    !request.contains("fx-eu-01-data"),
+                    "managed shard PVC must never be pruned: {request}"
+                );
+                spool_deleted = true;
+            }
+        }
+        assert!(spool_deleted, "removed service must prune its spool PVC");
+        server.abort();
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -38,6 +39,8 @@ use crate::protocol;
 use crate::protocol::Speed;
 use crate::source::BoxedSource;
 use crate::source::SnapshotRequester;
+use crate::source::SourceError;
+use crate::source::SourceErrorKind;
 
 /// One aggregated price level.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,11 +237,22 @@ impl Registry {
         }
     }
 
-    /// All stream keys that carry depth; used to broadcast resync notices.
+    /// All stream keys that carry depth; used to broadcast reset snapshots.
     pub fn depth_keys(&self) -> Vec<String> {
         self.streams
             .keys()
             .filter(|key| key.contains("@depth"))
+            .cloned()
+            .collect()
+    }
+
+    /// Streams whose clients must be told about a tape discontinuity. Partial
+    /// depth is latest-value but still becomes stale; bookTicker is the only
+    /// catalogue stream that can safely ignore the continuity notice.
+    pub fn resync_keys(&self) -> Vec<String> {
+        self.streams
+            .keys()
+            .filter(|key| !key.ends_with("@bookTicker"))
             .cloned()
             .collect()
     }
@@ -256,6 +270,18 @@ pub struct Stats {
     pub published: AtomicU64,
     pub resyncs: AtomicU64,
     pub gaps: AtomicU64,
+    /// Source errors that may have lost a frame (including decode failures).
+    pub source_losses: AtomicU64,
+    /// Disconnect/drain signals from a transport.
+    pub source_reconnects: AtomicU64,
+    /// Successful transport reconnects that still require a snapshot.
+    pub source_reconnect_successes: AtomicU64,
+    /// Malformed source items whose stream position could not be decoded.
+    pub decode_errors: AtomicU64,
+    /// Repeated loss signals coalesced while the symbol was already stale.
+    pub source_loss_coalesced: AtomicU64,
+    /// Fresh snapshots accepted after a loss/gap.
+    pub source_recoveries: AtomicU64,
     pub snapshot_requests: AtomicU64,
     pub slow_closes: AtomicU64,
     /// Broadcast receivers that lagged and had to skip or close.
@@ -295,6 +321,12 @@ impl Stats {
             "published": self.published.load(Ordering::Relaxed),
             "resyncs": self.resyncs.load(Ordering::Relaxed),
             "gaps": self.gaps.load(Ordering::Relaxed),
+            "source_losses": self.source_losses.load(Ordering::Relaxed),
+            "source_reconnects": self.source_reconnects.load(Ordering::Relaxed),
+            "source_reconnect_successes": self.source_reconnect_successes.load(Ordering::Relaxed),
+            "decode_errors": self.decode_errors.load(Ordering::Relaxed),
+            "source_loss_coalesced": self.source_loss_coalesced.load(Ordering::Relaxed),
+            "source_recoveries": self.source_recoveries.load(Ordering::Relaxed),
             "snapshot_requests": self.snapshot_requests.load(Ordering::Relaxed),
             "slow_closes": self.slow_closes.load(Ordering::Relaxed),
             "broadcast_lag": self.broadcast_lag.load(Ordering::Relaxed),
@@ -362,6 +394,10 @@ impl DepthWindow {
     }
 }
 
+/// Coalesce reconnect/decode bursts per symbol. The five-second retry tick is
+/// the outer bound when the first request could not be published.
+const RESYNC_REQUEST_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// The feed task's owned state.
 pub struct Feed {
     symbol: SymbolSpec,
@@ -376,6 +412,20 @@ pub struct Feed {
     stats: Arc<Stats>,
     /// Last seen `(market_seq, sub_seq)` per stream id, for replay dedupe.
     seen: HashMap<u16, (u64, u16)>,
+    /// Last depth position incorporated into the book. A recovery snapshot must
+    /// reach this frontier before it can clear `depth_stale`.
+    depth_frontier: u64,
+    /// Highest non-snapshot source position observed since the last accepted
+    /// snapshot. Snapshot BBO frames use the snapshot boundary and are excluded.
+    last_observed_seq: Option<u64>,
+    /// Frontier captured when loss was detected; older snapshots are delayed
+    /// pre-loss images and cannot prove recovery.
+    recovery_min_seq: Option<u64>,
+    /// Boundary of the last accepted snapshot. Frames below it are already in
+    /// the snapshot; the boundary itself is the next sequence and remains valid.
+    recovered_boundary: Option<u64>,
+    /// Per-symbol debounce for automatic loss/reconnect snapshot requests.
+    last_resync_request: Option<Instant>,
     /// Typed tap into the historical writer, enabled by `--history`.
     history_tx: Option<mpsc::Sender<HistoryEvent>>,
     fast: DepthWindow,
@@ -408,6 +458,11 @@ impl Feed {
             registry,
             stats,
             seen: HashMap::new(),
+            depth_frontier: 0,
+            last_observed_seq: None,
+            recovery_min_seq: None,
+            recovered_boundary: None,
+            last_resync_request: None,
             history_tx: None,
             fast: DepthWindow::default(),
             slow: DepthWindow::default(),
@@ -438,11 +493,102 @@ impl Feed {
         sent
     }
 
+    /// Requests a loss-recovery snapshot at most once per debounce window for
+    /// this symbol. The first transition to stale bypasses the debounce so a
+    /// reconnect is acted on immediately.
+    fn request_resync_snapshot(&mut self, reason: &str, first_loss: bool) -> bool {
+        let now = Instant::now();
+        if !first_loss
+            && self
+                .last_resync_request
+                .is_some_and(|last| now.duration_since(last) < RESYNC_REQUEST_DEBOUNCE)
+        {
+            return false;
+        }
+        self.last_resync_request = Some(now);
+        self.request_snapshot(reason)
+    }
+
+    fn handle_source_error(&mut self, error: &std::io::Error) {
+        let signal = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<SourceError>());
+        let kind = signal.map_or(SourceErrorKind::Loss, SourceError::kind);
+        if let Some(symbol_id) = signal.and_then(SourceError::symbol_id)
+            && symbol_id != self.symbol.symbol_id
+        {
+            tracing::warn!(
+                %error,
+                expected_symbol_id = self.symbol.symbol_id,
+                "ignoring source-loss signal for another symbol"
+            );
+            return;
+        }
+
+        self.stats.source_losses.fetch_add(1, Ordering::Relaxed);
+        match kind {
+            SourceErrorKind::Decode => {
+                self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+            }
+            SourceErrorKind::Reconnect => {
+                self.stats.source_reconnects.fetch_add(1, Ordering::Relaxed);
+            }
+            SourceErrorKind::Reconnected => {
+                self.stats
+                    .source_reconnect_successes
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            SourceErrorKind::Loss => {}
+        }
+        tracing::warn!(
+            source = signal.map_or("unknown", SourceError::source),
+            stream_id = signal.and_then(SourceError::stream_id),
+            %error,
+            "market-data source continuity is uncertain; resync required"
+        );
+        if !self.mark_depth_stale(kind.reason(), 0) {
+            self.stats
+                .source_loss_coalesced
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks the symbol incomplete and starts one coalesced resync. Returns true
+    /// only for the first stale transition, which owns the client notification.
+    fn mark_depth_stale(&mut self, reason: &str, dropped: u32) -> bool {
+        // Snapshot boundaries are next-sequence values. If we observed frame N,
+        // only a snapshot with boundary >= N + 1 includes that frame.
+        let frontier = self.last_observed_seq.map_or(self.depth_frontier, |seq| {
+            seq.saturating_add(1).max(self.depth_frontier)
+        });
+        let first_loss = {
+            let mut state = self.shared.lock().expect("state lock");
+            let first_loss = !state.depth_stale;
+            state.depth_stale = true;
+            if self.recovery_min_seq.is_none() {
+                self.recovery_min_seq = Some(frontier);
+            }
+            first_loss
+        };
+        if first_loss {
+            // Deltas already applied to the shadow book but not flushed must not
+            // leak after the resync notice. The fresh snapshot replaces them.
+            self.fast.reset();
+            self.slow.reset();
+            self.broadcast_resync(reason, dropped);
+        }
+        self.request_resync_snapshot(reason, first_loss);
+        first_loss
+    }
+
     /// Runs until the source ends or the service stops.
     pub async fn run(mut self, mut source: BoxedSource, mut stop: watch::Receiver<bool>) {
         let mut fast = tokio::time::interval(Duration::from_millis(Speed::Ms100.millis()));
         let mut slow = tokio::time::interval(Duration::from_millis(Speed::Ms1000.millis()));
-        let mut snapshot_retry = tokio::time::interval(Duration::from_secs(5));
+        let mut snapshot_retry = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
         fast.set_missed_tick_behavior(MissedTickBehavior::Skip);
         slow.set_missed_tick_behavior(MissedTickBehavior::Skip);
         snapshot_retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -456,19 +602,23 @@ impl Feed {
                 _ = fast.tick() => self.flush(Speed::Ms100),
                 _ = slow.tick() => self.flush(Speed::Ms1000),
                 _ = snapshot_retry.tick() => {
-                    let seen = self
-                        .shared
-                        .lock()
-                        .expect("state lock")
-                        .snapshot_seen;
-                    if !seen {
+                    let (seen, stale) = {
+                        let state = self.shared.lock().expect("state lock");
+                        (state.snapshot_seen, state.depth_stale)
+                    };
+                    if stale {
+                        self.request_resync_snapshot("resync-retry", false);
+                    } else if !seen {
                         self.request_snapshot("startup-retry");
                     }
                 }
                 item = source.next() => match item {
                     Some(Ok(message)) => self.apply(message),
-                    Some(Err(error)) => tracing::warn!(%error, "market-data source error"),
-                    None => break,
+                    Some(Err(error)) => self.handle_source_error(&error),
+                    None => {
+                        self.handle_source_error(&std::io::Error::other("source ended"));
+                        break;
+                    }
                 },
             }
         }
@@ -479,7 +629,24 @@ impl Feed {
         // key while the book is quiet; they are liveness/diagnostic frames, not
         // deterministic tape entries, so let every one through.
         let heartbeat = message.stream == STREAM_STATUS && message.sub_seq == HEARTBEAT_SUB_SEQ;
-        if !heartbeat {
+        let is_snapshot = matches!(&message.body, MessageBody::DepthSnapshot(_));
+        if is_snapshot
+            && self
+                .recovery_min_seq
+                .is_some_and(|frontier| message.market_seq < frontier)
+        {
+            // A snapshot captured before the last known delta cannot repair the
+            // hole, even if it arrives later on the reconnected source.
+            return;
+        }
+        let stale = self.shared.lock().expect("state lock").depth_stale;
+        if !heartbeat && !is_snapshot {
+            if self
+                .recovered_boundary
+                .is_some_and(|boundary| message.market_seq < boundary)
+            {
+                return;
+            }
             // Dedupe replayed JSONL lines and duplicate feeds by stream position.
             let position = (message.market_seq, message.sub_seq);
             if let Some(previous) = self.seen.get(&message.stream)
@@ -487,7 +654,38 @@ impl Feed {
             {
                 return;
             }
-            self.seen.insert(message.stream, position);
+            if !(stale && matches!(&message.body, MessageBody::DepthDelta(_))) {
+                self.seen.insert(message.stream, position);
+            }
+        }
+        let tracks_source_position = match &message.body {
+            MessageBody::DepthSnapshot(_) => false,
+            // The engine's snapshot BBO carries sub_seq 1 at the snapshot
+            // boundary; ordinary BBO updates use sub_seq 0 for their mutation.
+            MessageBody::Bbo(_) => message.sub_seq == 0,
+            _ => true,
+        };
+        if tracks_source_position {
+            self.last_observed_seq = Some(
+                self.last_observed_seq
+                    .map_or(message.market_seq, |seq| seq.max(message.market_seq)),
+            );
+            if stale {
+                // A post-loss frame is evidence that the engine advanced. A
+                // recovery snapshot must include it even though the delta itself
+                // is not applied to the stale book.
+                let required = message.market_seq.saturating_add(1);
+                self.recovery_min_seq = Some(
+                    self.recovery_min_seq
+                        .map_or(required, |seq| seq.max(required)),
+                );
+            }
+        }
+        if stale && matches!(&message.body, MessageBody::DepthDelta(_)) {
+            // Do not apply a delta until a fresh snapshot establishes the book
+            // boundary. It was not inserted into `seen`, so a valid retransmit
+            // after an earlier snapshot is not mistaken for an applied frame.
+            return;
         }
         self.stats.messages.fetch_add(1, Ordering::Relaxed);
         self.stats
@@ -604,12 +802,7 @@ impl Feed {
             }
             MessageBody::Gap(gap) => {
                 self.stats.gaps.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut state = self.shared.lock().expect("state lock");
-                    state.depth_stale = true;
-                }
-                self.broadcast_resync("gap", gap.dropped);
-                self.request_snapshot("gap");
+                self.mark_depth_stale("gap", gap.dropped);
             }
         }
     }
@@ -621,8 +814,8 @@ impl Feed {
     ) {
         // Periodic reset snapshots refresh the book for late joiners. A
         // continuous consumer already has the same state and must keep its
-        // update-id stream contiguous, so it ignores them; only an initial
-        // snapshot or one that follows a gap resets and notifies clients.
+        // update-id stream contiguous, so healthy streams ignore them. After a
+        // loss/gap, only a snapshot at or beyond the lost frontier is accepted.
         let (seen, stale) = {
             let state = self.shared.lock().expect("state lock");
             (state.snapshot_seen, state.depth_stale)
@@ -630,6 +823,13 @@ impl Feed {
         if seen && !stale {
             return;
         }
+        if self
+            .recovery_min_seq
+            .is_some_and(|frontier| message.market_seq < frontier)
+        {
+            return;
+        }
+        let recovering = stale || self.recovery_min_seq.is_some();
 
         let mut state = self.shared.lock().expect("state lock");
         state.depth.clear();
@@ -650,13 +850,25 @@ impl Feed {
         state.depth_stale = false;
         drop(state);
 
+        self.depth_frontier = message.market_seq;
+        self.last_observed_seq = None;
+        self.recovery_min_seq = None;
+        self.recovered_boundary = Some(message.market_seq);
+        self.last_resync_request = None;
+        // Positions at/below the old frontier may have been observed while the
+        // symbol was stale. The snapshot is now authoritative for everything
+        // below its next-sequence boundary.
+        self.seen.clear();
+        if recovering {
+            self.stats.source_recoveries.fetch_add(1, Ordering::Relaxed);
+        }
         self.fast.last_update_id = Some(message.market_seq);
         self.slow.last_update_id = Some(message.market_seq);
         self.fast.reset();
         self.slow.reset();
 
-        if message.flags & flags::RESET != 0 {
-            self.broadcast_resync("reset", 0);
+        if message.flags & flags::RESET != 0 || recovering {
+            self.broadcast_depth_resync("reset", 0);
             // Give every depth subscriber a fresh snapshot frame.
             // Copy the levels under the lock, then encode outside it: JSON
             // building must not hold a std mutex that WebSocket sessions need.
@@ -688,6 +900,42 @@ impl Feed {
             for key in keys {
                 self.publish_key(&key, payload.clone());
             }
+            // Partial-depth subscribers are latest-value consumers, but their
+            // value still came from the stale book. Seed every active partial
+            // stream from the accepted snapshot as part of the same recovery.
+            for levels in [5usize, 10, 20] {
+                let key = format!("{}@depth{levels}@100ms", self.symbol.symbol);
+                let subscribed = self
+                    .registry
+                    .lock()
+                    .expect("registry lock")
+                    .has_subscribers(&key);
+                let slow_key = format!("{}@depth{levels}@1000ms", self.symbol.symbol);
+                let slow_subscribed = self
+                    .registry
+                    .lock()
+                    .expect("registry lock")
+                    .has_subscribers(&slow_key);
+                if !subscribed && !slow_subscribed {
+                    continue;
+                }
+                let (bids, asks, last_update_id) = {
+                    let state = self.shared.lock().expect("state lock");
+                    (
+                        state.depth.top(OrderSide::Buy, levels),
+                        state.depth.top(OrderSide::Sell, levels),
+                        state.last_update_id,
+                    )
+                };
+                let payload =
+                    protocol::depth_partial_payload(&self.symbol, last_update_id, &bids, &asks);
+                if subscribed {
+                    self.publish_key(&key, payload.clone());
+                }
+                if slow_subscribed {
+                    self.publish_key(&slow_key, payload);
+                }
+            }
         }
     }
 
@@ -703,6 +951,7 @@ impl Feed {
         if stale {
             return;
         }
+        self.depth_frontier = self.depth_frontier.max(message.market_seq);
         {
             let mut state = self.shared.lock().expect("state lock");
             for update in updates {
@@ -834,8 +1083,19 @@ impl Feed {
     }
 
     fn broadcast_resync(&mut self, reason: &str, dropped: u32) {
-        let payload = Bytes::from(protocol::resync_payload(&self.symbol, reason, dropped));
-        self.stats.resyncs.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!("{}@", self.symbol.symbol);
+        let keys: Vec<String> = self
+            .registry
+            .lock()
+            .expect("registry lock")
+            .resync_keys()
+            .into_iter()
+            .filter(|key| key.starts_with(&prefix))
+            .collect();
+        self.broadcast_resync_keys(&keys, reason, dropped);
+    }
+
+    fn broadcast_depth_resync(&mut self, reason: &str, dropped: u32) {
         let prefix = format!("{}@", self.symbol.symbol);
         let keys: Vec<String> = self
             .registry
@@ -845,8 +1105,14 @@ impl Feed {
             .into_iter()
             .filter(|key| key.starts_with(&prefix))
             .collect();
+        self.broadcast_resync_keys(&keys, reason, dropped);
+    }
+
+    fn broadcast_resync_keys(&mut self, keys: &[String], reason: &str, dropped: u32) {
+        let payload = Bytes::from(protocol::resync_payload(&self.symbol, reason, dropped));
+        self.stats.resyncs.fetch_add(1, Ordering::Relaxed);
         for key in keys {
-            self.publish_key(&key, payload.to_vec());
+            self.publish_key(key, payload.to_vec());
         }
     }
 }

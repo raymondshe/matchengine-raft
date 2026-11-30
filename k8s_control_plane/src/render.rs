@@ -1444,6 +1444,35 @@ fn market_data_resources(ctx: &MarketDataCtx<'_>) -> Resources {
         .unwrap_or_else(|| Resources::new("100m", "128Mi", "1000m", "512Mi"))
 }
 
+fn market_data_history_writer(ctx: &MarketDataCtx<'_>) -> bool {
+    ctx.service
+        .spec
+        .history
+        .as_ref()
+        .is_some_and(|history| !history.read_only)
+}
+
+fn market_data_history_spool_pvc(ctx: &MarketDataCtx<'_>) -> Value {
+    let labels = market_data_labels(ctx);
+    json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": format!("{}-history-spool", ctx.service.name),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&labels),
+        },
+        "spec": {
+            // Deliberately omit storageClassName: the generic service uses the
+            // cluster default. That default must support ReadWriteMany; a
+            // node-local/RWO default will leave this claim Pending rather than
+            // silently weakening the multi-writer durability contract.
+            "accessModes": ["ReadWriteMany"],
+            "resources": { "requests": { "storage": "1Gi" } },
+        },
+    })
+}
+
 fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
     let ws = &ctx.service.spec.websocket;
     let mut args = vec![json!("--addr"), json!(format!("0.0.0.0:{}", ws.port))];
@@ -1542,6 +1571,21 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
         }
     }
     let resources = market_data_resources(ctx);
+    let mut volume_mounts = vec![
+        json!({ "name": "aeron", "mountPath": "/dev/shm" }),
+        json!({ "name": "config", "mountPath": "/etc/marketdata", "readOnly": true }),
+    ];
+    if market_data_history_writer(ctx) {
+        // HistoryConfig's default spool is /tmp/market-data-spool. Mount the
+        // bounded shared PVC over /tmp so the read-only root filesystem stays
+        // unchanged and every writer replica can retain its own spool files.
+        volume_mounts.push(json!({
+            "name": "history-spool",
+            "mountPath": "/tmp",
+        }));
+    } else {
+        volume_mounts.push(json!({ "name": "tmp", "mountPath": "/tmp" }));
+    }
     json!({
         "name": "market-data",
         "image": ctx.service.spec.image,
@@ -1585,11 +1629,7 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
             "readOnlyRootFilesystem": true,
             "capabilities": { "drop": ["ALL"] },
         },
-        "volumeMounts": [
-            { "name": "aeron", "mountPath": "/dev/shm" },
-            { "name": "config", "mountPath": "/etc/marketdata", "readOnly": true },
-            { "name": "tmp", "mountPath": "/tmp" },
-        ],
+        "volumeMounts": volume_mounts,
     })
 }
 
@@ -1598,6 +1638,26 @@ fn market_data_deployment(ctx: &MarketDataCtx<'_>, config: &Value) -> Value {
     let selector = market_data_selector(ctx);
     let config_hash = fingerprint(config);
     let release = &ctx.service.spec.release;
+    let mut volumes = vec![
+        json!({
+            "name": "aeron",
+            "emptyDir": { "medium": "Memory", "sizeLimit": "256Mi" },
+        }),
+        json!({
+            "name": "config",
+            "configMap": { "name": format!("{}-config", ctx.service.name) },
+        }),
+    ];
+    if market_data_history_writer(ctx) {
+        volumes.push(json!({
+            "name": "history-spool",
+            "persistentVolumeClaim": {
+                "claimName": format!("{}-history-spool", ctx.service.name),
+            },
+        }));
+    } else {
+        volumes.push(json!({ "name": "tmp", "emptyDir": {} }));
+    }
     let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -1668,17 +1728,7 @@ fn market_data_deployment(ctx: &MarketDataCtx<'_>, config: &Value) -> Value {
                         },
                     ],
                     "containers": [market_data_container(ctx)],
-                    "volumes": [
-                        {
-                            "name": "aeron",
-                            "emptyDir": { "medium": "Memory", "sizeLimit": "256Mi" },
-                        },
-                        {
-                            "name": "config",
-                            "configMap": { "name": format!("{}-config", ctx.service.name) },
-                        },
-                        { "name": "tmp", "emptyDir": {} },
-                    ],
+                    "volumes": volumes,
                 },
             },
         },
@@ -2156,6 +2206,9 @@ pub fn render_market_data_service(
         market_data_pdb(&ctx),
         market_data_network_policy(&ctx),
     ];
+    if market_data_history_writer(&ctx) {
+        objects.push(market_data_history_spool_pvc(&ctx));
+    }
     if !service.spec.websocket.ingress.trim().is_empty() {
         objects.push(market_data_ingress(&ctx));
     }
@@ -3959,6 +4012,30 @@ mod tests {
         );
         assert!(args.contains(&"market_bars"), "{args:?}");
         assert!(args.contains(&"1500"), "{args:?}");
+        let pod = &deployment["spec"]["template"]["spec"];
+        let spool_mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["mountPath"] == "/tmp")
+            .expect("writer spool mount");
+        assert_eq!(spool_mount["name"], "history-spool");
+        assert!(spool_mount["emptyDir"].is_null());
+        let spool_volume = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|volume| volume["name"] == "history-spool")
+            .expect("writer spool volume");
+        assert_eq!(
+            spool_volume["persistentVolumeClaim"]["claimName"],
+            "btc-marketdata-history-spool"
+        );
+        assert!(spool_volume["emptyDir"].is_null());
+        let pvc = object(&objects, "PersistentVolumeClaim");
+        assert_eq!(pvc["spec"]["resources"]["requests"]["storage"], "1Gi");
+        assert_eq!(pvc["spec"]["accessModes"][0], "ReadWriteMany");
+        assert!(pvc["spec"]["storageClassName"].is_null());
         let policy = object(&objects, "NetworkPolicy");
         let allowed = policy["spec"]["egress"]
             .as_array()
@@ -4003,6 +4080,26 @@ mod tests {
             .collect();
         assert!(args.contains(&"--history"), "{args:?}");
         assert!(args.contains(&"--history-read-only"), "{args:?}");
+        let pod = &deployment["spec"]["template"]["spec"];
+        let spool_mount = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["mountPath"] == "/tmp")
+            .expect("reader tmp mount");
+        assert_eq!(spool_mount["name"], "tmp");
+        assert!(
+            pod["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|volume| volume["name"] != "history-spool")
+        );
+        assert!(
+            !objects
+                .iter()
+                .any(|object| object["kind"] == "PersistentVolumeClaim")
+        );
     }
 
     #[test]

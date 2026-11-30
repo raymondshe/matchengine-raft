@@ -7,9 +7,14 @@ use futures_util::StreamExt;
 use matchengine_marketdata::BoxedSource;
 use matchengine_marketdata::Config;
 use matchengine_marketdata::RunningService;
+use matchengine_marketdata::SnapshotRequester;
 use matchengine_marketdata::SymbolSpec;
 use matchengine_marketdata::channel_source;
+use matchengine_marketdata::jsonl_source;
+use matchengine_marketdata::source::SourceError;
+use matchengine_marketdata::source::SourceErrorKind;
 use matchengine_marketdata::start;
+use matchengine_marketdata::start_with_snapshot_requesters;
 use matchengine_raft::market_data::BboRecord;
 use matchengine_raft::market_data::DepthSnapshotRecord;
 use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
@@ -31,6 +36,7 @@ use matchengine_raft::order_book::MatchErrors;
 use matchengine_raft::order_book::OrderSide;
 use serde_json::Value;
 use serde_json::json;
+use tokio::fs::OpenOptions;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -190,6 +196,24 @@ fn trade(seq: u64) -> MarketMessage {
             maker_sequence: 0,
         }]),
     )
+}
+
+async fn append_jsonl_record(path: &std::path::Path, message: &MarketMessage) {
+    let mut value = serde_json::to_value(message).expect("serialize market message");
+    value
+        .as_object_mut()
+        .expect("market message object")
+        .insert("node_id".to_string(), json!(0));
+    let mut bytes = serde_json::to_vec(&value).expect("serialize JSONL record");
+    bytes.push(b'\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await
+        .expect("open JSONL fixture");
+    file.write_all(&bytes).await.expect("append JSONL record");
+    file.flush().await.expect("flush JSONL record");
 }
 
 async fn start_single(config: Config, source: BoxedSource) -> RunningService {
@@ -808,6 +832,335 @@ async fn readiness_requires_a_fresh_frame_or_heartbeat() {
     // The next frame (including an idle STATUS heartbeat) restores readiness.
     tx.send(Ok(bbo(1))).await.unwrap();
     wait_ready(&running.addr).await;
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_loss_requires_a_fresh_snapshot_before_ready() {
+    let config = Config::for_test("127.0.0.1:0");
+    let spec = config.symbols[0].clone();
+    let (tx, source) = channel_source(64);
+    let (requester, mut requests) = SnapshotRequester::tokio_channel(spec.symbol_id);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, source)],
+        std::collections::HashMap::from([("eurusd".to_string(), requester)]),
+    )
+    .await
+    .unwrap();
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    wait_ready(&running.addr).await;
+    // Ignore startup/immediate startup-retry requests; only a later request
+    // proves that the loss path requested recovery.
+    while requests.try_recv().is_ok() {}
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    let baseline_snapshot_requests = metrics["snapshot_requests"].as_u64().unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    assert_eq!(
+        "depthSnapshot",
+        next_json(&mut ws).await["e"],
+        "missing initial depth snapshot"
+    );
+
+    tx.send(Ok(delta(11, "1.084", "3"))).await.unwrap();
+    let update = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(12, update["u"]);
+
+    tx.send(Err(SourceError::reconnect("nats", "disconnected")
+        .with_symbol_id(0)
+        .into_io_error()))
+        .await
+        .unwrap();
+    tx.send(Err(SourceError::reconnected(
+        "nats",
+        "reconnected; snapshot required",
+    )
+    .with_symbol_id(0)
+    .into_io_error()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .expect("source loss must request a fresh snapshot")
+        .expect("snapshot requester open");
+    let resync = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "resync" {
+            break frame;
+        }
+    };
+    assert_eq!("eurusd", resync["s"]);
+    assert_eq!("source_reconnect", resync["reason"]);
+
+    // A heartbeat proves liveness only. It must not complete the lost tape.
+    tx.send(Ok(heartbeat(12))).await.unwrap();
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "heartbeat hid source loss: {body}");
+    assert_eq!(
+        true,
+        serde_json::from_str::<Value>(&body).unwrap()["symbols"]["eurusd"]["depth_stale"]
+    );
+    let (mut late, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running.addr))
+            .await
+            .expect("late connect");
+    let late_resync = next_json(&mut late).await;
+    assert_eq!("resync", late_resync["e"]);
+    assert_eq!("awaiting_snapshot", late_resync["reason"]);
+
+    // A post-reconnect delta is observed but not applied to the stale book. It
+    // raises the recovery boundary to 14 (the snapshot carries the next seq).
+    tx.send(Ok(delta(13, "1.083", "2"))).await.unwrap();
+
+    // A delayed pre-loss snapshot is not a continuity proof for delta 11/13.
+    tx.send(Ok(snapshot(10))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "stale snapshot completed recovery: {body}");
+    tx.send(Ok(snapshot(13))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(
+        503, status,
+        "snapshot boundary 13 does not include observed frame 13: {body}"
+    );
+
+    // A snapshot at/after the lost frontier re-establishes a complete book.
+    tx.send(Ok(snapshot(14))).await.unwrap();
+    wait_ready(&running.addr).await;
+    let fresh = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthSnapshot" {
+            break frame;
+        }
+    };
+    assert_eq!(14, fresh["lastUpdateId"]);
+    tx.send(Ok(delta(14, "1.082", "1"))).await.unwrap();
+    let update = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(
+        15, update["u"],
+        "first valid post-snapshot delta was deduped"
+    );
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    assert_eq!(2, metrics["source_losses"]);
+    assert_eq!(1, metrics["source_reconnects"]);
+    assert_eq!(1, metrics["source_reconnect_successes"]);
+    assert_eq!(1, metrics["source_loss_coalesced"]);
+    assert_eq!(0, metrics["decode_errors"]);
+    assert_eq!(1, metrics["source_recoveries"]);
+    assert_eq!(
+        baseline_snapshot_requests + 1,
+        metrics["snapshot_requests"],
+        "reconnect signals must coalesce"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_items_from_every_source_use_the_same_resync_path() {
+    for (source, stream_id) in [("nats", 2001), ("jsonl", 2001), ("aeron", 2001)] {
+        let config = Config::for_test("127.0.0.1:0");
+        let spec = config.symbols[0].clone();
+        let (tx, source_stream) = channel_source(64);
+        let (requester, mut requests) = SnapshotRequester::tokio_channel(spec.symbol_id);
+        let running = start_with_snapshot_requesters(
+            config,
+            vec![(spec, source_stream)],
+            std::collections::HashMap::from([("eurusd".to_string(), requester)]),
+        )
+        .await
+        .unwrap();
+        tx.send(Ok(snapshot(0))).await.unwrap();
+        wait_ready(&running.addr).await;
+        while requests.try_recv().is_ok() {}
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running.addr))
+                .await
+                .expect("connect");
+        tx.send(Ok(trade(11))).await.unwrap();
+        assert_eq!("trade", next_json(&mut ws).await["e"]);
+
+        let signal = SourceError::decode(source, "malformed item between valid frames")
+            .with_symbol_id(0)
+            .with_stream_id(stream_id);
+        assert_eq!(SourceErrorKind::Decode, signal.kind());
+        tx.send(Err(signal.into_io_error())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .expect("decode error must request a fresh snapshot")
+            .expect("snapshot requester open");
+        let resync = next_json(&mut ws).await;
+        assert_eq!("resync", resync["e"], "{source}: {resync}");
+        assert_eq!("decode_error", resync["reason"]);
+
+        tx.send(Ok(heartbeat(12))).await.unwrap();
+        wait_last_ts(&running.addr, "eurusd", 1_500).await;
+        let (status, body) = http_get(&running.addr, "/ready").await;
+        assert_eq!(503, status, "{source}: heartbeat hid decode loss: {body}");
+
+        tx.send(Ok(snapshot(13))).await.unwrap();
+        wait_ready(&running.addr).await;
+        let (_, metrics) = http_get(&running.addr, "/metrics").await;
+        let metrics: Value = serde_json::from_str(&metrics).unwrap();
+        assert_eq!(1, metrics["source_losses"], "{source}");
+        assert_eq!(1, metrics["decode_errors"], "{source}");
+        assert_eq!(1, metrics["source_recoveries"], "{source}");
+        running.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_jsonl_line_between_valid_frames_requires_recovery() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "matchengine-marketdata-loss-{}-{unique}.jsonl",
+        std::process::id()
+    ));
+    append_jsonl_record(&path, &snapshot(0)).await;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .expect("open malformed fixture");
+    file.write_all(b"{not-json}\n")
+        .await
+        .expect("append malformed fixture");
+    file.flush().await.expect("flush malformed fixture");
+    drop(file);
+    append_jsonl_record(&path, &heartbeat(12)).await;
+
+    let config = Config::for_test("127.0.0.1:0");
+    let spec = config.symbols[0].clone();
+    let (requester, mut requests) = SnapshotRequester::tokio_channel(spec.symbol_id);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, jsonl_source(path.clone()))],
+        std::collections::HashMap::from([("eurusd".to_string(), requester)]),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .expect("startup snapshot request")
+        .expect("snapshot requester open");
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+    tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .expect("malformed JSONL must request a fresh snapshot")
+        .expect("snapshot requester open");
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "JSONL decode loss was hidden: {body}");
+
+    append_jsonl_record(&path, &snapshot(13)).await;
+    wait_ready(&running.addr).await;
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    assert_eq!(1, metrics["source_losses"]);
+    assert_eq!(1, metrics["decode_errors"]);
+    assert_eq!(1, metrics["source_recoveries"]);
+    running.shutdown().await;
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stream_does_not_request_a_resync() {
+    let config = Config::for_test("127.0.0.1:0");
+    let spec = config.symbols[0].clone();
+    let (tx, source) = channel_source(64);
+    let (requester, mut requests) = SnapshotRequester::tokio_channel(spec.symbol_id);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, source)],
+        std::collections::HashMap::from([("eurusd".to_string(), requester)]),
+    )
+    .await
+    .unwrap();
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    wait_ready(&running.addr).await;
+    while requests.try_recv().is_ok() {}
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    let baseline_snapshot_requests = metrics["snapshot_requests"].as_u64().unwrap();
+
+    tx.send(Ok(delta(11, "1.084", "3"))).await.unwrap();
+    tx.send(Ok(trade(12))).await.unwrap();
+    tx.send(Ok(heartbeat(12))).await.unwrap();
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), requests.recv())
+            .await
+            .is_err(),
+        "ordered stream requested an unnecessary snapshot"
+    );
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    assert_eq!(0, metrics["source_losses"]);
+    assert_eq!(0, metrics["decode_errors"]);
+    assert_eq!(0, metrics["source_recoveries"]);
+    assert_eq!(baseline_snapshot_requests, metrics["snapshot_requests"]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kline_endpoints_reject_invalid_intervals_before_store_access() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(8);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    for path in [
+        "/klines?symbol=eurusd&interval=0ms&startTime=1",
+        "/bars?symbol=eurusd&interval=0ms&startTime=1",
+        "/klines?symbol=eurusd&interval=2500ms&startTime=1",
+        "/bars?symbol=eurusd&interval=2500ms&startTime=1",
+        "/klines?symbol=eurusd&interval=nope&startTime=1",
+        "/bars?symbol=eurusd&interval=ms&startTime=1",
+        "/klines?symbol=eurusd&interval=1w&startTime=1",
+        "/bars?symbol=eurusd&interval=1M&startTime=1",
+    ] {
+        let (status, body) = http_get(&running.addr, path).await;
+        assert_eq!(400, status, "{path}: {body}");
+        let error: Value = serde_json::from_str(&body).expect("error JSON");
+        assert_eq!(-1120, error["error"], "{path}: {body}");
+    }
+
+    // A supported interval reaches the ordinary disabled-store response,
+    // proving the 400s above came from validation rather than a missing DB.
+    for path in [
+        "/klines?symbol=eurusd&interval=1m&startTime=1",
+        "/bars?symbol=eurusd&interval=5m&startTime=1",
+    ] {
+        let (status, body) = http_get(&running.addr, path).await;
+        assert_eq!(404, status, "{path}: {body}");
+    }
+
+    let (status, body) = http_get(&running.addr, "/health").await;
+    assert_eq!(
+        200, status,
+        "service unhealthy after invalid interval: {body}"
+    );
+    let (status, _) = http_get(&running.addr, "/ready").await;
+    assert_eq!(200, status, "feed unhealthy after invalid interval");
     running.shutdown().await;
 }
 

@@ -12,14 +12,18 @@ use matchengine_marketdata::Config;
 use matchengine_marketdata::aeron_source;
 use matchengine_marketdata::aeron_source_with_requester;
 use matchengine_marketdata::start;
+use matchengine_marketdata::start_with_snapshot_requesters;
 use matchengine_raft::market_data::BboRecord;
 use matchengine_raft::market_data::DepthSnapshotRecord;
+use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::LevelUpdate;
 use matchengine_raft::market_data::MarketMessage;
 use matchengine_raft::market_data::MessageBody;
 use matchengine_raft::market_data::STREAM_BBO;
 use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
 use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
+use matchengine_raft::market_data::STREAM_STATUS;
+use matchengine_raft::market_data::StatusRecord;
 use matchengine_raft::market_data::flags;
 use matchengine_raft::market_data::request;
 use matchengine_raft::market_data::request::SnapshotRequest;
@@ -34,6 +38,9 @@ use rusteron_client::Handlers;
 use rusteron_client::cformat;
 use rusteron_media_driver::testing::EmbeddedDriver;
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 
 type Ws =
@@ -115,6 +122,26 @@ fn delta() -> MarketMessage {
     )
 }
 
+fn heartbeat(seq: u64) -> MarketMessage {
+    let mut message = message(
+        STREAM_STATUS,
+        0,
+        seq,
+        MessageBody::Status(StatusRecord {
+            last_log_index: seq + 1,
+            last_ordinal: 0,
+            last_market_seq: seq,
+            last_sub_seq: 0,
+            applied_index: seq + 1,
+            book_sequence: seq,
+            pending_stops: 0,
+        }),
+    );
+    message.sub_seq = HEARTBEAT_SUB_SEQ;
+    message.ts_ms = 1_500;
+    message
+}
+
 fn publication(aeron: &Aeron, stream: u16) -> AeronPublication {
     let poller = aeron
         .async_add_publication(&cformat!("aeron:ipc"), i32::from(stream))
@@ -148,6 +175,47 @@ async fn publish(publication: &AeronPublication, message: &MarketMessage) {
         }
     }
     panic!("Aeron publication never connected");
+}
+
+async fn publish_bytes(publication: &AeronPublication, payload: &[u8]) {
+    for _ in 0..2_000 {
+        match publication.offer(payload) {
+            Ok(_) => return,
+            Err(error) if error.is_retryable() => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("Aeron offer failed: {error}"),
+        }
+    }
+    panic!("Aeron publication never connected");
+}
+
+async fn http_get(addr: &str, path: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).await.expect("HTTP connect");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    (status, serde_json::from_str(body).expect("HTTP JSON"))
+}
+
+async fn wait_ready(addr: &str, expected: u16) {
+    for _ in 0..200 {
+        let (status, _) = http_get(addr, "/ready").await;
+        if status == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("readiness did not become {expected}");
 }
 
 async fn next_json(ws: &mut Ws) -> Value {
@@ -241,6 +309,107 @@ async fn aeron_channel_feeds_the_service() {
         "unexpected Aeron depth update: {update}"
     );
 
+    running.shutdown().await;
+    drop(driver);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_aeron_frame_marks_stale_until_a_fresh_snapshot() {
+    let _guard = AERON_TEST_LOCK.lock().await;
+    let driver = EmbeddedDriver::launch().expect("embedded driver");
+    let dir = driver.dir().to_string();
+    let config = Config::for_test("127.0.0.1:0");
+    let aeron_spec = AeronSpec {
+        channel: "aeron:ipc".to_string(),
+        stream_base: 2001,
+        dir: Some(dir.clone()),
+        embedded: false,
+    };
+    let source = aeron_source_with_requester(&aeron_spec, 0)
+        .await
+        .expect("Aeron source");
+    let symbol = config.symbols[0].clone();
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(symbol, source.frames)],
+        std::collections::HashMap::from([("eurusd".to_string(), source.requester)]),
+    )
+    .await
+    .expect("service");
+
+    let context = AeronContext::new().expect("context");
+    context.set_dir(&cformat!("{dir}")).expect("set dir");
+    let aeron = Aeron::new(&context).expect("client");
+    aeron.start().expect("start");
+    let snapshot_publication = publication(&aeron, STREAM_DEPTH_SNAPSHOT);
+    let delta_publication = publication(&aeron, STREAM_DEPTH_DELTA);
+    let status_publication = publication(&aeron, STREAM_STATUS);
+    let _request_subscription = aeron
+        .async_add_subscription(
+            cformat!("aeron:ipc").as_c_str(),
+            i32::from(2001 + request::STREAM_OFFSET),
+            Handlers::NONE,
+            Handlers::NONE,
+        )
+        .expect("create request subscription")
+        .poll_blocking(Duration::from_secs(5))
+        .expect("resolve request subscription");
+    wait_connected(&snapshot_publication).await;
+    wait_connected(&delta_publication).await;
+    wait_connected(&status_publication).await;
+
+    publish(&snapshot_publication, &snapshot()).await;
+    wait_ready(&running.addr, 200).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    assert_eq!(
+        "depthSnapshot",
+        next_json(&mut ws).await["e"],
+        "missing initial Aeron snapshot"
+    );
+
+    publish_bytes(&delta_publication, &[1, 2, 3]).await;
+    let resync = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "resync" {
+            break frame;
+        }
+    };
+    assert_eq!("decode_error", resync["reason"]);
+    wait_ready(&running.addr, 503).await;
+
+    // Liveness from a valid heartbeat still cannot prove tape completeness.
+    publish(&status_publication, &heartbeat(12)).await;
+    let mut heartbeat_fresh = false;
+    for _ in 0..100 {
+        let (status, body) = http_get(&running.addr, "/ready").await;
+        if body["symbols"]["eurusd"]["heartbeat_fresh"] == true {
+            assert_eq!(503, status, "heartbeat hid Aeron decode loss: {body}");
+            heartbeat_fresh = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(heartbeat_fresh, "Aeron heartbeat was not consumed");
+
+    let mut fresh = snapshot();
+    fresh.market_seq = 13;
+    fresh.log_index = 14;
+    fresh.ts_ms = 13_000;
+    publish(&snapshot_publication, &fresh).await;
+    wait_ready(&running.addr, 200).await;
+    let fresh = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthSnapshot" {
+            break frame;
+        }
+    };
+    assert_eq!(13, fresh["lastUpdateId"]);
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    assert_eq!(1, metrics["decode_errors"]);
+    assert_eq!(1, metrics["source_recoveries"]);
     running.shutdown().await;
     drop(driver);
 }

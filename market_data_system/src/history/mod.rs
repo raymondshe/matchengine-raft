@@ -128,6 +128,8 @@ pub struct HistoryTrade {
 #[derive(Clone, Debug)]
 pub enum HistoryEvent {
     Trade(HistoryTrade),
+    /// Already present in the durable spool; ingest without appending it again.
+    Replay(HistoryTrade),
 }
 
 /// Intervals materialized by the writer. `5m` is the optional intermediate
