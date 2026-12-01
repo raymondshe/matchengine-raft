@@ -1,0 +1,859 @@
+//! Engine-event ingestion for the ledger.
+//!
+//! The ledger is a Raft state machine; it never reads the engine directly from
+//! `apply`. This module is the bridge: it fetches ordered engine event pages,
+//! converts each `MatchEvent` into the compact [`EngineEvent`] the ledger
+//! replicates, and submits one `ApplyEngineEvents` command per page. The
+//! ledger stores the durable cursor in the same Raft entry as the postings, so
+//! a crash cannot advance the cursor without settling the fills.
+//!
+//! The same worker is usable in both clearing modes:
+//!
+//! - CL1: run it next to the ledger leader with a [`RaftLedgerSink`], so the
+//!   ledger applies standard spot fills directly.
+//! - CL2: run it as a stateless clearing worker with a [`LedgerClient`] sink,
+//!   so clearing owns the settlement policy and submits idempotent commands.
+//!
+//! An unknown fill sequence, a fill whose notional/fee overflowed, or a
+//! cursor older than the engine's retained window stops the worker without
+//! advancing the cursor. The page is retried; it is never silently skipped.
+
+use std::fmt;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::match_result::EventId;
+use matchengine_raft::match_result::MatchEvent;
+use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::network::api::EventsRequest;
+use matchengine_raft::network::api::EventsResponse;
+use matchengine_raft::network::grpc::pb::StreamEventsRequest;
+use matchengine_raft::network::grpc::pb::event_service_client::EventServiceClient;
+use matchengine_raft::order_book::FeeAsset;
+use matchengine_raft::order_book::VolumeUnit;
+use tokio::time::sleep;
+use tonic::transport::Channel;
+use tonic::transport::Endpoint;
+use tracing::warn;
+
+use crate::client::ClientError;
+use crate::client::LedgerClient;
+use crate::types::EngineEvent;
+use crate::types::EngineEventKind;
+use crate::types::FeeLeg;
+use crate::types::LedgerCommand;
+use crate::types::LedgerErrorCode;
+use crate::types::LedgerResponse;
+use crate::types::OrderSide;
+use crate::{LedgerRaft, LedgerStateMachine};
+
+/// One engine-event page source.
+#[async_trait]
+pub trait EngineEventSource: Send {
+    async fn page(
+        &mut self,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventsResponse, IngestError>;
+}
+
+/// The ledger command sink used by the ingestor.
+#[async_trait]
+pub trait LedgerSink: Send {
+    async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError>;
+    async fn cursor(&mut self, target: u64, engine_id: u64)
+    -> Result<Option<EventId>, IngestError>;
+}
+
+#[async_trait]
+impl EngineEventSource for MatchEngineClient<MatchEngineTypeConfig> {
+    async fn page(
+        &mut self,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventsResponse, IngestError> {
+        let request = EventsRequest {
+            after,
+            limit: Some(limit),
+            wait_ms: Some(wait_ms),
+        };
+        match self.events(&request).await {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(error)) => Err(IngestError::Engine(error.to_string())),
+            Err(error) => Err(IngestError::Engine(error.to_string())),
+        }
+    }
+}
+
+/// gRPC `StreamEvents` source. Payloads are postcard pages; the source opens a
+/// fresh one-page stream per call so each page re-anchors on the current leader.
+pub struct GrpcEventSource {
+    raft_addr: String,
+    client: EventServiceClient<Channel>,
+}
+
+impl GrpcEventSource {
+    /// Connects to the engine's gRPC listener derived from its HTTP address.
+    pub async fn connect(engine_http_addr: &str) -> Result<Self, IngestError> {
+        let raft_addr = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
+            .map_err(IngestError::Engine)?;
+        let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
+            .map_err(|error| IngestError::Engine(error.to_string()))?
+            .timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|error| IngestError::Engine(error.to_string()))?;
+        Ok(Self {
+            raft_addr,
+            client: EventServiceClient::new(endpoint),
+        })
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.raft_addr
+    }
+}
+
+#[async_trait]
+impl EngineEventSource for GrpcEventSource {
+    async fn page(
+        &mut self,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventsResponse, IngestError> {
+        let request = StreamEventsRequest {
+            after_log_index: after.map(|event| event.log_index),
+            after_ordinal: after.map(|event| event.ordinal),
+            limit: Some(limit as u32),
+            wait_ms: Some(wait_ms as u32),
+            max_pages: Some(1),
+        };
+        let mut stream = self
+            .client
+            .stream_events(request)
+            .await
+            .map_err(|error| IngestError::Engine(error.to_string()))?
+            .into_inner();
+        let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
+        match tokio::time::timeout(wait, stream.message()).await {
+            Ok(Ok(Some(page))) => matchengine_raft::network::grpc::decode_event_page(&page.payload)
+                .map_err(|error| IngestError::Engine(error.to_string())),
+            Ok(Ok(None)) => Err(IngestError::Engine(
+                "event stream closed without a page".to_string(),
+            )),
+            Ok(Err(error)) => Err(IngestError::Engine(error.to_string())),
+            Err(_) => Err(IngestError::Engine(
+                "event stream timed out waiting for a page".to_string(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl LedgerSink for LedgerClient {
+    async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError> {
+        LedgerClient::submit(self, &command)
+            .await
+            .map_err(IngestError::from_client)
+    }
+
+    async fn cursor(
+        &mut self,
+        target: u64,
+        engine_id: u64,
+    ) -> Result<Option<EventId>, IngestError> {
+        self.cursor(target, engine_id)
+            .await
+            .map_err(IngestError::from_client)
+    }
+}
+
+/// In-process sink for CL1: submit directly to the ledger Raft handle.
+pub struct RaftLedgerSink {
+    pub raft: LedgerRaft,
+    pub state_machine: LedgerStateMachine,
+}
+
+#[async_trait]
+impl LedgerSink for RaftLedgerSink {
+    async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError> {
+        self.raft
+            .client_write(command)
+            .await
+            .map(|response| response.data)
+            .map_err(|error| IngestError::Ledger(error.to_string()))
+    }
+
+    async fn cursor(
+        &mut self,
+        target: u64,
+        engine_id: u64,
+    ) -> Result<Option<EventId>, IngestError> {
+        Ok(self.state_machine.engine_cursor(target, engine_id).await)
+    }
+}
+
+/// Runtime configuration for one engine target.
+#[derive(Debug, Clone, Copy)]
+pub struct IngestConfig {
+    pub target: u64,
+    pub engine_id: u64,
+    pub page_limit: usize,
+    pub idle_wait_ms: u64,
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+}
+
+impl IngestConfig {
+    pub fn new(target: u64, engine_id: u64) -> Self {
+        Self {
+            target,
+            engine_id,
+            page_limit: 500,
+            idle_wait_ms: 250,
+            retry_initial: Duration::from_millis(100),
+            retry_max: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IngestStats {
+    pub pages: u64,
+    pub events: u64,
+    pub applied: u64,
+    pub skipped: u64,
+    pub failures: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IngestReport {
+    pub fetched: usize,
+    pub applied: u32,
+    pub skipped: u32,
+    pub cursor: Option<EventId>,
+}
+
+pub struct Ingestor<S, L> {
+    source: S,
+    ledger: L,
+    config: IngestConfig,
+    cursor: Option<EventId>,
+    stats: IngestStats,
+}
+
+impl<S, L> Ingestor<S, L>
+where
+    S: EngineEventSource,
+    L: LedgerSink,
+{
+    /// Builds an ingestor and restores the replicated cursor from the ledger.
+    pub async fn new(source: S, mut ledger: L, config: IngestConfig) -> Result<Self, IngestError> {
+        let cursor = ledger.cursor(config.target, config.engine_id).await?;
+        Ok(Self {
+            source,
+            ledger,
+            config,
+            cursor,
+            stats: IngestStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> IngestStats {
+        self.stats
+    }
+
+    pub fn cursor(&self) -> Option<EventId> {
+        self.cursor
+    }
+
+    /// Overrides the cursor restored from the ledger, for a controlled
+    /// bootstrap or replay. The next successful page advances it again.
+    pub fn set_cursor(&mut self, cursor: Option<EventId>) {
+        self.cursor = cursor;
+    }
+
+    /// Fetches and applies at most one page.
+    pub async fn run_once(&mut self) -> Result<IngestReport, IngestError> {
+        let after = self.cursor;
+        let page = match self
+            .source
+            .page(after, self.config.page_limit, self.config.idle_wait_ms)
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                return Err(error);
+            }
+        };
+
+        if let (Some(cursor), Some(oldest)) = (after, page.oldest_event_id)
+            && oldest > cursor
+        {
+            self.stats.failures = self.stats.failures.saturating_add(1);
+            return Err(IngestError::CursorExpired { cursor, oldest });
+        }
+
+        if page.events.is_empty() {
+            self.stats.pages = self.stats.pages.saturating_add(1);
+            if let Some(next) = page.next_after
+                && self.cursor.is_none_or(|cursor| next > cursor)
+            {
+                self.cursor = Some(next);
+            }
+            return Ok(IngestReport {
+                fetched: 0,
+                applied: 0,
+                skipped: 0,
+                cursor: self.cursor,
+            });
+        }
+
+        let mut events = Vec::with_capacity(page.events.len());
+        for event in &page.events {
+            match engine_event_from_match(event) {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    self.stats.failures = self.stats.failures.saturating_add(1);
+                    return Err(error);
+                }
+            }
+        }
+
+        let response = match self
+            .ledger
+            .submit(LedgerCommand::ApplyEngineEvents {
+                target: self.config.target,
+                engine_id: self.config.engine_id,
+                events,
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                return Err(error);
+            }
+        };
+
+        let (applied, skipped, cursor) = match response.outcome {
+            crate::types::LedgerOutcome::Ingested {
+                applied,
+                skipped,
+                cursor,
+            } => (applied, skipped, cursor),
+            crate::types::LedgerOutcome::Rejected { code } => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                return Err(IngestError::Rejected(code));
+            }
+            other => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                return Err(IngestError::Ledger(format!(
+                    "unexpected ledger response: {other:?}"
+                )));
+            }
+        };
+
+        self.cursor = Some(cursor);
+        self.stats.pages = self.stats.pages.saturating_add(1);
+        self.stats.events = self.stats.events.saturating_add(page.events.len() as u64);
+        self.stats.applied = self.stats.applied.saturating_add(u64::from(applied));
+        self.stats.skipped = self.stats.skipped.saturating_add(u64::from(skipped));
+        Ok(IngestReport {
+            fetched: page.events.len(),
+            applied,
+            skipped,
+            cursor: self.cursor,
+        })
+    }
+
+    /// Runs until `shutdown` resolves, retrying the same page after a
+    /// transient/blocked failure.
+    pub async fn run_until<F>(&mut self, shutdown: F)
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        tokio::pin!(shutdown);
+        let mut backoff = self.config.retry_initial;
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                result = self.run_once() => match result {
+                    Ok(report) => {
+                        backoff = self.config.retry_initial;
+                        if report.fetched == 0 {
+                            sleep(Duration::from_millis(self.config.idle_wait_ms)).await;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(?error, target = self.config.target, engine = self.config.engine_id, "ledger ingest stalled");
+                        sleep(backoff).await;
+                        backoff = (backoff * 2).min(self.config.retry_max);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts one engine event after validating every accounting field.
+pub fn engine_event_from_match(event: &MatchEvent) -> Result<EngineEvent, IngestError> {
+    let event_id = event.event_id;
+    let kind = match event.kind {
+        MatchEventKind::Fill => EngineEventKind::Fill,
+        MatchEventKind::Rested => EngineEventKind::Rested,
+        MatchEventKind::Cancelled => EngineEventKind::Cancelled,
+        MatchEventKind::Triggered => EngineEventKind::Triggered,
+        MatchEventKind::Expired => EngineEventKind::Expired,
+        MatchEventKind::Rejected => EngineEventKind::Rejected,
+        MatchEventKind::Amended => EngineEventKind::Amended,
+    };
+    let side = match event.side {
+        matchengine_raft::order_book::OrderSide::Buy => OrderSide::Buy,
+        matchengine_raft::order_book::OrderSide::Sell => OrderSide::Sell,
+    };
+    if event.kind == MatchEventKind::Fill {
+        if event.volume_unit != VolumeUnit::Base {
+            return Err(IngestError::InvalidEvent {
+                event_id,
+                reason: "fill volume is not in base units".to_string(),
+            });
+        }
+        let counterparty_sequence =
+            event
+                .counterparty_sequence
+                .ok_or_else(|| IngestError::InvalidEvent {
+                    event_id,
+                    reason: "fill has no counterparty sequence".to_string(),
+                })?;
+        let notional = event
+            .exact_quote_volume()
+            .ok_or(IngestError::MatchDataUnavailable {
+                event_id,
+                field: "notional_overflow",
+            })?;
+        let taker_fee = event
+            .exact_taker_fee()
+            .ok_or(IngestError::MatchDataUnavailable {
+                event_id,
+                field: "taker_fee_overflow",
+            })?;
+        let maker_fee = event
+            .exact_maker_fee()
+            .ok_or(IngestError::MatchDataUnavailable {
+                event_id,
+                field: "maker_fee_overflow",
+            })?;
+        if notional <= matchengine_raft::order_book::Fixed::ZERO
+            || event.volume <= matchengine_raft::order_book::Fixed::ZERO
+        {
+            return Err(IngestError::InvalidEvent {
+                event_id,
+                reason: "fill notional/volume is not positive".to_string(),
+            });
+        }
+        let taker_fee_leg = fee_leg(event.taker_fee_asset, event_id)?;
+        let maker_fee_leg = fee_leg(event.maker_fee_asset, event_id)?;
+        return Ok(EngineEvent {
+            event_id,
+            kind,
+            order_sequence: event.order_sequence,
+            counterparty_sequence: Some(counterparty_sequence),
+            previous_sequence: None,
+            side,
+            price: event.price,
+            volume: event.volume,
+            notional,
+            taker_fee,
+            taker_fee_leg,
+            maker_fee,
+            maker_fee_leg,
+        });
+    }
+
+    if event.kind == MatchEventKind::Amended && event.previous_sequence.is_none() {
+        return Err(IngestError::InvalidEvent {
+            event_id,
+            reason: "amended event has no previous sequence".to_string(),
+        });
+    }
+    Ok(EngineEvent {
+        event_id,
+        kind,
+        order_sequence: event.order_sequence,
+        counterparty_sequence: event.counterparty_sequence,
+        previous_sequence: event.previous_sequence,
+        side,
+        price: event.price,
+        volume: event.volume,
+        notional: matchengine_raft::order_book::Fixed::ZERO,
+        taker_fee: matchengine_raft::order_book::Fixed::ZERO,
+        taker_fee_leg: FeeLeg::Quote,
+        maker_fee: matchengine_raft::order_book::Fixed::ZERO,
+        maker_fee_leg: FeeLeg::Quote,
+    })
+}
+
+fn fee_leg(value: Option<FeeAsset>, event_id: EventId) -> Result<FeeLeg, IngestError> {
+    value
+        .map(|asset| match asset {
+            FeeAsset::Base => FeeLeg::Base,
+            FeeAsset::Quote => FeeLeg::Quote,
+        })
+        .ok_or_else(|| IngestError::InvalidEvent {
+            event_id,
+            reason: "fill has no fee asset".to_string(),
+        })
+}
+
+#[derive(Debug)]
+pub enum IngestError {
+    Engine(String),
+    Ledger(String),
+    Rejected(LedgerErrorCode),
+    CursorExpired {
+        cursor: EventId,
+        oldest: EventId,
+    },
+    MatchDataUnavailable {
+        event_id: EventId,
+        field: &'static str,
+    },
+    InvalidEvent {
+        event_id: EventId,
+        reason: String,
+    },
+}
+
+impl IngestError {
+    fn from_client(error: ClientError) -> Self {
+        match error {
+            ClientError::Status(status) => Self::Ledger(status.to_string()),
+            other => Self::Ledger(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Engine(message) => write!(f, "engine event source: {message}"),
+            Self::Ledger(message) => write!(f, "ledger sink: {message}"),
+            Self::Rejected(code) => write!(f, "ledger rejected ingest: {}", code.as_str()),
+            Self::CursorExpired { cursor, oldest } => write!(
+                f,
+                "ledger cursor {}:{} is older than retained engine event {}:{}",
+                cursor.log_index, cursor.ordinal, oldest.log_index, oldest.ordinal
+            ),
+            Self::MatchDataUnavailable { event_id, field } => write!(
+                f,
+                "engine event {}:{} has unavailable {field}",
+                event_id.log_index, event_id.ordinal
+            ),
+            Self::InvalidEvent { event_id, reason } => write!(
+                f,
+                "invalid engine event {}:{}: {reason}",
+                event_id.log_index, event_id.ordinal
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IngestError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_raft::order_book::FeeAsset;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::MatchErrors;
+    use matchengine_raft::order_book::OrderSide as EngineSide;
+    use matchengine_raft::order_book::VolumeUnit;
+
+    use crate::LedgerState;
+    use crate::types::AssetId;
+    use crate::types::LedgerCommand;
+    use crate::types::OrderSide;
+
+    const BASE: AssetId = 1;
+    const QUOTE: AssetId = 2;
+
+    struct FakeSource {
+        page: EventsResponse,
+        last_after: Option<EventId>,
+    }
+
+    #[async_trait]
+    impl EngineEventSource for FakeSource {
+        async fn page(
+            &mut self,
+            after: Option<EventId>,
+            _limit: usize,
+            _wait_ms: u64,
+        ) -> Result<EventsResponse, IngestError> {
+            self.last_after = after;
+            Ok(self.page.clone())
+        }
+    }
+
+    struct FakeSink {
+        state: LedgerState,
+    }
+
+    #[async_trait]
+    impl LedgerSink for FakeSink {
+        async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError> {
+            Ok(self.state.apply(&command))
+        }
+
+        async fn cursor(
+            &mut self,
+            target: u64,
+            engine_id: u64,
+        ) -> Result<Option<EventId>, IngestError> {
+            Ok(self.state.engine_cursor(target, engine_id))
+        }
+    }
+
+    fn event_id(log_index: u64, ordinal: u32) -> EventId {
+        EventId { log_index, ordinal }
+    }
+
+    fn fill_event(log_index: u64, ordinal: u32, taker: u64, maker: u64) -> MatchEvent {
+        MatchEvent {
+            event_id: event_id(log_index, ordinal),
+            kind: MatchEventKind::Fill,
+            order_sequence: taker,
+            side: EngineSide::Buy,
+            counterparty_sequence: Some(maker),
+            previous_sequence: None,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(4),
+            quote_volume: Fixed::from_units(400),
+            volume_unit: VolumeUnit::Base,
+            taker_fee_asset: Some(FeeAsset::Quote),
+            maker_fee_asset: Some(FeeAsset::Quote),
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+            error: MatchErrors::NONE,
+            reason: None,
+        }
+    }
+
+    fn page(events: Vec<MatchEvent>) -> EventsResponse {
+        let last = events.last().map(|event| event.event_id);
+        EventsResponse {
+            events,
+            next_after: last,
+            oldest_event_id: Some(event_id(1, 0)),
+            last_event_id: last,
+            has_more: false,
+        }
+    }
+
+    fn seeded_state() -> LedgerState {
+        let mut state = LedgerState::default();
+        let mut apply = |command| {
+            let response = state.apply(&command);
+            assert!(response.is_ok(), "{response}");
+        };
+        apply(LedgerCommand::Deposit {
+            user: 7,
+            asset: QUOTE,
+            amount: Fixed::from_units(10_000),
+            external_ref: 1,
+        });
+        apply(LedgerCommand::Deposit {
+            user: 8,
+            asset: BASE,
+            amount: Fixed::from_units(10),
+            external_ref: 2,
+        });
+        apply(LedgerCommand::PlaceIntent {
+            order_id: 100,
+            client_key: 900,
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            hold_id: 1_100,
+            hold_asset: QUOTE,
+            hold_amount: Fixed::from_units(1_000),
+        });
+        apply(LedgerCommand::PlaceIntent {
+            order_id: 200,
+            client_key: 901,
+            user: 8,
+            target: 1,
+            side: OrderSide::Sell,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            hold_id: 1_200,
+            hold_asset: BASE,
+            hold_amount: Fixed::from_units(10),
+        });
+        apply(LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 7,
+            engine_sequence: 10,
+        });
+        apply(LedgerCommand::BindOrder {
+            order_id: 200,
+            engine_id: 7,
+            engine_sequence: 20,
+        });
+        state
+    }
+
+    #[tokio::test]
+    async fn ingests_a_fill_page_and_advances_the_cursor() {
+        let sink = FakeSink {
+            state: seeded_state(),
+        };
+        let source = FakeSource {
+            page: page(vec![fill_event(1, 0, 10, 20)]),
+            last_after: None,
+        };
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let report = ingestor.run_once().await.unwrap();
+        assert_eq!(report.fetched, 1);
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.cursor, Some(event_id(1, 0)));
+        let state = ingestor.ledger.state.clone();
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(4)
+        );
+        assert_eq!(
+            state.order(100).unwrap().state,
+            crate::types::OrderState::PartiallyFilled
+        );
+        state.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn overflowed_notional_stops_without_advancing() {
+        let sink = FakeSink {
+            state: seeded_state(),
+        };
+        let mut event = fill_event(1, 0, 10, 20);
+        event.error = MatchErrors::NOTIONAL_OVERFLOW;
+        let source = FakeSource {
+            page: page(vec![event]),
+            last_after: None,
+        };
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::MatchDataUnavailable {
+                field: "notional_overflow",
+                ..
+            }
+        ));
+        assert_eq!(ingestor.cursor(), None);
+        assert_eq!(
+            ingestor.ledger.state.order(100).unwrap().filled_volume,
+            Fixed::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_sequence_is_a_retryable_rejection() {
+        let sink = FakeSink {
+            state: seeded_state(),
+        };
+        let source = FakeSource {
+            page: page(vec![fill_event(1, 0, 10, 999)]),
+            last_after: None,
+        };
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::UnknownSequence)
+        ));
+        assert_eq!(ingestor.cursor(), None);
+        assert_eq!(
+            ingestor.ledger.state.held(7, QUOTE),
+            Fixed::from_units(1_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_older_than_retained_events_is_fatal_until_operator_action() {
+        let state = seeded_state();
+        let mut sink = FakeSink { state };
+        // Pretend the ledger already applied an event the engine no longer retains.
+        let command = LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 7,
+            events: vec![EngineEvent {
+                event_id: event_id(1, 0),
+                kind: EngineEventKind::Rested,
+                order_sequence: 10,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: OrderSide::Buy,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(10),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            }],
+        };
+        assert!(sink.state.apply(&command).is_ok());
+        let mut page = page(vec![fill_event(5, 0, 10, 20)]);
+        page.oldest_event_id = Some(event_id(3, 0));
+        let source = FakeSource {
+            page,
+            last_after: None,
+        };
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(error, IngestError::CursorExpired { .. }));
+    }
+
+    #[test]
+    fn fill_conversion_preserves_exact_fields() {
+        let event = engine_event_from_match(&fill_event(9, 1, 10, 20)).unwrap();
+        assert_eq!(event.event_id, event_id(9, 1));
+        assert_eq!(event.kind, EngineEventKind::Fill);
+        assert_eq!(event.notional, Fixed::from_units(400));
+        assert_eq!(event.taker_fee_leg, FeeLeg::Quote);
+    }
+
+    #[test]
+    fn non_fill_conversion_keeps_lifecycle_identity() {
+        let mut event = fill_event(9, 2, 10, 20);
+        event.kind = MatchEventKind::Cancelled;
+        event.counterparty_sequence = None;
+        event.taker_fee_asset = None;
+        event.maker_fee_asset = None;
+        let event = engine_event_from_match(&event).unwrap();
+        assert_eq!(event.kind, EngineEventKind::Cancelled);
+        assert_eq!(event.order_sequence, 10);
+    }
+}

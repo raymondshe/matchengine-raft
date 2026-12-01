@@ -177,11 +177,11 @@ async fn insufficient_funds_and_duplicate_external_ref_are_rejected() {
         external_ref: 2,
     };
     assert!(matches!(
-        write(&harness.raft, deposit).await.outcome,
+        write(&harness.raft, deposit.clone()).await.outcome,
         Outcome::Applied { .. }
     ));
     assert!(matches!(
-        write(&harness.raft, deposit).await.outcome,
+        write(&harness.raft, deposit.clone()).await.outcome,
         Outcome::Rejected { .. }
     ));
 
@@ -235,5 +235,330 @@ async fn grpc_api_submits_commands_and_queries_accounts() {
 
     api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let mut client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+
+    for (user, asset, amount, external_ref) in
+        [(11, 2u32, 10_000i128, 200u128), (12, 1u32, 10i128, 201u128)]
+    {
+        let response = client
+            .submit(&LedgerCommand::Deposit {
+                user,
+                asset,
+                amount: Fixed::from_units(amount),
+                external_ref,
+            })
+            .await
+            .unwrap();
+        assert!(response.is_ok());
+    }
+
+    let buy = LedgerCommand::PlaceIntent {
+        order_id: 5_000,
+        client_key: 77_000,
+        user: 11,
+        target: 1,
+        side: matchengine_ledger::types::OrderSide::Buy,
+        base_asset: 1,
+        quote_asset: 2,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(10),
+        hold_id: 6_000,
+        hold_asset: 2,
+        hold_amount: Fixed::from_units(1_000),
+    };
+    let buy_response = client.submit(&buy).await.unwrap();
+    assert!(matches!(
+        buy_response.outcome,
+        matchengine_ledger::types::LedgerOutcome::Intent {
+            state: matchengine_ledger::types::OrderState::PendingSubmit,
+            ..
+        }
+    ));
+    // Retrying the identical command must not reserve a second hold.
+    let duplicate = client.submit(&buy).await.unwrap();
+    assert_eq!(duplicate.outcome, buy_response.outcome);
+
+    let sell = LedgerCommand::PlaceIntent {
+        order_id: 5_001,
+        client_key: 77_001,
+        user: 12,
+        target: 1,
+        side: matchengine_ledger::types::OrderSide::Sell,
+        base_asset: 1,
+        quote_asset: 2,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(10),
+        hold_id: 6_001,
+        hold_asset: 1,
+        hold_amount: Fixed::from_units(10),
+    };
+    assert!(client.submit(&sell).await.unwrap().is_ok());
+
+    let outbox = client.pending_outbox(10).await.unwrap();
+    assert_eq!(outbox.len(), 2);
+    assert_eq!(outbox[0].order_id, 5_000);
+    assert_eq!(outbox[1].order_id, 5_001);
+
+    let order = client.order(5_000).await.unwrap().unwrap();
+    assert_eq!(
+        order.order.state,
+        matchengine_ledger::types::OrderState::PendingSubmit
+    );
+    assert_eq!(
+        order.submit,
+        matchengine_ledger::types::OutboxState::Pending
+    );
+
+    let fill = LedgerCommand::SettleFill {
+        event: (1, 7, 0),
+        taker_order: 5_000,
+        maker_order: 5_001,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(10),
+        notional: Fixed::from_units(1_000),
+        taker_fee: Fixed::ZERO,
+        taker_fee_asset: 2,
+        maker_fee: Fixed::ZERO,
+        maker_fee_asset: 2,
+    };
+    let filled = client.submit(&fill).await.unwrap();
+    assert!(matches!(
+        filled.outcome,
+        matchengine_ledger::types::LedgerOutcome::Settled {
+            taker_state: matchengine_ledger::types::OrderState::Filled,
+            maker_state: matchengine_ledger::types::OrderState::Filled,
+            ..
+        }
+    ));
+    assert_eq!(
+        client.order(5_000).await.unwrap().unwrap().order.state,
+        matchengine_ledger::types::OrderState::Filled
+    );
+    assert!(client.pending_outbox(10).await.unwrap().is_empty());
+    let buyer_quote = client.account(11, 2).await.unwrap();
+    assert_eq!(buyer_quote.available, Fixed::from_units(9_000));
+    assert_eq!(buyer_quote.held, Fixed::ZERO);
+    let buyer_base = client.account(11, 1).await.unwrap();
+    assert_eq!(buyer_base.available, Fixed::from_units(10));
+    let seller_quote = client.account(12, 2).await.unwrap();
+    assert_eq!(seller_quote.available, Fixed::from_units(1_000));
+
+    let state_hash = harness.state_machine.state().await.state_hash().unwrap();
+    harness.raft.trigger().snapshot().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    drop(harness.state_machine);
+    drop(harness.raft);
+
+    let recovered = open(dir.clone()).await;
+    recovered
+        .raft
+        .wait_for_recovery(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let state = recovered.state_machine.state().await;
+    assert_eq!(state.state_hash().unwrap(), state_hash);
+    assert_eq!(state.available(11, 1), Fixed::from_units(10));
+    assert_eq!(state.available(12, 2), Fixed::from_units(1_000));
+    assert_eq!(
+        state.order(5_000).unwrap().state,
+        matchengine_ledger::types::OrderState::Filled
+    );
+    assert_eq!(
+        state.order(5_000).unwrap().filled_volume,
+        Fixed::from_units(10)
+    );
+    assert!(state.order(5_000).unwrap().hold_amount == Fixed::ZERO);
+    state.validate().unwrap();
+
+    recovered.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_ingests_engine_events_and_restores_the_cursor() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let mut client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+
+    for (user, asset, amount, external_ref) in
+        [(21, 2u32, 10_000i128, 300u128), (22, 1u32, 10i128, 301u128)]
+    {
+        client
+            .submit(&LedgerCommand::Deposit {
+                user,
+                asset,
+                amount: Fixed::from_units(amount),
+                external_ref,
+            })
+            .await
+            .unwrap();
+    }
+    for (order_id, client_key, user, side, hold_asset, hold_amount) in [
+        (
+            7_000u128,
+            88_000u128,
+            21u64,
+            matchengine_ledger::types::OrderSide::Buy,
+            2u32,
+            1_000i128,
+        ),
+        (
+            7_001u128,
+            88_001u128,
+            22u64,
+            matchengine_ledger::types::OrderSide::Sell,
+            1u32,
+            10i128,
+        ),
+    ] {
+        assert!(
+            client
+                .submit(&LedgerCommand::PlaceIntent {
+                    order_id,
+                    client_key,
+                    user,
+                    target: 1,
+                    side,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(10),
+                    hold_id: order_id + 1_000,
+                    hold_asset,
+                    hold_amount: Fixed::from_units(hold_amount),
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+    }
+    client
+        .submit(&LedgerCommand::BindOrder {
+            order_id: 7_000,
+            engine_id: 9,
+            engine_sequence: 40,
+        })
+        .await
+        .unwrap();
+    client
+        .submit(&LedgerCommand::BindOrder {
+            order_id: 7_001,
+            engine_id: 9,
+            engine_sequence: 41,
+        })
+        .await
+        .unwrap();
+
+    let event = matchengine_ledger::types::EngineEvent {
+        event_id: matchengine_raft::match_result::EventId {
+            log_index: 5,
+            ordinal: 0,
+        },
+        kind: matchengine_ledger::types::EngineEventKind::Fill,
+        order_sequence: 40,
+        counterparty_sequence: Some(41),
+        previous_sequence: None,
+        side: matchengine_ledger::types::OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(4),
+        notional: Fixed::from_units(400),
+        taker_fee: Fixed::ZERO,
+        taker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+        maker_fee: Fixed::ZERO,
+        maker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+    };
+    let ingested = client
+        .submit(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 9,
+            events: vec![event],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        ingested.outcome,
+        matchengine_ledger::types::LedgerOutcome::Ingested {
+            applied: 1,
+            skipped: 0,
+            ..
+        }
+    ));
+    assert_eq!(
+        client.cursor(1, 9).await.unwrap(),
+        Some(matchengine_raft::match_result::EventId {
+            log_index: 5,
+            ordinal: 0
+        })
+    );
+    let order = client.order_by_sequence(1, 40).await.unwrap().unwrap();
+    assert_eq!(
+        order.order.state,
+        matchengine_ledger::types::OrderState::PartiallyFilled
+    );
+    assert_eq!(order.order.filled_volume, Fixed::from_units(4));
+
+    let state_hash = harness.state_machine.state().await.state_hash().unwrap();
+    harness.raft.trigger().snapshot().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    drop(harness.state_machine);
+    drop(harness.raft);
+
+    let recovered = open(dir.clone()).await;
+    recovered
+        .raft
+        .wait_for_recovery(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let state = recovered.state_machine.state().await;
+    assert_eq!(state.state_hash().unwrap(), state_hash);
+    assert_eq!(
+        state.engine_cursor(1, 9),
+        Some(matchengine_raft::match_result::EventId {
+            log_index: 5,
+            ordinal: 0
+        })
+    );
+    assert_eq!(state.order_by_sequence(1, 40).unwrap().id, 7_000);
+    assert_eq!(
+        state.order_by_sequence(1, 40).unwrap().filled_volume,
+        Fixed::from_units(4)
+    );
+    state.validate().unwrap();
+
+    recovered.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

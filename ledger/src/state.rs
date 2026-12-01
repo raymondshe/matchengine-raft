@@ -1,15 +1,17 @@
 //! Deterministic in-memory ledger state.
 //!
 //! The state is a double-entry chart of accounts: every deposit, withdrawal,
-//! reserve, release and transfer posts equal and opposite deltas, so each
-//! asset's accounts sum to zero. User available/held buckets may never go
-//! negative. The ledger's Raft log is the durable source of this state.
+//! reserve, release, transfer and order intent posts equal and opposite
+//! deltas, so each asset's accounts sum to zero. User available/held buckets
+//! may never go negative. The ledger's Raft log is the durable source of this
+//! state.
 //!
 //! Hot apply uses `FxHashMap`; snapshots and the state hash use a canonical,
 //! sorted representation so every replica produces the same bytes/hash.
 
 use std::collections::BTreeMap;
 
+use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
@@ -18,12 +20,29 @@ use serde::Serialize;
 
 use crate::types::AccountView;
 use crate::types::AssetId;
+use crate::types::ClientKey;
+use crate::types::EngineEvent;
+use crate::types::EngineEventKind;
 use crate::types::ExternalRef;
+use crate::types::FeeLeg;
+use crate::types::FillInstruction;
+use crate::types::FillKey;
 use crate::types::HoldId;
 use crate::types::LedgerCommand;
 use crate::types::LedgerErrorCode;
 use crate::types::LedgerOutcome;
 use crate::types::LedgerResponse;
+use crate::types::OrderId;
+use crate::types::OrderIntent;
+use crate::types::OrderSide;
+use crate::types::OrderState;
+use crate::types::OrderView;
+use crate::types::OutboxKind;
+use crate::types::OutboxRecord;
+use crate::types::OutboxState;
+use crate::types::PendingAmend;
+use crate::types::SettlementId;
+use crate::types::TargetId;
 use crate::types::UserId;
 
 /// Who owns an account.
@@ -73,6 +92,8 @@ pub struct Hold {
     pub user: UserId,
     pub asset: AssetId,
     pub remaining: Fixed,
+    /// Present for an order hold; `None` for a withdrawal/administrative hold.
+    pub order_id: Option<OrderId>,
 }
 
 /// Canonical snapshot/hash representation. `Vec` order is sorted by key so it
@@ -81,7 +102,13 @@ pub struct Hold {
 pub struct CanonicalState {
     pub accounts: Vec<(AccountKey, Fixed)>,
     pub holds: Vec<(HoldId, Hold)>,
+    pub orders: Vec<(OrderId, OrderIntent)>,
+    pub outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
     pub seen_external: Vec<(u8, ExternalRef)>,
+    pub seen_fills: Vec<(FillKey, u64)>,
+    pub sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    pub engine_cursors: Vec<((TargetId, u64), EventId)>,
+    pub seen_settlements: Vec<(SettlementId, u64)>,
     pub seq: u64,
 }
 
@@ -90,7 +117,18 @@ pub struct CanonicalState {
 pub struct LedgerState {
     accounts: FxHashMap<AccountKey, Fixed>,
     holds: FxHashMap<HoldId, Hold>,
+    orders: FxHashMap<OrderId, OrderIntent>,
+    client_orders: FxHashMap<(UserId, TargetId, ClientKey), OrderId>,
+    outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
     seen_external: FxHashSet<(u8, ExternalRef)>,
+    /// `event -> payload hash` for fill idempotency.
+    seen_fills: FxHashMap<FillKey, u64>,
+    /// `(target, engine_sequence) -> order id` for engine-event ingestion.
+    sequence_orders: FxHashMap<(TargetId, u64), OrderId>,
+    /// `(target, engine_id) -> last applied engine event`.
+    engine_cursors: FxHashMap<(TargetId, u64), EventId>,
+    /// `settlement_id -> payload hash` for atomic batches.
+    seen_settlements: FxHashMap<SettlementId, u64>,
     seq: u64,
 }
 
@@ -105,6 +143,79 @@ impl LedgerState {
 
     pub fn holds(&self) -> &FxHashMap<HoldId, Hold> {
         &self.holds
+    }
+
+    pub fn orders(&self) -> &FxHashMap<OrderId, OrderIntent> {
+        &self.orders
+    }
+
+    pub fn outbox(&self) -> &FxHashMap<(OrderId, OutboxKind), OutboxRecord> {
+        &self.outbox
+    }
+
+    pub fn order(&self, order_id: OrderId) -> Option<&OrderIntent> {
+        self.orders.get(&order_id)
+    }
+
+    pub fn client_order(
+        &self,
+        user: UserId,
+        target: TargetId,
+        client_key: ClientKey,
+    ) -> Option<&OrderIntent> {
+        self.client_orders
+            .get(&(user, target, client_key))
+            .and_then(|order_id| self.orders.get(order_id))
+    }
+
+    pub fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<&OrderIntent> {
+        self.sequence_orders
+            .get(&(target, sequence))
+            .and_then(|order_id| self.orders.get(order_id))
+    }
+
+    pub fn engine_cursor(&self, target: TargetId, engine_id: u64) -> Option<EventId> {
+        self.engine_cursors.get(&(target, engine_id)).copied()
+    }
+
+    pub fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
+        let order = *self.orders.get(&order_id)?;
+        Some(OrderView {
+            order,
+            submit: self
+                .outbox
+                .get(&(order_id, OutboxKind::Submit))
+                .map(|record| record.state)
+                .unwrap_or(OutboxState::Done),
+            cancel: self
+                .outbox
+                .get(&(order_id, OutboxKind::Cancel))
+                .map(|record| record.state),
+            amend: self
+                .outbox
+                .get(&(order_id, OutboxKind::Amend))
+                .map(|record| record.state),
+        })
+    }
+
+    /// Outbox records in ledger sequence order, capped at `limit`.
+    pub fn outbox_page(&self, limit: usize) -> Vec<OutboxRecord> {
+        let mut records = self.outbox.values().copied().collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        records
+    }
+
+    pub fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| record.state == OutboxState::Pending)
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        records
     }
 
     pub fn available(&self, user: UserId, asset: AssetId) -> Fixed {
@@ -141,14 +252,8 @@ impl LedgerState {
         let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
 
-        match self.apply_inner(command) {
-            Ok((user, asset)) => LedgerResponse {
-                seq,
-                outcome: LedgerOutcome::Applied {
-                    available: self.available(user, asset),
-                    held: self.held(user, asset),
-                },
-            },
+        match self.apply_inner(command, seq) {
+            Ok(outcome) => LedgerResponse { seq, outcome },
             Err(code) => LedgerResponse {
                 seq,
                 outcome: LedgerOutcome::Rejected { code },
@@ -157,6 +262,1117 @@ impl LedgerState {
     }
 
     fn apply_inner(
+        &mut self,
+        command: &LedgerCommand,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        match command {
+            LedgerCommand::PlaceIntent {
+                order_id,
+                client_key,
+                user,
+                target,
+                side,
+                base_asset,
+                quote_asset,
+                price,
+                volume,
+                hold_id,
+                hold_asset,
+                hold_amount,
+            } => self.place_intent(
+                *order_id,
+                *client_key,
+                *user,
+                *target,
+                *side,
+                *base_asset,
+                *quote_asset,
+                *price,
+                *volume,
+                *hold_id,
+                *hold_asset,
+                *hold_amount,
+                seq,
+            ),
+            LedgerCommand::CancelIntent { order_id } => self.cancel_intent(*order_id, seq),
+            LedgerCommand::AmendIntent {
+                order_id,
+                new_price,
+                new_volume,
+                new_hold_amount,
+            } => self.amend_intent(*order_id, *new_price, *new_volume, *new_hold_amount, seq),
+            LedgerCommand::BindOrder {
+                order_id,
+                engine_id,
+                engine_sequence,
+            } => self.bind_order(*order_id, *engine_id, *engine_sequence, seq),
+            LedgerCommand::RejectOrder { order_id } => {
+                self.finish_order(*order_id, OrderState::Rejected, seq)
+            }
+            LedgerCommand::CancelOrder { order_id } => {
+                self.finish_order(*order_id, OrderState::Cancelled, seq)
+            }
+            LedgerCommand::ExpireOrder { order_id } => {
+                self.finish_order(*order_id, OrderState::Expired, seq)
+            }
+            LedgerCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
+            LedgerCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
+            LedgerCommand::SettleBatch {
+                settlement_id,
+                fills,
+            } => self.settle_batch(*settlement_id, fills, seq),
+            LedgerCommand::ApplyEngineEvents {
+                target,
+                engine_id,
+                events,
+            } => self.apply_engine_events(*target, *engine_id, events, seq),
+            LedgerCommand::SettleFill {
+                event,
+                taker_order,
+                maker_order,
+                price,
+                volume,
+                notional,
+                taker_fee,
+                taker_fee_asset,
+                maker_fee,
+                maker_fee_asset,
+            } => self.settle_fill(
+                *event,
+                *taker_order,
+                *maker_order,
+                *price,
+                *volume,
+                *notional,
+                *taker_fee,
+                *taker_fee_asset,
+                *maker_fee,
+                *maker_fee_asset,
+                seq,
+            ),
+            _ => {
+                let (user, asset) = self.apply_simple(command)?;
+                Ok(LedgerOutcome::Applied {
+                    available: self.available(user, asset),
+                    held: self.held(user, asset),
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_intent(
+        &mut self,
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        target: TargetId,
+        side: OrderSide,
+        base_asset: AssetId,
+        quote_asset: AssetId,
+        price: Fixed,
+        volume: Fixed,
+        hold_id: HoldId,
+        hold_asset: AssetId,
+        hold_amount: Fixed,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if let Some(existing_id) = self.client_orders.get(&(user, target, client_key)).copied() {
+            let existing = self
+                .orders
+                .get(&existing_id)
+                .copied()
+                .ok_or(LedgerErrorCode::OrderNotFound)?;
+            if existing.user != user
+                || existing.target != target
+                || existing.side != side
+                || existing.base_asset != base_asset
+                || existing.quote_asset != quote_asset
+                || existing.placement_price != price
+                || existing.placement_volume != volume
+                || existing.hold_asset != hold_asset
+                || existing.placement_hold_amount != hold_amount
+            {
+                return Err(LedgerErrorCode::DuplicateClientKey);
+            }
+            return Ok(self.intent_outcome(&existing));
+        }
+        if self.orders.contains_key(&order_id) {
+            return Err(LedgerErrorCode::OrderAlreadyExists);
+        }
+        if self.holds.contains_key(&hold_id) {
+            return Err(LedgerErrorCode::HoldAlreadyExists);
+        }
+        if base_asset == quote_asset {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        let expected_hold = match side {
+            OrderSide::Buy => quote_asset,
+            OrderSide::Sell => base_asset,
+        };
+        if hold_asset != expected_hold {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        positive(price)?;
+        positive(volume)?;
+        positive(hold_amount)?;
+        let principal = match side {
+            OrderSide::Buy => {
+                Fixed::notional(price, volume).ok_or(LedgerErrorCode::InvalidAmount)?
+            }
+            OrderSide::Sell => volume,
+        };
+        if hold_amount < principal {
+            return Err(LedgerErrorCode::InvalidAmount);
+        }
+
+        let available = self.available(user, hold_asset);
+        if available < hold_amount {
+            return Err(LedgerErrorCode::InsufficientFunds);
+        }
+        self.post(
+            AccountOwner::User(user),
+            hold_asset,
+            Bucket::Available,
+            neg(hold_amount),
+        )?;
+        self.post(
+            AccountOwner::User(user),
+            hold_asset,
+            Bucket::Held,
+            hold_amount,
+        )?;
+        self.holds.insert(
+            hold_id,
+            Hold {
+                id: hold_id,
+                user,
+                asset: hold_asset,
+                remaining: hold_amount,
+                order_id: Some(order_id),
+            },
+        );
+
+        let order = OrderIntent {
+            id: order_id,
+            client_key,
+            user,
+            target,
+            side,
+            base_asset,
+            quote_asset,
+            price,
+            volume,
+            filled_volume: Fixed::ZERO,
+            placement_price: price,
+            placement_volume: volume,
+            placement_hold_amount: hold_amount,
+            hold_id,
+            hold_asset,
+            hold_amount,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            engine_id: None,
+            engine_sequence: None,
+            pending_amend: None,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.orders.insert(order_id, order);
+        self.client_orders
+            .insert((user, target, client_key), order_id);
+        self.outbox.insert(
+            (order_id, OutboxKind::Submit),
+            OutboxRecord {
+                order_id,
+                kind: OutboxKind::Submit,
+                state: OutboxState::Pending,
+                attempts: 0,
+                seq,
+            },
+        );
+        Ok(self.intent_outcome(&order))
+    }
+
+    fn cancel_intent(
+        &mut self,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state == OrderState::Cancelled || order.state == OrderState::Expired {
+            return Ok(self.intent_outcome(&order));
+        }
+        if order.state.is_terminal() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        if order.pending_amend.is_some() {
+            return Err(LedgerErrorCode::AmendPending);
+        }
+        if order.cancel_pending {
+            return Ok(self.intent_outcome(&order));
+        }
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        order.cancel_pending = true;
+        order.updated_seq = seq;
+        let updated = *order;
+        let outcome = self.intent_outcome(&updated);
+        self.outbox.insert(
+            (order_id, OutboxKind::Cancel),
+            OutboxRecord {
+                order_id,
+                kind: OutboxKind::Cancel,
+                state: OutboxState::Pending,
+                attempts: 0,
+                seq,
+            },
+        );
+        Ok(outcome)
+    }
+
+    fn amend_intent(
+        &mut self,
+        order_id: OrderId,
+        new_price: Fixed,
+        new_volume: Fixed,
+        new_hold_amount: Fixed,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state.is_terminal() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        if order.cancel_pending {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        if order.pending_amend.is_some() {
+            return Err(LedgerErrorCode::AmendPending);
+        }
+        positive(new_price)?;
+        positive(new_volume)?;
+        positive(new_hold_amount)?;
+
+        let previous_hold = order.hold_amount;
+        let mut delta_hold = Fixed::ZERO;
+        let mut release_pending = Fixed::ZERO;
+        if new_hold_amount > previous_hold {
+            delta_hold = new_hold_amount
+                .checked_sub(previous_hold)
+                .ok_or(LedgerErrorCode::InvalidAmount)?;
+            let available = self.available(order.user, order.hold_asset);
+            if available < delta_hold {
+                return Err(LedgerErrorCode::InsufficientFunds);
+            }
+            self.post(
+                AccountOwner::User(order.user),
+                order.hold_asset,
+                Bucket::Available,
+                neg(delta_hold),
+            )?;
+            self.post(
+                AccountOwner::User(order.user),
+                order.hold_asset,
+                Bucket::Held,
+                delta_hold,
+            )?;
+            if let Some(hold) = self.holds.get_mut(&order.hold_id) {
+                let raw = hold
+                    .remaining
+                    .raw()
+                    .checked_add(delta_hold.raw())
+                    .ok_or(LedgerErrorCode::InvalidAmount)?;
+                hold.remaining = Fixed::from_raw(raw);
+            }
+        } else if new_hold_amount < previous_hold {
+            release_pending = previous_hold
+                .checked_sub(new_hold_amount)
+                .ok_or(LedgerErrorCode::InvalidAmount)?;
+        }
+
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        if delta_hold > Fixed::ZERO {
+            order.hold_amount = new_hold_amount;
+        }
+        order.pending_amend = Some(PendingAmend {
+            new_price,
+            new_volume,
+            target_hold: new_hold_amount,
+            previous_price: order.price,
+            previous_volume: order.volume,
+            previous_hold,
+            delta_hold,
+            release_pending,
+        });
+        order.updated_seq = seq;
+        let updated = *order;
+        let outcome = self.intent_outcome(&updated);
+        self.outbox.insert(
+            (order_id, OutboxKind::Amend),
+            OutboxRecord {
+                order_id,
+                kind: OutboxKind::Amend,
+                state: OutboxState::Pending,
+                attempts: 0,
+                seq,
+            },
+        );
+        Ok(outcome)
+    }
+
+    fn bind_order(
+        &mut self,
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if let Some(existing) = order.engine_sequence
+            && existing == engine_sequence
+            && order.engine_id == Some(engine_id)
+        {
+            return Ok(self.intent_outcome(&order));
+        }
+        if order.state.is_terminal() && order.engine_sequence.is_some() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        let target = order.target;
+        if let Some(mapped) = self
+            .sequence_orders
+            .get(&(target, engine_sequence))
+            .copied()
+            && mapped != order_id
+        {
+            return Err(LedgerErrorCode::SequenceAlreadyBound);
+        }
+        let previous_sequence = order.engine_sequence;
+        {
+            let Some(order) = self.orders.get_mut(&order_id) else {
+                return Err(LedgerErrorCode::OrderNotFound);
+            };
+            if order.state == OrderState::PendingSubmit || order.state == OrderState::Unknown {
+                order.state = OrderState::Open;
+            }
+            order.engine_id = Some(engine_id);
+            order.engine_sequence = Some(engine_sequence);
+            order.updated_seq = seq;
+        }
+        if let Some(previous) = previous_sequence
+            && previous != engine_sequence
+        {
+            self.sequence_orders.remove(&(target, previous));
+        }
+        self.sequence_orders
+            .insert((target, engine_sequence), order_id);
+        let Some(order) = self.orders.get(&order_id).copied() else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        let outcome = self.intent_outcome(&order);
+        self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
+        Ok(outcome)
+    }
+
+    fn confirm_amend(
+        &mut self,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let pending = order.pending_amend.ok_or(LedgerErrorCode::NoPendingAmend)?;
+        if pending.release_pending > Fixed::ZERO {
+            self.release_hold_amount(order.hold_id, pending.release_pending)?;
+        }
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        order.price = pending.new_price;
+        order.volume = add_fixed(order.filled_volume, pending.new_volume)?;
+        order.hold_amount = pending.target_hold;
+        order.pending_amend = None;
+        order.updated_seq = seq;
+        let updated = *order;
+        let outcome = self.intent_outcome(&updated);
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        Ok(outcome)
+    }
+
+    fn reject_amend(
+        &mut self,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let pending = order.pending_amend.ok_or(LedgerErrorCode::NoPendingAmend)?;
+        if pending.delta_hold > Fixed::ZERO {
+            self.release_hold_amount(order.hold_id, pending.delta_hold)?;
+        }
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        order.hold_amount = pending.previous_hold;
+        order.pending_amend = None;
+        order.updated_seq = seq;
+        let updated = *order;
+        let outcome = self.intent_outcome(&updated);
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_fill(
+        &mut self,
+        event: FillKey,
+        taker_order: OrderId,
+        maker_order: OrderId,
+        price: Fixed,
+        volume: Fixed,
+        notional: Fixed,
+        taker_fee: Fixed,
+        taker_fee_asset: AssetId,
+        maker_fee: Fixed,
+        maker_fee_asset: AssetId,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let payload_hash = fill_payload_hash(
+            taker_order,
+            maker_order,
+            price,
+            volume,
+            notional,
+            taker_fee,
+            taker_fee_asset,
+            maker_fee,
+            maker_fee_asset,
+        );
+        if let Some(existing) = self.seen_fills.get(&event).copied() {
+            if existing != payload_hash {
+                return Err(LedgerErrorCode::DuplicateEvent);
+            }
+            let taker = *self
+                .orders
+                .get(&taker_order)
+                .ok_or(LedgerErrorCode::OrderNotFound)?;
+            let maker = *self
+                .orders
+                .get(&maker_order)
+                .ok_or(LedgerErrorCode::OrderNotFound)?;
+            return Ok(settled_outcome(&taker, &maker));
+        }
+
+        positive(price)?;
+        positive(volume)?;
+        positive(notional)?;
+        if Fixed::notional(price, volume) != Some(notional) {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        if taker_order == maker_order {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+
+        let taker = *self
+            .orders
+            .get(&taker_order)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let maker = *self
+            .orders
+            .get(&maker_order)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if taker.state.is_terminal() || maker.state.is_terminal() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        if taker.engine_id.is_some_and(|bound| bound != event.0)
+            || maker.engine_id.is_some_and(|bound| bound != event.0)
+        {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        if taker.pending_amend.is_some() || maker.pending_amend.is_some() {
+            // The ingestor parks the fill and retries after ConfirmAmend so the
+            // hold and the pending amended terms stay internally consistent.
+            return Err(LedgerErrorCode::AmendPending);
+        }
+
+        let (buyer, seller) = match (taker.side, maker.side) {
+            (OrderSide::Buy, OrderSide::Sell) => (taker, maker),
+            (OrderSide::Sell, OrderSide::Buy) => (maker, taker),
+            _ => return Err(LedgerErrorCode::InvalidFill),
+        };
+        if buyer.base_asset != seller.base_asset
+            || buyer.quote_asset != seller.quote_asset
+            || buyer.target != seller.target
+        {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        let buyer_open = open_volume(&buyer)?;
+        let seller_open = open_volume(&seller)?;
+        if volume > buyer_open || volume > seller_open {
+            return Err(LedgerErrorCode::FillExceedsOrder);
+        }
+
+        let (buyer_fee, buyer_fee_asset) = if buyer.id == taker.id {
+            (taker_fee, taker_fee_asset)
+        } else {
+            (maker_fee, maker_fee_asset)
+        };
+        let (seller_fee, seller_fee_asset) = if seller.id == taker.id {
+            (taker_fee, taker_fee_asset)
+        } else {
+            (maker_fee, maker_fee_asset)
+        };
+        if buyer_fee != Fixed::ZERO
+            && buyer_fee_asset != buyer.base_asset
+            && buyer_fee_asset != buyer.quote_asset
+        {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        if seller_fee != Fixed::ZERO
+            && seller_fee_asset != seller.base_asset
+            && seller_fee_asset != seller.quote_asset
+        {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        let buyer_quote_fee = if buyer_fee_asset == buyer.quote_asset {
+            buyer_fee
+        } else {
+            Fixed::ZERO
+        };
+        let buyer_base_fee = if buyer_fee_asset == buyer.base_asset {
+            buyer_fee
+        } else {
+            Fixed::ZERO
+        };
+        let seller_quote_fee = if seller_fee_asset == seller.quote_asset {
+            seller_fee
+        } else {
+            Fixed::ZERO
+        };
+        let seller_base_fee = if seller_fee_asset == seller.base_asset {
+            seller_fee
+        } else {
+            Fixed::ZERO
+        };
+
+        let buyer_quote_debit = add_fixed(notional, buyer_quote_fee)?;
+        let seller_base_debit = add_fixed(volume, seller_base_fee)?;
+        let buyer_base_credit = sub_fixed(volume, buyer_base_fee)?;
+        let seller_quote_credit = sub_fixed(notional, seller_quote_fee)?;
+        if buyer_quote_debit < Fixed::ZERO
+            || seller_base_debit < Fixed::ZERO
+            || buyer_base_credit < Fixed::ZERO
+            || seller_quote_credit < Fixed::ZERO
+        {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        if buyer.hold_asset != buyer.quote_asset || seller.hold_asset != seller.base_asset {
+            return Err(LedgerErrorCode::InvalidFill);
+        }
+        let buyer_hold = self
+            .holds
+            .get(&buyer.hold_id)
+            .copied()
+            .ok_or(LedgerErrorCode::HoldNotFound)?;
+        let seller_hold = self
+            .holds
+            .get(&seller.hold_id)
+            .copied()
+            .ok_or(LedgerErrorCode::HoldNotFound)?;
+        if buyer_hold.order_id != Some(buyer.id)
+            || seller_hold.order_id != Some(seller.id)
+            || buyer_hold.user != buyer.user
+            || seller_hold.user != seller.user
+            || buyer_hold.asset != buyer.quote_asset
+            || seller_hold.asset != seller.base_asset
+            || buyer_hold.remaining < buyer_quote_debit
+            || seller_hold.remaining < seller_base_debit
+            || buyer.hold_amount < buyer_quote_debit
+            || seller.hold_amount < seller_base_debit
+        {
+            return Err(LedgerErrorCode::InsufficientHold);
+        }
+
+        // Quote leg: buyer held -> seller available + fee account.
+        self.post(
+            AccountOwner::User(buyer.user),
+            buyer.quote_asset,
+            Bucket::Held,
+            neg(buyer_quote_debit),
+        )?;
+        self.post(
+            AccountOwner::User(seller.user),
+            seller.quote_asset,
+            Bucket::Available,
+            seller_quote_credit,
+        )?;
+        let quote_fee = add_fixed(buyer_quote_fee, seller_quote_fee)?;
+        self.post(
+            AccountOwner::Fee,
+            buyer.quote_asset,
+            Bucket::Available,
+            quote_fee,
+        )?;
+        // Base leg: seller held -> buyer available + fee account.
+        self.post(
+            AccountOwner::User(seller.user),
+            seller.base_asset,
+            Bucket::Held,
+            neg(seller_base_debit),
+        )?;
+        self.post(
+            AccountOwner::User(buyer.user),
+            buyer.base_asset,
+            Bucket::Available,
+            buyer_base_credit,
+        )?;
+        let base_fee = add_fixed(buyer_base_fee, seller_base_fee)?;
+        self.post(
+            AccountOwner::Fee,
+            seller.base_asset,
+            Bucket::Available,
+            base_fee,
+        )?;
+
+        self.consume_hold(buyer.hold_id, buyer_quote_debit)?;
+        self.consume_hold(seller.hold_id, seller_base_debit)?;
+
+        let buyer_filled = add_fixed(buyer.filled_volume, volume)?;
+        let seller_filled = add_fixed(seller.filled_volume, volume)?;
+        let buyer_state = fill_state(buyer_filled, buyer.volume);
+        let seller_state = fill_state(seller_filled, seller.volume);
+        self.apply_fill_to_order(
+            buyer,
+            buyer_filled,
+            buyer_state,
+            buyer_quote_debit,
+            event.0,
+            seq,
+        )?;
+        self.apply_fill_to_order(
+            seller,
+            seller_filled,
+            seller_state,
+            seller_base_debit,
+            event.0,
+            seq,
+        )?;
+
+        self.seen_fills.insert(event, payload_hash);
+        let taker = *self
+            .orders
+            .get(&taker_order)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let maker = *self
+            .orders
+            .get(&maker_order)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        Ok(settled_outcome(&taker, &maker))
+    }
+
+    fn settle_batch(
+        &mut self,
+        settlement_id: SettlementId,
+        fills: &[FillInstruction],
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if fills.is_empty() {
+            return Err(LedgerErrorCode::EmptyBatch);
+        }
+        if fills.len() > MAX_SETTLE_BATCH {
+            return Err(LedgerErrorCode::BatchTooLarge);
+        }
+        let payload_hash = settlement_hash(fills);
+        if let Some(existing) = self.seen_settlements.get(&settlement_id).copied() {
+            if existing != payload_hash {
+                return Err(LedgerErrorCode::DuplicateSettlement);
+            }
+            return Ok(LedgerOutcome::BatchSettled {
+                settlement_id,
+                applied: 0,
+            });
+        }
+
+        // The first batch implementation deliberately stages a clone so a
+        // later failure cannot leave earlier fills posted. A copy-on-write
+        // overlay is the performance follow-up.
+        let mut staged = self.clone();
+        for fill in fills {
+            staged.settle_fill(
+                fill.event,
+                fill.taker_order,
+                fill.maker_order,
+                fill.price,
+                fill.volume,
+                fill.notional,
+                fill.taker_fee,
+                fill.taker_fee_asset,
+                fill.maker_fee,
+                fill.maker_fee_asset,
+                seq,
+            )?;
+        }
+        staged.seen_settlements.insert(settlement_id, payload_hash);
+        *self = staged;
+        Ok(LedgerOutcome::BatchSettled {
+            settlement_id,
+            applied: fills.len() as u32,
+        })
+    }
+
+    fn apply_engine_events(
+        &mut self,
+        target: TargetId,
+        engine_id: u64,
+        events: &[EngineEvent],
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if events.is_empty() {
+            return Err(LedgerErrorCode::EmptyBatch);
+        }
+        if events.len() > MAX_ENGINE_EVENTS {
+            return Err(LedgerErrorCode::BatchTooLarge);
+        }
+        let cursor_key = (target, engine_id);
+        let previous_cursor = self.engine_cursors.get(&cursor_key).copied();
+        let mut staged = self.clone();
+        let mut applied = 0u32;
+        let mut skipped = 0u32;
+        let mut cursor = previous_cursor;
+        let mut last_in_batch = None;
+        for event in events {
+            if let Some(last) = last_in_batch
+                && event.event_id <= last
+            {
+                return Err(LedgerErrorCode::EventOutOfOrder);
+            }
+            if let Some(last) = cursor
+                && event.event_id <= last
+            {
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            staged.apply_engine_event(target, engine_id, event, seq)?;
+            applied = applied.saturating_add(1);
+            cursor = Some(event.event_id);
+            last_in_batch = Some(event.event_id);
+        }
+        if applied > 0 {
+            let cursor = cursor.ok_or(LedgerErrorCode::EventOutOfOrder)?;
+            staged.engine_cursors.insert(cursor_key, cursor);
+        }
+        let cursor = cursor.ok_or(LedgerErrorCode::EventOutOfOrder)?;
+        *self = staged;
+        Ok(LedgerOutcome::Ingested {
+            applied,
+            skipped,
+            cursor,
+        })
+    }
+
+    fn apply_engine_event(
+        &mut self,
+        target: TargetId,
+        engine_id: u64,
+        event: &EngineEvent,
+        seq: u64,
+    ) -> Result<(), LedgerErrorCode> {
+        match event.kind {
+            EngineEventKind::Fill => {
+                let taker_order = self.sequence_order(target, event.order_sequence)?;
+                let maker_sequence = event
+                    .counterparty_sequence
+                    .ok_or(LedgerErrorCode::InvalidFill)?;
+                let maker_order = self.sequence_order(target, maker_sequence)?;
+                let taker = *self
+                    .orders
+                    .get(&taker_order)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                let maker = *self
+                    .orders
+                    .get(&maker_order)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                if taker.side != event.side {
+                    return Err(LedgerErrorCode::InvalidFill);
+                }
+                let taker_fee_asset = fee_asset(&taker, event.taker_fee_leg);
+                let maker_fee_asset = fee_asset(&maker, event.maker_fee_leg);
+                self.settle_fill(
+                    (engine_id, event.event_id.log_index, event.event_id.ordinal),
+                    taker_order,
+                    maker_order,
+                    event.price,
+                    event.volume,
+                    event.notional,
+                    event.taker_fee,
+                    taker_fee_asset,
+                    event.maker_fee,
+                    maker_fee_asset,
+                    seq,
+                )?;
+            }
+            EngineEventKind::Rested => {
+                let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, event.order_sequence))
+                    .copied()
+                else {
+                    // A lifecycle event for an unbound order carries no
+                    // postings; the dispatcher/outbox owns the intent.
+                    return Ok(());
+                };
+                let state = self
+                    .orders
+                    .get(&order_id)
+                    .map(|order| order.state)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                if (state == OrderState::PendingSubmit || state == OrderState::Unknown)
+                    && let Some(order) = self.orders.get_mut(&order_id)
+                {
+                    order.state = OrderState::Open;
+                    order.updated_seq = seq;
+                }
+            }
+            EngineEventKind::Cancelled => {
+                let order_id = self.sequence_order(target, event.order_sequence)?;
+                self.finish_order(order_id, OrderState::Cancelled, seq)?;
+            }
+            EngineEventKind::Triggered => {
+                // A stop election has no balance change. An unbound stop is
+                // harmless until the dispatcher binds it.
+            }
+            EngineEventKind::Expired => {
+                let order_id = self.sequence_order(target, event.order_sequence)?;
+                self.finish_order(order_id, OrderState::Expired, seq)?;
+            }
+            EngineEventKind::Rejected => {
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, event.order_sequence))
+                    .copied()
+                {
+                    self.finish_order(order_id, OrderState::Rejected, seq)?;
+                }
+            }
+            EngineEventKind::Amended => {
+                let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
+                let order_id = self.sequence_order(target, previous_sequence)?;
+                let order = *self
+                    .orders
+                    .get(&order_id)
+                    .ok_or(LedgerErrorCode::OrderNotFound)?;
+                if let Some(pending) = order.pending_amend {
+                    if pending.new_price != event.price || pending.new_volume != event.volume {
+                        return Err(LedgerErrorCode::AmendMismatch);
+                    }
+                    self.confirm_amend(order_id, seq)?;
+                } else if order.price != event.price || order.open_volume() != event.volume {
+                    return Err(LedgerErrorCode::AmendMismatch);
+                }
+                if event.order_sequence != previous_sequence {
+                    self.bind_order(order_id, engine_id, event.order_sequence, seq)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sequence_order(&self, target: TargetId, sequence: u64) -> Result<OrderId, LedgerErrorCode> {
+        self.sequence_orders
+            .get(&(target, sequence))
+            .copied()
+            .ok_or(LedgerErrorCode::UnknownSequence)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fill_to_order(
+        &mut self,
+        order: OrderIntent,
+        filled: Fixed,
+        state: OrderState,
+        debit: Fixed,
+        engine_id: u64,
+        seq: u64,
+    ) -> Result<(), LedgerErrorCode> {
+        let terminal = state.is_terminal();
+        {
+            let Some(current) = self.orders.get_mut(&order.id) else {
+                return Err(LedgerErrorCode::OrderNotFound);
+            };
+            current.filled_volume = filled;
+            current.state = state;
+            current.hold_amount = sub_fixed(current.hold_amount, debit)?;
+            current.updated_seq = seq;
+            if current.engine_id.is_none() {
+                // A fill proves the order reached an engine.
+                current.engine_id = Some(engine_id);
+            }
+            if terminal {
+                current.cancel_pending = false;
+                current.pending_amend = None;
+                current.hold_amount = Fixed::ZERO;
+            }
+        }
+        if terminal {
+            self.mark_outbox(order.id, OutboxKind::Submit, OutboxState::Done);
+            self.mark_outbox(order.id, OutboxKind::Cancel, OutboxState::Dead);
+            self.mark_outbox(order.id, OutboxKind::Amend, OutboxState::Dead);
+            self.release_order_hold(order.hold_id)?;
+        }
+        Ok(())
+    }
+
+    fn consume_hold(&mut self, hold_id: HoldId, amount: Fixed) -> Result<(), LedgerErrorCode> {
+        if amount < Fixed::ZERO {
+            return Err(LedgerErrorCode::InvalidAmount);
+        }
+        if amount == Fixed::ZERO {
+            return Ok(());
+        }
+        let hold = self
+            .holds
+            .get(&hold_id)
+            .copied()
+            .ok_or(LedgerErrorCode::HoldNotFound)?;
+        let remaining = sub_fixed(hold.remaining, amount)?;
+        if remaining < Fixed::ZERO {
+            return Err(LedgerErrorCode::InsufficientHold);
+        }
+        if remaining == Fixed::ZERO {
+            self.holds.remove(&hold_id);
+        } else if let Some(entry) = self.holds.get_mut(&hold_id) {
+            entry.remaining = remaining;
+        }
+        Ok(())
+    }
+
+    fn finish_order(
+        &mut self,
+        order_id: OrderId,
+        state: OrderState,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state.is_terminal() {
+            if order.state == state {
+                return Ok(self.intent_outcome(&order));
+            }
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        self.release_order_hold(order.hold_id)?;
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        order.state = state;
+        order.cancel_pending = false;
+        order.pending_amend = None;
+        order.hold_amount = Fixed::ZERO;
+        order.updated_seq = seq;
+        let updated = *order;
+        let outcome = self.intent_outcome(&updated);
+        self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
+        if state == OrderState::Cancelled || state == OrderState::Expired {
+            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
+        }
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
+        Ok(outcome)
+    }
+
+    fn release_order_hold(&mut self, hold_id: HoldId) -> Result<(), LedgerErrorCode> {
+        let Some(hold) = self.holds.remove(&hold_id) else {
+            return Ok(());
+        };
+        if hold.remaining > Fixed::ZERO {
+            self.post(
+                AccountOwner::User(hold.user),
+                hold.asset,
+                Bucket::Held,
+                neg(hold.remaining),
+            )?;
+            self.post(
+                AccountOwner::User(hold.user),
+                hold.asset,
+                Bucket::Available,
+                hold.remaining,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn release_hold_amount(
+        &mut self,
+        hold_id: HoldId,
+        amount: Fixed,
+    ) -> Result<(), LedgerErrorCode> {
+        positive(amount)?;
+        let hold = self
+            .holds
+            .get(&hold_id)
+            .copied()
+            .ok_or(LedgerErrorCode::HoldNotFound)?;
+        if hold.remaining < amount {
+            return Err(LedgerErrorCode::InsufficientHold);
+        }
+        self.post(
+            AccountOwner::User(hold.user),
+            hold.asset,
+            Bucket::Held,
+            neg(amount),
+        )?;
+        self.post(
+            AccountOwner::User(hold.user),
+            hold.asset,
+            Bucket::Available,
+            amount,
+        )?;
+        let remaining = hold
+            .remaining
+            .checked_sub(amount)
+            .ok_or(LedgerErrorCode::InsufficientHold)?;
+        if remaining == Fixed::ZERO {
+            self.holds.remove(&hold_id);
+        } else if let Some(entry) = self.holds.get_mut(&hold_id) {
+            entry.remaining = remaining;
+        }
+        Ok(())
+    }
+
+    fn mark_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState) {
+        if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
+            record.state = state;
+        }
+    }
+
+    fn intent_outcome(&self, order: &OrderIntent) -> LedgerOutcome {
+        LedgerOutcome::Intent {
+            order_id: order.id,
+            hold_id: order.hold_id,
+            state: order.state,
+            available: self.available(order.user, order.hold_asset),
+            held: self.held(order.user, order.hold_asset),
+        }
+    }
+
+    fn apply_simple(
         &mut self,
         command: &LedgerCommand,
     ) -> Result<(UserId, AssetId), LedgerErrorCode> {
@@ -237,6 +1453,7 @@ impl LedgerState {
                         user: *user,
                         asset: *asset,
                         remaining: *amount,
+                        order_id: None,
                     },
                 );
                 Ok((*user, *asset))
@@ -248,30 +1465,10 @@ impl LedgerState {
                     .get(hold_id)
                     .copied()
                     .ok_or(LedgerErrorCode::HoldNotFound)?;
-                if hold.remaining < *amount {
-                    return Err(LedgerErrorCode::InsufficientHold);
+                if hold.order_id.is_some() {
+                    return Err(LedgerErrorCode::InvalidState);
                 }
-                self.post(
-                    AccountOwner::User(hold.user),
-                    hold.asset,
-                    Bucket::Held,
-                    neg(*amount),
-                )?;
-                self.post(
-                    AccountOwner::User(hold.user),
-                    hold.asset,
-                    Bucket::Available,
-                    *amount,
-                )?;
-                let remaining = hold
-                    .remaining
-                    .checked_sub(*amount)
-                    .ok_or(LedgerErrorCode::InsufficientHold)?;
-                if remaining == Fixed::ZERO {
-                    self.holds.remove(hold_id);
-                } else if let Some(entry) = self.holds.get_mut(hold_id) {
-                    entry.remaining = remaining;
-                }
+                self.release_hold_amount(*hold_id, *amount)?;
                 Ok((hold.user, hold.asset))
             }
             LedgerCommand::Transfer {
@@ -297,6 +1494,7 @@ impl LedgerState {
                 self.post(AccountOwner::User(*to), *asset, Bucket::Available, *amount)?;
                 Ok((*from, *asset))
             }
+            _ => Err(LedgerErrorCode::InvalidState),
         }
     }
 
@@ -355,6 +1553,73 @@ impl LedgerState {
                 ));
             }
         }
+
+        for order in self.orders.values() {
+            if self
+                .client_orders
+                .get(&(order.user, order.target, order.client_key))
+                != Some(&order.id)
+            {
+                return Err(format!("missing client-key index for order {}", order.id));
+            }
+            if order.state.is_terminal() {
+                if self.holds.contains_key(&order.hold_id) {
+                    return Err(format!("terminal order {} still has a hold", order.id));
+                }
+                continue;
+            }
+            let hold = self
+                .holds
+                .get(&order.hold_id)
+                .ok_or_else(|| format!("active order {} has no hold", order.id))?;
+            if hold.order_id != Some(order.id)
+                || hold.user != order.user
+                || hold.asset != order.hold_asset
+            {
+                return Err(format!("order {} hold does not match", order.id));
+            }
+            if hold.remaining != order.hold_amount {
+                return Err(format!("order {} hold amount mismatch", order.id));
+            }
+        }
+        for ((target, sequence), order_id) in &self.sequence_orders {
+            let order = self
+                .orders
+                .get(order_id)
+                .ok_or_else(|| format!("sequence {sequence} maps to missing order {order_id}"))?;
+            if order.target != *target || order.engine_sequence != Some(*sequence) {
+                return Err(format!(
+                    "sequence {sequence} on target {target} does not match order {}",
+                    order.id
+                ));
+            }
+        }
+        for order in self.orders.values() {
+            if let Some(sequence) = order.engine_sequence
+                && self.sequence_orders.get(&(order.target, sequence)) != Some(&order.id)
+            {
+                return Err(format!(
+                    "order {} is missing its sequence mapping {sequence}",
+                    order.id
+                ));
+            }
+        }
+        for (settlement_id, hash) in &self.seen_settlements {
+            if *hash == 0 {
+                return Err(format!(
+                    "settlement {settlement_id} has an empty payload hash"
+                ));
+            }
+        }
+
+        for ((order_id, _), record) in &self.outbox {
+            if !self.orders.contains_key(order_id) {
+                return Err(format!("outbox record for missing order {order_id}"));
+            }
+            if record.order_id != *order_id {
+                return Err("outbox order id mismatch".to_string());
+            }
+        }
         Ok(())
     }
 
@@ -375,13 +1640,61 @@ impl LedgerState {
             .collect::<Vec<_>>();
         holds.sort_unstable_by_key(|(id, _)| *id);
 
+        let mut orders = self
+            .orders
+            .iter()
+            .map(|(id, order)| (*id, *order))
+            .collect::<Vec<_>>();
+        orders.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut outbox = self
+            .outbox
+            .iter()
+            .map(|(key, record)| (*key, *record))
+            .collect::<Vec<_>>();
+        outbox.sort_unstable_by_key(|(key, _)| *key);
+
         let mut seen_external = self.seen_external.iter().copied().collect::<Vec<_>>();
         seen_external.sort_unstable();
+
+        let mut seen_fills = self
+            .seen_fills
+            .iter()
+            .map(|(key, hash)| (*key, *hash))
+            .collect::<Vec<_>>();
+        seen_fills.sort_unstable_by_key(|(key, _)| *key);
+
+        let mut sequence_orders = self
+            .sequence_orders
+            .iter()
+            .map(|(key, order_id)| (*key, *order_id))
+            .collect::<Vec<_>>();
+        sequence_orders.sort_unstable_by_key(|(key, _)| *key);
+
+        let mut engine_cursors = self
+            .engine_cursors
+            .iter()
+            .map(|(key, cursor)| (*key, *cursor))
+            .collect::<Vec<_>>();
+        engine_cursors.sort_unstable_by_key(|(key, _)| *key);
+
+        let mut seen_settlements = self
+            .seen_settlements
+            .iter()
+            .map(|(key, hash)| (*key, *hash))
+            .collect::<Vec<_>>();
+        seen_settlements.sort_unstable_by_key(|(key, _)| *key);
 
         CanonicalState {
             accounts,
             holds,
+            orders,
+            outbox,
             seen_external,
+            seen_fills,
+            sequence_orders,
+            engine_cursors,
+            seen_settlements,
             seq: self.seq,
         }
     }
@@ -393,15 +1706,48 @@ impl LedgerState {
                 Default::default(),
             ),
             holds: FxHashMap::with_capacity_and_hasher(canonical.holds.len(), Default::default()),
+            orders: FxHashMap::with_capacity_and_hasher(canonical.orders.len(), Default::default()),
+            client_orders: FxHashMap::with_capacity_and_hasher(
+                canonical.orders.len(),
+                Default::default(),
+            ),
+            outbox: FxHashMap::with_capacity_and_hasher(canonical.outbox.len(), Default::default()),
             seen_external: FxHashSet::with_capacity_and_hasher(
                 canonical.seen_external.len(),
+                Default::default(),
+            ),
+            seen_fills: FxHashMap::with_capacity_and_hasher(
+                canonical.seen_fills.len(),
+                Default::default(),
+            ),
+            sequence_orders: FxHashMap::with_capacity_and_hasher(
+                canonical.sequence_orders.len(),
+                Default::default(),
+            ),
+            engine_cursors: FxHashMap::with_capacity_and_hasher(
+                canonical.engine_cursors.len(),
+                Default::default(),
+            ),
+            seen_settlements: FxHashMap::with_capacity_and_hasher(
+                canonical.seen_settlements.len(),
                 Default::default(),
             ),
             seq: canonical.seq,
         };
         state.accounts.extend(canonical.accounts);
         state.holds.extend(canonical.holds);
+        for (id, order) in canonical.orders {
+            state
+                .client_orders
+                .insert((order.user, order.target, order.client_key), id);
+            state.orders.insert(id, order);
+        }
+        state.outbox.extend(canonical.outbox);
         state.seen_external.extend(canonical.seen_external);
+        state.seen_fills.extend(canonical.seen_fills);
+        state.sequence_orders.extend(canonical.sequence_orders);
+        state.engine_cursors.extend(canonical.engine_cursors);
+        state.seen_settlements.extend(canonical.seen_settlements);
         state
     }
 
@@ -409,6 +1755,114 @@ impl LedgerState {
         let bytes = postcard::to_allocvec(&self.canonical())?;
         Ok(*blake3::hash(&bytes).as_bytes())
     }
+}
+
+fn open_volume(order: &OrderIntent) -> Result<Fixed, LedgerErrorCode> {
+    let open = sub_fixed(order.volume, order.filled_volume)?;
+    if open <= Fixed::ZERO {
+        Err(LedgerErrorCode::OrderTerminal)
+    } else {
+        Ok(open)
+    }
+}
+
+fn fill_state(filled: Fixed, volume: Fixed) -> OrderState {
+    if filled >= volume {
+        OrderState::Filled
+    } else {
+        OrderState::PartiallyFilled
+    }
+}
+
+fn settled_outcome(taker: &OrderIntent, maker: &OrderIntent) -> LedgerOutcome {
+    LedgerOutcome::Settled {
+        taker_order: taker.id,
+        maker_order: maker.id,
+        taker_state: taker.state,
+        maker_state: maker.state,
+        taker_filled: taker.filled_volume,
+        maker_filled: maker.filled_volume,
+    }
+}
+
+fn add_fixed(left: Fixed, right: Fixed) -> Result<Fixed, LedgerErrorCode> {
+    left.raw()
+        .checked_add(right.raw())
+        .map(Fixed::from_raw)
+        .ok_or(LedgerErrorCode::InvalidAmount)
+}
+
+fn sub_fixed(left: Fixed, right: Fixed) -> Result<Fixed, LedgerErrorCode> {
+    left.raw()
+        .checked_sub(right.raw())
+        .map(Fixed::from_raw)
+        .ok_or(LedgerErrorCode::InvalidAmount)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_payload_hash(
+    taker_order: OrderId,
+    maker_order: OrderId,
+    price: Fixed,
+    volume: Fixed,
+    notional: Fixed,
+    taker_fee: Fixed,
+    taker_fee_asset: AssetId,
+    maker_fee: Fixed,
+    maker_fee_asset: AssetId,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&taker_order.to_le_bytes());
+    mix(&maker_order.to_le_bytes());
+    mix(&price.raw().to_le_bytes());
+    mix(&volume.raw().to_le_bytes());
+    mix(&notional.raw().to_le_bytes());
+    mix(&taker_fee.raw().to_le_bytes());
+    mix(&taker_fee_asset.to_le_bytes());
+    mix(&maker_fee.raw().to_le_bytes());
+    mix(&maker_fee_asset.to_le_bytes());
+    hash
+}
+
+const MAX_SETTLE_BATCH: usize = 1024;
+const MAX_ENGINE_EVENTS: usize = 1024;
+
+fn fee_asset(order: &OrderIntent, leg: FeeLeg) -> AssetId {
+    match leg {
+        FeeLeg::Base => order.base_asset,
+        FeeLeg::Quote => order.quote_asset,
+    }
+}
+
+fn settlement_hash(fills: &[FillInstruction]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for fill in fills {
+        let mut mix = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&fill.event.0.to_le_bytes());
+        mix(&fill.event.1.to_le_bytes());
+        mix(&fill.event.2.to_le_bytes());
+        mix(&fill.taker_order.to_le_bytes());
+        mix(&fill.maker_order.to_le_bytes());
+        mix(&fill.price.raw().to_le_bytes());
+        mix(&fill.volume.raw().to_le_bytes());
+        mix(&fill.notional.raw().to_le_bytes());
+        mix(&fill.taker_fee.raw().to_le_bytes());
+        mix(&fill.taker_fee_asset.to_le_bytes());
+        mix(&fill.maker_fee.raw().to_le_bytes());
+        mix(&fill.maker_fee_asset.to_le_bytes());
+    }
+    hash.max(1)
 }
 
 fn positive(amount: Fixed) -> Result<(), LedgerErrorCode> {
@@ -421,4 +1875,1029 @@ fn positive(amount: Fixed) -> Result<(), LedgerErrorCode> {
 
 fn neg(amount: Fixed) -> Fixed {
     Fixed::from_raw(-amount.raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: AssetId = 1;
+    const QUOTE: AssetId = 2;
+
+    fn deposit(state: &mut LedgerState, user: UserId, asset: AssetId, units: i128, ext: u128) {
+        let response = state.apply(&LedgerCommand::Deposit {
+            user,
+            asset,
+            amount: Fixed::from_units(units),
+            external_ref: ext,
+        });
+        assert!(response.is_ok(), "{response}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_buy(
+        state: &mut LedgerState,
+        order: OrderId,
+        key: ClientKey,
+        user: UserId,
+        price: i128,
+        volume: i128,
+        hold: i128,
+    ) -> LedgerResponse {
+        state.apply(&LedgerCommand::PlaceIntent {
+            order_id: order,
+            client_key: key,
+            user,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            hold_id: order + 1_000,
+            hold_asset: QUOTE,
+            hold_amount: Fixed::from_units(hold),
+        })
+    }
+
+    fn place_sell(
+        state: &mut LedgerState,
+        order: OrderId,
+        key: ClientKey,
+        user: UserId,
+        price: i128,
+        volume: i128,
+    ) -> LedgerResponse {
+        state.apply(&LedgerCommand::PlaceIntent {
+            order_id: order,
+            client_key: key,
+            user,
+            target: 1,
+            side: OrderSide::Sell,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            hold_id: order + 1_000,
+            hold_asset: BASE,
+            hold_amount: Fixed::from_units(volume),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        state: &mut LedgerState,
+        event: FillKey,
+        taker: OrderId,
+        maker: OrderId,
+        price: i128,
+        volume: i128,
+        taker_fee: i128,
+        maker_fee: i128,
+    ) -> LedgerResponse {
+        state.apply(&LedgerCommand::SettleFill {
+            event,
+            taker_order: taker,
+            maker_order: maker,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(price * volume),
+            taker_fee: Fixed::from_units(taker_fee),
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::from_units(maker_fee),
+            maker_fee_asset: QUOTE,
+        })
+    }
+
+    fn intent_state(response: &LedgerResponse) -> OrderState {
+        match response.outcome {
+            LedgerOutcome::Intent { state, .. } => state,
+            _ => panic!("expected intent outcome, got {response}"),
+        }
+    }
+
+    #[test]
+    fn place_intent_is_atomic_idempotent_and_moves_available_to_held() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        state.validate().unwrap();
+
+        let placed = place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        assert_eq!(intent_state(&placed), OrderState::PendingSubmit);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.holds()[&1_100].remaining, Fixed::from_units(1_000));
+        assert_eq!(state.pending_outbox(10).len(), 1);
+        state.validate().unwrap();
+
+        let duplicate = place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        assert_eq!(intent_state(&duplicate), OrderState::PendingSubmit);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+
+        let mismatch = place_buy(&mut state, 100, 900, 7, 101, 10, 1_010);
+        assert_eq!(
+            mismatch.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::DuplicateClientKey
+            }
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn cancel_releases_only_when_the_engine_confirms() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+
+        let pending = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert_eq!(intent_state(&pending), OrderState::PendingSubmit);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert!(state.order(100).unwrap().cancel_pending);
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Pending)
+        );
+
+        let repeated = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert!(repeated.is_ok());
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+
+        let terminal = state.apply(&LedgerCommand::CancelOrder { order_id: 100 });
+        assert_eq!(intent_state(&terminal), OrderState::Cancelled);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        assert!(!state.holds().contains_key(&1_100));
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Done)
+        );
+        state.validate().unwrap();
+
+        let after = state.apply(&LedgerCommand::CancelOrder { order_id: 100 });
+        assert_eq!(intent_state(&after), OrderState::Cancelled);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+
+        let repeated_cancel = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert_eq!(intent_state(&repeated_cancel), OrderState::Cancelled);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn amend_reserves_increases_and_releases_reductions_on_confirmation() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+
+        let increase = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(20),
+            new_hold_amount: Fixed::from_units(2_000),
+        });
+        assert_eq!(intent_state(&increase), OrderState::PendingSubmit);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(8_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(2_000));
+        assert_eq!(
+            state.order(100).unwrap().hold_amount.raw(),
+            Fixed::from_units(2_000).raw()
+        );
+        state.validate().unwrap();
+
+        let confirmed = state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+        assert!(confirmed.is_ok());
+        assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(20));
+        assert_eq!(state.order(100).unwrap().pending_amend, None);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(2_000));
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        state.validate().unwrap();
+
+        state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(5),
+            new_hold_amount: Fixed::from_units(500),
+        });
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(2_000));
+        state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_500));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(500));
+        assert_eq!(state.holds()[&1_100].remaining, Fixed::from_units(500));
+        assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(5));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn rejected_amend_releases_only_the_reserved_delta() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(20),
+            new_hold_amount: Fixed::from_units(2_000),
+        });
+        let rejected = state.apply(&LedgerCommand::RejectAmend { order_id: 100 });
+        assert!(rejected.is_ok());
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.holds()[&1_100].remaining, Fixed::from_units(1_000));
+        assert_eq!(
+            state.order(100).unwrap().hold_amount,
+            Fixed::from_units(1_000)
+        );
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Dead)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn fill_settles_both_sides_once_and_releases_the_terminal_remainder() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        let fill = settle(&mut state, (1, 10, 0), 100, 200, 100, 10, 0, 0);
+        assert!(
+            matches!(fill.outcome, LedgerOutcome::Settled { .. }),
+            "{fill}"
+        );
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        assert_eq!(state.held(8, BASE), Fixed::ZERO);
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(10)
+        );
+        assert!(!state.holds().contains_key(&1_100));
+        state.validate().unwrap();
+
+        let duplicate = settle(&mut state, (1, 10, 0), 100, 200, 100, 10, 0, 0);
+        assert!(matches!(duplicate.outcome, LedgerOutcome::Settled { .. }));
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_000));
+
+        let replay = place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        assert_eq!(intent_state(&replay), OrderState::Filled);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_000));
+
+        let conflicting = settle(&mut state, (1, 10, 0), 100, 200, 100, 9, 0, 0);
+        assert_eq!(
+            conflicting.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::DuplicateEvent
+            }
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_fills_consume_the_hold_and_release_at_the_better_price() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        settle(&mut state, (1, 11, 0), 100, 200, 100, 4, 0, 0);
+        assert_eq!(state.order(100).unwrap().state, OrderState::PartiallyFilled);
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(4)
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+        assert_eq!(state.order(200).unwrap().state, OrderState::PartiallyFilled);
+        assert_eq!(state.held(8, BASE), Fixed::from_units(6));
+        state.validate().unwrap();
+
+        settle(&mut state, (1, 12, 0), 100, 200, 90, 6, 0, 0);
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_060));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(940));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn bind_after_fill_and_repeated_terminal_commands_are_idempotent() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        settle(&mut state, (1, 20, 0), 100, 200, 100, 10, 0, 0);
+
+        // The engine write response can arrive after the fill event.
+        let bound = state.apply(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 7,
+            engine_sequence: 55,
+        });
+        assert_eq!(intent_state(&bound), OrderState::Filled);
+        assert_eq!(state.order(100).unwrap().engine_sequence, Some(55));
+        assert_eq!(state.order_view(100).unwrap().submit, OutboxState::Done);
+
+        let repeated = state.apply(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 7,
+            engine_sequence: 55,
+        });
+        assert_eq!(intent_state(&repeated), OrderState::Filled);
+
+        // A different terminal transition is a conflict, not a silent rewrite.
+        let conflict = state.apply(&LedgerCommand::CancelOrder { order_id: 100 });
+        assert_eq!(
+            conflict.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::OrderTerminal
+            }
+        );
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn amend_after_partial_fill_uses_open_volume() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        settle(&mut state, (1, 18, 0), 100, 200, 100, 4, 0, 0);
+        assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(10));
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(4)
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+
+        // The new volume is the new open volume (6), not a new total.
+        state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(6),
+            new_hold_amount: Fixed::from_units(600),
+        });
+        state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+        let order = state.order(100).unwrap();
+        assert_eq!(order.volume, Fixed::from_units(10));
+        assert_eq!(order.open_volume(), Fixed::from_units(6));
+        assert_eq!(order.hold_amount, Fixed::from_units(600));
+        state.validate().unwrap();
+
+        settle(&mut state, (1, 19, 0), 100, 200, 100, 6, 0, 0);
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn fill_fees_are_posted_to_the_fee_account() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_001);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        settle(&mut state, (1, 13, 0), 100, 200, 100, 10, 1, 0);
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(
+            state.balance(AccountOwner::Fee, QUOTE, Bucket::Available),
+            Fixed::from_units(1)
+        );
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(8_999));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_fills_are_rejected_without_moving_value() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        let over = settle(&mut state, (1, 14, 0), 100, 200, 100, 11, 0, 0);
+        assert_eq!(
+            over.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::FillExceedsOrder
+            }
+        );
+        let wrong_notional = state.apply(&LedgerCommand::SettleFill {
+            event: (1, 15, 0),
+            taker_order: 100,
+            maker_order: 200,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(99),
+            taker_fee: Fixed::ZERO,
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::ZERO,
+            maker_fee_asset: QUOTE,
+        });
+        assert_eq!(
+            wrong_notional.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InvalidFill
+            }
+        );
+        let unknown = settle(&mut state, (1, 16, 0), 100, 999, 100, 1, 0, 0);
+        assert_eq!(
+            unknown.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::OrderNotFound
+            }
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(state.held(8, BASE), Fixed::from_units(10));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn fill_during_pending_amend_is_parked() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(20),
+            new_hold_amount: Fixed::from_units(2_000),
+        });
+        let fill = settle(&mut state, (1, 17, 0), 100, 200, 100, 1, 0, 0);
+        assert_eq!(
+            fill.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::AmendPending
+            }
+        );
+        assert_eq!(state.order(100).unwrap().filled_volume, Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    fn bind(state: &mut LedgerState, order: OrderId, engine_id: u64, sequence: u64) {
+        let response = state.apply(&LedgerCommand::BindOrder {
+            order_id: order,
+            engine_id,
+            engine_sequence: sequence,
+        });
+        assert!(response.is_ok(), "{response}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engine_fill(
+        log_index: u64,
+        ordinal: u32,
+        taker_sequence: u64,
+        maker_sequence: u64,
+        price: i128,
+        volume: i128,
+        taker_fee: i128,
+        maker_fee: i128,
+    ) -> EngineEvent {
+        EngineEvent {
+            event_id: EventId { log_index, ordinal },
+            kind: EngineEventKind::Fill,
+            order_sequence: taker_sequence,
+            counterparty_sequence: Some(maker_sequence),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(price * volume),
+            taker_fee: Fixed::from_units(taker_fee),
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::from_units(maker_fee),
+            maker_fee_leg: FeeLeg::Quote,
+        }
+    }
+
+    fn apply_events(state: &mut LedgerState, events: Vec<EngineEvent>) -> LedgerResponse {
+        state.apply(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 7,
+            events,
+        })
+    }
+
+    #[test]
+    fn bind_indexes_sequences_and_rejects_conflicts() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+        assert_eq!(state.order_by_sequence(1, 10).unwrap().id, 100);
+        assert_eq!(state.order_by_sequence(1, 20).unwrap().id, 200);
+        state.validate().unwrap();
+
+        // Reusing a sequence for another order is a conflict.
+        place_buy(&mut state, 300, 902, 7, 100, 1, 100);
+        let conflict = state.apply(&LedgerCommand::BindOrder {
+            order_id: 300,
+            engine_id: 7,
+            engine_sequence: 10,
+        });
+        assert_eq!(
+            conflict.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::SequenceAlreadyBound
+            }
+        );
+
+        // A rebind moves the mapping and leaves the old sequence free.
+        bind(&mut state, 100, 7, 11);
+        assert!(state.order_by_sequence(1, 10).is_none());
+        assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn apply_engine_fill_advances_the_cursor_and_is_idempotent() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+
+        let event = engine_fill(5, 0, 10, 20, 100, 4, 0, 0);
+        let first = apply_events(&mut state, vec![event]);
+        assert!(matches!(
+            first.outcome,
+            LedgerOutcome::Ingested {
+                applied: 1,
+                skipped: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.engine_cursor(1, 7),
+            Some(EventId {
+                log_index: 5,
+                ordinal: 0
+            })
+        );
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(4)
+        );
+
+        // Replaying the same page is a no-op.
+        let duplicate = apply_events(&mut state, vec![event]);
+        assert!(matches!(
+            duplicate.outcome,
+            LedgerOutcome::Ingested {
+                applied: 0,
+                skipped: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.order(100).unwrap().filled_volume,
+            Fixed::from_units(4)
+        );
+
+        // An unknown maker does not advance the cursor or post anything.
+        let unknown = engine_fill(6, 0, 10, 999, 100, 1, 0, 0);
+        let rejected = apply_events(&mut state, vec![unknown]);
+        assert_eq!(
+            rejected.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::UnknownSequence
+            }
+        );
+        assert_eq!(
+            state.engine_cursor(1, 7),
+            Some(EventId {
+                log_index: 5,
+                ordinal: 0
+            })
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn unbound_lifecycle_events_are_ignored_but_fills_still_block() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+
+        // A rejection for an order the ledger never bound has no postings.
+        let rejected = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Rejected,
+            order_sequence: 999,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![rejected]);
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested {
+                applied: 1,
+                skipped: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            state.engine_cursor(1, 7),
+            Some(EventId {
+                log_index: 1,
+                ordinal: 0
+            })
+        );
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+
+        // A fill still needs both bound sequences; otherwise the page blocks.
+        let fill = engine_fill(2, 0, 999, 10, 100, 1, 0, 0);
+        let response = apply_events(&mut state, vec![fill]);
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::UnknownSequence
+            }
+        );
+        assert_eq!(
+            state.engine_cursor(1, 7),
+            Some(EventId {
+                log_index: 1,
+                ordinal: 0
+            })
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn engine_lifecycle_events_release_holds_and_ignore_terminal_replays() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+
+        let rested = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Rested,
+            order_sequence: 10,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        assert!(apply_events(&mut state, vec![rested]).is_ok());
+        assert_eq!(state.order(100).unwrap().state, OrderState::Open);
+
+        let cancelled = EngineEvent {
+            event_id: EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Cancelled,
+            ..rested
+        };
+        assert!(apply_events(&mut state, vec![cancelled]).is_ok());
+        assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        state.validate().unwrap();
+
+        // Replaying the terminal event after the cursor advanced is skipped.
+        let replay = apply_events(&mut state, vec![cancelled]);
+        assert!(matches!(
+            replay.outcome,
+            LedgerOutcome::Ingested {
+                applied: 0,
+                skipped: 1,
+                ..
+            }
+        ));
+        assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+    }
+
+    #[test]
+    fn engine_amend_confirms_the_pending_terms_and_moves_the_sequence() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(20),
+            new_hold_amount: Fixed::from_units(2_020),
+        });
+
+        let amended = EngineEvent {
+            event_id: EventId {
+                log_index: 3,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Amended,
+            order_sequence: 11,
+            counterparty_sequence: None,
+            previous_sequence: Some(10),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(101),
+            volume: Fixed::from_units(20),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        assert!(apply_events(&mut state, vec![amended]).is_ok());
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.volume, Fixed::from_units(20));
+        assert_eq!(order.hold_amount, Fixed::from_units(2_020));
+        assert_eq!(order.pending_amend, None);
+        assert_eq!(order.engine_sequence, Some(11));
+        assert!(state.order_by_sequence(1, 10).is_none());
+        assert_eq!(state.order_by_sequence(1, 11).unwrap().id, 100);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn settle_batch_is_atomic_and_idempotent() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+
+        let fill = |event: FillKey, volume: i128| FillInstruction {
+            event,
+            taker_order: 100,
+            maker_order: 200,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::from_units(100 * volume),
+            taker_fee: Fixed::ZERO,
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::ZERO,
+            maker_fee_asset: QUOTE,
+        };
+        let batch = LedgerCommand::SettleBatch {
+            settlement_id: 55,
+            fills: vec![fill((7, 1, 0), 4), fill((7, 2, 0), 6)],
+        };
+        let response = state.apply(&batch);
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::BatchSettled {
+                settlement_id: 55,
+                applied: 2
+            }
+        ));
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        state.validate().unwrap();
+
+        let replay = state.apply(&batch);
+        assert!(matches!(
+            replay.outcome,
+            LedgerOutcome::BatchSettled {
+                settlement_id: 55,
+                applied: 0
+            }
+        ));
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+
+        let conflicting = state.apply(&LedgerCommand::SettleBatch {
+            settlement_id: 55,
+            fills: vec![fill((7, 3, 0), 1)],
+        });
+        assert_eq!(
+            conflicting.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::DuplicateSettlement
+            }
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn settle_batch_rolls_back_all_fills_when_one_is_invalid() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+
+        let valid = FillInstruction {
+            event: (7, 4, 0),
+            taker_order: 100,
+            maker_order: 200,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            taker_fee: Fixed::ZERO,
+            taker_fee_asset: QUOTE,
+            maker_fee: Fixed::ZERO,
+            maker_fee_asset: QUOTE,
+        };
+        let invalid = FillInstruction {
+            event: (7, 5, 0),
+            taker_order: 100,
+            maker_order: 999,
+            ..valid
+        };
+        let response = state.apply(&LedgerCommand::SettleBatch {
+            settlement_id: 56,
+            fills: vec![valid, invalid],
+        });
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::OrderNotFound
+            }
+        );
+        assert_eq!(state.order(100).unwrap().filled_volume, Fixed::ZERO);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert!(!state.seen_settlements.contains_key(&56));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn randomized_intent_lifecycle_preserves_invariants() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 1_000_000, 1);
+        deposit(&mut state, 8, BASE, 100_000, 2);
+        let mut seed = 0x5eed_1234_abcd_9876u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders = Vec::new();
+        let mut next_order = 1_000u128;
+
+        for step in 0..500 {
+            let choice = next() % 10;
+            match choice {
+                0..=3 => {
+                    let order = next_order;
+                    next_order += 1;
+                    let user = if next() % 2 == 0 { 7 } else { 8 };
+                    let volume = (next() % 5 + 1) as i128;
+                    let price = (next() % 20 + 90) as i128;
+                    let side = if next() % 2 == 0 {
+                        OrderSide::Buy
+                    } else {
+                        OrderSide::Sell
+                    };
+                    let response = match side {
+                        OrderSide::Buy => place_buy(
+                            &mut state,
+                            order,
+                            order,
+                            user,
+                            price,
+                            volume,
+                            price * volume,
+                        ),
+                        OrderSide::Sell => {
+                            place_sell(&mut state, order, order, user, price, volume)
+                        }
+                    };
+                    if response.is_ok() {
+                        orders.push(order);
+                    }
+                }
+                4 | 5 => {
+                    if !orders.is_empty() {
+                        let index = next() as usize % orders.len();
+                        let order = orders[index];
+                        state.apply(&LedgerCommand::CancelIntent { order_id: order });
+                    }
+                }
+                6 | 7 => {
+                    if !orders.is_empty() {
+                        let index = next() as usize % orders.len();
+                        let order = orders[index];
+                        if let Some(intent) = state.order(order).copied()
+                            && !intent.state.is_terminal()
+                            && intent.pending_amend.is_none()
+                        {
+                            let volume = (next() % 5 + 1) as i128;
+                            let target = match intent.side {
+                                OrderSide::Buy => {
+                                    intent.price.raw() / 1_000_000_000_000_000_000 * volume
+                                }
+                                OrderSide::Sell => volume,
+                            };
+                            state.apply(&LedgerCommand::AmendIntent {
+                                order_id: order,
+                                new_price: intent.price,
+                                new_volume: Fixed::from_units(volume),
+                                new_hold_amount: Fixed::from_units(target),
+                            });
+                        }
+                    }
+                }
+                8 | 9 => {
+                    let open = orders
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            state
+                                .order(*id)
+                                .map(|order| !order.state.is_terminal())
+                                .unwrap_or(false)
+                        })
+                        .collect::<Vec<_>>();
+                    if open.len() >= 2 {
+                        let taker = open[next() as usize % open.len()];
+                        let maker = open[next() as usize % open.len()];
+                        if taker != maker {
+                            let taker_order = state.order(taker).copied().unwrap();
+                            let maker_order = state.order(maker).copied().unwrap();
+                            if taker_order.side != maker_order.side {
+                                let open_volume = std::cmp::min(
+                                    (taker_order.volume.raw() - taker_order.filled_volume.raw())
+                                        / 1_000_000_000_000_000_000,
+                                    (maker_order.volume.raw() - maker_order.filled_volume.raw())
+                                        / 1_000_000_000_000_000_000,
+                                );
+                                if open_volume > 0 {
+                                    let volume = (next() % open_volume as u64 + 1) as i128;
+                                    let price = maker_order.price;
+                                    let taker_fee = if next() % 3 == 0 { 1 } else { 0 };
+                                    let notional = price.raw() / 1_000_000_000_000_000_000 * volume;
+                                    state.apply(&LedgerCommand::SettleFill {
+                                        event: (1, step, 0),
+                                        taker_order: taker,
+                                        maker_order: maker,
+                                        price,
+                                        volume: Fixed::from_units(volume),
+                                        notional: Fixed::from_units(notional),
+                                        taker_fee: Fixed::from_units(taker_fee),
+                                        taker_fee_asset: QUOTE,
+                                        maker_fee: Fixed::ZERO,
+                                        maker_fee_asset: QUOTE,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            state.validate().unwrap_or_else(|error| {
+                panic!("step {step} broke an invariant: {error}");
+            });
+        }
+    }
 }

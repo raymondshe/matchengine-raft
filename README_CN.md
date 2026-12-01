@@ -147,9 +147,11 @@ publication；JSONL sink 仍可用于调试。
 - **关注 P99 的写入准入**：每节点默认限制 1,024 个并发 `/write` 与 `/write_batch`，超出返回 `429`，并在 `/admission/status` 暴露当前/峰值/准入/拒绝计数。
 
 **🧾 资产账本（早期实现）**
-- **内存复式状态**：存款、取款、冻结、释放与转账；用户 available/held 不允许为负，每种资产合计为零。
+- **内存复式状态**：存款、取款、冻结、释放、转账与订单 intent；用户 available/held 不允许为负，每种资产合计为零。
+- **订单 intent 与账本内 outbox**：`PlaceIntent` 在一个 Raft entry 内完成冻结、创建 intent 与写入提交 outbox；随后是撤单/改单、绑定/拒绝/过期与成交结算，支持作用域幂等键与事件 ID 去重。
+- **引擎事件消费与批量结算**：gRPC/HTTP 结算 worker 按日志顺序读取引擎事件，将持久 cursor 与记账写入同一个 Raft entry；未知 sequence 或溢出的字段会阻塞而不是跳过，clearing 也可以提交 `SettleBatch`。
 - **OpenRaft 0.10 复制**：直接复用引擎的分段 `LogStore`、持久状态机快照，并有三个投票成员与 leader kill 测试。
-- **二进制内部 API**：gRPC `Submit`/`GetAccount` 使用带版本的 postcard payload、定宽 ID 与紧凑错误码；内部命令路径不使用 JSON。
+- **二进制内部 API**：gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` 使用带版本的 postcard payload、定宽 ID 与紧凑错误码；内部命令路径不使用 JSON。
 - **性能证据**：`Reserve` 命令编码 33 B、解码约 16.5 ns；JSON 为 98 B、解码约 243 ns；`cargo bench --bench wire` 记录对比。
 - **可运行节点**：`cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`。
 
@@ -226,16 +228,21 @@ README 中。
 
 撮合引擎刻意不持有余额。`ledger/` 是独立服务，负责资产与冻结：
 
-- **内存优先**：单个 Raft leader 按序 apply `LedgerCommand`；用户 `available`/`held`、存款、取款和转账都在内存更新，下单路径不需要数据库事务。
+[![订单系统、清算与撮合引擎——账本集成](./docs/order-clearing-engine.png)](./docs/order-clearing-engine.html)
+
+- **内存优先**：单个 Raft leader 按序 apply `LedgerCommand`；用户 `available`/`held`、存款、取款、转账与订单 intent 都在内存更新，下单路径不需要数据库事务。
 - **Raft 复制**：OpenRaft 0.10，生产 3 投票成员（开发 1 个），直接复用引擎的分段 `LogStore`、持久状态机快照和迟到 learner 的快照安装。
-- **二进制内部 API**：gRPC `Submit`/`GetAccount` 携带带版本的 postcard payload；ID 定宽、成功响应无 `String`，JSON 只保留在外部 BFF/UI 边界。
+- **订单 intent 与 outbox**：`PlaceIntent` 在一个 Raft entry 内冻结最坏情况资金、创建订单 intent 并写入提交 outbox。`CancelIntent`/`AmendIntent`、绑定/拒绝/过期与 `SettleFill` 完成生命周期；成交同时结算 maker/taker、手续费与部分成交，并按 `(engine_id, log_index, ordinal)` 去重。
+- **引擎事件消费与批量结算**：结算 ingestor 按 `(log_index, ordinal)` 读取引擎 `StreamEvents`，把精确成交转换为紧凑事件，每页提交一个原子 `ApplyEngineEvents`。cursor 与记账同 entry 持久化；未知 sequence 或溢出字段会阻塞该页而不是跳过。clearing 可提交带 settlement id 的 `SettleBatch`。
+- **二进制内部 API**：gRPC `Submit`、`GetAccount`、`GetOrder`、`GetOrderBySequence`、`GetCursor` 和 `PendingOutbox` 携带带版本的 postcard payload；ID 定宽、成功响应无 `String`，JSON 只保留在外部 BFF/UI 边界。
 - **数据库设计为投影**：journal/snapshot 是财务事实来源；异步 PostgreSQL projector 是下一阶段，不是下单路径的前置条件。
 - **现在可运行**：节点二进制同时提供 Raft 与 API 监听，并支持单节点/多投票成员初始化。
 
 完整设计、方案调研与 Raft 代码计划见
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) 与
-[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md)。当前尚未把
-`PlaceIntent`/撤单/改单、引擎事件消费、dispatcher 与 PostgreSQL projector 接入下单系统；这些是后续里程碑。
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md)。账本已实现订单
+intent/outbox 生命周期、引擎事件消费与成交/批量结算；dispatcher worker、独立 clearing 策略服务、
+PostgreSQL projector 以及 order-system/BFF 接入是后续里程碑。
 
 ```shell
 cargo test --manifest-path ledger/Cargo.toml

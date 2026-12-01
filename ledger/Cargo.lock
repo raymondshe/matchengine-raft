@@ -1681,6 +1681,7 @@ name = "matchengine-ledger"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "blake3",
  "clap",
  "crc32fast",
@@ -1701,6 +1702,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

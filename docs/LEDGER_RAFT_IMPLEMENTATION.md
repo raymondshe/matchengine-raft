@@ -1,18 +1,26 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; the core of slices 0–2 is implemented in `ledger/` (one-node state machine, gRPC API, three-voter Raft transport and snapshot install)  
-**Date:** 2026-12-01  
-**Parent design:** [`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md)  
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install); the dispatcher, clearing policy service and projector remain
+
+**Date:** 2026-12-01
+
+**Parent design:** [`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md)
+
 **Decision:** the ledger service is an OpenRaft group (3 voters in production, 1 in development), reusing the MatchEngine's proven Raft patterns and, where possible, its code.
 
-**Implemented:** `ledger/` has `LedgerTypeConfig`, a `Copy`/fixed-width command and response, a
-double-entry `LedgerState` with `FxHashMap` apply and canonical snapshots, a `RaftStateMachine` with
-persistent snapshots, direct reuse of `matchengine_raft::store::LogStore`, a one-node Raft harness,
-a `bytes`/postcard gRPC ledger API, a gRPC Raft transport (unary AppendEntries/Vote/PreVote and
-chunked InstallSnapshot), a node binary, a three-voter leader-kill test and a late-learner
-snapshot-install test.
-The intents/outbox, engine ingestion, dispatcher, projector and role-specific/streaming transport
-optimizations are the next slices.
+**Implemented:** `ledger/` has `LedgerTypeConfig`, fixed-width command/response fields (the command
+enum is `Clone`; batch commands carry one `Vec`), a double-entry `LedgerState` with `FxHashMap`
+apply and canonical snapshots, a `RaftStateMachine` with persistent snapshots, direct reuse of
+`matchengine_raft::store::LogStore`, a one-node Raft harness, a `bytes`/postcard gRPC ledger API, a
+gRPC Raft transport (unary AppendEntries/Vote/PreVote and chunked InstallSnapshot), a node binary, a
+three-voter leader-kill test and a late-learner snapshot-install test. It also has `PlaceIntent`
+(reserve + intent + outbox in one entry), scoped idempotency, cancel/amend with delta reserve and
+confirmation, `SettleFill`/`SettleBatch` for both sides with fees, fill dedupe and a randomized
+lifecycle invariant test. The engine ingestor reads gRPC `StreamEvents` or JSON `/events` in log
+order, stores the cursor in the same Raft entry as the postings, blocks on unknown sequences or
+unavailable exact fields, and supports CL1 in-process or CL2 clearing-side submission.
+The dispatcher worker, clearing policy service, PostgreSQL projector and role-specific/streaming
+transport optimizations are the next slices.
 
 ---
 
@@ -108,7 +116,7 @@ ledger/
         server.rs              # tonic service -> Raft API
         pb.rs                  # generated types
         metrics.rs             # transport counters
-    api.rs                     # internal gRPC Submit/GetAccount (implemented)
+    api.rs                     # internal gRPC command/query API (implemented)
     client.rs                  # internal gRPC client (implemented)
     forward.rs                 # leader discovery/forwarding (next)
     ingest.rs                  # engine StreamEvents -> settled commands
@@ -372,6 +380,10 @@ The implemented internal API is gRPC:
 |---|---|
 | `Submit(bytes command)` | Encode a `LedgerCommand`, apply through Raft, return a `LedgerResponse` payload |
 | `GetAccount(uint64 user, uint32 asset)` | Available/held/`seq` as an `AccountView` payload |
+| `GetOrder(bytes order_id)` | Order intent + outbox states as an `Option<OrderView>` payload |
+| `GetOrderBySequence(uint64 target, uint64 sequence)` | Resolve an engine sequence to the same order view |
+| `GetCursor(uint64 target, uint64 engine)` | Last applied engine event as an `Option<EventId>` payload |
+| `PendingOutbox(uint32 limit)` | Pending outbox records in dispatch order |
 
 The BFF/clearing-facing gRPC routes for `PlaceIntent`, cancel/amend, holds, journal and settlement
 batches are the next API slice. The external BFF/UI can keep HTTP/JSON; it translates to the binary
@@ -399,7 +411,9 @@ The ledger is an internal service, so the hot path is binary end to end:
 | Zero-copy receive | `bytes::Bytes`/prost `bytes` | The payload is a slice of the gRPC frame; postcard decodes in place |
 
 The command/response types, `postcard` wire codec, gRPC `bytes` envelope and gRPC `Submit`/
-`GetAccount` handlers are implemented. `SubmitBatch` and streaming AppendEntries are next.
+`GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor` and `PendingOutbox` handlers are
+implemented. A generic `SubmitBatch` envelope and streaming AppendEntries are next; the specific
+`SettleBatch`/`ApplyEngineEvents` commands already carry batches in one Raft entry.
 
 **Measured wire benchmark** (`cargo bench --bench wire`, Apple silicon, optimized `bench` profile,
 2,000,000 iterations per case):
@@ -546,7 +560,7 @@ the benchmark is stable.
 
 ### Slice 1 — state machine
 
-- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v1; state hash.
+- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v3; state hash.
 - Property tests for double-entry and hold invariants.
 
 ### Slice 2 — transport and cluster
@@ -556,13 +570,20 @@ the benchmark is stable.
 
 ### Slice 3 — API and BFF integration
 
-- `PlaceIntent`/`CancelIntent`/`AmendIntent`; dispatcher; leader-aware client.
-- BFF uses the ledger; feature flag per target; fail closed on no quorum.
+- Implemented: `PlaceIntent`/`CancelIntent`/`AmendIntent`, bind/reject/expire/confirm/reject,
+  in-ledger outbox, `GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` and a single-node
+  gRPC client.
+- Open: dispatcher worker and leader-aware client; BFF uses the ledger; feature flag per target;
+  fail closed on no quorum.
 
 ### Slice 4 — engine ingestion and clearing
 
-- `StreamEvents`/bridge ingestor; `SettleFill`/`SettleBatch`; clearing CL1/CL2.
-- Projector + reconciliation.
+- Implemented: `SettleFill`/`SettleBatch` for both maker and taker, fees/rebates, partial fills and
+  event-id dedupe; gRPC `StreamEvents` and JSON `/events` ingestion; a replicated cursor; sequence
+  indexing; block-and-retry on unknown fill sequences, overflowed notional/fees and an expired cursor;
+  CL1 in-process sink and CL2 ledger-client settlement.
+- Open: a separate clearing policy service, an explicit quarantine/dead-letter store (the current
+  worker blocks and retries the same page), and PostgreSQL projector + reconciliation.
 
 ### Slice 5 — HA evidence
 

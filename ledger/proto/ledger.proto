@@ -11,6 +11,10 @@ package matchengine.ledger.v1;
 service LedgerApi {
   rpc Submit(SubmitRequest) returns (SubmitResponse);
   rpc GetAccount(AccountRequest) returns (AccountResponse);
+  rpc GetOrder(OrderRequest) returns (OrderResponse);
+  rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
+  rpc GetCursor(CursorRequest) returns (CursorResponse);
+  rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
 }
 
 message SubmitRequest {
@@ -27,5 +31,39 @@ message AccountRequest {
 }
 
 message AccountResponse {
+  bytes payload = 1;
+}
+
+message OrderRequest {
+  // Versioned postcard `u128` order id.
+  bytes order_id = 1;
+}
+
+message OrderResponse {
+  // Versioned postcard `Option<OrderView>`; absent when the order is unknown.
+  bytes payload = 1;
+}
+
+message OutboxRequest {
+  uint32 limit = 1;
+}
+
+message OutboxResponse {
+  // Versioned postcard `Vec<OutboxRecord>`.
+  bytes payload = 1;
+}
+
+message SequenceRequest {
+  uint64 target = 1;
+  uint64 sequence = 2;
+}
+
+message CursorRequest {
+  uint64 target = 1;
+  uint64 engine = 2;
+}
+
+message CursorResponse {
+  // Versioned postcard `Option<EventId>`.
   bytes payload = 1;
 }

@@ -1,12 +1,15 @@
 //! Matchengine ledger service: an in-memory, double-entry asset ledger
 //! replicated by OpenRaft.
 //!
-//! This first slice implements the replicated state machine and a one-node
-//! Raft harness. The HTTP API, engine ingestion, dispatcher and PostgreSQL
-//! projector are added in later slices.
+//! The implemented slice covers the replicated state machine, order intents,
+//! holds, an in-ledger outbox, fill/batch settlement, engine event ingestion,
+//! snapshots and the gRPC API/Raft harness. The dispatcher worker, a separate
+//! clearing policy service and the PostgreSQL projector are added in later
+//! slices.
 
 pub mod api;
 pub mod client;
+pub mod ingest;
 pub mod network;
 pub mod state;
 pub mod store;

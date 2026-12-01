@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 blake3 = "1"
 crc32fast = "1.5.3"
@@ -28,6 +29,7 @@ tonic = "0.14.9"
 tonic-prost = "0.14.9"
 prost = "0.14.4"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3"

@@ -148,9 +148,11 @@ subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
 - **P99-aware write admission**: each node caps concurrent `/write` and `/write_batch` requests at 1,024 by default, returns `429` on overflow, and exposes current/peak/admitted/rejected counters at `/admission/status`.
 
 **🧾 Asset ledger (early implementation)**
-- **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases and transfers; user available/held buckets can never go negative and each asset sums to zero.
+- **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases, transfers and order intents; user available/held buckets can never go negative and each asset sums to zero.
+- **Order intents and an in-ledger outbox**: `PlaceIntent` reserves, creates the intent and appends the submit record in one Raft entry; cancel/amend, bind/reject/expire and fill settlement follow, with scoped idempotency keys and event-id dedupe.
+- **Engine ingestion and batch settlement**: a gRPC/HTTP settlement worker reads engine events in log order, stores the durable cursor in the same Raft entry as the postings, blocks on unknown sequences or overflowed fields, and settles pages atomically; clearing can submit `SettleBatch` instead.
 - **OpenRaft 0.10 replication** with direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and a three-voter leader-kill test.
-- **Binary internal API**: gRPC `Submit`/`GetAccount` with versioned postcard payloads, fixed-width IDs and compact error codes; no JSON on the internal command path.
+- **Binary internal API**: gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` with versioned postcard payloads, fixed-width IDs and compact error codes; no JSON on the internal command path.
 - **Performance evidence**: a `Reserve` command encodes to 33 B and decodes in ~16.5 ns locally, versus 98 B / ~243 ns for JSON; `cargo bench --bench wire` records the comparison.
 - **Runnable node**: `cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`.
 
@@ -231,14 +233,26 @@ screenshots and design links. Start both with the scripts above.
 The matching engine is deliberately balance-agnostic. `ledger/` is the separate service that owns
 balances and holds:
 
+[![Order system, clearing and match engine — ledger integration](./docs/order-clearing-engine.png)](./docs/order-clearing-engine.html)
+
 - **In-memory first.** A single Raft leader applies `LedgerCommand`s in order; user `available` and
-  `held` buckets, deposits, withdrawals and transfers are updated without a database transaction
-  on the order path.
+  `held` buckets, deposits, withdrawals, transfers and order intents are updated without a database
+  transaction on the order path.
 - **Raft replicated.** OpenRaft 0.10 with a 3-voter production group (1 voter in development),
   direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and
   snapshot install for a late learner.
-- **Binary internal API.** gRPC `Submit`/`GetAccount` carry versioned postcard payloads; IDs are
-  fixed-width, success responses have no `String`, and JSON stays at the external BFF/UI edge.
+- **Order intents and outbox.** `PlaceIntent` is one Raft entry that reserves the worst-case hold,
+  creates the order intent and appends a submit-outbox record. `CancelIntent`/`AmendIntent`, bind/
+  reject/expire and `SettleFill` complete the lifecycle; a fill settles both maker and taker, fees
+  and partial fills, and dedupes by `(engine_id, log_index, ordinal)`.
+- **Engine ingestion and batch settlement.** A settlement ingestor reads the engine's
+  `StreamEvents` log in `(log_index, ordinal)` order, converts exact fills to compact events and
+  submits one atomic `ApplyEngineEvents` command per page. The engine cursor is stored with the
+  postings; unknown sequences and overflowed fields stop the page instead of skipping it. Clearing
+  can submit `SettleBatch` with a settlement id.
+- **Binary internal API.** gRPC `Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`
+  and `PendingOutbox` carry versioned postcard payloads; IDs are fixed-width, success responses have
+  no `String`, and JSON stays at the external BFF/UI edge.
 - **Database is designed as a projection.** The journal/snapshot is the financial system of record; an async
   PostgreSQL projector is the next slice, not a prerequisite for the order path.
 - **Runnable now.** The node binary serves the Raft and API listeners and initializes a one-node or
@@ -246,9 +260,10 @@ balances and holds:
 
 The asset-ledger design, the full solution/alternative survey and the code-level Raft plan are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) and
-[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md). The current slice does
-not yet wire `PlaceIntent`/cancel/amend, engine event ingestion, the dispatcher or the PostgreSQL
-projector into the order system; those are the next milestones.
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md). The ledger implements
+the intent/outbox lifecycle, engine event ingestion and fill/batch settlement; the dispatcher
+worker, a clearing policy service, the PostgreSQL projector and the order-system/BFF wiring are the
+next milestones.
 
 ```shell
 cargo test --manifest-path ledger/Cargo.toml

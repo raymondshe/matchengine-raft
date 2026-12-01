@@ -8,6 +8,10 @@ use clap::Parser;
 use matchengine_ledger::LedgerLogStore;
 use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::api;
+use matchengine_ledger::ingest::GrpcEventSource;
+use matchengine_ledger::ingest::IngestConfig;
+use matchengine_ledger::ingest::Ingestor;
+use matchengine_ledger::ingest::RaftLedgerSink;
 use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::spawn_server;
 use openraft::BasicNode;
@@ -39,10 +43,28 @@ struct Opt {
     /// Snapshot after this many applied logs.
     #[arg(long, default_value_t = 100_000)]
     snapshot_logs: u64,
+    /// Optional CL1 engine event source, for example 127.0.0.1:21001.
+    #[arg(long)]
+    engine_addr: Option<String>,
+    /// Raft node id used by the engine client.
+    #[arg(long, default_value_t = 1)]
+    engine_id: u64,
+    /// Ledger target id for the ingested engine/symbol.
+    #[arg(long, default_value_t = 1)]
+    target: u64,
+    /// Engine event page size (1..=1000).
+    #[arg(long, default_value_t = 500)]
+    ingest_page_limit: usize,
+    /// Idle wait per engine event request in milliseconds (0..=1000).
+    #[arg(long, default_value_t = 250)]
+    ingest_idle_ms: u64,
 }
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let opt = Opt::parse();
     if opt.api_addr == opt.raft_addr {
         anyhow::bail!("--api-addr and --raft-addr must differ");
@@ -121,7 +143,61 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    anyhow::ensure!(
+        (1..=1000).contains(&opt.ingest_page_limit),
+        "--ingest-page-limit must be 1..=1000"
+    );
+    anyhow::ensure!(
+        opt.ingest_idle_ms <= 1000,
+        "--ingest-idle-ms must be 0..=1000"
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ingest_task = if let Some(engine_addr) = &opt.engine_addr {
+        let source = GrpcEventSource::connect(engine_addr)
+            .await
+            .context("connect CL1 engine event stream")?;
+        let mut config = IngestConfig::new(opt.target, opt.engine_id);
+        config.page_limit = opt.ingest_page_limit;
+        config.idle_wait_ms = opt.ingest_idle_ms;
+        let mut ingestor = Ingestor::new(
+            source,
+            RaftLedgerSink {
+                raft: raft.clone(),
+                state_machine: state_machine.clone(),
+            },
+            config,
+        )
+        .await
+        .context("start CL1 engine ingestor")?;
+        println!(
+            "ledger ingestor target={} engine={} at {} cursor={:?}",
+            opt.target,
+            opt.engine_id,
+            engine_addr,
+            ingestor.cursor()
+        );
+        let mut shutdown = shutdown_rx;
+        Some(tokio::spawn(async move {
+            ingestor
+                .run_until(async move {
+                    let _ = shutdown.changed().await;
+                })
+                .await;
+            ingestor.stats()
+        }))
+    } else {
+        None
+    };
+
     tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
+    let _ = shutdown_tx.send(true);
+    if let Some(task) = ingest_task {
+        let stats = task.await.context("join ledger ingestor")?;
+        println!(
+            "ledger ingestor stopped: pages={} events={} applied={} skipped={} failures={}",
+            stats.pages, stats.events, stats.applied, stats.skipped, stats.failures
+        );
+    }
     println!("ledger shutting down");
     api_server.shutdown().await;
     raft_server.shutdown().await;

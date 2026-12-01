@@ -8,6 +8,7 @@ use std::time::Instant;
 use matchengine_ledger::LedgerCommand;
 use matchengine_ledger::Outcome;
 use matchengine_ledger::Response;
+use matchengine_ledger::types::OrderSide;
 use matchengine_ledger::wire::decode_command;
 use matchengine_ledger::wire::encode_command;
 use matchengine_raft::order_book::Fixed;
@@ -20,6 +21,32 @@ fn main() {
         user: 42,
         asset: 7,
         amount: Fixed::from_units(1_250),
+    };
+    let intent = LedgerCommand::PlaceIntent {
+        order_id: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
+        client_key: 0x9999_8888_7777_6666_5555_4444_3333_2222,
+        user: 42,
+        target: 1,
+        side: OrderSide::Buy,
+        base_asset: 1,
+        quote_asset: 7,
+        price: Fixed::from_units(1_250),
+        volume: Fixed::from_units(3),
+        hold_id: 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111,
+        hold_asset: 7,
+        hold_amount: Fixed::from_units(3_750),
+    };
+    let fill = LedgerCommand::SettleFill {
+        event: (1, 1_000_000, 0),
+        taker_order: 0x1234_5678_9abc_def0_1122_3344_5566_7788,
+        maker_order: 0x9999_8888_7777_6666_5555_4444_3333_2222,
+        price: Fixed::from_units(1_250),
+        volume: Fixed::from_units(3),
+        notional: Fixed::from_units(3_750),
+        taker_fee: Fixed::from_units(1),
+        taker_fee_asset: 7,
+        maker_fee: Fixed::ZERO,
+        maker_fee_asset: 7,
     };
     let response = Response {
         seq: 1_000_000,
@@ -55,6 +82,18 @@ fn main() {
         let decoded: LedgerCommand = serde_json::from_slice(black_box(&json)).unwrap();
         black_box(decoded);
     });
+
+    for (name, command) in [("place-intent", &intent), ("settle-fill", &fill)] {
+        let mut bytes = Vec::with_capacity(128);
+        encode_command(command, &mut bytes).unwrap();
+        let json = serde_json::to_vec(command).unwrap();
+        println!(
+            "{name} bytes: postcard={} json={} (json/postcard={:.2}x)",
+            bytes.len(),
+            json.len(),
+            json.len() as f64 / bytes.len() as f64
+        );
+    }
 
     let mut wire_response = Vec::with_capacity(64);
     matchengine_ledger::wire::encode_response(&response, &mut wire_response).unwrap();

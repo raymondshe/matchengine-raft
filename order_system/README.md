@@ -158,17 +158,21 @@ still-resting perp orders display as Perpetual with unknown leverage and no esti
 The production authority for balances is the separate [`ledger/`](../ledger/README.md) service, not
 this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
 
+[![Order system, clearing and match engine — ledger integration](../docs/order-clearing-engine.png)](../docs/order-clearing-engine.html)
+
 - `available` and `held` buckets per user/asset, with deposits, withdrawals, reserves, releases and
   transfers;
-- a `PlaceIntent`/cancel/amend/outbox design so reserve + intent + submit record commit in one Raft
-  entry, while the engine submission remains an idempotent saga step;
-- a binary gRPC `Submit`/`GetAccount` API with versioned postcard payloads;
+- implemented `PlaceIntent`/cancel/amend and an in-ledger outbox, so reserve + intent + submit record
+  commit in one Raft entry while the engine submission remains an idempotent saga step;
+- `SettleFill`/`SettleBatch` for both sides, fees/rebates, partial fills and event-id dedupe;
+- engine event ingestion with a durable cursor, blocking on unknown sequences or overflowed fields;
+- a binary gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` API with versioned postcard payloads;
 - persistent state-machine snapshots and a node binary.
 
 The current demo does **not** call the ledger yet: `order_system/src/freeze.rs` still computes
 labelled estimates and the engine remains balance-agnostic. Wiring the desk to
-`PlaceIntent`/cancel/amend, engine fill ingestion, the dispatcher and the PostgreSQL projection is
-the next integration milestone. The design and current implementation are in
+`PlaceIntent`/cancel/amend, the dispatcher and the PostgreSQL projection is the next integration
+milestone; the ledger-side event ingestor is already available. The design and current implementation are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md),
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md) and
 [`ledger/README.md`](../ledger/README.md).

@@ -1,0 +1,146 @@
+//! Stateless settlement ingestor for one engine target.
+//!
+//! It reads the engine event log in `(log_index, ordinal)` order and submits
+//! `ApplyEngineEvents` to the ledger. The ledger stores the durable cursor in
+//! the same Raft entry as the postings, so restarting this worker cannot skip
+//! a fill. Run one worker per engine target; the ledger's `UnknownSequence`
+//! rejection makes duplicate workers safe but wasteful.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use clap::ValueEnum;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::ingest::EngineEventSource;
+use matchengine_ledger::ingest::GrpcEventSource;
+use matchengine_ledger::ingest::IngestConfig;
+use matchengine_ledger::ingest::Ingestor;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::match_result::EventId;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Transport {
+    Grpc,
+    Http,
+}
+
+#[derive(Parser, Debug)]
+#[command(about = "Settle engine match events into the Raft ledger")]
+struct Opt {
+    /// Ledger API address (the leader, or a node that forwards).
+    #[arg(long, default_value = "127.0.0.1:7000")]
+    ledger_addr: SocketAddr,
+    /// Match-engine HTTP address without a scheme, for example 127.0.0.1:21001.
+    #[arg(long)]
+    engine_addr: String,
+    /// Read pages over the binary gRPC StreamEvents RPC or the JSON /events API.
+    /// gRPC targets the engine node derived from --engine-addr; use HTTP for
+    /// leader discovery in a multi-node engine.
+    #[arg(long, value_enum, default_value_t = Transport::Grpc)]
+    transport: Transport,
+    /// Raft node id used by the engine client for leader discovery.
+    #[arg(long, default_value_t = 1)]
+    engine_id: u64,
+    /// Ledger target id for this engine/symbol.
+    #[arg(long, default_value_t = 1)]
+    target: u64,
+    /// Engine event page size (1..=1000).
+    #[arg(long, default_value_t = 500)]
+    page_limit: usize,
+    /// Idle wait per engine event request in milliseconds (0..=1000).
+    #[arg(long, default_value_t = 250)]
+    idle_wait_ms: u64,
+    /// Override the restored cursor, as `log_index:ordinal`.
+    #[arg(long)]
+    start_after: Option<String>,
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    anyhow::ensure!(
+        (1..=1000).contains(&opt.page_limit),
+        "--page-limit must be 1..=1000"
+    );
+    anyhow::ensure!(opt.idle_wait_ms <= 1000, "--idle-wait-ms must be 0..=1000");
+
+    let ledger = LedgerClient::connect(opt.ledger_addr)
+        .await
+        .context("connect ledger API")?;
+
+    let mut config = IngestConfig::new(opt.target, opt.engine_id);
+    config.page_limit = opt.page_limit;
+    config.idle_wait_ms = opt.idle_wait_ms;
+
+    match opt.transport {
+        Transport::Grpc => {
+            let source = GrpcEventSource::connect(&opt.engine_addr)
+                .await
+                .context("connect engine gRPC event stream")?;
+            run(source, ledger, config, opt.start_after).await
+        }
+        Transport::Http => {
+            let source = MatchEngineClient::<MatchEngineTypeConfig>::new(
+                opt.engine_id,
+                opt.engine_addr.clone(),
+            );
+            run(source, ledger, config, opt.start_after).await
+        }
+    }
+}
+
+async fn run<S: EngineEventSource>(
+    source: S,
+    ledger: LedgerClient,
+    config: IngestConfig,
+    start_after: Option<String>,
+) -> anyhow::Result<()> {
+    let mut ingestor = Ingestor::new(source, ledger, config)
+        .await
+        .context("restore ledger cursor")?;
+    if let Some(value) = start_after {
+        let (log_index, ordinal) = value.split_once(':').with_context(|| {
+            format!("invalid --start-after {value:?}; expected log_index:ordinal")
+        })?;
+        let event_id = EventId {
+            log_index: log_index
+                .parse()
+                .with_context(|| format!("invalid log_index in {value:?}"))?,
+            ordinal: ordinal
+                .parse()
+                .with_context(|| format!("invalid ordinal in {value:?}"))?,
+        };
+        ingestor.set_cursor(Some(event_id));
+        println!(
+            "ledger ingest cursor overridden to {}:{}",
+            event_id.log_index, event_id.ordinal
+        );
+    }
+
+    println!(
+        "ledger ingestor target={} engine={} cursor={:?}",
+        config.target,
+        config.engine_id,
+        ingestor.cursor()
+    );
+
+    ingestor
+        .run_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+
+    let stats = ingestor.stats();
+    println!(
+        "ledger ingestor stopped: pages={} events={} applied={} skipped={} failures={}",
+        stats.pages, stats.events, stats.applied, stats.skipped, stats.failures
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    Ok(())
+}

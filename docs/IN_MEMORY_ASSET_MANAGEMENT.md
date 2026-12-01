@@ -1,8 +1,11 @@
 # In-memory asset management and ledger design
 
-**Status:** investigation + design (no code yet)  
-**Date:** 2026-12-01  
-**Scope:** order-system balances, freezes, settlement and database synchronization  
+**Status:** investigation + design; slices 0–4 are implemented in `ledger/` (accounts, holds, order intents/outbox, fills, engine event ingestion/cursor, batch settlement, Raft/gRPC/snapshots)
+
+**Date:** 2026-12-01
+
+**Scope:** order-system balances, freezes, settlement and database synchronization
+
 **Related:** [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6, [`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md), [`GATEWAY_ROUTING.md`](./GATEWAY_ROUTING.md), [`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`STORAGE.md`](./STORAGE.md), [`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md), [`order_system/src/freeze.rs`](../order_system/src/freeze.rs)
 
 ---

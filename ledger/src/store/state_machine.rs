@@ -30,10 +30,14 @@ use crate::state::CanonicalState;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
+use crate::types::OrderId;
+use crate::types::OrderView;
+use crate::types::OutboxRecord;
+use crate::types::TargetId;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 3;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -112,6 +116,39 @@ impl LedgerStateMachine {
     /// Reads one account without cloning the full ledger state.
     pub async fn account_view(&self, user: u64, asset: u32) -> AccountView {
         self.inner.lock().await.state.account_view(user, asset)
+    }
+
+    /// Reads one order intent and its outbox states.
+    pub async fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
+        self.inner.lock().await.state.order_view(order_id)
+    }
+
+    /// Reads one order intent by target and engine sequence.
+    pub async fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
+        let inner = self.inner.lock().await;
+        let order_id = inner
+            .state
+            .order_by_sequence(target, sequence)
+            .map(|order| order.id)?;
+        inner.state.order_view(order_id)
+    }
+
+    /// Last applied engine event for a target/engine pair.
+    pub async fn engine_cursor(
+        &self,
+        target: TargetId,
+        engine_id: u64,
+    ) -> Option<matchengine_raft::match_result::EventId> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .engine_cursor(target, engine_id)
+    }
+
+    /// Pending outbox records in dispatch order.
+    pub async fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
+        self.inner.lock().await.state.pending_outbox(limit)
     }
 
     async fn build_snapshot_inner(

@@ -153,7 +153,7 @@ async fn write_on_leader(
     loop {
         let leader = wait_for_leader(nodes, Duration::from_secs(10)).await;
         let node = nodes.iter().find(|node| node.id == leader).unwrap();
-        match node.raft.client_write(command).await {
+        match node.raft.client_write(command.clone()).await {
             Ok(response) => return response.data,
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
             | Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))) => {

@@ -6,6 +6,7 @@
 //! a compact enum. This keeps the Raft entry, snapshot and gRPC payload small
 //! and allocation-free for ordinary commands.
 
+use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use serde::Deserialize;
 use serde::Serialize;
@@ -14,16 +15,266 @@ pub type UserId = u64;
 pub type AssetId = u32;
 pub type HoldId = u128;
 pub type ExternalRef = u128;
+pub type OrderId = u128;
+pub type ClientKey = u128;
+pub type TargetId = u64;
+pub type SettlementId = u128;
+/// `(engine_id, log_index, ordinal)` of an applied fill.
+pub type FillKey = (u64, u64, u32);
+
+/// Side of the order the intent belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+/// Lifecycle state of an order intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrderState {
+    PendingSubmit,
+    Open,
+    PartiallyFilled,
+    Filled,
+    Cancelled,
+    Rejected,
+    Expired,
+    Unknown,
+}
+
+impl OrderState {
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Filled | Self::Cancelled | Self::Rejected | Self::Expired
+        )
+    }
+}
+
+/// Pending amend terms. `new_volume` is the new open (unfilled) volume, matching
+/// the engine's amend semantics; the intent's total volume becomes
+/// `filled_volume + new_volume` on confirmation. The hold delta is reserved
+/// before the engine call; a decrease is only released after confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAmend {
+    pub new_price: Fixed,
+    pub new_volume: Fixed,
+    pub target_hold: Fixed,
+    pub previous_price: Fixed,
+    pub previous_volume: Fixed,
+    pub previous_hold: Fixed,
+    pub delta_hold: Fixed,
+    pub release_pending: Fixed,
+}
+
+/// Durable order intent. `client_key` is the ledger-scoped idempotency key;
+/// `id` is the opaque order id returned to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderIntent {
+    pub id: OrderId,
+    pub client_key: ClientKey,
+    pub user: UserId,
+    pub target: TargetId,
+    pub side: OrderSide,
+    pub base_asset: AssetId,
+    pub quote_asset: AssetId,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    /// Immutable terms of the original `PlaceIntent`, used for idempotent
+    /// replay after fills or amendments have changed the live intent.
+    pub placement_price: Fixed,
+    pub placement_volume: Fixed,
+    pub placement_hold_amount: Fixed,
+    pub hold_id: HoldId,
+    pub hold_asset: AssetId,
+    pub hold_amount: Fixed,
+    pub state: OrderState,
+    pub cancel_pending: bool,
+    pub engine_id: Option<u64>,
+    pub engine_sequence: Option<u64>,
+    pub pending_amend: Option<PendingAmend>,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+impl OrderIntent {
+    pub fn open_volume(&self) -> Fixed {
+        Fixed::from_raw(self.volume.raw() - self.filled_volume.raw())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum OutboxKind {
+    Submit,
+    Cancel,
+    Amend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutboxState {
+    Pending,
+    Done,
+    Dead,
+}
+
+/// Durable external-dispatch record. The dispatcher claims Pending records and
+/// appends Bind/Cancel/Confirm/Reject commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRecord {
+    pub order_id: OrderId,
+    pub kind: OutboxKind,
+    pub state: OutboxState,
+    pub attempts: u32,
+    /// Ledger sequence at which the record was appended; dispatch order.
+    pub seq: u64,
+}
+
+/// Query view of an order intent and its outbox records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderView {
+    pub order: OrderIntent,
+    pub submit: OutboxState,
+    pub cancel: Option<OutboxState>,
+    pub amend: Option<OutboxState>,
+}
+
+/// Which side of the pair a fee is charged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FeeLeg {
+    Base,
+    Quote,
+}
+
+/// The engine event kinds the ledger needs to mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EngineEventKind {
+    Fill,
+    Rested,
+    Cancelled,
+    Triggered,
+    Expired,
+    Rejected,
+    Amended,
+}
+
+/// Compact engine event carried into the ledger state machine.
+///
+/// The ingestor converts an engine `MatchEvent` into this fixed-width record
+/// after validating that every field the ledger needs is exact. Keeping the
+/// event separate from the full engine type keeps the ledger wire and snapshot
+/// schema stable when the engine adds reporting-only fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineEvent {
+    pub event_id: EventId,
+    pub kind: EngineEventKind,
+    pub order_sequence: u64,
+    pub counterparty_sequence: Option<u64>,
+    pub previous_sequence: Option<u64>,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub notional: Fixed,
+    pub taker_fee: Fixed,
+    pub taker_fee_leg: FeeLeg,
+    pub maker_fee: Fixed,
+    pub maker_fee_leg: FeeLeg,
+}
+
+/// One direct settlement instruction for `SettleBatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FillInstruction {
+    pub event: FillKey,
+    pub taker_order: OrderId,
+    pub maker_order: OrderId,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub notional: Fixed,
+    pub taker_fee: Fixed,
+    pub taker_fee_asset: AssetId,
+    pub maker_fee: Fixed,
+    pub maker_fee_asset: AssetId,
+}
 
 /// A command applied by the ledger Raft state machine.
 ///
 /// This is the replicated value; HTTP/gRPC request types are separate and are
-/// validated before a command is proposed. `Copy` is intentional: a command is
-/// a few fixed-width fields and can be queued/retried without heap allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// validated before a command is proposed. Ordinary variants are fixed-width
+/// and allocation-free; the enum is `Clone` rather than `Copy` because the
+/// `SettleBatch` and `ApplyEngineEvents` variants carry one `Vec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerCommand {
     /// A no-op used by tests and administrative barriers.
     Noop,
+    /// Atomic reserve + order intent + submit-outbox record.
+    PlaceIntent {
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        target: TargetId,
+        side: OrderSide,
+        base_asset: AssetId,
+        quote_asset: AssetId,
+        price: Fixed,
+        volume: Fixed,
+        hold_id: HoldId,
+        hold_asset: AssetId,
+        hold_amount: Fixed,
+    },
+    /// Record a cancel request. The hold is not released until the engine
+    /// confirms the terminal event.
+    CancelIntent { order_id: OrderId },
+    /// Reserve any hold increase and record an amend intent. A decrease is
+    /// released by `ConfirmAmend`.
+    AmendIntent {
+        order_id: OrderId,
+        new_price: Fixed,
+        new_volume: Fixed,
+        new_hold_amount: Fixed,
+    },
+    /// Bind the engine sequence after a successful submit.
+    BindOrder {
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
+    },
+    /// Engine rejected the order; release the full remaining hold.
+    RejectOrder { order_id: OrderId },
+    /// Engine confirmed cancellation/expiry; release the remainder.
+    CancelOrder { order_id: OrderId },
+    /// Engine confirmed expiry; release the remainder.
+    ExpireOrder { order_id: OrderId },
+    /// Engine confirmed an amend; apply the new terms and release a decrease.
+    ConfirmAmend { order_id: OrderId },
+    /// Engine rejected an amend; release the reserved increase.
+    RejectAmend { order_id: OrderId },
+    /// Settle one engine fill for both sides. `event` is the engine's
+    /// `(engine_id, log_index, ordinal)` and is the idempotency key.
+    SettleFill {
+        event: FillKey,
+        taker_order: OrderId,
+        maker_order: OrderId,
+        price: Fixed,
+        volume: Fixed,
+        notional: Fixed,
+        taker_fee: Fixed,
+        taker_fee_asset: AssetId,
+        maker_fee: Fixed,
+        maker_fee_asset: AssetId,
+    },
+    /// Apply several fill instructions atomically under one settlement id.
+    SettleBatch {
+        settlement_id: SettlementId,
+        fills: Vec<FillInstruction>,
+    },
+    /// Apply ordered engine events for one target. The state machine resolves
+    /// engine sequences to ledger orders and advances the replicated cursor
+    /// only when every event applies.
+    ApplyEngineEvents {
+        target: TargetId,
+        engine_id: u64,
+        events: Vec<EngineEvent>,
+    },
     /// Credit a user from the external boundary.
     Deposit {
         user: UserId,
@@ -68,6 +319,25 @@ pub enum LedgerErrorCode {
     InsufficientHold,
     SameAccount,
     DuplicateExternalRef,
+    OrderNotFound,
+    OrderTerminal,
+    OrderAlreadyExists,
+    DuplicateClientKey,
+    AmendPending,
+    NoPendingAmend,
+    InvalidState,
+    DuplicateEvent,
+    FillExceedsOrder,
+    InvalidFill,
+    EmptyBatch,
+    BatchTooLarge,
+    DuplicateSettlement,
+    UnknownSequence,
+    SequenceAlreadyBound,
+    EventOutOfOrder,
+    CursorExpired,
+    MatchDataUnavailable,
+    AmendMismatch,
 }
 
 impl LedgerErrorCode {
@@ -80,6 +350,25 @@ impl LedgerErrorCode {
             Self::InsufficientHold => "insufficient_hold",
             Self::SameAccount => "same_account",
             Self::DuplicateExternalRef => "duplicate_external_ref",
+            Self::OrderNotFound => "order_not_found",
+            Self::OrderTerminal => "order_terminal",
+            Self::OrderAlreadyExists => "order_already_exists",
+            Self::DuplicateClientKey => "duplicate_client_key",
+            Self::AmendPending => "amend_pending",
+            Self::NoPendingAmend => "no_pending_amend",
+            Self::InvalidState => "invalid_state",
+            Self::DuplicateEvent => "duplicate_event",
+            Self::FillExceedsOrder => "fill_exceeds_order",
+            Self::InvalidFill => "invalid_fill",
+            Self::EmptyBatch => "empty_batch",
+            Self::BatchTooLarge => "batch_too_large",
+            Self::DuplicateSettlement => "duplicate_settlement",
+            Self::UnknownSequence => "unknown_sequence",
+            Self::SequenceAlreadyBound => "sequence_already_bound",
+            Self::EventOutOfOrder => "event_out_of_order",
+            Self::CursorExpired => "cursor_expired",
+            Self::MatchDataUnavailable => "match_data_unavailable",
+            Self::AmendMismatch => "amend_mismatch",
         }
     }
 }
@@ -93,8 +382,37 @@ pub struct LedgerResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LedgerOutcome {
-    Applied { available: Fixed, held: Fixed },
-    Rejected { code: LedgerErrorCode },
+    Applied {
+        available: Fixed,
+        held: Fixed,
+    },
+    Rejected {
+        code: LedgerErrorCode,
+    },
+    Intent {
+        order_id: OrderId,
+        hold_id: HoldId,
+        state: OrderState,
+        available: Fixed,
+        held: Fixed,
+    },
+    Settled {
+        taker_order: OrderId,
+        maker_order: OrderId,
+        taker_state: OrderState,
+        maker_state: OrderState,
+        taker_filled: Fixed,
+        maker_filled: Fixed,
+    },
+    BatchSettled {
+        settlement_id: SettlementId,
+        applied: u32,
+    },
+    Ingested {
+        applied: u32,
+        skipped: u32,
+        cursor: EventId,
+    },
     Empty,
 }
 
@@ -107,7 +425,14 @@ impl LedgerResponse {
     }
 
     pub const fn is_ok(&self) -> bool {
-        matches!(self.outcome, LedgerOutcome::Applied { .. })
+        matches!(
+            self.outcome,
+            LedgerOutcome::Applied { .. }
+                | LedgerOutcome::Intent { .. }
+                | LedgerOutcome::Settled { .. }
+                | LedgerOutcome::BatchSettled { .. }
+                | LedgerOutcome::Ingested { .. }
+        )
     }
 }
 
@@ -115,6 +440,43 @@ impl std::fmt::Display for LedgerCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Noop => f.write_str("noop"),
+            Self::PlaceIntent { order_id, user, .. } => {
+                write!(f, "place_intent(order={order_id},user={user})")
+            }
+            Self::CancelIntent { order_id } => write!(f, "cancel_intent(order={order_id})"),
+            Self::AmendIntent { order_id, .. } => write!(f, "amend_intent(order={order_id})"),
+            Self::BindOrder { order_id, .. } => write!(f, "bind_order(order={order_id})"),
+            Self::RejectOrder { order_id } => write!(f, "reject_order(order={order_id})"),
+            Self::CancelOrder { order_id } => write!(f, "cancel_order(order={order_id})"),
+            Self::ExpireOrder { order_id } => write!(f, "expire_order(order={order_id})"),
+            Self::ConfirmAmend { order_id } => write!(f, "confirm_amend(order={order_id})"),
+            Self::RejectAmend { order_id } => write!(f, "reject_amend(order={order_id})"),
+            Self::SettleFill {
+                event,
+                taker_order,
+                maker_order,
+                ..
+            } => write!(
+                f,
+                "settle_fill(event={event:?},taker={taker_order},maker={maker_order})"
+            ),
+            Self::SettleBatch {
+                settlement_id,
+                fills,
+            } => write!(
+                f,
+                "settle_batch(settlement={settlement_id},fills={})",
+                fills.len()
+            ),
+            Self::ApplyEngineEvents {
+                target,
+                engine_id,
+                events,
+            } => write!(
+                f,
+                "apply_engine_events(target={target},engine={engine_id},events={})",
+                events.len()
+            ),
             Self::Deposit { user, asset, .. } => {
                 write!(f, "deposit(user={user},asset={asset})")
             }
@@ -152,6 +514,46 @@ impl std::fmt::Display for LedgerResponse {
             LedgerOutcome::Rejected { code } => {
                 write!(f, "rejected(seq={},code={})", self.seq, code.as_str())
             }
+            LedgerOutcome::Intent {
+                order_id,
+                hold_id,
+                state,
+                available,
+                held,
+            } => write!(
+                f,
+                "intent(seq={},order={order_id},hold={hold_id},state={state:?},available={available:?},held={held:?})",
+                self.seq
+            ),
+            LedgerOutcome::Settled {
+                taker_order,
+                maker_order,
+                taker_state,
+                maker_state,
+                taker_filled,
+                maker_filled,
+            } => write!(
+                f,
+                "settled(seq={},taker={taker_order},maker={maker_order},taker_state={taker_state:?},maker_state={maker_state:?},taker_filled={taker_filled:?},maker_filled={maker_filled:?})",
+                self.seq
+            ),
+            LedgerOutcome::BatchSettled {
+                settlement_id,
+                applied,
+            } => write!(
+                f,
+                "batch_settled(seq={},settlement={settlement_id},applied={applied})",
+                self.seq
+            ),
+            LedgerOutcome::Ingested {
+                applied,
+                skipped,
+                cursor,
+            } => write!(
+                f,
+                "ingested(seq={},applied={applied},skipped={skipped},cursor={}:{})",
+                self.seq, cursor.log_index, cursor.ordinal
+            ),
             LedgerOutcome::Empty => write!(f, "empty(seq={})", self.seq),
         }
     }

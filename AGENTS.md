@@ -10,10 +10,16 @@ cargo commands from `match_engine/` or pass `--manifest-path match_engine/Cargo.
 repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto/`, `web/` and
 `fuzz/` below are relative to `match_engine/`; repository-level scripts stay under `scripts/`.
 
-- The ledger service is `ledger/` (OpenRaft 0.10, one-node slice): `cargo test`, `cargo clippy
-  --all-targets -- -D warnings`, `cargo fmt --all -- --check` and `cargo bench --bench wire` run
-  from that directory. It pins `openraft`/`openraft-rt`/`openraft-rt-tokio` to `=0.10.0`. See
-  `ledger/README.md` and `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
+- The ledger service is `ledger/` (OpenRaft 0.10; one-node recovery, three-voter failover and
+  snapshot-install tests, the order-intent/outbox lifecycle, and engine event ingestion/settlement):
+  `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
+  `cargo bench --bench wire` run from that directory. It pins
+  `openraft`/`openraft-rt`/`openraft-rt-tokio` to `=0.10.0`. Wire and snapshot versions are 3.
+  `ApplyEngineEvents`/`SettleBatch` carry the ingestion and clearing batches; `GetOrder`,
+  `GetOrderBySequence`, `GetCursor` and `PendingOutbox` are local queries. The standalone `ingestor`
+  binary reads gRPC `StreamEvents` or JSON `/events`; the ledger binary can run CL1 ingestion with
+  `--engine-addr`. The dispatcher, a separate clearing policy service and the PostgreSQL projector
+  are not implemented yet. See `ledger/README.md` and `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
 - Build and run one node: `cargo run --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001`
   - The HTTP API stays on `--http-addr`; Raft peer RPCs are gRPC on the same host at `port + 1000`. There is no `--transport` switch. The binary installs SIGTERM/SIGINT handlers and drains through `MatchEngineNode::run_until`; this matters in containers-mode pods, where the engine is PID 1 and would otherwise ignore SIGTERM until the grace period expires.

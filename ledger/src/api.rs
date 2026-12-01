@@ -23,6 +23,9 @@ use tonic::transport::Server;
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
 use crate::types::AccountView;
+use crate::types::OrderId;
+use crate::types::OrderView;
+use crate::types::OutboxRecord;
 use crate::wire;
 use crate::wire::decode_command;
 use crate::wire::decode_value;
@@ -35,6 +38,13 @@ pub mod pb {
 
 use pb::AccountRequest;
 use pb::AccountResponse;
+use pb::CursorRequest;
+use pb::CursorResponse;
+use pb::OrderRequest;
+use pb::OrderResponse;
+use pb::OutboxRequest;
+use pb::OutboxResponse;
+use pb::SequenceRequest;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
 use pb::ledger_api_server::LedgerApi;
@@ -88,6 +98,57 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(32);
         encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(AccountResponse { payload: buffer }))
+    }
+
+    async fn get_order(
+        &self,
+        request: Request<OrderRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        let order_id: OrderId = decode_value(&request.get_ref().order_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let view = self.state_machine.order_view(order_id).await;
+        let mut buffer = Vec::with_capacity(128);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_order_by_sequence(
+        &self,
+        request: Request<SequenceRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        let request = request.get_ref();
+        let order = self
+            .state_machine
+            .order_by_sequence(request.target, request.sequence)
+            .await;
+        let mut buffer = Vec::with_capacity(128);
+        encode_value(&order, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_cursor(
+        &self,
+        request: Request<CursorRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        let request = request.get_ref();
+        let cursor = self
+            .state_machine
+            .engine_cursor(request.target, request.engine)
+            .await;
+        let mut buffer = Vec::with_capacity(32);
+        encode_value(&cursor, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(CursorResponse { payload: buffer }))
+    }
+
+    async fn pending_outbox(
+        &self,
+        request: Request<OutboxRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let limit = request.get_ref().limit.clamp(1, 4096) as usize;
+        let records = self.state_machine.pending_outbox(limit).await;
+        let mut buffer = Vec::with_capacity(records.len() * 32);
+        encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OutboxResponse { payload: buffer }))
     }
 }
 
@@ -168,5 +229,22 @@ pub async fn spawn_at(
 
 /// Decodes an `AccountResponse` payload (used by the test/client helpers).
 pub fn decode_account(bytes: &[u8]) -> Result<AccountView, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `GetOrder` payload.
+pub fn decode_order(bytes: &[u8]) -> Result<Option<OrderView>, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `PendingOutbox` payload.
+pub fn decode_outbox(bytes: &[u8]) -> Result<Vec<OutboxRecord>, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `GetCursor` payload.
+pub fn decode_cursor(
+    bytes: &[u8],
+) -> Result<Option<matchengine_raft::match_result::EventId>, wire::WireError> {
     decode_value(bytes)
 }
