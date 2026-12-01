@@ -6,6 +6,8 @@
 //! `--market-data-log` JSONL feed as its demo transport; [`source::FrameSource`]
 //! is the seam where an Aeron subscriber plugs in.
 
+#![recursion_limit = "256"]
+
 #[cfg(feature = "aeron")]
 pub mod aeron_source;
 pub mod archive;
@@ -17,6 +19,7 @@ pub mod protocol;
 pub mod server;
 pub mod session;
 pub mod source;
+pub mod task;
 
 #[cfg(feature = "aeron")]
 pub use aeron_source::AeronSource;

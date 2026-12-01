@@ -18,6 +18,7 @@ use async_nats::ConnectOptions;
 use async_nats::Event;
 use futures_util::StreamExt;
 use matchengine_raft::market_data::MarketMessage;
+use matchengine_raft::market_data::STREAM_TRADE;
 use matchengine_raft::market_data::request::SnapshotRequest;
 use matchengine_raft::market_data::wire;
 use tokio::sync::mpsc;
@@ -54,7 +55,7 @@ async fn run(
     spec: NatsSpec,
     symbol_id: u32,
     tx: mpsc::Sender<Item>,
-    mut requests: tokio::sync::mpsc::UnboundedReceiver<SnapshotRequest>,
+    mut requests: mpsc::Receiver<SnapshotRequest>,
 ) {
     let prefix = spec.subject_prefix.trim().trim_end_matches('.').to_string();
     let subject = format!("{prefix}.*");
@@ -143,7 +144,7 @@ async fn run(
                     if stream < first_stream || stream >= last_stream {
                         continue;
                     }
-                    match decode_nats_frame(stream, symbol_id, &message.payload) {
+                    match decode_nats_frame(stream, spec.stream_base, symbol_id, &message.payload) {
                         Ok(message) => {
                             if tx.send(Ok(message)).await.is_err() {
                                 return;
@@ -245,14 +246,45 @@ fn event_signal(event: Event, symbol_id: u32, disconnected: &AtomicBool) -> Opti
 
 fn decode_nats_frame(
     stream: u16,
+    stream_base: u16,
     symbol_id: u32,
     payload: &[u8],
 ) -> Result<MarketMessage, SourceError> {
-    wire::decode(payload).map_err(|error| {
+    let message = wire::decode(payload).map_err(|error| {
         SourceError::decode("nats", format!("stream {stream}: {error}"))
             .with_symbol_id(symbol_id)
             .with_stream_id(stream)
-    })
+    })?;
+    // The NATS subject is `stream_base + (canonical_stream - STREAM_TRADE)`;
+    // feeds with a non-2001 base (for example 2011) legitimately carry a
+    // different subject number than the wire envelope.
+    let expected_subject = message
+        .stream
+        .checked_sub(STREAM_TRADE)
+        .and_then(|offset| stream_base.checked_add(offset));
+    if expected_subject != Some(stream) {
+        return Err(SourceError::semantic(
+            "nats",
+            format!(
+                "subject stream {stream} does not match decoded stream {} at base {stream_base}",
+                message.stream
+            ),
+        )
+        .with_symbol_id(symbol_id)
+        .with_stream_id(stream));
+    }
+    if message.symbol_id != symbol_id {
+        return Err(SourceError::semantic(
+            "nats",
+            format!(
+                "frame symbol_id {} does not match configured symbol_id {symbol_id}",
+                message.symbol_id
+            ),
+        )
+        .with_symbol_id(symbol_id)
+        .with_stream_id(stream));
+    }
+    Ok(message)
 }
 
 /// Returns true when the feed has stopped and the task should exit.
@@ -281,12 +313,44 @@ mod tests {
     }
 
     #[test]
+    fn subject_and_symbol_mismatches_are_semantic_errors() {
+        let message = MarketMessage {
+            stream: matchengine_raft::market_data::STREAM_TRADE,
+            flags: 0,
+            market_seq: 1,
+            sub_seq: 0,
+            log_index: 1,
+            ordinal: 0,
+            epoch: 1,
+            leader_id: 1,
+            ts_ms: 1_000,
+            symbol_id: 7,
+            body: matchengine_raft::market_data::MessageBody::Trade(Vec::new()),
+        };
+        let bytes = wire::encode(&message);
+
+        let error = decode_nats_frame(2002, 2001, 7, &bytes).expect_err("subject mismatch");
+        assert_eq!(SourceErrorKind::Semantic, error.kind());
+        assert_eq!(Some(7), error.symbol_id());
+        assert_eq!(Some(2002), error.stream_id());
+
+        let error = decode_nats_frame(2001, 2001, 8, &bytes).expect_err("symbol mismatch");
+        assert_eq!(SourceErrorKind::Semantic, error.kind());
+        assert_eq!(Some(8), error.symbol_id());
+        assert_eq!(Some(2001), error.stream_id());
+
+        // A feed with a non-2001 base maps the canonical stream onto its
+        // subject range: a trade on base 2011 travels as subject 2011.
+        assert!(decode_nats_frame(2011, 2011, 7, &bytes).is_ok());
+    }
+
+    #[test]
     fn slow_consumers_and_malformed_frames_are_explicit_losses() {
         let disconnected = AtomicBool::new(false);
         let error = event_signal(Event::SlowConsumer(9), 7, &disconnected).expect("loss signal");
         assert_eq!(SourceErrorKind::Loss, error.kind());
 
-        let error = decode_nats_frame(2003, 7, &[1, 2, 3]).expect_err("malformed wire frame");
+        let error = decode_nats_frame(2003, 2001, 7, &[1, 2, 3]).expect_err("malformed wire frame");
         assert_eq!(SourceErrorKind::Decode, error.kind());
         assert_eq!(Some(7), error.symbol_id());
         assert_eq!(Some(2003), error.stream_id());

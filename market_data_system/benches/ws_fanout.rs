@@ -121,6 +121,10 @@ async fn main() {
     let (tx, source): (_, BoxedSource) = channel_source(options.clients + options.updates as usize);
     let mut config = Config::for_test("127.0.0.1:0");
     config.max_connections = options.clients + 2;
+    config.max_subscriptions = options.clients.saturating_mul(2).max(1_024);
+    config.max_queue_bytes = 1_048_576;
+    config.max_total_queue_bytes = 536_870_912;
+    config.write_timeout = Duration::from_secs(10);
     config.queue = 4_096;
     config.broadcast_capacity = 4_096;
     config.snapshot_levels = 20;

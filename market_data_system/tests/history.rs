@@ -19,6 +19,7 @@ use matchengine_marketdata::Config;
 use matchengine_marketdata::RunningService;
 use matchengine_marketdata::SymbolSpec;
 use matchengine_marketdata::channel_source;
+use matchengine_marketdata::config::HistoryConfig;
 use matchengine_marketdata::history::BarRow;
 use matchengine_marketdata::history::FIVE_MIN_MS;
 use matchengine_marketdata::history::HistoryTrade;
@@ -27,6 +28,7 @@ use matchengine_marketdata::history::SEC_MS;
 use matchengine_marketdata::history::decimal;
 use matchengine_marketdata::history::query;
 use matchengine_marketdata::history::spool::TradeSpool;
+use matchengine_marketdata::history::state;
 use matchengine_marketdata::history::state::BarState;
 use matchengine_marketdata::history::tdengine::HistoryStore;
 use matchengine_marketdata::start;
@@ -162,6 +164,8 @@ async fn stores_and_serves_exact_klines_from_tdengine() {
     config.history.replica = 1;
     config.history.vgroups = 1;
     config.history.seal_lag_ms = 1_500;
+    let dir = spool_dir();
+    config.history.spool_dir = dir.clone();
     config.symbols = vec![spec.clone()];
 
     let store = HistoryStore::new(&config.history).unwrap();
@@ -259,6 +263,7 @@ async fn stores_and_serves_exact_klines_from_tdengine() {
 
     service.shutdown().await;
     store.drop_database().await.expect("drop test database");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn history_trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> HistoryTrade {
@@ -350,6 +355,7 @@ struct MockHistoryState {
     state: Option<BarState>,
     statements: Vec<String>,
     gaps: Vec<(u64, u64, bool)>,
+    gap_intervals: Vec<Option<u64>>,
     keep_days: u64,
 }
 
@@ -360,6 +366,7 @@ impl Default for MockHistoryState {
             state: None,
             statements: Vec::new(),
             gaps: Vec::new(),
+            gap_intervals: Vec::new(),
             keep_days: 3650,
         }
     }
@@ -507,11 +514,114 @@ impl Drop for MockHistory {
     }
 }
 
+fn mock_describe(table: &str) -> serde_json::Value {
+    let bars = [
+        ("ts", "TIMESTAMP"),
+        ("open", "DECIMAL(38, 18)"),
+        ("high", "DECIMAL(38, 18)"),
+        ("low", "DECIMAL(38, 18)"),
+        ("close", "DECIMAL(38, 18)"),
+        ("volume", "DECIMAL(38, 18)"),
+        ("quote_volume", "DECIMAL(38, 18)"),
+        ("taker_base", "DECIMAL(38, 18)"),
+        ("taker_quote", "DECIMAL(38, 18)"),
+        ("trades", "BIGINT UNSIGNED"),
+        ("last_ts", "TIMESTAMP"),
+        ("first_log", "BIGINT"),
+        ("first_ord", "INT"),
+        ("last_log", "BIGINT"),
+        ("last_ord", "INT"),
+        ("rev", "INT"),
+        ("source", "TINYINT"),
+        ("sealed", "BOOL"),
+        ("seq", "BIGINT"),
+    ];
+    let state = [
+        ("ts", "TIMESTAMP"),
+        ("sealed_through", "TIMESTAMP"),
+        ("first_ts", "TIMESTAMP"),
+        ("revision", "BIGINT"),
+        ("repair_floor_seq", "BIGINT"),
+        ("last_log", "BIGINT"),
+        ("last_ord", "INT"),
+        ("writer_epoch", "VARCHAR(64)"),
+        ("fence", "BIGINT"),
+    ];
+    let gaps = [
+        ("ts", "TIMESTAMP"),
+        ("gap_start", "TIMESTAMP"),
+        ("gap_end", "TIMESTAMP"),
+        ("open", "BOOL"),
+        ("i", "VARCHAR(16)"),
+        ("reason", "TINYINT"),
+        ("detail", "VARCHAR(256)"),
+    ];
+    let revisions = [
+        ("ts", "TIMESTAMP"),
+        ("i", "VARCHAR(16)"),
+        ("open_ts", "TIMESTAMP"),
+        ("rev", "INT"),
+        ("old_json", "VARCHAR(16384)"),
+        ("new_json", "VARCHAR(16384)"),
+        ("source", "VARCHAR(16)"),
+    ];
+    let imports = [
+        ("ts", "TIMESTAMP"),
+        ("file_name", "VARCHAR(256)"),
+        ("sha256", "VARCHAR(64)"),
+        ("row_count", "BIGINT"),
+        ("status", "VARCHAR(32)"),
+    ];
+    let meta = [
+        ("ts", "TIMESTAMP"),
+        ("schema_version", "INT"),
+        ("created_at", "TIMESTAMP"),
+        ("note", "VARCHAR(256)"),
+    ];
+    let columns: Vec<(&str, &str)> = if table.starts_with("bars_") {
+        bars.to_vec()
+    } else if table.starts_with("bar_state") {
+        state.to_vec()
+    } else if table.starts_with("bar_gaps") {
+        gaps.to_vec()
+    } else if table.starts_with("bar_revisions") {
+        revisions.to_vec()
+    } else if table.starts_with("bar_imports") {
+        imports.to_vec()
+    } else if table == "bar_meta" {
+        meta.to_vec()
+    } else {
+        return serde_json::json!([]);
+    };
+    let mut rows: Vec<serde_json::Value> = columns
+        .into_iter()
+        .map(|(name, kind)| serde_json::json!([name, kind, 8, ""]))
+        .collect();
+    if table != "bar_meta" {
+        rows.push(serde_json::json!(["symbol", "VARCHAR(32)", 32, "TAG"]));
+    }
+    serde_json::json!(rows)
+}
+
 fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Value {
     let data = if sql == "SELECT SERVER_VERSION()" {
         serde_json::json!([["mock"]])
+    } else if sql.starts_with("SELECT name, `precision`") {
+        serde_json::json!([[
+            "mock_bars",
+            "us",
+            state.keep_days.to_string(),
+            1,
+            1,
+            "last_row"
+        ]])
     } else if sql.contains("information_schema.ins_databases") {
         serde_json::json!([[state.keep_days.to_string()]])
+    } else if sql.starts_with("SELECT schema_version FROM bar_meta") {
+        serde_json::json!([[1]])
+    } else if sql.starts_with("DESCRIBE ") {
+        let table = sql.trim_start_matches("DESCRIBE ").trim();
+        mock_describe(table)
     } else if sql.starts_with("SELECT ts, sealed_through") {
         state.state.as_ref().map_or_else(
             || serde_json::json!([]),
@@ -555,19 +665,43 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
         serde_json::json!([])
     } else if sql.starts_with("INSERT INTO bar_gaps_") {
         let values = tuple_values(sql.split_once(" VALUES ").unwrap().1);
-        state.gaps.push((
-            values[1].parse().unwrap(),
-            values[2].parse().unwrap(),
-            values[3] == "true" || values[3] == "1",
-        ));
+        let start = values[1].parse().unwrap();
+        let end = values[2].parse().unwrap();
+        state
+            .gaps
+            .push((start, end, values[3] == "true" || values[3] == "1"));
+        let interval = match values.get(4).copied() {
+            None | Some("NULL") => None,
+            Some(label) => Some(match label.trim_matches('\'') {
+                "1s" => SEC_MS,
+                "1m" => MIN_MS,
+                "5m" => FIVE_MIN_MS,
+                other => panic!("unexpected gap interval {other}"),
+            }),
+        };
+        state.gap_intervals.push(interval);
         serde_json::json!([])
     } else if sql.starts_with("SELECT ts, gap_start, gap_end, open") {
         serde_json::json!(
             state
                 .gaps
                 .iter()
+                .enumerate()
                 .rev()
-                .map(|(start, end, open)| serde_json::json!([0, start, end, open]))
+                .map(|(index, (start, end, open))| {
+                    let interval = state.gap_intervals.get(index).copied().flatten().map_or(
+                        serde_json::Value::Null,
+                        |interval| {
+                            serde_json::json!(match interval {
+                                SEC_MS => "1s",
+                                MIN_MS => "1m",
+                                FIVE_MIN_MS => "5m",
+                                other => panic!("unexpected gap interval {other}"),
+                            })
+                        },
+                    );
+                    serde_json::json!([0, start, end, open, interval, 0, ""])
+                })
                 .collect::<Vec<_>>()
         )
     } else if sql.contains("COUNT(*)") && sql.contains("FROM bar_revisions_") {
@@ -1069,6 +1203,13 @@ async fn unavailable_late_inputs_leave_the_stored_row_unchanged() {
         assert_eq!(row.close, fixed("2"));
         assert_eq!(row.rev, 0);
     }
+    let mut scoped = snapshot.gap_intervals.clone();
+    scoped.sort_unstable();
+    assert_eq!(
+        vec![Some(SEC_MS), Some(MIN_MS), Some(FIVE_MIN_MS)],
+        scoped,
+        "blocked windows must record their own interval"
+    );
     assert!(
         !snapshot
             .statements
@@ -1505,7 +1646,16 @@ async fn poison_decimal_row_is_quarantined_and_later_valid_rows_persist() {
             .bars
             .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
     );
-    let metrics: Value = get_json(&service.addr, "/metrics").await.unwrap();
+    let mut metrics = Value::Null;
+    for _ in 0..200 {
+        metrics = get_json(&service.addr, "/metrics").await.unwrap();
+        if metrics["bar_decimal_rejected_total"].as_u64().unwrap_or(0) >= 3
+            && metrics["history_blocked_windows"].as_u64().unwrap_or(0) >= 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(metrics["bar_decimal_rejected_total"], 3);
     assert_eq!(metrics["history_blocked_windows"], 3);
     let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
@@ -1517,6 +1667,77 @@ async fn poison_decimal_row_is_quarantined_and_later_valid_rows_persist() {
     );
     assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
 
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn auto_create_false_verifies_without_ddl_or_metadata_writes() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.auto_create = false;
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+
+    let statements = mock.snapshot().statements;
+    assert!(
+        statements
+            .iter()
+            .all(|statement| !statement.starts_with("CREATE")
+                && !statement.starts_with("ALTER")
+                && !statement.starts_with("INSERT")
+                && !statement.starts_with("DROP")),
+        "auto_create=false issued DDL/DML: {statements:#?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|statement| statement.starts_with("SELECT name, `precision`")),
+        "schema verification did not run: {statements:#?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|statement| statement.starts_with("DESCRIBE bars_1s")),
+        "stable verification did not run: {statements:#?}"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn open_gap_notices_are_periodically_refreshed() {
+    let base = 1_735_689_600_000;
+    let mock = MockHistory::start(&[]).await;
+    let gap_start = base * 1_000;
+    let gap_end = (base + 10_000) * 1_000;
+    {
+        let mut guard = mock.state.lock().unwrap();
+        guard.state = Some(BarState {
+            sealed_through_us: (base + 10_000) * 1_000,
+            first_ts_us: base * 1_000,
+            ..BarState::default()
+        });
+        guard.gaps.push((gap_start, gap_end, true));
+        guard.gap_intervals.push(None);
+    }
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.gap_refresh_secs = 1;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    mock.wait_for(|state| {
+        state
+            .gaps
+            .iter()
+            .filter(|(start, end, open)| *open && *start == gap_start && *end == gap_end)
+            .count()
+            >= 2
+    })
+    .await;
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1660,7 +1881,7 @@ async fn writer_publishes_a_repair_floor_for_windows_outside_the_slice() {
 }
 
 #[tokio::test]
-async fn reads_over_an_open_gap_fail_closed_on_both_apis() {
+async fn binance_klines_surface_gaps_while_native_bars_fail_closed() {
     let base = 1_735_689_600_000;
     let mut first = BarRow::new(base * 1_000);
     first.apply_trade(&history_trade(1, base, "1", "1"));
@@ -1692,17 +1913,21 @@ async fn reads_over_an_open_gap_fail_closed_on_both_apis() {
     let addr = service.addr.clone();
     let expected_gap = format!("{gap_start_us}:{gap_end_us}");
 
+    // Binance clients keep the dense twelve-element array and see the hole
+    // through an additive header; a non-Binance 409 would break them.
     let klines = format!(
         "/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={}&limit=10",
         base + 4_000
     );
     let response = get_response(&addr, &klines).await.unwrap();
-    assert_eq!(409, response.status);
+    assert_eq!(200, response.status);
     assert_eq!(
         &expected_gap,
         response.headers.get("x-bar-open-gaps").unwrap()
     );
+    assert_eq!(5, response.body.as_array().unwrap().len());
 
+    // The native endpoint is allowed to fail closed.
     let bars = format!(
         "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}&limit=10",
         base * 1_000,
@@ -1720,7 +1945,104 @@ async fn reads_over_an_open_gap_fail_closed_on_both_apis() {
         format!("/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={base}&limit=1");
     let response = get_response(&addr, &before).await.unwrap();
     assert_eq!(200, response.status);
+    assert!(!response.headers.contains_key("x-bar-open-gaps"));
     assert_eq!(1, response.body.as_array().unwrap().len());
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn interval_scoped_gaps_only_block_their_own_series() {
+    let base = 1_735_689_600_000;
+    let mut first = BarRow::new(base * 1_000);
+    first.apply_trade(&history_trade(1, base, "1", "1"));
+    first.seq = 1;
+    first.sealed = true;
+    let mut third = BarRow::new((base + 3_000) * 1_000);
+    third.apply_trade(&history_trade(3, base + 3_000, "1", "1"));
+    third.seq = 3;
+    third.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, first), (SEC_MS, third)]).await;
+    let gap_start_us = (base + 1_000) * 1_000;
+    let gap_end_us = (base + 3_000) * 1_000;
+    {
+        let mut guard = mock.state.lock().unwrap();
+        guard.state = Some(BarState {
+            sealed_through_us: (base + 4_000) * 1_000,
+            first_ts_us: base * 1_000,
+            last_log: 3,
+            ..BarState::default()
+        });
+        guard.gaps.push((gap_start_us, gap_end_us, true));
+        guard.gap_intervals.push(Some(SEC_MS));
+    }
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+    let expected_gap = format!("{gap_start_us}:{gap_end_us}");
+
+    let second = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}&limit=10",
+        base * 1_000,
+        (base + 3_000) * 1_000
+    );
+    let response = get_response(&addr, &second).await.unwrap();
+    assert_eq!(409, response.status);
+    assert_eq!(
+        &expected_gap,
+        response.headers.get("x-bar-open-gaps").unwrap()
+    );
+
+    // The same range on the minute series is complete.
+    let minute = format!(
+        "/bars?symbol=eurusd&interval=1m&startTimeUs={}&endTimeUs={}&limit=10",
+        base * 1_000,
+        (base + 3_000) * 1_000
+    );
+    let response = get_response(&addr, &minute).await.unwrap();
+    assert_eq!(200, response.status);
+    assert!(!response.headers.contains_key("x-bar-open-gaps"));
+
+    let klines = format!(
+        "/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={}&limit=10",
+        base + 3_000
+    );
+    let response = get_response(&addr, &klines).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(
+        &expected_gap,
+        response.headers.get("x-bar-open-gaps").unwrap()
+    );
+
+    let minute_klines = format!("/klines?symbol=eurusd&interval=1m&startTime={base}&limit=1");
+    let response = get_response(&addr, &minute_klines).await.unwrap();
+    assert_eq!(200, response.status);
+    assert!(!response.headers.contains_key("x-bar-open-gaps"));
+
+    // A 1m hole also makes a derived 30m window incomplete, even though the
+    // earlier 1s hole did not.
+    let minute_gap_start = (base + 10_000) * 1_000;
+    let minute_gap_end = (base + 11_000) * 1_000;
+    {
+        let mut guard = mock.state.lock().unwrap();
+        guard.gaps.push((minute_gap_start, minute_gap_end, true));
+        guard.gap_intervals.push(Some(MIN_MS));
+    }
+    let derived = format!(
+        "/bars?symbol=eurusd&interval=30m&startTimeUs={}&endTimeUs={}&limit=10",
+        base * 1_000,
+        (base + 30_000) * 1_000
+    );
+    let response = get_response(&addr, &derived).await.unwrap();
+    assert_eq!(409, response.status);
+    assert_eq!(
+        &format!("{minute_gap_start}:{minute_gap_end}"),
+        response.headers.get("x-bar-open-gaps").unwrap()
+    );
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -2095,12 +2417,14 @@ async fn startup_single_window_gap_closes_after_exact_rewrite() {
         ..BarState::default()
     });
     // A previous attempt left the exact one-second window open (for example a
-    // crash between the row upsert and the gap close).
+    // crash between the row upsert and the gap close). The notice is scoped to
+    // the materialized interval that was being rewritten.
     mock.state
         .lock()
         .unwrap()
         .gaps
         .push((base * 1_000, (base + 1_000) * 1_000, true));
+    mock.state.lock().unwrap().gap_intervals.push(Some(SEC_MS));
     let dir = spool_dir();
     let config = mock_config(&mock, dir.clone());
     let (source_tx, source) = channel_source(8);
@@ -2324,4 +2648,172 @@ async fn a_second_loss_gets_its_own_durable_gap() {
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tdengine_verifies_an_operator_managed_schema_without_writes() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine schema verification test");
+        return;
+    };
+    let config = HistoryConfig {
+        url,
+        database: "market_bars".to_string(),
+        read_only: true,
+        auto_create: false,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let spec = SymbolSpec {
+        symbol: "btcusdt".to_string(),
+        symbol_id: 3,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    };
+    store
+        .verify_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+}
+
+async fn sql_post(client: &reqwest::Client, url: &str, sql: &str) -> Value {
+    let response = client
+        .post(url)
+        .basic_auth("root", Some("taosdata"))
+        .body(sql.to_string())
+        .send()
+        .await
+        .unwrap();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(
+        0,
+        body["code"].as_i64().unwrap(),
+        "SQL failed: {sql}: {body}"
+    );
+    body
+}
+
+#[tokio::test]
+async fn tdengine_upgrades_a_legacy_gap_stable() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine gap-schema test");
+        return;
+    };
+    let base = url.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let database = format!(
+        "mdhist_gap_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    sql_post(
+        &client,
+        &format!("{base}/rest/sql"),
+        &format!(
+            "CREATE DATABASE {database} PRECISION 'us' KEEP 3650 VGROUPS 1 REPLICA 1 \
+             CACHEMODEL 'last_row'"
+        ),
+    )
+    .await;
+    // The pre-#16 schema has no interval/reason/detail columns.
+    sql_post(
+        &client,
+        &format!("{base}/rest/sql/{database}"),
+        "CREATE STABLE bar_gaps (ts TIMESTAMP, gap_start TIMESTAMP, gap_end TIMESTAMP, \
+         open BOOL) TAGS (symbol VARCHAR(32))",
+    )
+    .await;
+    sql_post(
+        &client,
+        &format!("{base}/rest/sql/{database}"),
+        "CREATE TABLE bar_gaps_eurusd USING bar_gaps TAGS ('eurusd')",
+    )
+    .await;
+
+    let config = HistoryConfig {
+        url: base.to_string(),
+        database: database.clone(),
+        auto_create: true,
+        ..HistoryConfig::default()
+    };
+    let store = HistoryStore::new(&config).unwrap();
+    let spec = SymbolSpec {
+        symbol: "eurusd".to_string(),
+        symbol_id: 0,
+        base_asset: "EUR".to_string(),
+        quote_asset: "USD".to_string(),
+    };
+    store
+        .ensure_schema(&config, std::slice::from_ref(&spec))
+        .await
+        .unwrap();
+
+    let described = sql_post(
+        &client,
+        &format!("{base}/rest/sql/{database}"),
+        "DESCRIBE bar_gaps",
+    )
+    .await;
+    let columns: Vec<&str> = described["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row[0].as_str())
+        .collect();
+    for expected in ["i", "reason", "detail"] {
+        assert!(
+            columns.contains(&expected),
+            "gap column {expected} missing after migration: {columns:?}"
+        );
+    }
+
+    state::append_gap(
+        &store,
+        "eurusd",
+        1_000,
+        2_000,
+        true,
+        Some(SEC_MS),
+        state::GAP_REASON_LOCAL,
+        "migration test",
+    )
+    .await
+    .unwrap();
+    state::append_gap(
+        &store,
+        "eurusd",
+        3_000,
+        4_000,
+        true,
+        None,
+        state::GAP_REASON_FEED,
+        "feed wide",
+    )
+    .await
+    .unwrap();
+    let gaps = state::load_gaps(&store, "eurusd").await.unwrap();
+    assert_eq!(2, gaps.len());
+    let scoped = gaps
+        .iter()
+        .find(|gap| gap.interval_ms == Some(SEC_MS))
+        .expect("interval-scoped gap");
+    assert_eq!(state::GAP_REASON_LOCAL, scoped.reason);
+    assert_eq!("migration test", scoped.detail);
+    let global = gaps
+        .iter()
+        .find(|gap| gap.interval_ms.is_none())
+        .expect("feed-wide gap");
+    assert_eq!(state::GAP_REASON_FEED, global.reason);
+    assert_eq!("feed wide", global.detail);
+
+    sql_post(
+        &client,
+        &format!("{base}/rest/sql"),
+        &format!("DROP DATABASE IF EXISTS {database}"),
+    )
+    .await;
 }

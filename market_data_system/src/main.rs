@@ -81,6 +81,22 @@ struct Opt {
     #[clap(long, default_value_t = 256)]
     max_connections: usize,
 
+    /// Maximum live stream subscriptions across the process.
+    #[clap(long, default_value_t = 16384)]
+    max_subscriptions: usize,
+
+    /// Maximum queued outbound bytes for one connection.
+    #[clap(long, default_value_t = 1_048_576)]
+    max_queue_bytes: usize,
+
+    /// Maximum queued outbound bytes across all connections.
+    #[clap(long, default_value_t = 268_435_456)]
+    max_total_queue_bytes: usize,
+
+    /// Timeout for one WebSocket write, ping/pong or close, in seconds.
+    #[clap(long, default_value_t = 10)]
+    write_timeout_secs: u64,
+
     /// Maximum streams on a terminal multi-symbol connection (Binance uses 1024).
     #[clap(long, default_value_t = 1024)]
     max_streams: usize,
@@ -104,6 +120,10 @@ struct Opt {
     /// Per-connection sequenced queue capacity.
     #[clap(long, default_value_t = 1024)]
     queue: usize,
+
+    /// Maximum concurrent `/klines` and `/bars` TDengine queries.
+    #[clap(long, default_value_t = 64)]
+    max_history_queries: usize,
 
     /// Expose engine extension streams (@sweep, @status, @lifecycle).
     ///
@@ -181,6 +201,9 @@ struct Opt {
     /// How far back `/bars?since=` may repair.
     #[clap(long, default_value_t = 3600)]
     repair_window_secs: u64,
+    /// Re-append open gap notices at this cadence, in seconds (0 disables).
+    #[clap(long, default_value_t = 86_400)]
+    history_gap_refresh_secs: u64,
     /// Enable per-symbol Kubernetes Leases with this name prefix (empty disables).
     #[clap(long, env = "MARKET_DATA_LEASE_PREFIX")]
     history_lease_prefix: Option<String>,
@@ -215,6 +238,34 @@ struct Opt {
     history_rest_tail_weight_per_min: u32,
     #[clap(long, env = "MARKET_DATA_REST_TAIL_PAGE_LIMIT", default_value_t = 1000)]
     history_rest_tail_page_limit: usize,
+}
+
+fn normalize_nats_prefix(raw: &str) -> Result<String, String> {
+    let prefix = raw.trim().trim_end_matches('.');
+    if prefix.is_empty() {
+        return Err("--nats-subject-prefix must not be empty".to_string());
+    }
+    if prefix.starts_with('.') {
+        return Err(format!(
+            "--nats-subject-prefix must not start with '.': {raw}"
+        ));
+    }
+    for token in prefix.split('.') {
+        if token.is_empty() {
+            return Err(format!(
+                "--nats-subject-prefix must not contain empty tokens: {raw}"
+            ));
+        }
+        if !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(format!(
+                "--nats-subject-prefix tokens may contain only ASCII letters, digits, '_' or '-': {raw}"
+            ));
+        }
+    }
+    Ok(prefix.to_string())
 }
 
 fn parse_symbol(raw: &str) -> Result<SymbolSpec, String> {
@@ -259,10 +310,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut symbols = Vec::with_capacity(opt.symbols.len());
     let mut seen = HashSet::new();
+    let mut seen_ids = HashSet::new();
     for raw in &opt.symbols {
         let spec = parse_symbol(raw)?;
         if !seen.insert(spec.symbol.clone()) {
             return Err(format!("duplicate --symbol {}", spec.symbol).into());
+        }
+        if !seen_ids.insert(spec.symbol_id) {
+            return Err(format!("duplicate --symbol id {}", spec.symbol_id).into());
         }
         symbols.push(spec);
     }
@@ -294,12 +349,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     config.normalize_bar_intervals()?;
     config.max_connections = opt.max_connections;
+    config.max_subscriptions = opt.max_subscriptions.max(1);
+    config.max_queue_bytes = opt.max_queue_bytes.max(1);
+    config.max_total_queue_bytes = opt.max_total_queue_bytes.max(config.max_queue_bytes);
+    config.write_timeout = Duration::from_secs(opt.write_timeout_secs.max(1));
     config.max_streams = opt.max_streams.max(1);
     config.fast_max_streams = opt.fast_max_streams.max(1);
     config.fast_only = opt.fast_only;
     config.terminal_conflation_ms = opt.terminal_conflation_ms;
     config.terminal_max_frames_per_second = opt.terminal_max_frames_per_second;
     config.queue = opt.queue.max(1);
+    config.max_history_queries = opt.max_history_queries.max(1);
     config.extensions = opt.extensions;
     config.lifecycle = opt.extensions && !opt.no_lifecycle;
     config.ping_interval = Duration::from_secs(opt.ping_secs.max(1));
@@ -329,6 +389,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.history.spool_dir = opt.spool_dir;
     config.history.spool_days = opt.spool_days.max(1);
     config.history.repair_window_secs = opt.repair_window_secs.max(60);
+    config.history.gap_refresh_secs = opt.history_gap_refresh_secs;
     config.history.lease_name_prefix = opt.history_lease_prefix.filter(|name| !name.is_empty());
     config.history.lease_namespace = opt
         .history_lease_namespace
@@ -402,10 +463,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect()
     } else if let Some(url) = &opt.nats_url {
         let url = url.clone();
+        let mut prefixes = Vec::with_capacity(opt.nats_subject_prefix.len());
+        for raw in &opt.nats_subject_prefix {
+            prefixes.push(
+                normalize_nats_prefix(raw)
+                    .map_err(|error| format!("--nats-subject-prefix: {error}"))?,
+            );
+        }
         let mut sources = Vec::with_capacity(symbols.len());
         for (index, spec) in symbols.iter().enumerate() {
-            let subject_prefix = opt
-                .nats_subject_prefix
+            let subject_prefix = prefixes
                 .get(index)
                 .ok_or("--nats-subject-prefix is empty")?
                 .clone();
@@ -498,7 +565,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("Press Ctrl-C to stop.");
 
-    wait_for_shutdown_signal().await?;
+    let mut failure = running.failure();
+    tokio::select! {
+        result = wait_for_shutdown_signal() => result?,
+        _ = failure.changed() => {
+            let reason = running.failure_reason();
+            running.shutdown().await;
+            return Err(format!("critical market-data task failed: {reason}").into());
+        }
+    }
     running.shutdown().await;
     Ok(())
 }
@@ -544,6 +619,20 @@ mod tests {
     use matchengine_marketdata::config::MAX_TDENGINE_IDENTIFIER_LEN;
 
     #[test]
+    fn nats_subject_prefixes_reject_wildcards_and_ambiguous_tokens() {
+        assert_eq!(
+            "md.eu-1.btc",
+            normalize_nats_prefix(" md.eu-1.btc. ").unwrap()
+        );
+        for invalid in ["", ".", "md..btc", "md.*", "md.>", "md.btc/usd", "md btc"] {
+            assert!(
+                normalize_nats_prefix(invalid).is_err(),
+                "accepted unsafe prefix {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn symbol_names_are_safe_for_archive_paths() {
         assert!(parse_symbol("EURUSD:0:EUR:USD").is_ok());
         assert!(parse_symbol("btc_usdt:1:BTC:USDT").is_ok());
@@ -559,6 +648,10 @@ mod tests {
         assert!(validate_history_symbol(&"x".repeat(MAX_TDENGINE_IDENTIFIER_LEN)).is_ok());
         assert!(validate_history_symbol(&"x".repeat(MAX_TDENGINE_IDENTIFIER_LEN + 1)).is_err());
         assert!(validate_history_symbol("BTC").is_err());
+        assert!(validate_history_symbol("123bars").is_err());
+        assert!(validate_history_symbol("select").is_err());
+        assert!(validate_history_symbol("_bars").is_ok());
+        assert!(validate_history_symbol("bars").is_ok());
     }
 
     #[test]

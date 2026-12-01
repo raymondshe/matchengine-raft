@@ -37,11 +37,11 @@ docker build -f k8s_control_plane/Dockerfile \
 # Market-data service with the TDengine history tier.
 docker build --platform linux/arm64 \
   -f market_data_system/docker/k8s-history.Dockerfile \
-  -t matchengine-marketdata:history-arm64-v4 .
+  -t matchengine-marketdata:history-arm64-v24 .
 
 # Pure frontend terminal (own Vite build, no Rust).
 docker build --platform linux/arm64 -f trading_terminal/Dockerfile \
-  -t matchengine-trading-terminal:arm64-v4 trading_terminal
+  -t matchengine-trading-terminal:arm64-v5 trading_terminal
 ```
 
 ### 2. Namespaces, CRDs and desired state
@@ -163,7 +163,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-marketdata:history-arm64-v6
+  image: matchengine-marketdata:history-arm64-v24
   replicas: 1
   feedGroups:
     - {name: lab-gbpusd, symbols: [gbpusd], streamBase: 2001}
@@ -201,6 +201,28 @@ The global service is a **read-only querier**: it does not tap trades or write b
 clients never create duplicate writers. Each per-symbol fast service owns its own bar series; enable
 the writer there with the same `history` block and `readOnly: false` (the default). Because every
 symbol belongs to exactly one fast feed group, each `bars_*_<symbol>` subtable has one writer:
+
+Production writers should set the HA schema explicitly:
+
+```yaml
+history:
+  url: http://tdengine.match-eu-1.svc.cluster.local:6041
+  database: market_bars
+  replica: 3
+  vgroups: 3
+  keepDays: 3650
+  autoCreate: false
+  sealLagMs: 1500
+  readOnly: false
+  leasePrefix: historical-bars
+  leaseApiCidr: 10.0.0.0/8
+  leaseApiPorts: [443, 6443]
+```
+
+`autoCreate: false` verifies the operator-managed database, stables, child tables, precision,
+`KEEP`, replica/vgroups and schema version without issuing DDL. The TDengine HA NetworkPolicy admits
+only pods labelled `matching.io/role: market-data`; the renderer adds that label to history-enabled
+services.
 
 ```sh
 kubectl -n match-eu-1 patch marketdataservice fx-eu-01-marketdata --type merge -p '{

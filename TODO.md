@@ -17,15 +17,16 @@ terminal. Four fast-only market-data services and one global terminal service fe
 terminal, which the operator renders from a `TradingTerminal` CR.
 
 All 20 Raft edge cases E01–E20 are implemented; the remaining matrix work is acceptance evidence,
-not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02, MDS-I18 and
-MDS-SQL03/05/08/09 were remediated; the 2026-12-01 fence/recovery batch additionally closed
-MDS-I06/I07/I08/I19 and MDS-SQL04, leaving 25 important findings and 7 suggestions active. The
-2,048-client one-stream loopback stress run passed, but the configured 4,096-connection/1,024-stream
-tier remains unverified. A 2026-12-01 review of `docs/MARKET_DATA_PLAN.md` against the code found
-completeness/evidence gaps: U9's sparse first-fill bars and per-entry depth deltas shipped
-(#22, 2026-12-01); multi-instance parity (#23), the Aeron publication lifecycle (#33) and bar
-`q`/wire v8 (#34) remain, with the plan's version drift in #21. Authoritative history was
-live-validated in the OrbStack lab on TDengine 3.3.6.13 (`history-arm64-v17`): event-time sealing,
+not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02/I18 and
+MDS-SQL03/05/08/09 were remediated; later 2026-12-01 batches closed the fence/recovery,
+historical-provenance/query, feed-identity/supervision and WebSocket-resource findings detailed in
+History. Remaining audit findings stay in the active queue. A 4,096-client one-stream exact
+fan-out run passed; the 4,096 × 1,024 aggregate is intentionally capped by the 16,384-receiver
+budget and remains a #18 capacity item. A 2026-12-01 review of `docs/MARKET_DATA_PLAN.md` against
+the code found completeness/evidence gaps: U9's sparse first-fill bars and per-entry depth deltas
+shipped (#22, 2026-12-01); multi-instance parity (#23), the Aeron publication lifecycle (#33) and
+bar `q`/wire v8 (#34) remain, with the plan's version drift in #21. Authoritative history was
+live-validated in the OrbStack lab on TDengine 3.3.6.13 (`history-arm64-v23`): event-time sealing,
 durable-gap finality, exact `/klines`/`/bars` values, repair cursors and the `503` outage path pass;
 `410`, `REPLICA 3`/VGROUP and non-UTC `INTERVAL` remain unverified.
 The lab `match-observability` stack was intentionally scaled to zero to save memory requests; restore
@@ -34,7 +35,7 @@ it before relying on Grafana, Prometheus or Loki.
 **Working order.** The queue below is lab-first: data-integrity/correctness, WebSocket
 performance/DoS, security depth, then evidence/rollout. Blocked production gates and docs/optional
 work are last. `Rank`, `Class` and `Lab` make the order and the OrbStack validation route explicit;
-stable IDs are unchanged. Immediate top 10: **#1, #16, #2, #6, #5, #4, #19, #18, #14, #7**.
+stable IDs are unchanged. Immediate top 10: **#1, #2, #6, #19, #18, #14, #7, #13, #11, #15**.
 
 Priority key: **P0** = known correctness/security defect, do next; **P1** = production safety,
 correctness and operability; **P2** = evidence, scale and important non-blocking work; **P3** =
@@ -60,55 +61,46 @@ maintaining a second roadmap.
 | Rank | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---:|---:|---|---|---|---|---|---|
 | 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
-| 2 | 16 | P1 | Functional | Historical provenance, repair and query contract | partial | yes | MDS-SQL01/I04/I05/S06. Row-coherent rollup first/last trade pairs (`MIN`/`MAX` over a composite pair in SQL plus the matching Rust rollup), a persisted monotonic repair floor over windows outside the slice, `409` gap fail-closed reads on `/klines` and `/bars`, `/bars` boundary alignment/`includeOpen` semantics, `X-Bar-Oldest-Seq`/`X-Bar-Next`/ETag headers, and regression tests are implemented. Trade-log adjacency no longer fabricates gaps and `/history/status` holds finality over durable open gaps. Remaining: live kline `k.seq`/`k.rev`, interval-scoped `bar_gaps` identity and live-lab acceptance. |
-| 3 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v17`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
-| 4 | 6 | P1 | Func/Sec | Production history schema, HA and network contract | open | partial | MDS-I20/I22/I23/SQL02/SQL07/SQL10/SQL11. Read-only schema verification, rendered/verified replica/vgroup/KEEP policy, UTC windows, policy-selector compatibility, narrow writer egress, independent gap retention and strict identifiers. |
-| 5 | 5 | P1 | Functional | Feed semantic identity and critical-task supervision | open | yes | MDS-I17/I24/S05. Validate `symbol_id`, stream/body/subject consistency, reject duplicate IDs, quarantine mismatches, supervise feed/history/server tasks, and make liveness/readiness reflect critical task state. |
-| 6 | 4 | P1 | Perf/Sec | WebSocket/API abuse and resource bounds before the 4,096-connection tier | open | yes | MDS-I03/I10/I11/I12/I14/I15/I26. Atomic admission permits, write/close deadlines, guaranteed `1013`, global receiver/task/key/request budgets, all-frame rate limiting, bounded/coalesced snapshot requests, queued-byte/global memory admission, bounded SQL and response bytes. |
-| 7 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
-| 8 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
-| 9 | 14 | P1 | Security | Defence in depth | open | yes | MDS-S01 plus remaining console/desk hardening: manager CSP, correlation IDs, `/events` long-poll admission, URL/redirect policy and nonce CSRF where not covered by #1. |
-| 10 | 7 | P1 | Security | Supply-chain and namespace hardening | open | partial | MDS-S02; CODE_REVIEW S9/S10/S15. Pin Actions/base images, `contents: read`, advisory/SBOM job, restricted/default-deny namespaces, TDengine policy and namespace-scoped bridge/backup RBAC. |
-| 11 | 13 | P1 | Functional | Profile A feed hardening | open | partial | Aeron image-registration race, single-node multi-subscriber behavior, readiness-gated source startup or source generation, and the 5–30 s watchdog without restart loops. |
-| 12 | 11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
-| 13 | 15 | P1 | Ops/Perf | Observability integration | open | yes | Metric emission and generic Prometheus exposure are done. Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero lab stack first. |
-| 14 | 23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
-| 15 | 33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
-| 16 | 17 | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
-| 17 | 31 | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
-| 18 | 20 | P2 | Functional | Stop-the-world incompatible-upgrade drill | open | yes | Automate backup gate, route disable, all-symbol stop, image/release apply, restart, verification and re-enable. |
-| 19 | 26 | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
-| 20 | 24 | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
-| 21 | 25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
-| 22 | 8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | 3-pod Core NATS on OrbStack is feasible; the current lab is single-node. Cluster/failover and optional JetStream retention acceptance remain, and production identity/mTLS is handled in #1. |
-| 23 | 9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are validated. |
-| 24 | 10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is implemented; only real multi-host evidence remains. |
-| 25 | 12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
-| 26 | 21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
-| 27 | 27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
-| 28 | 28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
-| 29 | 29 | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
-| 30 | 30 | P3 | Optional | Engine optional work | open | partial | Wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. Aeron Raft transport is not adopted. |
-| 31 | 32 | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
-| 32 | 34 | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
-
-Done since the last review: **#3** fence/recovery and **#22** engine feed completeness (2026-12-01; details in History).
+| 2 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v23`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
+| 3 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
+| 4 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
+| 5 | 14 | P1 | Security | Defence in depth | open | yes | MDS-S01 plus remaining console/desk hardening: manager CSP, correlation IDs, `/events` long-poll admission, URL/redirect policy and nonce CSRF where not covered by #1. |
+| 6 | 7 | P1 | Security | Supply-chain and namespace hardening | open | partial | MDS-S02; CODE_REVIEW S9/S10/S15. Pin Actions/base images, `contents: read`, advisory/SBOM job, restricted/default-deny namespaces, TDengine policy and namespace-scoped bridge/backup RBAC. |
+| 7 | 13 | P1 | Functional | Profile A feed hardening | open | partial | Aeron image-registration race, single-node multi-subscriber behavior, readiness-gated source startup or source generation, and the 5–30 s watchdog without restart loops. |
+| 8 | 11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
+| 9 | 15 | P1 | Ops/Perf | Observability integration | open | yes | Metric emission and generic Prometheus exposure are done. Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero lab stack first. |
+| 10 | 23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
+| 11 | 33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
+| 12 | 17 | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| 13 | 31 | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
+| 14 | 20 | P2 | Functional | Stop-the-world incompatible-upgrade drill | open | yes | Automate backup gate, route disable, all-symbol stop, image/release apply, restart, verification and re-enable. |
+| 15 | 26 | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
+| 16 | 24 | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
+| 17 | 25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
+| 18 | 8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | 3-pod Core NATS on OrbStack is feasible; the current lab is single-node. Cluster/failover and optional JetStream retention acceptance remain, and production identity/mTLS is handled in #1. |
+| 19 | 9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are validated. |
+| 20 | 10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is implemented; only real multi-host evidence remains. |
+| 21 | 12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
+| 22 | 21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
+| 23 | 27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
+| 24 | 28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
+| 25 | 29 | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
+| 26 | 30 | P3 | Optional | Engine optional work | open | partial | Wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. Aeron Raft transport is not adopted. |
+| 27 | 32 | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
+| 28 | 34 | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
 
 ### First OrbStack passes
 
 #1 is the only P0 production gate, but it is the largest item and only partly reproducible in the
-lab. The first concrete passes therefore start with data integrity. **Completed:** #3
-fence/recovery (live-validated 2026-12-01 on btcusdt).
+lab. The remaining concrete passes start with data integrity; completed #3/#6/#16/#5/#4/#22 work is
+recorded in History.
 
-1. **#16 provenance/query** — row-coherent rollup provenance, the repair floor, `/bars` range/`includeOpen` alignment and `409` gap refusal are implemented and tested. Remaining for full closure: live kline `k.seq`/`k.rev`, interval-scoped gap identity and a deployed late-trade/open-gap exercise.
-2. **#2/#6 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
-3. **#5 feed identity/supervision** — inject mismatched `symbol_id`/stream/body frames, kill the feed/history task, and watch `/health`/`/ready`.
-4. **#4/#19/#18 WS performance/security** — restore the #15 metrics stack, then run 4,096 connections × 1,024 streams, slow/non-reading clients, large/combined frames, final-update timing, queued-byte budgets and the Linux pinned `ws_fanout` run.
-5. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions, CSP/CSRF/redirect/long-poll probes, and namespace/RBAC/default-deny.
-6. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
+1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
+2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions, CSP/CSRF/redirect/long-poll probes, and namespace/RBAC/default-deny.
+3. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
 
 The `P0`–`P5` phases inside the historical-bar design are implementation phases, not this file's
-P0 defect priority; the historical-bar work (#2/#16/#17 active; #3 done) is P1/P2 here.
+P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in History) is P1/P2 here.
 
 ## Caveats and deferral decisions
 
@@ -129,30 +121,99 @@ P0 defect priority; the historical-bar work (#2/#16/#17 active; #3 done) is P1/P
   `/metrics` runbook are #23; Aeron publication lifecycle is #33; bar `q`/wire v8 is deferred in
   #34 because the service derives kline `q` itself; the Linux pinned fan-out run left open by U15
   is in #18. The feed still has no bar timer, so a quiet market publishes no kline until a fill.
-- **History writer rollout (#3):** live on `operator-v106`: all four writable history services run
-  `history-arm64-v18` as one `Recreate` replica with an HPA capped at one and a bound 1 Gi
+- **History writer rollout (#3):** live on `operator-v108`: all four writable history services run
+  `history-arm64-v24` as one `Recreate` replica with an HPA capped at one and a bound 1 Gi
   `ReadWriteOnce` spool PVC; btcusdt wrote a spool file, rejected a higher fence, restarted, and
   replayed the post-cursor fill. Remaining: PVC quota/eviction behavior and a true two-writer
   split-brain drill.
 
 ## History
 
-- **2026-12-01 — Historical provenance, repair floor and query contract (#16, partial).**
-  Rollup `first_log`/`first_ord` and `last_log`/`last_ord` now come from one child row each: the SQL
-  rollup selects the exact `MIN`/`MAX` of a `(log << 32) | ordinal` composite over 1s/1m/5m
-  children and the Rust late-window reference applies the same lexicographic rule. The writer
-  computes and persists a monotonic `bar_state.repair_floor_seq` = `MAX(seq)` across materialized
-  intervals for windows ending at or before `sealed_through - --repair-window-secs`; coarse windows
-  that overlap the slice are excluded from the floor and included by `bars_since`, so
-  `/bars?since=` returns `410` with `X-Bar-Oldest-Seq` only when the repair cannot be proven
-  complete. `/klines`, `/bars` and `/bars?since=` fail closed with `409` and `X-Bar-Open-Gaps` on an
-  open durable gap instead of densifying synthetic windows. `/bars` aligns start/end to interval
-  boundaries, treats an explicit end open time as inclusive, keeps `limit-1` for end-only ranges and
-  shifts a default "last N" request to the last sealed window for `includeOpen=false`; `/klines`
-  adds `ETag` and `X-Bar-Next`. Regression tests cover crossed child provenance, the live TDengine
-  composite decode, the floor/410 boundary, both 409 APIs, range alignment, end inclusivity and
-  `includeOpen`. Remaining for full closure: live kline `k.seq`/`k.rev` and interval-scoped
-  `bar_gaps` identity. Working tree only; not committed.
+- **2026-12-01 — Production history schema, HA and network contract (#6).**
+  `--tdengine-auto-create=false` now runs a read-only verification path instead of DDL: database
+  precision/KEEP/replica/vgroups/cache, required columns/tags on every stable and symbol child table,
+  and `bar_meta.schema_version`. `MarketDataHistory` gained `replica`, `vgroups`, `keepDays`,
+  `autoCreate`, `leaseApiCidr` and `leaseApiPorts`; the renderer emits the TDengine flags and adds
+  `matching.io/role: market-data` to history pods so the HA NetworkPolicy selects them, and its
+  TDengine egress rule matches both the lab `app: tdengine` pods and the HA
+  `matching.io/role: market-data-history` StatefulSet. Lease writer egress can be pinned to an API
+  CIDR/ports, with the lab fallback retained when unset. UTC `1d`/`3d` rollups now use fixed
+  `INTERVAL(24h)`/`INTERVAL(72h)` instead of calendar units, open gap notices are re-appended daily
+  so they outlive `KEEP`, and database/symbol identifiers reject leading digits and reserved TDengine
+  words. Verified live against TDengine 3.3.6.13: the gated exactness test, a read-only verification
+  against the lab `market_bars` schema, `/klines` 24h windows and both TDengine gated tests pass;
+  service suite (102 lib + 28 history + 27 WS) and control-plane tests (247 lib + integration) pass,
+  as do fmt/clippy. Deployed as `matchengine-marketdata:history-arm64-v24` and
+  `matchengine-k8s-control-plane:operator-v108`; all five services reconciled with the new flags and
+  role labels. A live writer test with `autoCreate: false`, `vgroups: 1`, `replica: 1`,
+  `keepDays: 3650` and a scoped Lease API rule verified the existing schema without DDL, acquired
+  its Lease and kept writing exact bars; `/ready` stayed `200`, WS depth updates and Ping/Pong
+  worked, and subscription metrics returned to zero. The lab CR was then restored to its permissive
+  defaults (`autoCreate: true`, fallback egress) so a future database reinstall still bootstraps.
+  Remaining: production CRs must set `replica: 3`, `autoCreate: false` and explicit API
+  CIDR/ports; the lab keeps the fallback.
+
+- **2026-12-01 — `history-arm64-v23` deployed to the OrbStack lab for integration testing.**
+  All five `MarketDataService` CRs (`fx-eu-01`, `fx-eu-02`, `fx-sup-01`, `me-btcusdt`,
+  `global`) now run v23 and report `Ready`/1 replica. The v21 deployment exposed two integration
+  defects that the unit suite missed, both fixed before v23:
+  `decode_nats_frame` compared the NATS subject number directly with the canonical wire stream, so
+  feeds with `stream_base=2011` (nzdusd/eurusd status and depth frames) were rejected as semantic
+  mismatches; it now maps `subject = base + (canonical - 2001)`. The per-connection `StreamMap`
+  forwarder also dropped its guard before its receivers on abort, leaving zero-receiver registry
+  keys; stream drop order and a `try_subscribe` prune now make `streams`/`subscriptions` return to
+  zero after close.
+  Integration checks: all CRs Ready; nzdusd frames accepted on base 2011; gbpusd and btcusdt
+  `/klines`/`/bars` serve exact values with `seq`/`rev`/`f`/`L`; live WS depth, Ping/Pong and
+  subscribe/unsubscribe pass; a close returns both registry metrics to zero; `bar_gaps` has
+  `i`/`reason`/`detail`. `fx-eu-01` had a pre-existing 7.3 MB stale gbpusd spool that exceeded the
+  120 s startup probe and crashlooped; the files were archived under
+  `/tmp/market-data-spool/archive-gbpusd-*` (local backup in `/tmp/fx1-spool`) and the pod then
+  started and served gbpusd. Full service suite (100 lib + 27 WS + 25 history), fmt and clippy pass.
+  The CRs remain on v23; no commit was made.
+
+- **2026-12-01 — WebSocket/API abuse bounds before the 4,096 tier (#4).**
+  Connection admission now reserves a slot with a CAS permit before the handshake and records
+  accepted/rejected counters. Session writes, pings, pongs and closes are bounded by a configurable
+  timeout; a full/byte-heavy outbound queue waits for a slot to enqueue `1013` instead of silently
+  leaking the session. All inbound frames count toward the 5/s limiter; client Ping gets Pong and
+  binary/continuation frames close with `1003`. The registry enforces a process-wide receiver budget,
+  kline subscriptions are limited to configured intervals, and one multiplexed forward task now
+  serves every subscription on a connection. The snapshot requester uses a bounded 64-entry queue
+  with per-symbol client debounce (startup/recovery requests bypass it). Per-connection and global
+  queued-byte budgets cover forwarders, control responses and kline snapshots. `/bars` clamps an
+  explicit range to `limit`, gap lookups query only overlapping rows, every TDengine REST response is
+  capped at 32 MiB, and history flushes are `batch_rows`-chunked. Tests cover atomic admission, byte
+  budgets, all-frame limiting, the global subscription cap, Ping/Pong, binary rejection and snapshot
+  coalescing. A 4,096-client exact fan-out run delivered 409,600/409,600 frames (31.4 ms feed,
+  194.6 ms drain, zero errors/EOFs/closes). The 4,096 × 1,024 stream combination is intentionally
+  rejected by the global receiver cap; broader capacity remains #18. Working tree only; not
+  committed.
+
+- **2026-12-01 — Feed semantic identity and critical-task supervision (#5).** Startup now rejects
+  duplicate symbol ids, duplicate or mismatched sources and unsafe NATS subject prefixes. Every
+  decoded frame is checked before dedupe/apply: a frame for another configured symbol is ignored as
+  shared-transport traffic, while an unconfigured `symbol_id` or a stream/body mismatch increments
+  a metric, marks the symbol's `semantic_error` and makes `/ready` fail until restart. Feed tasks,
+  the history writer/spool/REST tail and the HTTP task register drop guards; a task that exits or
+  panics while the service is running makes `/health` return `503`, `/ready` include the failed
+  task, and the binary exit so Kubernetes restarts the pod. `/ready` now exposes task health and
+  per-symbol semantic state. Tests cover unconfigured/foreign ids, stream/body mismatch, feed-task
+  exit, panic supervision, duplicate/mismatched startup and NATS prefix validation. Full service
+  suite (95 lib + 24 WS + 25 history), fmt and clippy pass. Working tree only; not committed.
+
+- **2026-12-01 — Historical provenance, repair and query contract (#16) completed.** Rollups keep
+  row-coherent first/last trade pairs; the writer publishes a persisted repair floor and
+  `/bars?since=` returns `410`/`X-Bar-Oldest-Seq` below it. `bar_gaps` now carries interval, reason
+  and detail (idempotent `ALTER STABLE` upgrade; legacy rows decode as feed-wide), so a 1s hole no
+  longer blocks a 1m/5m read, while feed-wide losses still block every interval. Native `/bars`
+  fails closed with `409` and `X-Bar-Open-Gaps`; `/klines` deliberately keeps the Binance-shaped
+  dense array and exposes the same overlap in that header. Live and replayed kline frames carry
+  additive `k.seq` (engine `market_seq`) and `k.rev` (history revision). Regression coverage adds
+  interval-scoped gap reads, Binance `/klines` header behavior, live payload provenance, the
+  legacy-gap read fallback and a real TDengine 3.3.6.13 gap-schema migration test. Full service
+  suite (90 lib + 25 history + 19 WS) and fmt/clippy pass; image rollout remains part of #2.
+  Working tree only; not committed.
 
 - **2026-12-01 — History writer fence and exact recovery (#3) implemented.** `bar_state` gained a
   monotonic `fence BIGINT` (existing stables are upgraded with `ALTER STABLE`), startup allocates

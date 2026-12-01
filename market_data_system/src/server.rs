@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 use actix_web::App;
 use actix_web::HttpRequest;
@@ -34,6 +33,7 @@ use crate::history::FIVE_MIN_MS;
 use crate::history::HistoryRuntime;
 use crate::history::HistoryStatus;
 use crate::history::MIN_MS;
+use crate::history::SEC_MS;
 use crate::history::is_materialized;
 use crate::history::query;
 use crate::history::query::BarsWindow;
@@ -46,9 +46,11 @@ use crate::protocol;
 use crate::session;
 use crate::session::ConnectionGuard;
 use crate::session::FrameBudget;
+use crate::session::QueueBudget;
 use crate::session::SessionCtx;
 use crate::source::BoxedSource;
 use crate::source::SnapshotRequester;
+use crate::task::TaskHealth;
 
 const TEST_PAGE: &str = include_str!("../web/index.html");
 const TEST_JS: &str = include_str!("../web/app.js");
@@ -76,6 +78,10 @@ pub struct AppState {
     /// Writer-local durability progress. Read-only deployments leave this empty
     /// and derive lag from the durable frontier versus the feed watermark.
     pub history_status: Option<HistoryStatus>,
+    /// Admission bound for concurrent TDengine query handlers.
+    pub history_queries: Arc<tokio::sync::Semaphore>,
+    /// Liveness of the feed, history and HTTP tasks.
+    pub task_health: Arc<TaskHealth>,
 }
 
 /// A running service. Call [`RunningService::shutdown`] to stop cleanly.
@@ -87,10 +93,23 @@ pub struct RunningService {
     feeds: Vec<JoinHandle<()>>,
     server_task: JoinHandle<()>,
     history: Option<HistoryRuntime>,
+    task_health: Arc<TaskHealth>,
+    failure: watch::Receiver<bool>,
 }
 
 impl RunningService {
+    /// Receives `true` when a critical task stops unexpectedly.
+    pub fn failure(&self) -> watch::Receiver<bool> {
+        self.failure.clone()
+    }
+
+    /// Human-readable reason for the first critical failure.
+    pub fn failure_reason(&self) -> String {
+        self.task_health.failure_reason()
+    }
+
     pub async fn shutdown(self) {
+        self.task_health.begin_shutdown();
         let _ = self.stop.send(true);
         self.server.stop(true).await;
         for feed in self.feeds {
@@ -101,6 +120,65 @@ impl RunningService {
         }
         let _ = self.server_task.await;
     }
+}
+
+/// Validates that the configured symbols and their sources describe exactly
+/// the same, uniquely identified instruments.
+fn validate_feed_sources(config: &Config, sources: &[(SymbolSpec, BoxedSource)]) -> io::Result<()> {
+    let mut by_name = HashMap::new();
+    let mut by_id = HashMap::new();
+    for spec in &config.symbols {
+        if by_name.insert(spec.symbol.as_str(), spec).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate configured symbol {}", spec.symbol),
+            ));
+        }
+        if let Some(previous) = by_id.insert(spec.symbol_id, spec.symbol.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "duplicate configured symbol id {} for {previous} and {}",
+                    spec.symbol_id, spec.symbol
+                ),
+            ));
+        }
+    }
+    if sources.len() != config.symbols.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "expected {} feed sources, got {}",
+                config.symbols.len(),
+                sources.len()
+            ),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for (spec, _) in sources {
+        if !seen.insert(spec.symbol.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate feed source for symbol {}", spec.symbol),
+            ));
+        }
+        let Some(configured) = by_name.get(spec.symbol.as_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("feed source for unconfigured symbol {}", spec.symbol),
+            ));
+        };
+        if *configured != spec {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "feed source spec for {} does not match the configured symbol",
+                    spec.symbol
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Starts one feed task per symbol and the shared HTTP/WebSocket listener.
@@ -121,22 +199,23 @@ pub async fn start_with_snapshot_requesters(
     sources: Vec<(SymbolSpec, BoxedSource)>,
     mut snapshot_requesters: HashMap<String, SnapshotRequester>,
 ) -> io::Result<RunningService> {
-    let provided: HashSet<&str> = sources
-        .iter()
-        .map(|(spec, _)| spec.symbol.as_str())
-        .collect();
-    for spec in &config.symbols {
-        if !provided.contains(spec.symbol.as_str()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("no feed source for symbol {}", spec.symbol),
-            ));
-        }
-    }
+    validate_feed_sources(&config, &sources)?;
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let registry = Arc::new(Mutex::new(Registry::default()));
     let stats = Arc::new(Stats::default());
+    let task_health = Arc::new(TaskHealth::new());
+    let configured_symbol_ids = Arc::new(
+        config
+            .symbols
+            .iter()
+            .map(|spec| spec.symbol_id)
+            .collect::<HashSet<_>>(),
+    );
+    // Bind before spawning any critical task so a port conflict cannot leave
+    // detached feeds behind.
+    let listener = std::net::TcpListener::bind(config.addr.as_str())?;
+    let addr = listener.local_addr()?.to_string();
 
     // Shared state is created before the writer so the writer can seed the
     // subscribe-time kline cache from TDengine rows.
@@ -159,6 +238,7 @@ pub async fn start_with_snapshot_requesters(
                 registry.clone(),
                 stats.clone(),
                 stop_rx.clone(),
+                task_health.clone(),
             )
             .await?,
         )
@@ -172,6 +252,14 @@ pub async fn start_with_snapshot_requesters(
     } else {
         Some(Arc::new(HistoryStore::new(&config.history)?))
     };
+    if config.history.enabled
+        && config.history.read_only
+        && let Some(store) = &history_store
+    {
+        store
+            .verify_schema(&config.history, &config.symbols)
+            .await?;
+    }
     let history_tx = history.as_ref().map(|runtime| runtime.tx.clone());
     let history_status = history.as_ref().map(|runtime| runtime.status.clone());
 
@@ -195,7 +283,9 @@ pub async fn start_with_snapshot_requesters(
             stats.clone(),
             snapshot_requester.clone(),
         )
-        .with_history(history_tx.clone());
+        .with_history(history_tx.clone())
+        .with_task_health(task_health.clone())
+        .with_configured_symbol_ids(configured_symbol_ids.clone());
         feeds.push(tokio::spawn(feed.run(source, stop_rx.clone())));
         symbols.insert(
             spec.symbol.to_lowercase(),
@@ -207,6 +297,9 @@ pub async fn start_with_snapshot_requesters(
         );
     }
 
+    let history_queries = Arc::new(tokio::sync::Semaphore::new(
+        config.max_history_queries.max(1),
+    ));
     let state = AppState {
         config: Arc::new(config),
         symbols: Arc::new(symbols),
@@ -215,10 +308,9 @@ pub async fn start_with_snapshot_requesters(
         stop: stop_tx.clone(),
         history: history_store,
         history_status,
+        history_queries,
+        task_health: task_health.clone(),
     };
-    let bind = state.config.addr.clone();
-    let listener = std::net::TcpListener::bind(bind.as_str())?;
-    let addr = listener.local_addr()?.to_string();
     let server = HttpServer::new(move || {
         App::new()
             .app_data(Data::new(state.clone()))
@@ -241,12 +333,15 @@ pub async fn start_with_snapshot_requesters(
     .run();
 
     let handle = server.handle();
+    let server_health = task_health.clone();
     let server_task = tokio::spawn(async move {
+        let _guard = server_health.guard("http");
         if let Err(error) = server.await {
             tracing::error!(%error, "market-data HTTP server stopped");
         }
     });
 
+    let failure = task_health.failure_receiver();
     Ok(RunningService {
         addr,
         server: handle,
@@ -254,6 +349,8 @@ pub async fn start_with_snapshot_requesters(
         feeds,
         server_task,
         history,
+        task_health,
+        failure,
     })
 }
 
@@ -319,14 +416,26 @@ async fn info(state: Data<AppState>) -> HttpResponse {
 }
 
 #[get("/health")]
-async fn health() -> HttpResponse {
-    HttpResponse::Ok().json(json!({"status": "ok"}))
+async fn health(state: Data<AppState>) -> HttpResponse {
+    let tasks = state.task_health.snapshot();
+    let healthy = state.task_health.healthy();
+    let status = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    HttpResponse::build(status).json(json!({
+        "status": if healthy { "ok" } else { "degraded" },
+        "tasks": tasks,
+    }))
 }
 
 #[get("/ready")]
 async fn ready(state: Data<AppState>) -> HttpResponse {
+    let tasks = state.task_health.snapshot();
+    let tasks_healthy = state.task_health.healthy();
     let mut symbols = serde_json::Map::new();
-    let mut all_ready = true;
+    let mut all_ready = tasks_healthy;
     let history_progress = state
         .history_status
         .as_ref()
@@ -343,6 +452,7 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
                 "ready": ready,
                 "snapshot_seen": state.snapshot_seen,
                 "depth_stale": state.depth_stale,
+                "semantic_error": state.semantic_error.as_deref(),
                 "heartbeat_fresh": state
                     .heartbeat_deadline
                     .is_some_and(|deadline| std::time::Instant::now() <= deadline),
@@ -359,7 +469,12 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    HttpResponse::build(status).json(json!({"ready": all_ready, "symbols": symbols}))
+    HttpResponse::build(status).json(json!({
+        "ready": all_ready,
+        "tasks_healthy": tasks_healthy,
+        "tasks": tasks,
+        "symbols": symbols,
+    }))
 }
 
 /// Durable history progress, separated from feed heartbeat liveness. A writer
@@ -388,12 +503,15 @@ async fn history_status_endpoint(state: Data<AppState>) -> HttpResponse {
         };
         // A read-only instance has no writer progress, so the durable gap table
         // is the only evidence that inputs were lost. Never report
-        // authoritative finality over an open hole.
+        // authoritative finality over an open hole. Status is per symbol, so
+        // interval-scoped notices with the same range are shown once.
         let open_gaps: Vec<(u64, u64)> = match state::load_gaps(store, &spec.symbol).await {
             Ok(gaps) => gaps
                 .into_iter()
                 .filter(|gap| gap.open)
                 .map(|gap| (gap.start_us, gap.end_us))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect(),
             Err(error) => {
                 tracing::error!(%error, symbol = %spec.symbol, "history status gap read failed");
@@ -649,6 +767,11 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     let Some(store) = state.history.as_ref() else {
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
     };
+    let Ok(_permit) = state.history_queries.clone().try_acquire_owned() else {
+        return HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", "1"))
+            .json(json!({"error": -1003, "msg": "query capacity exhausted; retry"}));
+    };
     let limit = params.limit.unwrap_or(500).clamp(1, 1_000);
     let progress = state
         .history_status
@@ -725,16 +848,13 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     }
     let from_us = start_ms.saturating_mul(1_000);
     let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
-    let gaps = match open_gaps(store, &spec.symbol, from_us, to_us).await {
+    let gaps = match open_gaps(store, &spec.symbol, interval_ms, from_us, to_us).await {
         Ok(gaps) => gaps,
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
-    if !gaps.is_empty() {
-        return gap_conflict(&gaps);
-    }
     let source_interval = if params.start_time.is_some() || params.end_time.is_some() {
         match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
             Ok(source) => source,
@@ -810,6 +930,11 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     if let Some(next) = next_open_ms {
         response.insert_header(("X-Bar-Next", next.to_string()));
     }
+    if !gaps.is_empty() {
+        // Binance clients still receive the dense array; the additive header
+        // is the only signal that a hole was smoothed over.
+        response.insert_header(("X-Bar-Open-Gaps", gap_header(&gaps)));
+    }
     response.json(kline_rows)
 }
 
@@ -835,22 +960,45 @@ fn default_true() -> bool {
     true
 }
 
-/// Open gap ranges overlapping a read. A query that overlaps one fails closed
-/// with `409`; the ranges are also exposed in `X-Bar-Open-Gaps`.
+/// Materialized intervals whose gaps affect a requested series. A derived
+/// interval is rolled up from 1m/5m, so either source's hole makes the derived
+/// bar incomplete; a materialized interval only depends on itself.
+fn gap_scopes(interval_ms: u64) -> &'static [u64] {
+    match interval_ms {
+        SEC_MS => &[SEC_MS],
+        MIN_MS => &[MIN_MS],
+        FIVE_MIN_MS => &[FIVE_MIN_MS],
+        _ => &[MIN_MS, FIVE_MIN_MS],
+    }
+}
+
+/// Open gap ranges overlapping a read. A native query that overlaps one fails
+/// closed with `409`; the ranges are also exposed in `X-Bar-Open-Gaps`.
+/// `None`-interval notices (feed-wide losses and legacy rows) affect every
+/// interval; an interval-scoped notice only affects its own series (and any
+/// derived series rolled up from it).
 async fn open_gaps(
     store: &HistoryStore,
     symbol: &str,
+    interval_ms: u64,
     start_us: u64,
     end_us: u64,
 ) -> io::Result<Vec<(u64, u64)>> {
-    let mut gaps: Vec<(u64, u64)> = state::load_gaps(store, symbol)
+    let scopes = gap_scopes(interval_ms);
+    let mut gaps: Vec<(u64, u64)> = state::load_gaps_overlapping(store, symbol, start_us, end_us)
         .await?
         .into_iter()
-        .filter(|gap| gap.open && gap.end_us > start_us && gap.start_us < end_us)
+        .filter(|gap| gap.open)
+        .filter(|gap| {
+            gap.interval_ms
+                .is_none_or(|interval| scopes.contains(&interval))
+        })
+        .filter(|gap| gap.end_us > start_us && gap.start_us < end_us)
         .map(|gap| (gap.start_us, gap.end_us))
-        .take(16)
         .collect();
     gaps.sort_unstable();
+    gaps.dedup();
+    gaps.truncate(16);
     Ok(gaps)
 }
 
@@ -885,6 +1033,11 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     };
     let Some(store) = state.history.as_ref() else {
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    let Ok(_permit) = state.history_queries.clone().try_acquire_owned() else {
+        return HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", "1"))
+            .json(json!({"error": -1003, "msg": "query capacity exhausted; retry"}));
     };
     let limit = params.limit.unwrap_or(1_000).clamp(1, 10_000);
     let progress = state
@@ -928,7 +1081,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         );
         let to_us = sealed_through_us.saturating_add(interval_ms.saturating_mul(1_000));
         let overlap_us = from_us.saturating_sub(interval_ms.saturating_mul(1_000));
-        let gaps = match open_gaps(store, &spec.symbol, overlap_us, to_us).await {
+        let gaps = match open_gaps(store, &spec.symbol, interval_ms, overlap_us, to_us).await {
             Ok(gaps) => gaps,
             Err(error) => {
                 tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
@@ -1008,7 +1161,12 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     ) {
         (Some(start), Some(end), _, _) => {
             let start = align(start);
-            (start, align(end.max(start)))
+            let requested_end = align(end.max(start));
+            // Bound the SQL scan to the requested page; native_bars still caps
+            // the dense response at `limit`.
+            let end =
+                requested_end.min(start.saturating_add(width_us.saturating_mul(limit as u64 - 1)));
+            (start, end)
         }
         (Some(start), None, _, _) => {
             let start = align(start);
@@ -1083,7 +1241,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     }
     let from_us = start_us;
     let to_us = end_us.saturating_add(width_us);
-    let gaps = match open_gaps(store, &spec.symbol, from_us, to_us).await {
+    let gaps = match open_gaps(store, &spec.symbol, interval_ms, from_us, to_us).await {
         Ok(gaps) => gaps,
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
@@ -1245,20 +1403,16 @@ async fn connect(
     profile: FeedProfile,
     initial: Vec<String>,
 ) -> Result<HttpResponse, actix_web::Error> {
-    if state.stats.connections.load(Ordering::Relaxed) >= state.config.max_connections as u64 {
+    let Some(guard) =
+        ConnectionGuard::try_acquire(state.stats.clone(), profile, state.config.max_connections)
+    else {
         return Ok(
             HttpResponse::ServiceUnavailable().json(json!({"error": "connection limit reached"}))
         );
-    }
-    let (response, session, stream) = actix_ws::handle(&req, body)?;
-    state.stats.connections.fetch_add(1, Ordering::Relaxed);
-    match profile {
-        FeedProfile::Fast => state.stats.fast_connections.fetch_add(1, Ordering::Relaxed),
-        FeedProfile::Terminal => state
-            .stats
-            .terminal_connections
-            .fetch_add(1, Ordering::Relaxed),
     };
+    // Reserve the slot before the handshake; if the handshake fails the guard
+    // drops and the slot is returned atomically.
+    let (response, session, stream) = actix_ws::handle(&req, body)?;
     // A fast connection is pinned to the symbol in its request path.
     let restrict_symbol = (profile == FeedProfile::Fast)
         .then(|| {
@@ -1275,6 +1429,11 @@ async fn connect(
                 state.config.terminal_max_frames_per_second,
             ))
         });
+    let queue_budget = Arc::new(QueueBudget::new(
+        state.config.max_queue_bytes,
+        state.config.max_total_queue_bytes,
+        state.stats.clone(),
+    ));
     let ctx = SessionCtx {
         config: state.config.clone(),
         symbols: state.symbols.clone(),
@@ -1285,9 +1444,10 @@ async fn connect(
         profile,
         restrict_symbol,
         frame_budget,
+        queue_budget,
+        forward_tx: None,
         initial,
     };
-    let guard = ConnectionGuard::new(state.stats.clone(), profile);
     // `MessageStream` is not `Send` (it wraps the Actix payload), so the
     // session runs on this Actix worker's current-thread runtime.
     actix_web::rt::spawn(session::run(session, stream, ctx, guard));

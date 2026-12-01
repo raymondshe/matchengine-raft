@@ -40,7 +40,17 @@ pub struct BarGap {
     pub end_us: u64,
     pub open: bool,
     pub noticed_us: u64,
+    /// Materialized interval (`1s`/`1m`/`5m`) this notice is scoped to.
+    /// `None` means every interval (a feed-wide input loss or a legacy row).
+    pub interval_ms: Option<u64>,
+    /// 1 local re-derivation/spool, 2 feed gap, 3 import/REST missing.
+    pub reason: u8,
+    pub detail: String,
 }
+
+pub const GAP_REASON_LOCAL: u8 = 1;
+pub const GAP_REASON_FEED: u8 = 2;
+pub const GAP_REASON_IMPORT: u8 = 3;
 
 fn ident(symbol: &str) -> io::Result<String> {
     let name = history_table_name(symbol);
@@ -123,11 +133,32 @@ fn parse_gap_row(row: &[Value]) -> io::Result<BarGap> {
             row.len()
         )));
     }
+    let interval_ms = match row.get(4) {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let label = required_string(value, "bar_gaps.i")?;
+            Some(super::interval_from_label(label).ok_or_else(|| {
+                io::Error::other(format!("invalid bar_gaps interval label: {label:?}"))
+            })?)
+        }
+    };
+    let reason = match row.get(5) {
+        None | Some(Value::Null) => 0,
+        Some(value) => u8::try_from(required_int_u32(value, "bar_gaps.reason")?)
+            .map_err(|_| io::Error::other(format!("bar_gaps.reason out of range: {value:?}")))?,
+    };
+    let detail = match row.get(6) {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => required_string(value, "bar_gaps.detail")?.to_string(),
+    };
     Ok(BarGap {
         start_us: timestamp_us(&row[1], "bar_gaps.gap_start")?,
         end_us: timestamp_us(&row[2], "bar_gaps.gap_end")?,
         open: boolean(&row[3], "bar_gaps.open")?,
         noticed_us: timestamp_us(&row[0], "bar_gaps.ts")?,
+        interval_ms,
+        reason,
+        detail,
     })
 }
 
@@ -246,44 +277,99 @@ pub async fn append_revision(
         .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn append_gap(
     store: &HistoryStore,
     symbol: &str,
     start_us: u64,
     end_us: u64,
     open: bool,
+    interval_ms: Option<u64>,
+    reason: u8,
+    detail: &str,
 ) -> io::Result<()> {
     let table = format!("bar_gaps_{}", ident(symbol)?);
+    let interval = match interval_ms {
+        Some(interval_ms) => {
+            let label = super::interval_label(interval_ms).ok_or_else(|| {
+                io::Error::other(format!("invalid bar_gaps interval {interval_ms}ms"))
+            })?;
+            quote(label)
+        }
+        None => "NULL".to_string(),
+    };
     store
         .sql(&format!(
-            "INSERT INTO {table} VALUES ({}, {start_us}, {end_us}, {})",
+            "INSERT INTO {table} VALUES ({}, {start_us}, {end_us}, {}, {interval}, {reason}, {})",
             audit_ts_us(),
-            if open { "true" } else { "false" }
+            if open { "true" } else { "false" },
+            quote(detail)
         ))
         .await
         .map(|_| ())
 }
 
-/// Reduces the append-only gap table: newest notice per `(start, end)` wins.
+/// Reduces the append-only gap table: newest notice per
+/// `(interval, start, end)` wins. `None` interval means every interval.
 pub async fn load_gaps(store: &HistoryStore, symbol: &str) -> io::Result<Vec<BarGap>> {
+    load_gaps_filtered(store, symbol, None).await
+}
+
+/// Gap notices that overlap `[start_us, end_us)`. Used by the read path so a
+/// query does not scan an append-only audit table for the whole symbol.
+pub async fn load_gaps_overlapping(
+    store: &HistoryStore,
+    symbol: &str,
+    start_us: u64,
+    end_us: u64,
+) -> io::Result<Vec<BarGap>> {
+    load_gaps_filtered(store, symbol, Some((start_us, end_us))).await
+}
+
+async fn load_gaps_filtered(
+    store: &HistoryStore,
+    symbol: &str,
+    range: Option<(u64, u64)>,
+) -> io::Result<Vec<BarGap>> {
     let table = format!("bar_gaps_{}", ident(symbol)?);
-    let rows = store
-        .sql(&format!(
-            "SELECT ts, gap_start, gap_end, open FROM {table} ORDER BY ts DESC"
-        ))
-        .await?;
+    let filter = range.map_or_else(String::new, |(start, end)| {
+        format!(" WHERE gap_end > {start} AND gap_start < {end}")
+    });
+    let statement = format!(
+        "SELECT ts, gap_start, gap_end, open, i, reason, detail FROM {table}{filter} \
+         ORDER BY ts DESC"
+    );
+    // A read-only instance may start before the writer has applied the
+    // interval/reason/detail migration. Fall back to the legacy four-column
+    // shape; those rows are treated as feed-wide gaps.
+    let rows = match store.sql(&statement).await {
+        Ok(rows) => rows,
+        Err(error) if is_legacy_gap_schema(&error) => {
+            store
+                .sql(&format!(
+                    "SELECT ts, gap_start, gap_end, open FROM {table}{filter} ORDER BY ts DESC"
+                ))
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     let mut seen = std::collections::HashSet::new();
     let mut gaps = Vec::new();
     for (index, row) in rows.into_iter().enumerate() {
         let gap = parse_gap_row(&row).map_err(|error| {
             io::Error::other(format!("invalid TDengine bar_gaps row {index}: {error}"))
         })?;
-        if !seen.insert((gap.start_us, gap.end_us)) {
+        if !seen.insert((gap.interval_ms, gap.start_us, gap.end_us)) {
             continue;
         }
         gaps.push(gap);
     }
     Ok(gaps)
+}
+
+fn is_legacy_gap_schema(error: &io::Error) -> bool {
+    let message = error.to_string();
+    message.contains("Invalid column name") || message.contains("SQL error 9730")
 }
 
 #[cfg(test)]
@@ -406,5 +492,25 @@ mod tests {
         assert_eq!(gaps.len(), 1);
         assert!(!gaps[0].open);
         assert_eq!(gaps[0].noticed_us, 1_735_776_000_000_002);
+    }
+
+    #[tokio::test]
+    async fn legacy_gap_rows_fall_back_and_decode_as_feed_wide() {
+        let url = super::super::tdengine::respond_each(vec![
+            r#"{"code":9730,"desc":"Invalid column name","data":[]}"#,
+            r#"{"code":0,"desc":"Success","data":[["2025-01-02T00:00:00.000001Z","2025-01-02T00:00:00.100000Z","2025-01-02T00:00:00.200000Z",true]]}"#,
+        ])
+        .await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let gaps = load_gaps(&store, "btc-usdt").await.unwrap();
+        assert_eq!(1, gaps.len());
+        assert!(gaps[0].open);
+        assert_eq!(None, gaps[0].interval_ms);
+        assert_eq!(0, gaps[0].reason);
+        assert!(gaps[0].detail.is_empty());
     }
 }

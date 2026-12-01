@@ -1331,6 +1331,11 @@ fn market_data_labels(ctx: &MarketDataCtx<'_>) -> BTreeMap<String, String> {
         "matching.io/cluster-id".to_string(),
         ctx.cell.spec.cluster_id.clone(),
     );
+    if ctx.service.spec.history.is_some() {
+        // Matches the TDengine HA ingress selector. Only history-enabled
+        // market-data pods are admitted to the database.
+        labels.insert("matching.io/role".to_string(), "market-data".to_string());
+    }
     labels
 }
 
@@ -1557,6 +1562,14 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
             json!(history.url),
             json!("--tdengine-database"),
             json!(history.database),
+            json!("--tdengine-vgroups"),
+            json!(history.vgroups.to_string()),
+            json!("--tdengine-replica"),
+            json!(history.replica.to_string()),
+            json!("--tdengine-keep-days"),
+            json!(history.keep_days.to_string()),
+            json!("--tdengine-auto-create"),
+            json!(history.auto_create.to_string()),
             json!("--history-seal-lag-ms"),
             json!(history.seal_lag_ms.to_string()),
         ]);
@@ -1960,27 +1973,45 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
     if ctx.service.spec.history.is_some() {
         // taosAdapter is internal only: admit the market-data pods to 6041
         // and nothing else. The DSN is a ClusterIP, never a public endpoint.
+        // `app: tdengine` is the lab Deployment; `matching.io/role:
+        // market-data-history` is the HA StatefulSet contract.
         egress.push(json!({
-            "to": [{ "podSelector": { "matchLabels": { "app": "tdengine" } } }],
+            "to": [
+                { "podSelector": { "matchLabels": { "app": "tdengine" } } },
+                { "podSelector": { "matchLabels": { "matching.io/role": "market-data-history" } } },
+            ],
             "ports": [{ "protocol": "TCP", "port": 6041 }],
         }));
     }
-    if ctx.service.spec.history.as_ref().is_some_and(|history| {
-        !history.read_only
-            && history
-                .lease_prefix
-                .as_deref()
-                .is_some_and(|p| !p.is_empty())
-    }) {
+    if let Some(history) = &ctx.service.spec.history
+        && !history.read_only
+        && history
+            .lease_prefix
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+    {
         // The Lease API is a Service ClusterIP. In this lab CNI the policy is
         // evaluated after service DNAT, so neither the ClusterIP nor :443
-        // matches; an unqualified all-destinations rule is required. Only
-        // Lease-guarded writer pods get it, and only egress (the ingress
-        // allow-list is unchanged). A production CNI that evaluates pre-DNAT
-        // should narrow this to the API server endpoint CIDR.
-        egress.push(json!({
-            "to": [{ "ipBlock": { "cidr": "0.0.0.0/0" } }],
-        }));
+        // matches; the destination stays configurable. Ports are limited to
+        // the Kubernetes API conventions, and a production CNI should set
+        // `leaseApiCidr` to the API server endpoint CIDR.
+        let cidr = history
+            .lease_api_cidr
+            .as_deref()
+            .filter(|cidr| !cidr.trim().is_empty())
+            .unwrap_or("0.0.0.0/0");
+        let mut rule = json!({
+            "to": [{ "ipBlock": { "cidr": cidr } }],
+        });
+        if let Some(ports) = &history.lease_api_ports {
+            rule["ports"] = json!(
+                ports
+                    .iter()
+                    .map(|port| json!({ "protocol": "TCP", "port": port }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        egress.push(rule);
     }
 
     json!({
@@ -4064,8 +4095,14 @@ mod tests {
             url: "http://tdengine.match-eu-1.svc.cluster.local:6041".to_string(),
             read_only: false,
             database: "market_bars".to_string(),
+            vgroups: 3,
+            replica: 3,
+            keep_days: 730,
+            auto_create: false,
             seal_lag_ms: 1_500,
-            lease_prefix: None,
+            lease_api_cidr: Some("10.0.0.0/8".to_string()),
+            lease_api_ports: Some(vec![443, 6443]),
+            lease_prefix: Some("historical-bars".to_string()),
         });
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
@@ -4092,6 +4129,62 @@ mod tests {
         );
         assert!(args.contains(&"market_bars"), "{args:?}");
         assert!(args.contains(&"1500"), "{args:?}");
+        for expected in [
+            "--tdengine-vgroups",
+            "3",
+            "--tdengine-replica",
+            "3",
+            "--tdengine-keep-days",
+            "730",
+            "--tdengine-auto-create",
+            "false",
+        ] {
+            assert!(args.contains(&expected), "missing {expected}: {args:?}");
+        }
+        assert_eq!(
+            deployment["spec"]["template"]["metadata"]["labels"]["matching.io/role"],
+            "market-data"
+        );
+        let policy = object(&objects, "NetworkPolicy");
+        let tdengine_rule = policy["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["ports"] == serde_json::json!([{"protocol": "TCP", "port": 6041}]))
+            .expect("TDengine egress rule");
+        assert!(
+            tdengine_rule["to"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|peer| peer["podSelector"]["matchLabels"]["app"] == "tdengine"),
+            "lab TDengine Deployment must match: {tdengine_rule}"
+        );
+        assert!(
+            tdengine_rule["to"].as_array().unwrap().iter().any(
+                |peer| peer["podSelector"]["matchLabels"]["matching.io/role"]
+                    == "market-data-history"
+            ),
+            "HA TDengine StatefulSet must match: {tdengine_rule}"
+        );
+        let lease_rule = policy["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| {
+                rule["to"].as_array().is_some_and(|to| {
+                    to.iter()
+                        .any(|peer| peer["ipBlock"]["cidr"] == "10.0.0.0/8")
+                })
+            })
+            .expect("Lease API egress rule");
+        assert_eq!(
+            lease_rule["ports"],
+            serde_json::json!([
+                {"protocol": "TCP", "port": 443},
+                {"protocol": "TCP", "port": 6443}
+            ])
+        );
         let pod = &deployment["spec"]["template"]["spec"];
         let spool_mount = pod["containers"][0]["volumeMounts"]
             .as_array()
@@ -4148,6 +4241,7 @@ mod tests {
             database: "market_bars".to_string(),
             seal_lag_ms: 1_500,
             lease_prefix: None,
+            ..Default::default()
         });
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
@@ -4203,6 +4297,7 @@ mod tests {
             database: "market_bars".to_string(),
             seal_lag_ms: 1_500,
             lease_prefix: Some("historical-bars".to_string()),
+            ..Default::default()
         });
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
@@ -4226,7 +4321,7 @@ mod tests {
             .any(|rule| rule["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0" && rule["ports"].is_null());
         assert!(
             api_egress,
-            "Lease writers need HTTPS egress to the API server"
+            "Lease writers need the lab fallback when leaseApiPorts is unset"
         );
     }
 

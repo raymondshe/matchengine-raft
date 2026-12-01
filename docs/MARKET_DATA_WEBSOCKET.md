@@ -542,7 +542,10 @@ async fn forward(mut rx: broadcast::Receiver<Bytes>, out: mpsc::Sender<Outbound>
 
 The forwarder is where the §9 policy lives: `LatestValue` streams are conflated by draining to the
 newest frame before one `try_send` (a burst collapses to one queue slot); `Sequenced` streams never
-skip. `SUBSCRIBE` also pushes the stream's cached snapshot (§4.6) straight onto `out_tx`.
+skip. Every frame reserves bytes against the per-connection and process queue budgets; queue-count
+or byte overflow enqueues a policy `1013` close instead of silently dropping the session.
+`SUBSCRIBE` also pushes the stream's cached snapshot (§4.6) straight onto `out_tx`, under the same
+byte budget.
 
 ### 4.11 What runs where — the actix worker trap
 
@@ -648,16 +651,21 @@ many instances.
 - `GET /ws` — bare connection; subscribe with control messages.
 - `GET /ws/<streamName>` — single raw stream (Binance parity).
 - `GET /stream?streams=<s1>/<s2>/…` — combined streams with the `{"stream":…,"data":…}` envelope.
-- `GET /health`, `GET /ready` — instance liveness; ready means the assembler has a snapshot and a
-  current heartbeat (so a load balancer never routes clients to an instance still syncing).
+- `GET /health`, `GET /ready` — `/health` is critical-task liveness (feed, history writer/spool/REST,
+  HTTP); a task that exits or panics returns `503` and the binary exits so Kubernetes restarts the
+  pod. `/ready` additionally requires every symbol's assembler to have a snapshot, a current
+  heartbeat and no sticky semantic error (so a load balancer never routes clients to an instance
+  still syncing or serving a misidentified feed).
 
 ### 5.2 Stream names
 
 `<symbol>` is the lowercase concatenation of the traded asset codes (`eurusd`, `btcusdt`). The wire
 carries only `symbol_id`, so the symbol name and id are **service configuration**
 (`--symbol eurusd:0:EUR:USD`, repeatable), validated against every frame's `symbol_id`; frames for
-an unconfigured id are rejected as a configuration error. (Asset codes are deliberately not on the
-wire; replicating them in every frame would bloat it for one field a deployment sets once.)
+an unconfigured id are rejected as a configuration error and quarantine the symbol. Frames for a
+different *configured* symbol can share one multicast transport and are ignored by this symbol's
+feed. (Asset codes are deliberately not on the wire; replicating them in every frame would bloat it
+for one field a deployment sets once.)
 
 The subscription set belongs to the **connection**, not to a server-side current symbol. A client
 can subscribe streams for several symbols on one socket and route frames by `s`; switching a UI's
@@ -904,7 +912,7 @@ Three layers, each with its own policy:
 |---|---|---|
 | Aeron transport | multicast flow control (Max strategy) + term retention (1–4 MiB per stream) | a briefly slow instance recovers via retransmit; an instance that falls beyond retention gets a loss signal → gap path |
 | Aeron thread → assembler | bounded handoff queue (8192), `try_send` | drop + count + gap flag; depth re-syncs from the next periodic snapshot; latest-value streams continue |
-| assembler → session | `broadcast` per stream key (1024) + per-session `mpsc` (1024) | `LatestValue` streams conflated by drain-to-latest; `Sequenced` streams never skip; `Lagged`/full queue → `resync` (depth) or close `1013` |
+| assembler → session | `broadcast` per stream key (1024) + per-session `mpsc` (1024) + per-connection/global byte budgets | `LatestValue` streams conflated by drain-to-latest; `Sequenced` streams never skip; `Lagged`/count/byte overflow → `resync` (depth) or close `1013` |
 
 Message classes:
 

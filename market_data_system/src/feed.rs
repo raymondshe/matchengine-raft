@@ -8,6 +8,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -26,7 +27,13 @@ use tokio::time::MissedTickBehavior;
 use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::MarketMessage;
 use matchengine_raft::market_data::MessageBody;
+use matchengine_raft::market_data::STREAM_BAR;
+use matchengine_raft::market_data::STREAM_BBO;
+use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
+use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
+use matchengine_raft::market_data::STREAM_LIFECYCLE;
 use matchengine_raft::market_data::STREAM_STATUS;
+use matchengine_raft::market_data::STREAM_TRADE;
 use matchengine_raft::market_data::flags;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::OrderSide;
@@ -41,6 +48,7 @@ use crate::source::BoxedSource;
 use crate::source::SnapshotRequester;
 use crate::source::SourceError;
 use crate::source::SourceErrorKind;
+use crate::task::TaskHealth;
 
 /// One aggregated price level.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,6 +135,9 @@ pub struct SharedState {
     pub bar_history: HashMap<u64, Vec<(matchengine_raft::market_data::BarRecord, bool)>>,
     /// Quote volume per `(interval_ms, window_start_ms)`, accumulated from fills.
     pub bar_quote: HashMap<(u64, u64), Fixed>,
+    /// History revision per `(interval_ms, window_start_ms)`; 0 until a bar is
+    /// revised or when history is disabled.
+    pub bar_rev: HashMap<(u64, u64), u32>,
     pub status: Option<matchengine_raft::market_data::StatusRecord>,
     /// Update id (= `market_seq + 1`) of the last applied diff depth.
     pub last_update_id: u64,
@@ -136,6 +147,9 @@ pub struct SharedState {
     pub event_watermark_ms: u64,
     pub snapshot_seen: bool,
     pub depth_stale: bool,
+    /// Sticky feed-contract violation. A symbol with a semantic error is not
+    /// ready until the process is restarted with a corrected configuration.
+    pub semantic_error: Option<String>,
     /// Local deadline refreshed by every frame (including the idle heartbeat).
     pub heartbeat_deadline: Option<std::time::Instant>,
     pub epoch: u64,
@@ -162,13 +176,24 @@ impl SharedState {
         }
         history.push((bar.clone(), closed));
         if history.len() > MAX_HISTORY_SNAPSHOT_BARS {
-            history.drain(..history.len() - MAX_HISTORY_SNAPSHOT_BARS);
+            let interval = bar.interval_ms;
+            let excess = history.len() - MAX_HISTORY_SNAPSHOT_BARS;
+            let dropped: Vec<u64> = history
+                .drain(..excess)
+                .map(|(old, _)| old.window_start_ms)
+                .collect();
+            for window in dropped {
+                let key = (interval, window);
+                self.bar_quote.remove(&key);
+                self.bar_rev.remove(&key);
+            }
         }
     }
 
     pub fn ready(&self) -> bool {
         self.snapshot_seen
             && !self.depth_stale
+            && self.semantic_error.is_none()
             && self
                 .heartbeat_deadline
                 .is_some_and(|deadline| std::time::Instant::now() <= deadline)
@@ -187,14 +212,42 @@ pub struct SymbolRuntime {
 #[derive(Debug, Default)]
 pub struct Registry {
     streams: HashMap<String, broadcast::Sender<Bytes>>,
+    receivers: usize,
 }
 
 impl Registry {
-    pub fn subscribe(&mut self, key: &str, capacity: usize) -> broadcast::Receiver<Bytes> {
-        self.streams
+    /// Reserves one receiver under the process-wide subscription budget.
+    /// Returns `None` when the budget is exhausted.
+    pub fn try_subscribe(
+        &mut self,
+        key: &str,
+        capacity: usize,
+        max_receivers: usize,
+    ) -> Option<broadcast::Receiver<Bytes>> {
+        if self.receivers >= max_receivers {
+            return None;
+        }
+        // Drop senders left behind by a receiver whose guard/stream drop order
+        // observed it before its own receiver disappeared.
+        self.streams.retain(|_, sender| sender.receiver_count() > 0);
+        let receiver = self
+            .streams
             .entry(key.to_string())
             .or_insert_with(|| broadcast::channel(capacity).0)
-            .subscribe()
+            .subscribe();
+        self.receivers += 1;
+        Some(receiver)
+    }
+
+    /// Releases one receiver reservation and prunes the key when empty.
+    pub fn release(&mut self, key: &str) {
+        self.receivers = self.receivers.saturating_sub(1);
+        self.remove_if_unused(key);
+    }
+
+    /// Number of live receivers across all stream keys.
+    pub fn receivers(&self) -> usize {
+        self.receivers
     }
 
     /// Sends a payload; returns false when nobody is subscribed.
@@ -267,6 +320,9 @@ pub struct Stats {
     pub connections: AtomicU64,
     pub fast_connections: AtomicU64,
     pub terminal_connections: AtomicU64,
+    pub connection_rejections: AtomicU64,
+    pub fast_connections_rejected: AtomicU64,
+    pub terminal_connections_rejected: AtomicU64,
     pub terminal_conflated: AtomicU64,
     pub terminal_throttled: AtomicU64,
     pub messages: AtomicU64,
@@ -281,12 +337,26 @@ pub struct Stats {
     pub source_reconnect_successes: AtomicU64,
     /// Malformed source items whose stream position could not be decoded.
     pub decode_errors: AtomicU64,
+    /// Frames carrying an id that is neither this symbol nor another
+    /// configured symbol; the symbol is quarantined.
+    pub identity_rejections: AtomicU64,
+    /// Frames whose stream id disagrees with their decoded body.
+    pub stream_mismatches: AtomicU64,
+    /// Frames for another configured symbol sharing the same transport.
+    pub foreign_frames: AtomicU64,
     /// Repeated loss signals coalesced while the symbol was already stale.
     pub source_loss_coalesced: AtomicU64,
     /// Fresh snapshots accepted after a loss/gap.
     pub source_recoveries: AtomicU64,
     pub snapshot_requests: AtomicU64,
     pub slow_closes: AtomicU64,
+    /// Subscription attempts rejected by the process-wide receiver budget.
+    pub subscription_rejections: AtomicU64,
+    /// Inbound frames rejected by the per-connection all-frame limiter.
+    pub frame_rate_limited: AtomicU64,
+    /// Current and peak queued outbound bytes across all connections.
+    pub queue_bytes: AtomicU64,
+    pub queue_bytes_peak: AtomicU64,
     /// Broadcast receivers that lagged and had to skip or close.
     pub broadcast_lag: AtomicU64,
     /// Current/peak used slots of per-connection outbound queues.
@@ -350,9 +420,15 @@ impl Stats {
             "connections": self.connections.load(Ordering::Relaxed),
             "fast_connections": self.fast_connections.load(Ordering::Relaxed),
             "terminal_connections": self.terminal_connections.load(Ordering::Relaxed),
+            "connection_rejections": self.connection_rejections.load(Ordering::Relaxed),
+            "fast_connections_rejected": self.fast_connections_rejected.load(Ordering::Relaxed),
+            "terminal_connections_rejected": self
+                .terminal_connections_rejected
+                .load(Ordering::Relaxed),
             "terminal_conflated": self.terminal_conflated.load(Ordering::Relaxed),
             "terminal_throttled": self.terminal_throttled.load(Ordering::Relaxed),
             "streams": registry.streams.len(),
+            "subscriptions": registry.receivers(),
             "messages": self.messages.load(Ordering::Relaxed),
             "published": self.published.load(Ordering::Relaxed),
             "resyncs": self.resyncs.load(Ordering::Relaxed),
@@ -361,10 +437,17 @@ impl Stats {
             "source_reconnects": self.source_reconnects.load(Ordering::Relaxed),
             "source_reconnect_successes": self.source_reconnect_successes.load(Ordering::Relaxed),
             "decode_errors": self.decode_errors.load(Ordering::Relaxed),
+            "feed_identity_rejections": self.identity_rejections.load(Ordering::Relaxed),
+            "feed_stream_mismatches": self.stream_mismatches.load(Ordering::Relaxed),
+            "feed_foreign_frames": self.foreign_frames.load(Ordering::Relaxed),
             "source_loss_coalesced": self.source_loss_coalesced.load(Ordering::Relaxed),
             "source_recoveries": self.source_recoveries.load(Ordering::Relaxed),
             "snapshot_requests": self.snapshot_requests.load(Ordering::Relaxed),
             "slow_closes": self.slow_closes.load(Ordering::Relaxed),
+            "subscription_rejections": self.subscription_rejections.load(Ordering::Relaxed),
+            "frame_rate_limited": self.frame_rate_limited.load(Ordering::Relaxed),
+            "queue_bytes": self.queue_bytes.load(Ordering::Relaxed),
+            "queue_bytes_peak": self.queue_bytes_peak.load(Ordering::Relaxed),
             "broadcast_lag": self.broadcast_lag.load(Ordering::Relaxed),
             "queue_depth": self.queue_depth.load(Ordering::Relaxed),
             "queue_peak": self.queue_peak.load(Ordering::Relaxed),
@@ -443,6 +526,19 @@ impl DepthWindow {
 /// the outer bound when the first request could not be published.
 const RESYNC_REQUEST_DEBOUNCE: Duration = Duration::from_secs(5);
 
+/// The stream a decoded body must travel on.
+fn expected_stream(body: &MessageBody) -> u16 {
+    match body {
+        MessageBody::Trade(_) => STREAM_TRADE,
+        MessageBody::Bbo(_) => STREAM_BBO,
+        MessageBody::DepthSnapshot(_) => STREAM_DEPTH_SNAPSHOT,
+        MessageBody::DepthDelta(_) => STREAM_DEPTH_DELTA,
+        MessageBody::Lifecycle(_) => STREAM_LIFECYCLE,
+        MessageBody::Status(_) | MessageBody::Gap(_) => STREAM_STATUS,
+        MessageBody::Bar(_) => STREAM_BAR,
+    }
+}
+
 /// The feed task's owned state.
 pub struct Feed {
     symbol: SymbolSpec,
@@ -473,6 +569,12 @@ pub struct Feed {
     last_resync_request: Option<Instant>,
     /// Typed tap into the historical writer, enabled by `--history`.
     history_tx: Option<mpsc::Sender<HistoryEvent>>,
+    /// Supervises this feed's task.
+    task_health: Option<Arc<TaskHealth>>,
+    /// Every configured symbol id on this process. Frames for another
+    /// configured symbol share the transport in a multicast group and are
+    /// ignored; an unconfigured id is a contract violation.
+    configured_symbol_ids: Option<Arc<HashSet<u32>>>,
     fast: DepthWindow,
     slow: DepthWindow,
 }
@@ -509,6 +611,8 @@ impl Feed {
             recovered_boundary: None,
             last_resync_request: None,
             history_tx: None,
+            task_health: None,
+            configured_symbol_ids: None,
             fast: DepthWindow::default(),
             slow: DepthWindow::default(),
         }
@@ -517,6 +621,19 @@ impl Feed {
     /// Attaches the optional historical writer tap.
     pub fn with_history(mut self, tx: Option<mpsc::Sender<HistoryEvent>>) -> Self {
         self.history_tx = tx;
+        self
+    }
+
+    /// Attaches the shared critical-task health registry.
+    pub fn with_task_health(mut self, health: Arc<TaskHealth>) -> Self {
+        self.task_health = Some(health);
+        self
+    }
+
+    /// Tells the feed which other symbol ids are configured on this process.
+    /// Their frames are expected on a shared multicast channel and ignored.
+    pub fn with_configured_symbol_ids(mut self, ids: Arc<HashSet<u32>>) -> Self {
+        self.configured_symbol_ids = Some(ids);
         self
     }
 
@@ -530,6 +647,68 @@ impl Feed {
         {
             self.stats.note_history_drop(&self.symbol.symbol);
         }
+    }
+
+    fn reject_identity(&mut self, message: &MarketMessage) {
+        let count = self
+            .stats
+            .identity_rejections
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if count == 1 || count.is_multiple_of(1_000) {
+            tracing::warn!(
+                symbol = %self.symbol.symbol,
+                expected = self.symbol.symbol_id,
+                got = message.symbol_id,
+                rejections = count,
+                "discarding frame with an unconfigured symbol id"
+            );
+        }
+        self.quarantine(format!(
+            "unconfigured symbol_id {} (expected {}); {} rejection(s)",
+            message.symbol_id, self.symbol.symbol_id, count
+        ));
+    }
+
+    fn reject_stream(&mut self, message: &MarketMessage, expected: u16) {
+        let count = self.stats.stream_mismatches.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 || count.is_multiple_of(1_000) {
+            tracing::warn!(
+                symbol = %self.symbol.symbol,
+                stream = message.stream,
+                expected,
+                mismatches = count,
+                "discarding frame whose stream id disagrees with its body"
+            );
+        }
+        self.quarantine(format!(
+            "stream {} does not match decoded body stream {expected}; {} mismatch(es)",
+            message.stream, count
+        ));
+    }
+
+    /// Marks the symbol unready on the first contract violation. The state is
+    /// sticky: a later valid frame cannot prove the contaminated feed is gone.
+    fn quarantine(&mut self, reason: String) {
+        let first = {
+            let mut state = self.shared.lock().expect("state lock");
+            if state.semantic_error.is_none() {
+                state.semantic_error = Some(reason.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !first {
+            return;
+        }
+        tracing::error!(
+            symbol = %self.symbol.symbol,
+            %reason,
+            "feed semantic identity violated; symbol quarantined"
+        );
+        self.mark_history_incomplete();
+        self.mark_depth_stale("semantic_mismatch", 0);
     }
 
     /// Asks the engine for a fresh snapshot when the optional transport
@@ -582,6 +761,12 @@ impl Feed {
             return;
         }
 
+        if matches!(kind, SourceErrorKind::Semantic) {
+            self.stats.stream_mismatches.fetch_add(1, Ordering::Relaxed);
+            self.quarantine(error.to_string());
+            return;
+        }
+
         self.stats.source_losses.fetch_add(1, Ordering::Relaxed);
         // A successful reconnect is a liveness event. The preceding
         // `Reconnect` already marked the history incomplete if frames could
@@ -603,6 +788,7 @@ impl Feed {
                     .fetch_add(1, Ordering::Relaxed);
             }
             SourceErrorKind::Loss => {}
+            SourceErrorKind::Semantic => {}
         }
         tracing::warn!(
             source = signal.map_or("unknown", SourceError::source),
@@ -647,6 +833,10 @@ impl Feed {
 
     /// Runs until the source ends or the service stops.
     pub async fn run(mut self, mut source: BoxedSource, mut stop: watch::Receiver<bool>) {
+        let _guard = self
+            .task_health
+            .as_ref()
+            .map(|health| health.guard(format!("feed:{}", self.symbol.symbol)));
         let mut fast = tokio::time::interval(Duration::from_millis(Speed::Ms100.millis()));
         let mut slow = tokio::time::interval(Duration::from_millis(Speed::Ms1000.millis()));
         let mut snapshot_retry = tokio::time::interval_at(
@@ -689,6 +879,25 @@ impl Feed {
     }
 
     fn apply(&mut self, message: MarketMessage) {
+        if message.symbol_id != self.symbol.symbol_id {
+            let foreign = self
+                .configured_symbol_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&message.symbol_id));
+            if foreign {
+                // A multicast group can carry several configured instruments;
+                // each feed only applies its own id.
+                self.stats.foreign_frames.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.reject_identity(&message);
+            return;
+        }
+        let expected = expected_stream(&message.body);
+        if message.stream != expected {
+            self.reject_stream(&message, expected);
+            return;
+        }
         // Idle heartbeats intentionally repeat the same `(market_seq, sub_seq)`
         // key while the book is quiet; they are liveness/diagnostic frames, not
         // deterministic tape entries, so let every one through.
@@ -842,8 +1051,15 @@ impl Feed {
                             .copied()
                             .unwrap_or(Fixed::ZERO)
                     };
-                    let payload =
-                        protocol::kline_payload(&self.symbol, bar, quote, message.ts_ms, closed);
+                    let payload = protocol::kline_payload(
+                        &self.symbol,
+                        bar,
+                        quote,
+                        message.ts_ms,
+                        closed,
+                        message.market_seq,
+                        0,
+                    );
                     let key = format!("kline_{}", protocol::kline_label(bar.interval_ms));
                     self.publish(&key, payload);
                 }
@@ -1221,6 +1437,7 @@ fn update_range(first_seq: u64, last_seq: u64, previous: Option<u64>) -> (u64, u
 #[cfg(test)]
 mod tests {
     use super::DepthWindow;
+    use super::Registry;
     use super::Stats;
     use super::update_range;
     use matchengine_raft::market_data::LevelUpdate;
@@ -1289,6 +1506,22 @@ mod tests {
         assert_eq!(stats.history_dropped_for("eurusd"), 2);
         assert_eq!(stats.history_dropped_for("btcusd"), 1);
         assert_eq!(stats.history_dropped_for("ethusd"), 0);
+    }
+
+    #[test]
+    fn registry_enforces_one_global_receiver_budget() {
+        let mut registry = Registry::default();
+        let first = registry.try_subscribe("eurusd@trade", 4, 2).unwrap();
+        let second = registry.try_subscribe("eurusd@bookTicker", 4, 2).unwrap();
+        assert_eq!(2, registry.receivers());
+        assert!(registry.try_subscribe("eurusd@depth@100ms", 4, 2).is_none());
+
+        drop(first);
+        registry.release("eurusd@trade");
+        assert_eq!(1, registry.receivers());
+        assert!(registry.try_subscribe("eurusd@depth@100ms", 4, 2).is_some());
+        assert_eq!(2, registry.receivers());
+        drop(second);
     }
 
     #[test]

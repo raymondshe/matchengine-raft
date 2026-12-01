@@ -219,3 +219,29 @@ All passed: format, Clippy with warnings denied, and **54 tests**. The release
 bench build emitted an unrelated unused-`handler` warning in
 `match_engine/src/network/grpc/server.rs`; that file was not changed. No commit
 was made.
+
+## 2026-12-01 follow-up: multiplexed forwarder and 4,096-client exact run
+
+The production session now runs **one multiplexed `StreamMap` forward task per
+connection** instead of one task/receiver per `(connection, stream)`, and the
+registry enforces a 16,384-receiver process budget. The fan-out benchmark was
+updated to size its connection/subscription/queue budgets for the requested
+tier.
+
+Command:
+
+```sh
+cargo bench --manifest-path market_data_system/Cargo.toml \
+  --bench ws_fanout -- --clients 4096 --updates 100 --rate 5000 --exact
+```
+
+Result on the same Mac16,12 host (single process, loopback, 4,096 clients × one
+`eurusd@bookTicker` stream):
+
+| Clients | Updates | Mode | Feed wall | Drain | Frames/client | Aggregate frames/s (feed) | Aggregate frames/s (feed+drain) | Errors/EOFs/closes |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 4,096 | 100 | exact | 31.37 ms | 194.56 ms | 100.0 | 13,056,454 | 1,812,924 | 0 / 0 / none |
+
+The 4,096 × 1,024 combination is intentionally not admitted: one receiver per
+stream would exceed the global 16,384 budget and the 512 Mi pod budget. Capacity
+for higher aggregate stream counts remains a #18 soak item.

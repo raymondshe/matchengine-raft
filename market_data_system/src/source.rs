@@ -10,9 +10,11 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use futures_util::Stream;
 use serde::Deserialize;
@@ -39,6 +41,10 @@ pub enum SourceErrorKind {
     Reconnected,
     /// A frame could not be decoded, so its position is unknown.
     Decode,
+    /// A decoded frame violated the feed's configured identity
+    /// (`symbol_id`, subject/stream or body/stream consistency). The frame was
+    /// discarded and the symbol is quarantined.
+    Semantic,
 }
 
 impl SourceErrorKind {
@@ -48,6 +54,7 @@ impl SourceErrorKind {
             Self::Reconnect => "source_reconnect",
             Self::Reconnected => "source_reconnected",
             Self::Decode => "decode_error",
+            Self::Semantic => "semantic_mismatch",
         }
     }
 }
@@ -81,6 +88,11 @@ impl SourceError {
 
     pub fn decode(source: &'static str, message: impl Into<String>) -> Self {
         Self::new(SourceErrorKind::Decode, source, message)
+    }
+
+    /// A decoded frame contradicted the configured feed identity.
+    pub fn semantic(source: &'static str, message: impl Into<String>) -> Self {
+        Self::new(SourceErrorKind::Semantic, source, message)
     }
 
     fn new(kind: SourceErrorKind, source: &'static str, message: impl Into<String>) -> Self {
@@ -122,6 +134,7 @@ impl SourceError {
     pub fn into_io_error(self) -> io::Error {
         let kind = match self.kind {
             SourceErrorKind::Decode => io::ErrorKind::InvalidData,
+            SourceErrorKind::Semantic => io::ErrorKind::InvalidData,
             SourceErrorKind::Reconnect | SourceErrorKind::Reconnected => {
                 io::ErrorKind::ConnectionAborted
             }
@@ -163,24 +176,31 @@ pub struct SnapshotRequester {
     queue: SnapshotQueue,
     symbol_id: u32,
     next_id: Arc<AtomicU64>,
+    /// Last client-triggered request, shared by all cloned requesters for this
+    /// symbol. Recovery/startup requests bypass it.
+    gate: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Clone, Debug)]
 enum SnapshotQueue {
     Blocking(std::sync::mpsc::SyncSender<SnapshotRequest>),
-    Async(tokio::sync::mpsc::UnboundedSender<SnapshotRequest>),
+    Async(mpsc::Sender<SnapshotRequest>),
 }
+
+const SNAPSHOT_REQUEST_DEBOUNCE: Duration = Duration::from_secs(1);
+const SNAPSHOT_QUEUE_CAPACITY: usize = 64;
 
 impl SnapshotRequester {
     /// Creates a requester and the blocking receiver handed to the Aeron
     /// publisher thread.
     pub fn channel(symbol_id: u32) -> (Self, std::sync::mpsc::Receiver<SnapshotRequest>) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel(SNAPSHOT_QUEUE_CAPACITY);
         (
             Self {
                 queue: SnapshotQueue::Blocking(tx),
                 symbol_id,
                 next_id: Arc::new(AtomicU64::new(1)),
+                gate: Arc::new(Mutex::new(None)),
             },
             rx,
         )
@@ -188,22 +208,21 @@ impl SnapshotRequester {
 
     /// Creates a requester and the async receiver handed to a Tokio transport
     /// such as the NATS source.
-    pub fn tokio_channel(
-        symbol_id: u32,
-    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<SnapshotRequest>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    pub fn tokio_channel(symbol_id: u32) -> (Self, tokio::sync::mpsc::Receiver<SnapshotRequest>) {
+        let (tx, rx) = mpsc::channel(SNAPSHOT_QUEUE_CAPACITY);
         (
             Self {
                 queue: SnapshotQueue::Async(tx),
                 symbol_id,
                 next_id: Arc::new(AtomicU64::new(1)),
+                gate: Arc::new(Mutex::new(None)),
             },
             rx,
         )
     }
 
-    /// Queues one request; returns false when the transport queue is full or
-    /// the publisher thread has stopped.
+    /// Queues one recovery/startup request. Never blocks; false means the
+    /// bounded transport queue is full or the publisher has stopped.
     pub fn request(&self, depth_levels: u16) -> bool {
         let request = SnapshotRequest::new(
             self.symbol_id,
@@ -212,8 +231,23 @@ impl SnapshotRequester {
         );
         match &self.queue {
             SnapshotQueue::Blocking(tx) => tx.try_send(request).is_ok(),
-            SnapshotQueue::Async(tx) => tx.send(request).is_ok(),
+            SnapshotQueue::Async(tx) => tx.try_send(request).is_ok(),
         }
+    }
+
+    /// Client-triggered request, coalesced per symbol. A subscription storm on
+    /// an empty cache produces at most one request per debounce window.
+    pub fn request_coalesced(&self, depth_levels: u16) -> bool {
+        let now = Instant::now();
+        {
+            let mut last = self.gate.lock().expect("snapshot gate lock");
+            if last.is_some_and(|previous| now.duration_since(previous) < SNAPSHOT_REQUEST_DEBOUNCE)
+            {
+                return false;
+            }
+            *last = Some(now);
+        }
+        self.request(depth_levels)
     }
 }
 
@@ -391,5 +425,24 @@ mod tests {
         assert_eq!(SourceErrorKind::Decode, error.kind());
         assert_eq!("jsonl", error.source());
         assert_eq!(None, error.symbol_id());
+    }
+
+    #[tokio::test]
+    async fn client_snapshot_requests_are_coalesced_and_bounded() {
+        let (requester, mut requests) = SnapshotRequester::tokio_channel(7);
+        assert!(requester.request_coalesced(20));
+        assert!(!requester.request_coalesced(20));
+        assert!(requests.try_recv().is_ok());
+        assert!(requests.try_recv().is_err());
+
+        // Recovery/startup requests bypass the client debounce.
+        assert!(requester.request(20));
+        assert!(requests.try_recv().is_ok());
+
+        // The transport queue itself is bounded.
+        for _ in 0..SNAPSHOT_QUEUE_CAPACITY {
+            assert!(requester.request(20));
+        }
+        assert!(!requester.request(20));
     }
 }

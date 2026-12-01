@@ -55,6 +55,26 @@ pub const FIVE_MIN_MS: u64 = 5 * MIN_MS;
 pub const SEC_US: u64 = 1_000_000;
 pub const MIN_US: u64 = 60 * SEC_US;
 
+/// Materialized interval label used by `bar_gaps` and `bar_revisions`.
+pub fn interval_label(interval_ms: u64) -> Option<&'static str> {
+    match interval_ms {
+        SEC_MS => Some("1s"),
+        MIN_MS => Some("1m"),
+        FIVE_MIN_MS => Some("5m"),
+        _ => None,
+    }
+}
+
+/// Parses a materialized interval label; unknown labels are rejected.
+pub fn interval_from_label(label: &str) -> Option<u64> {
+    match label {
+        "1s" => Some(SEC_MS),
+        "1m" => Some(MIN_MS),
+        "5m" => Some(FIVE_MIN_MS),
+        _ => None,
+    }
+}
+
 /// One stored bar row. Timestamps are microseconds of the window open; the
 /// engine's taker stamp supplies every event time.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

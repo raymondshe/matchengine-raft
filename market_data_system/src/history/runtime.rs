@@ -27,6 +27,7 @@ use crate::feed::Registry;
 use crate::feed::SharedState;
 use crate::feed::Stats;
 use crate::protocol;
+use crate::task::TaskHealth;
 
 use super::BarRow;
 use super::FIVE_MIN_MS;
@@ -55,11 +56,22 @@ const MAX_PENDING_ROWS: usize = 10_000;
 /// An external repair (for example the REST tail) closes its own row, and this
 /// probe is how the writer notices without restarting.
 const GAP_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+fn gap_refresh_due(last: Option<Instant>, interval: Duration) -> bool {
+    !interval.is_zero() && last.is_some_and(|last| last.elapsed() >= interval)
+}
 /// Refresh the repair floor at most once a minute; each refresh is one
 /// MAX(seq) scan per materialized interval.
 const REPAIR_FLOOR_REFRESH_US: u64 = 60_000_000;
 
 type Cursor = (u64, u32);
+/// `(interval_ms, start_us, end_us)`; `None` interval means every interval.
+type GapKey = (Option<u64>, u64, u64);
+
+fn has_open_gap(gaps: &BTreeSet<GapKey>, interval_ms: u64, start_us: u64, end_us: u64) -> bool {
+    gaps.contains(&(Some(interval_ms), start_us, end_us))
+        || gaps.contains(&(None, start_us, end_us))
+}
 type PendingKey = (String, u64);
 type PendingRows = BTreeMap<u64, BarRow>;
 
@@ -157,6 +169,7 @@ pub async fn start(
     registry: Arc<Mutex<Registry>>,
     stats: Arc<Stats>,
     mut stop: watch::Receiver<bool>,
+    task_health: Arc<TaskHealth>,
 ) -> io::Result<HistoryRuntime> {
     let store = Arc::new(HistoryStore::new(&config)?);
     store.ping().await?;
@@ -215,6 +228,8 @@ pub async fn start(
     let mut writer = WriterState {
         status: history_status.clone(),
         repair_window_us: config.repair_window_secs.saturating_mul(1_000_000),
+        gap_refresh: Duration::from_secs(config.gap_refresh_secs),
+        last_gap_refresh: Some(Instant::now()),
         ..WriterState::default()
     };
     let merge_locks = super::MergeLocks::default();
@@ -231,11 +246,11 @@ pub async fn start(
             spec.symbol.clone(),
             state.as_ref().map_or(0, |value| value.repair_floor_seq),
         );
-        let open_gaps: BTreeSet<(u64, u64)> = state::load_gaps(&store, &spec.symbol)
+        let open_gaps: BTreeSet<GapKey> = state::load_gaps(&store, &spec.symbol)
             .await?
             .into_iter()
             .filter(|gap| gap.open)
-            .map(|gap| (gap.start_us, gap.end_us))
+            .map(|gap| (gap.interval_ms, gap.start_us, gap.end_us))
             .collect();
         let has_open_gap = !open_gaps.is_empty();
         if has_open_gap {
@@ -397,6 +412,7 @@ pub async fn start(
 
     let (spool_tx, spool_task) = super::spool::actor(spool);
     let task_spool = spool_tx.clone();
+    task_health.register("history-spool");
     let seal_lag_us = config.seal_lag_ms.saturating_mul(1_000);
 
     // Reconcile a stale `bar_state` cursor before the HTTP listener starts. A
@@ -414,7 +430,9 @@ pub async fn start(
     let task_merge_locks = merge_locks.clone();
     let writer_fence = writer.fence;
     let batch_rows = config.batch_rows;
+    let task_health_writer = task_health.clone();
     let handle = tokio::spawn(async move {
+        let _guard = task_health_writer.guard("history-writer");
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut stopping = false;
@@ -507,6 +525,7 @@ pub async fn start(
                                 &registry,
                                 &task_stats,
                                 &specs,
+                                batch_rows,
                             )
                             .await;
                         } else {
@@ -517,6 +536,42 @@ pub async fn start(
                     }
                 }
                 _ = tick.tick(), if !stopping => {
+                    if task_spool.is_closed() {
+                        task_health_writer.fail("history-spool", "spool actor stopped");
+                    }
+                    if gap_refresh_due(writer.last_gap_refresh, writer.gap_refresh) {
+                        let gaps: Vec<(String, Option<u64>, u64, u64)> = writer
+                            .open_gaps
+                            .iter()
+                            .flat_map(|(symbol, gaps)| {
+                                gaps.iter().map(|(interval, start, end)| {
+                                    (symbol.clone(), *interval, *start, *end)
+                                })
+                            })
+                            .collect();
+                        for (symbol, interval, start, end) in gaps {
+                            let reason = if interval.is_some() {
+                                state::GAP_REASON_LOCAL
+                            } else {
+                                state::GAP_REASON_FEED
+                            };
+                            if let Err(error) = state::append_gap(
+                                &task_store,
+                                &symbol,
+                                start,
+                                end,
+                                true,
+                                interval,
+                                reason,
+                                "periodic refresh",
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, %symbol, "open gap refresh failed");
+                            }
+                        }
+                        writer.last_gap_refresh = Some(Instant::now());
+                    }
                     let now_us = now_us();
                     let mut sealed_rows = Vec::new();
                     for (symbol, builder) in writer.builders.iter_mut() {
@@ -550,6 +605,7 @@ pub async fn start(
                                 &registry,
                                 &task_stats,
                                 &specs,
+                                batch_rows,
                             )
                             .await;
                         } else {
@@ -600,6 +656,7 @@ pub async fn start(
                     &registry,
                     &task_stats,
                     &specs,
+                    batch_rows,
                 )
                 .await;
             }
@@ -642,6 +699,7 @@ pub async fn start(
             owns,
             stats,
             stop_rx,
+            task_health.clone(),
         );
         (Some(task), Some(stop_tx))
     } else {
@@ -681,6 +739,10 @@ struct WriterState {
     fence: u64,
     /// How far back `GET /bars?since=` can repair.
     repair_window_us: u64,
+    /// Re-append open gap notices at this cadence so `KEEP` cannot expire a
+    /// notice that still describes a hole.
+    gap_refresh: Duration,
+    last_gap_refresh: Option<Instant>,
     /// Last computed repair floor and the cutoff it was computed for. The
     /// floor is one MAX(seq) per materialized interval, refreshed at most once
     /// per minute.
@@ -712,7 +774,7 @@ struct WriterState {
     /// wide is a local repair candidate and is closed when that exact window
     /// is durably rewritten. Any other range records lost inputs and only an
     /// explicit external repair may close it.
-    open_gaps: HashMap<String, BTreeSet<(u64, u64)>>,
+    open_gaps: HashMap<String, BTreeSet<GapKey>>,
     /// Last observed per-symbol tap drop counter. A newer drop means a trade
     /// never reached this writer, so that symbol's event-time completeness is
     /// unknown.
@@ -1134,7 +1196,7 @@ impl WriterState {
         if self
             .open_gaps
             .get(&key.0)
-            .is_some_and(|gaps| gaps.contains(&range))
+            .is_some_and(|gaps| has_open_gap(gaps, interval_ms, range.0, range.1))
         {
             tracing::warn!(
                 symbol = %key.0,
@@ -1145,14 +1207,26 @@ impl WriterState {
             );
             return;
         }
-        if let Err(error) = state::append_gap(store, &key.0, range.0, range.1, true).await {
+        if let Err(error) = state::append_gap(
+            store,
+            &key.0,
+            range.0,
+            range.1,
+            true,
+            Some(interval_ms),
+            state::GAP_REASON_LOCAL,
+            reason,
+        )
+        .await
+        {
             tracing::warn!(%error, symbol = %key.0, interval_ms, "late-window gap record failed");
         } else {
             stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
-            self.open_gaps
-                .entry(key.0.clone())
-                .or_default()
-                .insert(range);
+            self.open_gaps.entry(key.0.clone()).or_default().insert((
+                Some(interval_ms),
+                range.0,
+                range.1,
+            ));
         }
         tracing::warn!(
             symbol = %key.0,
@@ -1277,10 +1351,10 @@ impl WriterState {
                     self.gap_probe_at.insert(symbol.clone(), Instant::now());
                     match state::load_gaps(store, &symbol).await {
                         Ok(gaps) => {
-                            let open: BTreeSet<(u64, u64)> = gaps
+                            let open: BTreeSet<GapKey> = gaps
                                 .into_iter()
                                 .filter(|gap| gap.open)
-                                .map(|gap| (gap.start_us, gap.end_us))
+                                .map(|gap| (gap.interval_ms, gap.start_us, gap.end_us))
                                 .collect();
                             if open.is_empty() {
                                 self.durable_gap_symbols.remove(&symbol);
@@ -1325,14 +1399,25 @@ impl WriterState {
                     .is_none_or(|persisted| *persisted < loss_at)
             {
                 let end = loss_range_end(loss_at, candidate_watermark);
-                match state::append_gap(store, &symbol, loss_at, end, true).await {
+                match state::append_gap(
+                    store,
+                    &symbol,
+                    loss_at,
+                    end,
+                    true,
+                    None,
+                    state::GAP_REASON_FEED,
+                    "feed input lost",
+                )
+                .await
+                {
                     Ok(()) => {
                         self.loss_gap_at.insert(symbol.clone(), loss_at);
                         self.durable_gap_symbols.insert(symbol.clone());
                         self.open_gaps
                             .entry(symbol.clone())
                             .or_default()
-                            .insert((loss_at, end));
+                            .insert((None, loss_at, end));
                         stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {
@@ -1684,6 +1769,7 @@ async fn flush_one(
     registry: &Arc<Mutex<Registry>>,
     stats: &Arc<Stats>,
     specs: &HashMap<String, SymbolSpec>,
+    batch_rows: usize,
 ) -> bool {
     let Some(rows) = writer.pending.remove(key) else {
         return true;
@@ -1712,12 +1798,16 @@ async fn flush_one(
         stats
             .history_decimal_rejected
             .fetch_add(1, Ordering::Relaxed);
+        let gap_end_us = row.ts_us.saturating_add(interval_ms.saturating_mul(1_000));
         if let Err(gap_error) = state::append_gap(
             store,
             symbol,
             row.ts_us,
-            row.ts_us.saturating_add(interval_ms.saturating_mul(1_000)),
+            gap_end_us,
             true,
+            Some(interval_ms),
+            state::GAP_REASON_LOCAL,
+            "decimal rejected",
         )
         .await
         {
@@ -1728,10 +1818,7 @@ async fn flush_one(
                 .open_gaps
                 .entry(symbol.to_string())
                 .or_default()
-                .insert((
-                    row.ts_us,
-                    row.ts_us.saturating_add(interval_ms.saturating_mul(1_000)),
-                ));
+                .insert((Some(interval_ms), row.ts_us, gap_end_us));
         }
         tracing::error!(
             %error,
@@ -1747,10 +1834,17 @@ async fn flush_one(
     let rows = valid;
     let lock = merge_locks.lock(symbol);
     let merge = lock.lock().await;
-    if let Err(error) = store
-        .upsert_fenced(interval_ms, symbol, &rows, writer.fence)
-        .await
-    {
+    let mut upsert_error = None;
+    for chunk in rows.chunks(batch_rows.max(1)) {
+        if let Err(error) = store
+            .upsert_fenced(interval_ms, symbol, chunk, writer.fence)
+            .await
+        {
+            upsert_error = Some(error);
+            break;
+        }
+    }
+    if let Some(error) = upsert_error {
         if error.kind() == io::ErrorKind::PermissionDenied {
             writer.fence_out(symbol, "stale storage fence");
             drop(merge);
@@ -1834,14 +1928,25 @@ async fn flush_one(
         if !writer
             .open_gaps
             .get(symbol)
-            .is_some_and(|gaps| gaps.contains(&range))
+            .is_some_and(|gaps| gaps.contains(&(Some(interval_ms), range.0, range.1)))
         {
             continue;
         }
-        match state::append_gap(store, symbol, range.0, range.1, false).await {
+        match state::append_gap(
+            store,
+            symbol,
+            range.0,
+            range.1,
+            false,
+            Some(interval_ms),
+            state::GAP_REASON_LOCAL,
+            "sealed window rewritten",
+        )
+        .await
+        {
             Ok(()) => {
                 let now_empty = if let Some(gaps) = writer.open_gaps.get_mut(symbol) {
-                    gaps.remove(&range);
+                    gaps.remove(&(Some(interval_ms), range.0, range.1));
                     gaps.is_empty()
                 } else {
                     false
@@ -1920,9 +2025,19 @@ async fn flush_one(
             guard
                 .bar_quote
                 .insert((interval_ms, record.window_start_ms), row.quote_volume);
+            guard
+                .bar_rev
+                .insert((interval_ms, record.window_start_ms), row.rev.max(0) as u32);
         }
-        let payload =
-            protocol::kline_payload(spec, &record, row.quote_volume, last_ts_ms, row.sealed);
+        let payload = protocol::kline_payload(
+            spec,
+            &record,
+            row.quote_volume,
+            last_ts_ms,
+            row.sealed,
+            row.seq,
+            row.rev.max(0) as u32,
+        );
         if registry
             .lock()
             .expect("registry lock")
@@ -1968,6 +2083,14 @@ mod tests {
             ordinal: 0,
             market_seq: log,
         }
+    }
+
+    #[test]
+    fn gap_refresh_is_periodic_and_zero_disables() {
+        assert!(!gap_refresh_due(None, Duration::from_secs(60)));
+        let past = Instant::now() - Duration::from_secs(61);
+        assert!(gap_refresh_due(Some(past), Duration::from_secs(60)));
+        assert!(!gap_refresh_due(Some(past), Duration::ZERO));
     }
 
     #[test]

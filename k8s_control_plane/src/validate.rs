@@ -305,6 +305,67 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
 
         let mut group_names = BTreeSet::new();
         let mut stream_ranges: Vec<(u16, u16, &str, &str)> = Vec::new();
+        if let Some(history) = &service.spec.history {
+            if history.vgroups == 0 {
+                report.error(
+                    "market_data_history_vgroups",
+                    object,
+                    "history vgroups must be at least 1",
+                );
+            }
+            if history.replica == 0 {
+                report.error(
+                    "market_data_history_replica",
+                    object,
+                    "history replica must be at least 1",
+                );
+            }
+            if history.replica > history.vgroups {
+                report.error(
+                    "market_data_history_replica",
+                    object,
+                    format!(
+                        "history replica {} exceeds vgroups {}",
+                        history.replica, history.vgroups
+                    ),
+                );
+            }
+            if history.keep_days == 0 {
+                report.error(
+                    "market_data_history_keep",
+                    object,
+                    "history KEEP must be at least one day",
+                );
+            }
+            if !history.read_only && history.auto_create && history.replica < 3 {
+                report.warn(
+                    "market_data_history_replica",
+                    object,
+                    format!(
+                        "history database replica {} is not HA; production should use replica 3",
+                        history.replica
+                    ),
+                );
+            }
+            if let Some(cidr) = &history.lease_api_cidr
+                && !valid_cidr(cidr)
+            {
+                report.error(
+                    "market_data_history_lease_cidr",
+                    object,
+                    format!("invalid leaseApiCidr {cidr:?}"),
+                );
+            }
+            if let Some(ports) = &history.lease_api_ports
+                && (ports.is_empty() || ports.contains(&0))
+            {
+                report.error(
+                    "market_data_history_lease_ports",
+                    object,
+                    "leaseApiPorts must be a non-empty list of TCP ports",
+                );
+            }
+        }
         let service_channel = service.spec.transport.channel.as_deref().unwrap_or("");
         for group in &service.spec.effective_feed_groups() {
             if group.name.trim().is_empty() || !group_names.insert(group.name.clone()) {
@@ -864,6 +925,19 @@ fn validate_trading_terminals(catalog: &Catalog, report: &mut Report) {
             );
         }
     }
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(address) = address.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    prefix <= if address.is_ipv4() { 32 } else { 128 }
 }
 
 fn plausible_ingress_host(host: &str) -> bool {

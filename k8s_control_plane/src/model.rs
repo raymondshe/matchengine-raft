@@ -1005,12 +1005,66 @@ pub struct MarketDataHistory {
     pub read_only: bool,
     #[serde(default = "default_history_database")]
     pub database: String,
+    /// TDengine vgroups allocated when the writer creates the database.
+    #[serde(default = "default_history_vgroups")]
+    pub vgroups: u32,
+    /// TDengine replica count. Production uses 3; the lab uses 1.
+    #[serde(default = "default_history_replica")]
+    pub replica: u32,
+    /// Database KEEP in days.
+    #[serde(default = "default_history_keep_days")]
+    pub keep_days: u32,
+    /// Create the database/stables on startup. Set false for an
+    /// operator-managed schema; startup then verifies it without DDL.
+    #[serde(default = "default_history_auto_create")]
+    pub auto_create: bool,
     #[serde(default = "default_history_seal_lag_ms")]
     pub seal_lag_ms: u64,
+    /// Narrow API-server CIDR for Lease writes; empty keeps the lab fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_api_cidr: Option<String>,
+    /// API-server ports for Lease writes. Unset keeps all ports for the lab
+    /// CNI; production should set `[443, 6443]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_api_ports: Option<Vec<u16>>,
     /// Opt-in single-writer coordination. A non-empty prefix creates one
     /// Kubernetes Lease per symbol (`<prefix>-<symbol>`); readers take none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_prefix: Option<String>,
+}
+
+impl Default for MarketDataHistory {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            read_only: false,
+            database: default_history_database(),
+            vgroups: default_history_vgroups(),
+            replica: default_history_replica(),
+            keep_days: default_history_keep_days(),
+            auto_create: default_history_auto_create(),
+            seal_lag_ms: default_history_seal_lag_ms(),
+            lease_api_cidr: None,
+            lease_api_ports: None,
+            lease_prefix: None,
+        }
+    }
+}
+
+fn default_history_vgroups() -> u32 {
+    1
+}
+
+fn default_history_replica() -> u32 {
+    1
+}
+
+fn default_history_keep_days() -> u32 {
+    3_650
+}
+
+fn default_history_auto_create() -> bool {
+    true
 }
 
 fn default_history_database() -> String {

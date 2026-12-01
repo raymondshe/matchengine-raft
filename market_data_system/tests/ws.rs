@@ -306,6 +306,30 @@ async fn wait_ready(addr: &str) {
     panic!("service did not become ready");
 }
 
+async fn wait_metric(addr: &str, key: &str, minimum: u64) -> Value {
+    for _ in 0..200 {
+        let (_, body) = http_get(addr, "/metrics").await;
+        let metrics: Value = serde_json::from_str(&body).expect("metrics JSON");
+        if metrics[key].as_u64().unwrap_or(0) >= minimum {
+            return metrics;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("metric {key} did not reach {minimum}");
+}
+
+async fn wait_unhealthy(addr: &str) -> (u16, Value) {
+    for _ in 0..200 {
+        let (status, body) = http_get(addr, "/health").await;
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if status == 503 {
+            return (status, value);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("service did not become unhealthy");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serves_snapshots_streams_and_conflated_depth() {
     let config = Config::for_test("127.0.0.1:0");
@@ -1221,6 +1245,280 @@ async fn kline_endpoints_reject_invalid_intervals_before_store_access() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconfigured_symbol_id_quarantines_the_feed() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    let mut bad = trade(2);
+    bad.symbol_id = 9;
+    tx.send(Ok(bad)).await.unwrap();
+    let metrics = wait_metric(&running.addr, "feed_identity_rejections", 1).await;
+    assert_eq!(1, metrics["feed_identity_rejections"]);
+
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "{body}");
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    let error = ready["symbols"]["eurusd"]["semantic_error"]
+        .as_str()
+        .expect("semantic error");
+    assert!(error.contains("symbol_id"), "{error}");
+
+    // A data-contract violation does not kill the process task; it makes the
+    // symbol not ready until an operator fixes the feed.
+    let (health, _) = http_get(&running.addr, "/health").await;
+    assert_eq!(200, health);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_body_mismatch_quarantines_the_feed() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    let mut wrong = bbo(2);
+    wrong.stream = STREAM_TRADE;
+    tx.send(Ok(wrong)).await.unwrap();
+    wait_metric(&running.addr, "feed_stream_mismatches", 1).await;
+
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "{body}");
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    let error = ready["symbols"]["eurusd"]["semantic_error"]
+        .as_str()
+        .expect("semantic error");
+    assert!(error.contains("stream"), "{error}");
+    let (health, _) = http_get(&running.addr, "/health").await;
+    assert_eq!(200, health);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_for_another_configured_symbol_are_ignored() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.symbols.push(SymbolSpec {
+        symbol: "btcusdt".to_string(),
+        symbol_id: 1,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    });
+    let (eur_tx, eur_source) = channel_source(16);
+    let (btc_tx, btc_source) = channel_source(16);
+    eur_tx.send(Ok(snapshot(0))).await.unwrap();
+    let mut btc_snapshot = snapshot(0);
+    btc_snapshot.symbol_id = 1;
+    btc_tx.send(Ok(btc_snapshot)).await.unwrap();
+    let running = start(
+        config.clone(),
+        vec![
+            (config.symbols[0].clone(), eur_source),
+            (config.symbols[1].clone(), btc_source),
+        ],
+    )
+    .await
+    .expect("service");
+    wait_ready(&running.addr).await;
+
+    let mut foreign = trade(2);
+    foreign.symbol_id = 1;
+    eur_tx.send(Ok(foreign)).await.unwrap();
+    let metrics = wait_metric(&running.addr, "feed_foreign_frames", 1).await;
+    assert_eq!(0, metrics["feed_identity_rejections"]);
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(200, status, "{body}");
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    assert!(ready["symbols"]["eurusd"]["semantic_error"].is_null());
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_feed_task_exit_fails_health_and_readiness() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(16);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    drop(tx);
+    let (status, health) = wait_unhealthy(&running.addr).await;
+    assert_eq!(503, status);
+    assert_eq!("degraded", health["status"]);
+    assert_eq!(false, health["tasks"]["feed:eurusd"]["running"]);
+    assert!(
+        health["tasks"]["feed:eurusd"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+
+    let (status, body) = http_get(&running.addr, "/ready").await;
+    assert_eq!(503, status, "{body}");
+    let ready: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(false, ready["ready"]);
+    assert_eq!(false, ready["tasks_healthy"]);
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_rejects_duplicate_symbol_ids_and_mismatched_sources() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.symbols.push(SymbolSpec {
+        symbol: "btcusdt".to_string(),
+        symbol_id: 0,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    });
+    let (_eur_tx, eur_source) = channel_source(8);
+    let (_btc_tx, btc_source) = channel_source(8);
+    let error = match start(
+        config.clone(),
+        vec![
+            (config.symbols[0].clone(), eur_source),
+            (config.symbols[1].clone(), btc_source),
+        ],
+    )
+    .await
+    {
+        Ok(running) => {
+            running.shutdown().await;
+            panic!("duplicate symbol ids were accepted");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("duplicate configured symbol id"),
+        "{error}"
+    );
+
+    let config = Config::for_test("127.0.0.1:0");
+    let (_tx, source) = channel_source(8);
+    let mut mismatch = config.symbols[0].clone();
+    mismatch.symbol_id = 9;
+    let error = match start(config, vec![(mismatch, source)]).await {
+        Ok(running) => {
+            running.shutdown().await;
+            panic!("mismatched source spec was accepted");
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the configured symbol"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_subscription_budget_rejects_across_connections() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.max_subscriptions = 1;
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+
+    let (mut first, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("first connect");
+    first
+        .send(Message::text(
+            r#"{"method":"SUBSCRIBE","params":["eurusd@trade"],"id":1}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(wait_result(&mut first, 1).await["result"].is_null());
+
+    let (mut second, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("second connect");
+    second
+        .send(Message::text(
+            r#"{"method":"SUBSCRIBE","params":["eurusd@bookTicker"],"id":2}"#,
+        ))
+        .await
+        .unwrap();
+    let rejection = wait_result(&mut second, 2).await;
+    assert_eq!(2, rejection["code"], "{rejection}");
+
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    assert_eq!(1, metrics["subscriptions"]);
+    assert_eq!(1, metrics["subscription_rejections"]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_connection_prunes_registry_keys() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+    {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+            .await
+            .expect("connect");
+        ws.send(Message::text(
+            r#"{"method":"SUBSCRIBE","params":["eurusd@bookTicker"],"id":1}"#,
+        ))
+        .await
+        .unwrap();
+        assert!(wait_result(&mut ws, 1).await["result"].is_null());
+    }
+    for _ in 0..200 {
+        let (_, body) = http_get(&running.addr, "/metrics").await;
+        let metrics: Value = serde_json::from_str(&body).unwrap();
+        if metrics["subscriptions"] == 0 && metrics["streams"] == 0 {
+            running.shutdown().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    panic!("closed connection leaked registry entries: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_is_answered_and_binary_frames_are_rejected() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect");
+    ws.send(Message::Ping(vec![7])).await.unwrap();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("pong timed out")
+            .expect("socket closed")
+            .expect("websocket error");
+        match frame {
+            Message::Pong(payload) => {
+                assert_eq!(vec![7], payload);
+                break;
+            }
+            Message::Text(_) | Message::Ping(_) => continue,
+            other => panic!("unexpected frame before pong: {other:?}"),
+        }
+    }
+
+    ws.send(Message::Binary(vec![1, 2, 3])).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("close timed out")
+        .expect("socket closed")
+        .expect("websocket error");
+    match frame {
+        Message::Close(Some(reason)) => assert_eq!(1003, u16::from(reason.code)),
+        other => panic!("expected unsupported-data close, got {other:?}"),
+    }
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_idle_heartbeats_are_forwarded() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(8);
@@ -1336,6 +1634,9 @@ async fn kline_subscribe_replays_retained_bars() {
     assert_eq!(2_000, bars[1]["k"]["t"]);
     assert_eq!(false, bars[1]["k"]["x"]);
     assert_eq!("1.088", bars[1]["k"]["c"]);
+    assert_eq!(1, bars[0]["k"]["seq"]);
+    assert_eq!(2, bars[1]["k"]["seq"]);
+    assert_eq!(0, bars[0]["k"]["rev"]);
     // A replayed frame is stamped with the bar's own last trade time, not with
     // the newest frame the service has seen (which is 3_000 here).
     assert_eq!(

@@ -4639,6 +4639,7 @@ mod tests {
             database: "market_bars".to_string(),
             seal_lag_ms: 1_500,
             lease_prefix: None,
+            ..Default::default()
         });
         catalog
             .market_data_services

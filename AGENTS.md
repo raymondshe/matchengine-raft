@@ -257,15 +257,37 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
   `--history-lease-prefix` (`<prefix>-<symbol>`): a multi-symbol writer gates flushes, cursor writes
   and REST backfill per symbol, and the renderer mounts a service-account token only on Lease-guarded
   writers. The REST tail (`--history-rest-tail`) backfills missing closed windows from a
-  Binance-compatible endpoint with a request-weight budget and `bar_gaps` brackets; `/klines` and
-  `/bars` return `409` with `X-Bar-Open-Gaps` for a range that overlaps an open gap, and
-  `/bars?since=` returns `410` with `X-Bar-Oldest-Seq` at or below the persisted repair floor.
+  Binance-compatible endpoint with a request-weight budget and `bar_gaps` brackets. `bar_gaps`
+  notices carry an interval (`1s`/`1m`/`5m`, NULL = all), reason and detail, so a 1s hole does not
+  block a 1m read. Native `/bars` returns `409` with `X-Bar-Open-Gaps` for a range that overlaps an
+  open gap; `/klines` keeps the dense Binance array and adds the same header. `/bars?since=` returns
+  `410` with `X-Bar-Oldest-Seq` at or below the persisted repair floor. Live and replayed kline
+  frames carry additive `k.seq`/`k.rev`. `auto_create=false` verifies the operator-managed database
+  (precision/KEEP/replica/vgroups/cache), stables, child tables and `schema_version` without DDL;
+  `MarketDataHistory` renders `replica`/`vgroups`/`keepDays`/`autoCreate`/`leaseApiCidr`/`leaseApiPorts`.
+  History pods carry `matching.io/role: market-data` for the TDengine HA policy; UTC `1d`/`3d`
+  rollups use fixed `INTERVAL(24h)`/`INTERVAL(72h)` and open gap notices refresh daily.
+  Startup rejects duplicate symbol ids, duplicate/mismatched
+  sources and unsafe NATS subject prefixes; each frame's `symbol_id`/stream/body are validated,
+  frames for another configured symbol on a shared transport are ignored, and an unconfigured id or
+  stream/body mismatch quarantines the symbol (`/ready` fails, sticky `semantic_error`). Feed,
+  history writer/spool/REST and HTTP tasks have drop guards: a critical task exit makes `/health`
+  return `503` and the binary exits for a k8s restart; `/ready` also reports task health.
+  WebSocket admission is a CAS permit (`--max-connections`), the registry enforces a process-wide
+  receiver budget (`--max-subscriptions`, default 16,384), one multiplexed `StreamMap` forward task
+  serves every subscription on a connection, kline subscriptions are limited to configured
+  intervals, and outbound frames/control/snapshots reserve per-connection
+  (`--max-queue-bytes`, 1 MiB) and process (`--max-total-queue-bytes`, 256 MiB) byte budgets.
+  Writes/pings/pongs/closes have `--write-timeout-secs`; queue overflow closes with `1013`; all
+  inbound frames count toward the 5/s limiter and client Ping gets Pong. `/klines` and `/bars` admit
+  at most `--max-history-queries` concurrent TDengine queries, and history flushes are chunked at
+  `--tdengine-batch-rows`.
   Leases and REST tail are opt-in. The archive importer, reconciler, reader HPAs, time-zone anchors
   and three-dnode HA remain design/work items.
   The OrbStack lab wires it up with `k8s_control_plane/deploy/tdengine.yaml` (single dnode plus an
   IPv4 bridge for `taosadapter`, data on an 8 Gi `local-path` PVC so an eviction does not wipe the
   bar history), `MarketDataService.spec.history`, market-data image
-  `history-arm64-v4` and terminal image `arm64-v4`, so the terminal chart seeds from TDengine.
+  `history-arm64-v24` and terminal image `arm64-v5`, so the terminal chart seeds from TDengine.
   Measured ingest/query/precision numbers are §12. The reference-API measurements it builds on are
   in `docs/THIRD_PARTY_INVESTIGATION.md` Part VII.
 - `docs/FEE_DEDUCTION.md` documents the implemented base/quote volume semantics,

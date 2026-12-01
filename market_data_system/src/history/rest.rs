@@ -173,7 +173,7 @@ pub struct RestTail {
     /// high-water mark; the close is retried on the next poll so a transient
     /// failure cannot leave the gap open forever. A process restart drops this
     /// list and fails closed: the durable gap stays open until an exact repair.
-    pending_closes: Mutex<Vec<(String, u64, u64)>>,
+    pending_closes: Mutex<Vec<(String, u64, u64, u64)>>,
 }
 
 impl RestTail {
@@ -205,12 +205,12 @@ impl RestTail {
     /// start of every backfill poll, including an empty range, so the retry is
     /// not coupled to the high-water mark that has already advanced past them.
     async fn retry_pending_closes(&self, store: &HistoryStore, symbol: &str) {
-        let pending: Vec<(u64, u64)> = {
+        let pending: Vec<(u64, u64, u64)> = {
             let mut queued = self.pending_closes.lock().expect("pending close lock");
             let mut mine = Vec::new();
-            queued.retain(|(queued_symbol, start, end)| {
+            queued.retain(|(queued_symbol, interval_ms, start, end)| {
                 if queued_symbol == symbol {
-                    mine.push((*start, *end));
+                    mine.push((*interval_ms, *start, *end));
                     false
                 } else {
                     true
@@ -218,10 +218,22 @@ impl RestTail {
             });
             mine
         };
-        for (start, end) in pending {
-            match state::append_gap(store, symbol, start, end, false).await {
+        for (interval_ms, start, end) in pending {
+            match state::append_gap(
+                store,
+                symbol,
+                start,
+                end,
+                false,
+                Some(interval_ms),
+                state::GAP_REASON_IMPORT,
+                "rest tail",
+            )
+            .await
+            {
                 Ok(()) => tracing::info!(
                     %symbol,
+                    interval_ms,
                     start_us = start,
                     end_us = end,
                     "REST tail closed a previously unclosed gap"
@@ -230,22 +242,29 @@ impl RestTail {
                     tracing::warn!(
                         %error,
                         %symbol,
+                        interval_ms,
                         start_us = start,
                         end_us = end,
                         "REST tail gap close retry failed; will retry"
                     );
-                    self.queue_close(symbol, start, end);
+                    self.queue_close(symbol, interval_ms, start, end);
                 }
             }
         }
     }
 
-    fn queue_close(&self, symbol: &str, start_us: u64, end_us: u64) {
+    fn queue_close(&self, symbol: &str, interval_ms: u64, start_us: u64, end_us: u64) {
         let mut queued = self.pending_closes.lock().expect("pending close lock");
-        if !queued.iter().any(|(queued_symbol, start, end)| {
-            queued_symbol == symbol && *start == start_us && *end == end_us
-        }) {
-            queued.push((symbol.to_string(), start_us, end_us));
+        if !queued
+            .iter()
+            .any(|(queued_symbol, queued_interval, start, end)| {
+                queued_symbol == symbol
+                    && *queued_interval == interval_ms
+                    && *start == start_us
+                    && *end == end_us
+            })
+        {
+            queued.push((symbol.to_string(), interval_ms, start_us, end_us));
         }
     }
 
@@ -506,7 +525,17 @@ impl RestTail {
             .last()
             .map(|row| row.ts_us.saturating_add(width_us))
             .unwrap_or(start);
-        state::append_gap(store, symbol, start, end, true).await?;
+        state::append_gap(
+            store,
+            symbol,
+            start,
+            end,
+            true,
+            Some(interval_ms),
+            state::GAP_REASON_IMPORT,
+            "rest tail",
+        )
+        .await?;
         if let Err(error) = store
             .upsert_fenced(interval_ms, symbol, group, self.fence)
             .await
@@ -514,7 +543,18 @@ impl RestTail {
             tracing::warn!(%error, %symbol, "REST tail upsert failed; gap left open");
             return Err(error);
         }
-        if let Err(error) = state::append_gap(store, symbol, start, end, false).await {
+        if let Err(error) = state::append_gap(
+            store,
+            symbol,
+            start,
+            end,
+            false,
+            Some(interval_ms),
+            state::GAP_REASON_IMPORT,
+            "rest tail",
+        )
+        .await
+        {
             // The rows are durable, so this poll is complete; the gap stays
             // open (fail-closed) until the retry succeeds.
             tracing::warn!(
@@ -524,7 +564,7 @@ impl RestTail {
                 end_us = end,
                 "REST tail gap close failed; queued for retry"
             );
-            self.queue_close(symbol, start, end);
+            self.queue_close(symbol, interval_ms, start, end);
         }
         Ok(group.len())
     }
@@ -542,11 +582,13 @@ pub fn spawn(
     owns: HashMap<String, Arc<AtomicBool>>,
     stats: Arc<Stats>,
     mut stop: watch::Receiver<bool>,
+    task_health: Arc<crate::task::TaskHealth>,
 ) -> JoinHandle<()> {
     let poll_secs = config.rest_tail_poll_secs.max(5);
     let repair_us = config.repair_window_secs.saturating_mul(1_000_000);
     let seal_lag_us = config.seal_lag_ms.saturating_mul(1_000);
     tokio::spawn(async move {
+        let _guard = task_health.guard("history-rest");
         let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;

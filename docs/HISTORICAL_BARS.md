@@ -33,11 +33,12 @@ tables and accessors, late-sealed-window revision auditing, and the native `GET 
 tail / gap recovery** path (`--history-rest-tail`) are implemented on top of that foundation: each
 writer acquires one Lease per symbol it serves, pauses flushes and cursor writes per symbol when a
 Lease is lost, records feed-position discontinuities in `bar_gaps`, and backfills closed windows
-with no stored row from a Binance-compatible REST endpoint (source=rest, rate-budgeted). `/klines`
-and `/bars` fail closed with `409` and `X-Bar-Open-Gaps` when a requested range overlaps an open
-gap, and `/bars?since=` rejects cursors at or below the published repair floor with `410`. Still
-deferred: the archive importer and reconciler, time-zone and `1w`/`1M` windows, reader HPAs,
-backup and the three-dnode deployment. The sections below describe the complete target; §17 marks
+with no stored row from a Binance-compatible REST endpoint (source=rest, rate-budgeted). `/bars`
+fails closed with `409` and `X-Bar-Open-Gaps` when a requested range overlaps an open gap, while
+`/klines` keeps the dense reference array and surfaces the same gap in that header. `/bars?since=`
+rejects cursors at or below the published repair floor with `410`. Still deferred: the archive
+importer and reconciler, time-zone and `1w`/`1M` windows, reader HPAs, backup and the three-dnode
+deployment. The sections below describe the complete target; §17 marks
 which phase each piece belongs to.
 
 The store is **TDengine**. Bars are written as exact `DECIMAL(38,18)` rows and read back as exact
@@ -154,8 +155,9 @@ unchanged. The additions are backward-compatible fields and endpoints.
   TDengine keeps three replicas; a restart resumes from a persisted trade cursor; a revision is an
   audited upsert.
 - G4. **Provable completeness.** A live consumer can detect and repair a missed frame; a batch
-  consumer can verify a range is sealed; a query that spans a known ingestion gap returns `409`
-  with the gap rather than a silently flat stretch.
+  consumer can verify a range is sealed; the native `GET /bars` query that spans a known ingestion
+  gap returns `409` with the gap rather than a silently flat stretch. `GET /klines` keeps the
+  reference behaviour (a dense array) and surfaces the same gap in `X-Bar-Open-Gaps`.
 - G5. **Bulk seeding from `data.binance.vision`** and tail correction from REST, both idempotent
   and both funnelled through one merge rule.
 - G6. **No matching-path impact.** The service consumes the asynchronous feed; a slow or dead
@@ -427,6 +429,7 @@ market_data_system/src/
 | `--lease-name` | `historical-bars/<cell>` | new | single-writer coordination |
 | `--replay-bars` | 500 | new | WS snapshot depth |
 | `--repair-window-secs` | 3600 | new | how far back `/bars?since=` can repair |
+| `--history-gap-refresh-secs` | 86400 | new | re-append open gap notices so they outlive `KEEP` (0 disables) |
 | `--max-seal-lag-secs` | 120 | new | `/ready` seal-lag bound |
 | `--bootstrap-buffer-bytes` | 64 MiB | new | trades buffered while a subscriber's snapshot query runs |
 | `--feed-timeout-secs` | 30 | existing | feed freshness bound for `/ready` |
@@ -486,8 +489,8 @@ PVC for the spool; readers need nothing.
 - **Production.** Three dnodes and three mnodes, `REPLICA 3`, `VGROUPS` sized to the host count.
   Each vgroup is a Raft group; the connector follows the vnode leader through `taosAdapter`, so a
   dnode failure is a brief retry, not a data loss. TDengine's Helm chart or operator owns the
-  cluster lifecycle; `MarketDataService.history` only carries the DSN, database, replica and
-  `KEEP`.
+  cluster lifecycle; `MarketDataService.history` carries the DSN, database, replica, vgroups,
+  `KEEP`, auto-create mode and optional Lease API CIDR/ports.
 - **Network.** Only market-data pods may reach 6041 (NetworkPolicy). The engine, the order system
   and the terminal never see the DSN.
 
@@ -720,7 +723,7 @@ deployments; `3m` always reads `bars_1m`:
 | `5m` | `bars_5m` | none (raw rows) |
 | `3m` | `bars_1m` | `INTERVAL(3m)` |
 | `15m`, `30m`, `1h` … `12h` | `bars_5m` (fallback `bars_1m`) | `INTERVAL(width)` |
-| `1d`, `3d` (UTC) | `bars_5m` (fallback `bars_1m`) | `INTERVAL(1d)` / `INTERVAL(3d)` |
+| `1d`, `3d` (UTC) | `bars_5m` (fallback `bars_1m`) | `INTERVAL(24h)` / `INTERVAL(72h)` — fixed width, independent of the server timezone |
 | `1d`, `3d` (`timeZone=±HH:MM`) | `bars_5m` (fallback `bars_1m`) | `INTERVAL(width, (24h - tz) mod 24h)` |
 | `1w` (UTC) | `bars_5m` (fallback `bars_1m`) | `INTERVAL(1w, 4d)` — Monday 00:00 |
 | `1w` (`timeZone=±HH:MM`) | `bars_5m` (fallback `bars_1m`) | `INTERVAL(1w, (96h - tz) mod 168h)` |
@@ -811,7 +814,7 @@ source, and it is never "now":
 | imported closed | `close_time` (window end) | the source publishes no last-trade time; the window end is deterministic and inside the bar |
 | synthetic, closed (empty window) | `close_time` | the bar's flat content became true when the window ended |
 | synthetic, open (empty window) | `open_time` | nothing has happened yet, so the content became true at the window start — using the close would put `E` in the future for a `1d` bar |
-| `klineSnapshot` replay | the bar's own value above | a replayed frame keeps the bar's time, never the socket's |
+| Subscribe replay | the bar's own value above | a replayed frame keeps the bar's time, never the socket's |
 
 `E` therefore always satisfies `t <= E <= T`, never exceeds the newest engine time known to the
 writer, and is never "now".
@@ -1091,14 +1094,17 @@ CREATE STABLE IF NOT EXISTS market_bars.bar_gaps (
   gap_start  TIMESTAMP,             -- first missing window, inclusive
   gap_end    TIMESTAMP,             -- exclusive
   open       BOOL,                  -- true = hole exists; a repair appends open=false
-  reason     TINYINT,               -- 1 spool lost, 2 feed gap, 3 import missing
+  i          VARCHAR(16),           -- '1s' / '1m' / '5m'; NULL = every interval
+  reason     TINYINT,               -- 1 local re-derivation/spool, 2 feed gap, 3 import missing
   detail     VARCHAR(256)
-) TAGS (symbol VARCHAR(32), interval VARCHAR(4));
+) TAGS (symbol VARCHAR(32));
 
-> **Implemented 2026-12-01:** the live `bar_gaps` stable is `(ts, gap_start, gap_end, open)` tagged
-> by `symbol` only. `interval`, `reason` and `detail` remain the target schema (MDS-I05). Until they
-> exist, an input-loss range is held open until an explicit exact repair; only an exact sealed
-> one-window rewrite closes a local late-window or poison gap.
+> **Implemented 2026-12-01:** `i`, `reason` and `detail` are data columns (not tags) so an
+> existing `bar_gaps` stable can be upgraded in place with `ALTER STABLE ... ADD COLUMN`; legacy
+> rows have NULL in all three and are therefore treated as feed-wide. The read-only fallback also
+> accepts the legacy four-column shape if a newer reader starts before the writer migrates the
+> schema. Interval scoping is enforced in the query path, so a 1s hole does not block a 1m read,
+> while a 1m hole still blocks a derived 30m read because it is rolled up from that source.
 
 CREATE STABLE IF NOT EXISTS market_bars.bar_revisions (
   at        TIMESTAMP,              -- revision time (writer clock), audit only
@@ -1133,7 +1139,8 @@ the earliest stored `1s` row: a checkpoint that is missing or later than the bar
 could seed it from the first trade they observed) is replaced, while an older checkpoint is kept
 because retention can purge rows but cannot move the listing time. `bar_gaps` makes an ingestion
 hole explicit instead of a flat
-stretch; a query whose range overlaps a gap returns `409` with the gap bounds (§8.1). `bar_revisions`
+stretch; a native `/bars` query whose range overlaps a gap returns `409` with the gap bounds
+(§8.1), and `/klines` marks the same overlap in `X-Bar-Open-Gaps`. `bar_revisions`
 is the audit trail; `bar_imports` is the importer's file ledger. `bar_meta.schema_version` is the
 deployment gate.
 
@@ -1261,9 +1268,11 @@ GET /klines?symbol&interval&startTime&endTime&limit
   excludes it.
 - `ORDER BY ts` is explicit. A descending query is used only for the "last N" anchor and is reversed
   before densification; the client never sees a descending array.
-- Empty ranges return `[]` (the reference behaviour). A range that overlaps a `bar_gaps` row, or
-  extends beyond `bar_state.sealed_through` into the past, returns `409` (§8.1). A range before
-  `bar_state.first_ts` is legitimately empty (pre-listing) and returns `[]`.
+- Empty ranges return `[]` (the reference behaviour). A native `/bars` range that overlaps a
+  `bar_gaps` row, or extends beyond `bar_state.sealed_through` into the past, returns `409` (§8.1).
+  `/klines` still returns the dense Binance array and marks overlapping gaps in
+  `X-Bar-Open-Gaps`. A range before `bar_state.first_ts` is legitimately empty (pre-listing) and
+  returns `[]`.
 - The connection pool is per process. Readers use read-only queries; the writer uses the same pool
   for upserts. A reader never writes.
 
@@ -1279,15 +1288,17 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
 - **`bar_gaps`** — append-only and keyed by the time the gap was **noticed**, not by the gap's own
   window: TDengine deletes rows older than `KEEP`, and an unrepaired 2025 hole must not disappear
   from the table in 2035 merely because its bars aged out. `gap_start`/`gap_end` carry the missing
-  range. A gap is closed by a successful repair, which writes a `bar_revisions` record for every
-  repaired bar and then appends a second row with the same `gap_start`, a newer `ts` and
-  `open=false` — the record of the hole survives the repair. Gaps are rare, so the reader loads the
-  symbol's rows and reduces them by `gap_start` (newest `ts` wins); there is no online aggregate to
-  get wrong. Every independent source loss is appended as its own range, so repairing the first
-  cannot clear a later one. Only an exact **sealed-window** rewrite closes a repairable local gap
-  (late-window or poison repair); a multi-window input-loss range stays open until an explicit
-  exact repair. If a REST close fails after its rows are durable, the close is queued and retried on
-  the next poll while the gap remains open (fail-closed).
+  range, `i` scopes it to a materialized interval (NULL means every interval, as for a feed-wide
+  loss or a legacy row), and `reason`/`detail` distinguish local re-derivation, feed loss and
+  import/REST misses. A gap is closed by a successful repair, which writes a `bar_revisions` record
+  for every repaired bar and then appends a second row with the same `(i, gap_start)`, a newer `ts`
+  and `open=false` — the record of the hole survives the repair. Gaps are rare, so the reader loads
+  the symbol's rows and reduces them by `(i, gap_start)` (newest `ts` wins); there is no online
+  aggregate to get wrong. Every independent source loss is appended as its own range, so repairing
+  the first cannot clear a later one. Only an exact **sealed-window** rewrite closes a repairable
+  local gap (late-window or poison repair); a multi-window input-loss range stays open until an
+  explicit exact repair. If a REST close fails after its rows are durable, the close is queued and
+  retried on the next poll while the gap remains open (fail-closed).
 - **`bar_revisions`** — append-only audit. `old_json`/`new_json` are canonical serializations of the
   full bar, so a disputed value can be reconstructed exactly without a second table. TDengine has
   no unique constraint beyond the timestamp, so retry idempotence is explicit: the writer first
@@ -1373,13 +1384,15 @@ stated explicitly because the reference leaves them fuzzy:
   deterministic, unlike an implicit "whichever 1000 the server chose".
 - Every response carries: `X-Bar-Schema: 1`, `X-Bar-Sealed-Through: <ms>`,
   `X-Bar-Revision: <bar_state.revision>`, `ETag: "<revision>-<sealed_through>"`, and `X-Bar-Next`
-  when the range is truncated.
+  when the range is truncated. `X-Bar-Open-Gaps` is present when the requested range overlaps a
+  known ingestion gap.
 - Errors: `400` for an unknown symbol (`-1121`) or interval (`-1120`), an unparseable time zone or
   `limit > 1000`; an empty but valid range returns `[]` (the reference behaviour), not an error;
-  `409` when the range overlaps a known ingestion gap or extends past `sealed_through` into the
-  past (a hole is surfaced, never smoothed over); `410` with `Retry-After` and
-  `X-Bar-Retention-Days` when the range is older than `KEEP` (or, for the `since` form below,
-  when the cursor is below the repair floor).
+  `410` with `Retry-After` and `X-Bar-Retention-Days` when the range is older than `KEEP` (or, for
+  the `since` form below, when the cursor is below the repair floor). A known ingestion gap is not
+  an error here: the dense reference array is still served and the gap is surfaced in
+  `X-Bar-Open-Gaps` so unmodified Binance clients keep working. The native `GET /bars` is the
+  fail-closed endpoint and returns `409` for the same range.
 - A `5xx` from TDengine is a `503` with `Retry-After`, never a partial array. A `SUM` overflow is a
   `500` naming the range; it is a data/query bug, not a transient error.
 
@@ -1410,12 +1423,20 @@ before** the slice start (`ts + width <= sealed_through - --repair-window-secs`)
 refreshes. A coarse window that starts before the boundary but overlaps the slice is not part of
 the floor; `since` returns it because it can still change inside the slice. A cursor above the
 floor therefore proves that every bar changed since the cursor can be repaired; a cursor at or
-below it returns `410` with `X-Bar-Oldest-Seq: repair_floor_seq+1`, and the client takes a
-`klineSnapshot` instead. The floor is computed per materialized interval (1s/1m/5m) and the
+below it returns `410` with `X-Bar-Oldest-Seq: repair_floor_seq+1`, and the client takes a full
+REST snapshot instead. The floor is computed per materialized interval (1s/1m/5m) and the
 maximum is persisted with the writer checkpoint, so a read-only service sees the writer's value.
 
 Imported bars never change after import, so they carry `seq=0` and are not returned by `since`. A
 client that needs them asks for a time range.
+
+Gap notices are interval-scoped. A notice written for `1s` only blocks the 1s series; a feed-wide
+loss (or a legacy row with no interval) blocks every interval, and a derived interval checks the
+1m/5m sources it is rolled up from (so a 1m hole blocks a 30m read). `/bars` and `/bars?since=`
+return `409` with `X-Bar-Open-Gaps` for a native range that overlaps a notice affecting the
+requested interval; `/klines` serves the dense array and reports the same overlap in that header.
+Open notices are re-appended at `--history-gap-refresh-secs` (default one day) so a notice that
+still describes a hole does not age out under the database-wide `KEEP` while the writer is running.
 
 ### 8.3 WebSocket
 
@@ -1424,26 +1445,24 @@ wss://<host>/ws/<symbol>@kline_<interval>
 wss://<host>/stream?streams=<s1>@kline_1s/<s2>@kline_1m
 ```
 
-Protocol is the reference control protocol (`SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`), with
-one addition: on subscribe the server sends
+Protocol is the reference control protocol (`SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`). On
+subscribe the server replays the last `--replay-bars` windows (default 500) as ordinary kline
+frames, ending with the open bar, before the live stream. That is the "cold page load has candles"
+behaviour the market-data service already implements; with history enabled the source is the
+writer's shared ring, which is filled from the same durable rows as `/klines`. There is no separate
+`klineSnapshot` envelope, so a Binance-shaped client that expects `e=kline` frames keeps working; a
+reader that has not finished bootstrap refuses the subscribe with a `503`-equivalent close rather
+than sending a short replay.
 
-```json
-{"e":"klineSnapshot","s":"gbpusd","i":"1m","seq":884422,"bars":[...]}
-```
-
-before the live frames. `bars` holds the last `--replay-bars` windows (default 500) ending with the
-open bar, read from TDengine. That is the "cold page load has candles" behaviour the market-data
-service already implements, but the source is now the shared store rather than a per-process ring;
-a reader that joined at 14:00 answers it immediately.
-
-The snapshot is a single TDengine query plus densification. A reader that has not finished
-bootstrap refuses the subscribe with a `503`-equivalent close rather than sending a short snapshot.
-
-Every live frame is the reference payload plus `"seq"` and `"rev"` inside `k`:
+Every live and replayed frame is the reference payload plus `"seq"` and `"rev"` inside `k`:
 
 ```json
 {"e":"kline","E":...,"s":"gbpusd","k":{...,"x":false,"seq":884431,"rev":0}}
 ```
+
+`seq` is the engine `market_seq` that last changed the bar (for a replayed bar, the stored row's
+`seq`); `rev` is the history revision (0 until corrected). Both fields are additive: clients that
+only understand the reference fields are unaffected.
 
 `E` follows §5.7: the bar's last trade time for a live bar, the window end for an imported or
 synthetic one — never the time the socket happened to write the frame.
@@ -1465,7 +1484,7 @@ streams per connection. A `serverShutdown` control frame precedes a planned rest
 | Read-your-writes (WS → REST) | After a client receives a frame with `(seq, rev)`, a REST read of that `openTime` returns a bar with `rev` at least that value |
 | Monotonic `seq` | Per `(symbol, interval)`, the stored `seq` is the last `market_seq` that changed the bar and never decreases within a deployment |
 | Timestamp provenance | Every `E` is derived from the bar's source — the taker stamp for a live bar, the window end (or the window start for an open empty window) for an import or a synthetic bar — never from the serve clock; re-serving a bar from TDengine preserves its `E` |
-| No silent holes | A query for a range that overlaps `bar_gaps`, or extends past `sealed_through` into the past, returns `409` with the bounds, never a silently shorter or flat array |
+| No silent holes | A native `/bars` query for a range that overlaps `bar_gaps`, or extends past `sealed_through` into the past, returns `409` with the bounds; `/klines` serves the dense reference array with the overlap in `X-Bar-Open-Gaps`, never a silently shorter array |
 | Eventual density | Every requested window inside `[listing, sealed_through]` is returned, as a traded or synthetic bar |
 
 ## 9. Ingest: archive import
@@ -1545,10 +1564,10 @@ late-window or poison repair, including one loaded after restart), so a loss ran
 until an exact repair closes it. Startup loads every open gap and `/history/status` re-reads the
 durable gap table (including on a read-only replica) and reports `input_incomplete`,
 `open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. `429` honours
-`Retry-After` and `418` disables the source for a minute. `/klines` and `/bars` refuse a range that
-overlaps an open gap with `409` and return the overlapping ranges in `X-Bar-Open-Gaps`; a hole is
-never smoothed over with synthetic windows. The archive importer and reconciler that would confirm
-`source=rest` rows remain deferred.
+`Retry-After` and `418` disables the source for a minute. `/bars` refuses a range that overlaps an
+open gap with `409` and returns the overlapping ranges in `X-Bar-Open-Gaps`; `/klines` serves the
+dense reference array and adds the same header. A hole is never smoothed over silently. The archive
+importer and reconciler that would confirm `source=rest` rows remain deferred.
 
 REST is used only for the window between the last archive file and the live feed — typically one
 day, and only when the archive is unavailable or the live feed missed a window.
@@ -1699,7 +1718,7 @@ or 60 `1m` rows — a single-digit-millisecond query.
 | Vgroup leader election | `Redirect`/`NotReady` from the connector | Connector retries; at most one failed query; no data loss (Raft) |
 | Duplicate writer | Lease renewal failure | Second writer stops within 15 s (it checks the Lease before each flush); a brief overlap can only flap the open row, which the live writer's next cadence repairs |
 | Writer crash mid-window | Lease expiry, `bar_state.writer_epoch` changes | Replacement reads the newest row's cursor and resumes; the open row was already durable; a same-pod restart also replays the spool |
-| Trade spool lost or corrupt | Open fails, CRC mismatch, or cursor behind `bar_state` | Record the range in `bar_gaps`, recover from archive/REST where possible, mark `source=rest`, raise `bar_spool_gap_total`; serve `409` for the unrepaired range |
+| Trade spool lost or corrupt | Open fails, CRC mismatch, or cursor behind `bar_state` | Record the range in `bar_gaps`, recover from archive/REST where possible, mark `source=rest`, raise `bar_spool_gap_total`; serve `409` for the unrepaired native range and `X-Bar-Open-Gaps` on `/klines` |
 | TDengine data loss on one dnode | Replica down, checksum | `REPLICA 3` serves from another copy; a lost vgroup is a restore from backup (open question) |
 | `KEEP` too small | TDengine rejects an old write | Import fails loudly; raise `KEEP` before retrying; never silently skip |
 | Decimal overflow | Ingest guard or DB code 317 | Reject the row, increment `bar_decimal_rejected_total`, alert; never write a truncated value |
@@ -1708,8 +1727,8 @@ or 60 `1m` rows — a single-digit-millisecond query.
 | Late trade into a sealed window | Trade id below the bar's `last_trade` | Revision path (§6.4): audit, `1s` upsert, `1m` re-derive, `rev+1` |
 | Archive file replaced | Content hash change | Re-import that day, diff, revision per changed bar |
 | Query for a range older than `KEEP` | `bar_state.first_ts` / retention check | `410` with `Retry-After` and the retention window |
-| Query overlapping a known gap | `bar_gaps` overlap | `409` with the gap bounds; never a flat stretch |
-| Query beyond `sealed_through` into the past | Watermark comparison | `409`; the writer is behind or the feed is stale |
+| Query overlapping a known gap | `bar_gaps` overlap | Native `/bars`: `409` with the gap bounds; `/klines`: dense array plus `X-Bar-Open-Gaps`; never a silent flat stretch |
+| Query beyond `sealed_through` into the past | Watermark comparison | `409` on the native path; the writer is behind or the feed is stale |
 | `LAST_ROW` cache stale after a leader change | Writer startup only | Fall back to an ordered `ORDER BY ts DESC LIMIT 1`; the live open bar is the writer's row, not a cache guess |
 | Schema version mismatch | `bar_meta.schema_version` | Refuse to start; no mixed-version deployment |
 | Reader bootstrap race | Buffer overflow or snapshot/seq mismatch | Re-query the snapshot and replay again; never join across a hole |
@@ -1771,7 +1790,7 @@ elections are expected and short.
 | Schema | Integration: `CREATE` is idempotent; `bar_meta.schema_version` mismatch refuses to start; `KEEP`/`REPLICA` are verified; the two stable column lists match |
 | Upsert | Integration: the open bar's repeated upserts leave one row; a revision changes `rev` and the audit row; a duplicate writer's second write is a value no-op |
 | Partial failure | Integration: inject one failing group in a multi-group batch; retry; assert the succeeded group was not duplicated and the failed group is present |
-| Gap | Integration: write a `bar_gaps` row and assert a query overlapping it returns `409` with the bounds; repair it and assert the query succeeds |
+| Gap | Integration: write a `bar_gaps` row and assert `/bars` for the affected interval returns `409` with the bounds and `/klines` returns the dense array with `X-Bar-Open-Gaps`; a different interval stays readable; repair it and assert the native query succeeds |
 | Crash | SIGKILL the writer during a flush; restart; reopen must serve either the old or the new row, never a torn value |
 | Failover | Kill the writer mid-window; a replacement (same PVC) must replay the spool and produce a bar identical to an uninterrupted run; a replacement with a fresh PVC must resume from the row cursor and produce the same sealed bars |
 | Fence | Integration/live: a higher persisted `bar_state.fence` rejects the stale writer before the insert; the writer clears pending work and holds finality; restart allocates above the durable fence and recovers. Live btcusdt check on 2026-12-01 raised the fence to 99, observed the stale-writer fence, restarted, and observed fence 100 with finality restored. |

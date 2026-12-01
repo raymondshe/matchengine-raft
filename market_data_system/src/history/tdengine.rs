@@ -4,6 +4,7 @@
 //! they are cast to `VARCHAR`. The serving path never decodes a binary DECIMAL
 //! into a 96-bit client type, and never uses `f64`.
 
+use std::collections::HashMap;
 use std::io;
 
 use reqwest::Client;
@@ -21,6 +22,75 @@ use super::MIN_MS;
 use super::SEC_MS;
 use super::decimal;
 use super::state;
+
+/// One TDengine REST response is buffered before JSON decoding; cap it so a
+/// query cannot allocate an unbounded body under a fixed timeout.
+const MAX_SQL_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const SCHEMA_VERSION: u32 = 1;
+
+const BARS_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("open", "DECIMAL"),
+    ("high", "DECIMAL"),
+    ("low", "DECIMAL"),
+    ("close", "DECIMAL"),
+    ("volume", "DECIMAL"),
+    ("quote_volume", "DECIMAL"),
+    ("taker_base", "DECIMAL"),
+    ("taker_quote", "DECIMAL"),
+    ("trades", "BIGINTUNSIGNED"),
+    ("last_ts", "TIMESTAMP"),
+    ("first_log", "BIGINT"),
+    ("first_ord", "INT"),
+    ("last_log", "BIGINT"),
+    ("last_ord", "INT"),
+    ("rev", "INT"),
+    ("source", "TINYINT"),
+    ("sealed", "BOOL"),
+    ("seq", "BIGINT"),
+];
+const STATE_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("sealed_through", "TIMESTAMP"),
+    ("first_ts", "TIMESTAMP"),
+    ("revision", "BIGINT"),
+    ("repair_floor_seq", "BIGINT"),
+    ("last_log", "BIGINT"),
+    ("last_ord", "INT"),
+    ("writer_epoch", "VARCHAR"),
+    ("fence", "BIGINT"),
+];
+const GAP_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("gap_start", "TIMESTAMP"),
+    ("gap_end", "TIMESTAMP"),
+    ("open", "BOOL"),
+    ("i", "VARCHAR"),
+    ("reason", "TINYINT"),
+    ("detail", "VARCHAR"),
+];
+const REVISION_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("i", "VARCHAR"),
+    ("open_ts", "TIMESTAMP"),
+    ("rev", "INT"),
+    ("old_json", "VARCHAR"),
+    ("new_json", "VARCHAR"),
+    ("source", "VARCHAR"),
+];
+const IMPORT_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("file_name", "VARCHAR"),
+    ("sha256", "VARCHAR"),
+    ("row_count", "BIGINT"),
+    ("status", "VARCHAR"),
+];
+const META_COLUMNS: &[(&str, &str)] = &[
+    ("ts", "TIMESTAMP"),
+    ("schema_version", "INT"),
+    ("created_at", "TIMESTAMP"),
+    ("note", "VARCHAR"),
+];
 
 /// Database KEEP as read back from TDengine, not as requested in configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +166,28 @@ impl HistoryStore {
                 statement.chars().take(180).collect::<String>()
             )));
         }
-        let body: RestResponse = response
-            .json()
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_SQL_RESPONSE_BYTES as u64)
+        {
+            return Err(io::Error::other(format!(
+                "TDengine response exceeds {} bytes (statement: {})",
+                MAX_SQL_RESPONSE_BYTES,
+                statement.chars().take(180).collect::<String>()
+            )));
+        }
+        let bytes = response
+            .bytes()
             .await
+            .map_err(|error| io::Error::other(format!("TDengine response body: {error}")))?;
+        if bytes.len() > MAX_SQL_RESPONSE_BYTES {
+            return Err(io::Error::other(format!(
+                "TDengine response exceeds {} bytes (statement: {})",
+                MAX_SQL_RESPONSE_BYTES,
+                statement.chars().take(180).collect::<String>()
+            )));
+        }
+        let body: RestResponse = serde_json::from_slice(&bytes)
             .map_err(|error| io::Error::other(format!("TDengine response ({status}): {error}")))?;
         let Some(code) = body.code else {
             return Err(io::Error::other(format!(
@@ -176,6 +265,9 @@ impl HistoryStore {
         config: &HistoryConfig,
         symbols: &[SymbolSpec],
     ) -> io::Result<()> {
+        if !config.auto_create {
+            return self.verify_schema(config, symbols).await;
+        }
         let db_name = history_table_name(&self.database);
         let db = valid_identifier(&db_name)?;
         if config.auto_create {
@@ -223,10 +315,31 @@ impl HistoryStore {
         }
         self.sql(
             "CREATE STABLE IF NOT EXISTS bar_gaps (\
-             ts TIMESTAMP, gap_start TIMESTAMP, gap_end TIMESTAMP, open BOOL\
+             ts TIMESTAMP, gap_start TIMESTAMP, gap_end TIMESTAMP, open BOOL, \
+             i VARCHAR(16), reason TINYINT, detail VARCHAR(256)\
              ) TAGS (symbol VARCHAR(32))",
         )
         .await?;
+        // Upgrade an existing gap stable in place. Legacy rows have NULL
+        // interval/reason/detail; NULL interval means every interval.
+        let columns = self.sql("DESCRIBE bar_gaps").await?;
+        for (name, definition) in [
+            ("i", "VARCHAR(16)"),
+            ("reason", "TINYINT"),
+            ("detail", "VARCHAR(256)"),
+        ] {
+            let present = columns.iter().any(|row| {
+                row.first()
+                    .and_then(Value::as_str)
+                    .is_some_and(|column| column == name)
+            });
+            if !present {
+                self.sql(&format!(
+                    "ALTER STABLE bar_gaps ADD COLUMN {name} {definition}"
+                ))
+                .await?;
+            }
+        }
         self.sql(
             "CREATE STABLE IF NOT EXISTS bar_revisions (\
              ts TIMESTAMP, i VARCHAR(16), open_ts TIMESTAMP, rev INT, \
@@ -261,6 +374,171 @@ impl HistoryStore {
                 ))
                 .await?;
             }
+        }
+        self.verify_schema(config, symbols).await
+    }
+
+    /// Verifies an operator-managed schema without issuing DDL or metadata
+    /// writes. Used when `--tdengine-auto-create=false` and by read-only
+    /// services.
+    pub async fn verify_schema(
+        &self,
+        config: &HistoryConfig,
+        symbols: &[SymbolSpec],
+    ) -> io::Result<()> {
+        let db_name = history_table_name(&self.database);
+        let db = valid_identifier(&db_name)?;
+        let rows = self
+            .sql(&format!(
+                "SELECT name, `precision`, `keep`, `replica`, `vgroups`, `cachemodel` \
+                 FROM information_schema.ins_databases WHERE name={}",
+                sql_literal(db)
+            ))
+            .await?;
+        if rows.len() != 1 {
+            return Err(io::Error::other(format!(
+                "TDengine schema verification expected one database row for {db}, got {}",
+                rows.len()
+            )));
+        }
+        let row = &rows[0];
+        if row.len() < 6 {
+            return Err(io::Error::other(format!(
+                "TDengine schema verification short database row: {} columns",
+                row.len()
+            )));
+        }
+        let precision = required_string(&row[1], "database.precision")?;
+        if !precision.eq_ignore_ascii_case("us") {
+            return Err(io::Error::other(format!(
+                "TDengine database {db} precision is {precision:?}, expected us"
+            )));
+        }
+        let keep_days = parse_keep_days(&row[2]).ok_or_else(|| {
+            io::Error::other(format!("invalid TDengine KEEP for {db}: {:?}", row[2]))
+        })?;
+        let replica = required_int_u32(&row[3], "database.replica")?;
+        let vgroups = required_int_u32(&row[4], "database.vgroups")?;
+        let cache = required_string(&row[5], "database.cachemodel")?;
+        if !config.read_only {
+            if keep_days < u64::from(config.keep_days) {
+                return Err(io::Error::other(format!(
+                    "TDengine database {db} KEEP {keep_days}d is shorter than requested {}d",
+                    config.keep_days
+                )));
+            }
+            if replica < config.replica {
+                return Err(io::Error::other(format!(
+                    "TDengine database {db} REPLICA {replica} is below requested {}",
+                    config.replica
+                )));
+            }
+            if vgroups < config.vgroups {
+                return Err(io::Error::other(format!(
+                    "TDengine database {db} VGROUPS {vgroups} is below requested {}",
+                    config.vgroups
+                )));
+            }
+            if !cache.eq_ignore_ascii_case("last_row") {
+                return Err(io::Error::other(format!(
+                    "TDengine database {db} CACHEMODEL is {cache:?}, expected last_row"
+                )));
+            }
+        }
+
+        for interval in ["1s", "1m", "5m"] {
+            self.verify_table(&format!("bars_{interval}"), BARS_COLUMNS, true)
+                .await?;
+        }
+        self.verify_table("bar_state", STATE_COLUMNS, true).await?;
+        self.verify_table("bar_gaps", GAP_COLUMNS, true).await?;
+        self.verify_table("bar_revisions", REVISION_COLUMNS, true)
+            .await?;
+        self.verify_table("bar_imports", IMPORT_COLUMNS, true)
+            .await?;
+        self.verify_table("bar_meta", META_COLUMNS, false).await?;
+
+        let versions = self
+            .sql("SELECT schema_version FROM bar_meta ORDER BY ts DESC LIMIT 1")
+            .await?;
+        let version = versions
+            .first()
+            .and_then(|row| row.first())
+            .ok_or_else(|| io::Error::other("bar_meta has no schema_version row"))?;
+        let version = required_int_u32(version, "bar_meta.schema_version")?;
+        if version != SCHEMA_VERSION {
+            return Err(io::Error::other(format!(
+                "TDengine bar_meta schema_version is {version}, expected {SCHEMA_VERSION}"
+            )));
+        }
+
+        for symbol in symbols {
+            let table_symbol = history_table_name(&symbol.symbol);
+            let name = valid_identifier(&table_symbol)?;
+            for interval in ["1s", "1m", "5m"] {
+                self.verify_table(&format!("bars_{interval}_{name}"), BARS_COLUMNS, true)
+                    .await?;
+            }
+            for (stable, columns) in [
+                ("bar_state", STATE_COLUMNS),
+                ("bar_gaps", GAP_COLUMNS),
+                ("bar_revisions", REVISION_COLUMNS),
+                ("bar_imports", IMPORT_COLUMNS),
+            ] {
+                self.verify_table(&format!("{stable}_{name}"), columns, true)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_table(
+        &self,
+        table: &str,
+        expected: &[(&str, &str)],
+        require_symbol_tag: bool,
+    ) -> io::Result<()> {
+        let rows = self.sql(&format!("DESCRIBE {table}")).await?;
+        let mut columns = HashMap::new();
+        let mut has_symbol_tag = false;
+        for row in &rows {
+            let name = row.first().and_then(Value::as_str).ok_or_else(|| {
+                io::Error::other(format!("invalid DESCRIBE row for {table}: {row:?}"))
+            })?;
+            let kind = row
+                .get(1)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase()
+                .replace(' ', "");
+            let tag = row.get(3).and_then(Value::as_str) == Some("TAG");
+            if name == "symbol" && tag {
+                has_symbol_tag = true;
+            }
+            columns.insert(name.to_string(), kind);
+        }
+        for (name, expected_kind) in expected {
+            let kind = columns.get(*name).ok_or_else(|| {
+                io::Error::other(format!("TDengine table {table} is missing column {name}"))
+            })?;
+            let matches = if *expected_kind == "DECIMAL" {
+                kind.starts_with("DECIMAL")
+            } else if *expected_kind == "VARCHAR" {
+                kind == "VARCHAR" || kind.starts_with("VARCHAR(")
+            } else {
+                kind == *expected_kind
+            };
+            if !matches {
+                return Err(io::Error::other(format!(
+                    "TDengine table {table}.{name} has type {kind}, expected {expected_kind}"
+                )));
+            }
+        }
+        if require_symbol_tag && !has_symbol_tag {
+            return Err(io::Error::other(format!(
+                "TDengine table {table} is missing the symbol tag"
+            )));
         }
         Ok(())
     }
@@ -1079,9 +1357,9 @@ pub fn tdengine_interval(interval_ms: u64) -> Option<&'static str> {
     } else if interval_ms == 720 * min {
         Some("12h")
     } else if interval_ms == 1_440 * min {
-        Some("1d")
+        Some("24h")
     } else if interval_ms == 4_320 * min {
-        Some("3d")
+        Some("72h")
     } else if interval_ms == 10_080 * min {
         Some("1w, 4d") // Monday 00:00 UTC
     } else if interval_ms == 43_200 * min {
@@ -1174,11 +1452,15 @@ fn table_name(interval_ms: u64, symbol: &str) -> io::Result<String> {
 }
 
 fn valid_identifier(name: &str) -> io::Result<&str> {
-    let valid = !name.is_empty()
-        && name.len() <= 32
+    let valid = name.len() <= crate::config::MAX_TDENGINE_IDENTIFIER_LEN
         && name
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !crate::config::is_reserved_tdengine_identifier(name);
     if valid {
         Ok(name)
     } else {
@@ -1189,7 +1471,7 @@ fn valid_identifier(name: &str) -> io::Result<&str> {
 }
 
 #[cfg(test)]
-pub(super) use tests::respond_once;
+pub(super) use tests::{respond_each, respond_once};
 
 #[cfg(test)]
 mod tests {
@@ -1455,6 +1737,16 @@ mod tests {
             Some(1_735_776_000_123_456)
         );
         assert_eq!(parse_timestamp_us("not-a-date"), None);
+    }
+
+    #[test]
+    fn identifiers_reject_leading_digits_and_reserved_words() {
+        for invalid in ["123bars", "select", "keep", "interval", "table"] {
+            assert!(valid_identifier(invalid).is_err(), "accepted {invalid}");
+        }
+        for valid in ["market_bars", "_bars", "bars", "b2"] {
+            assert!(valid_identifier(valid).is_ok(), "rejected {valid}");
+        }
     }
 
     #[test]
@@ -1762,7 +2054,8 @@ mod tests {
     #[test]
     fn rollup_windows_cover_the_binance_set() {
         assert_eq!(tdengine_interval(3 * super::super::MIN_MS), Some("3m"));
-        assert_eq!(tdengine_interval(1_440 * super::super::MIN_MS), Some("1d"));
+        assert_eq!(tdengine_interval(1_440 * super::super::MIN_MS), Some("24h"));
+        assert_eq!(tdengine_interval(4_320 * super::super::MIN_MS), Some("72h"));
         assert_eq!(
             tdengine_interval(10_080 * super::super::MIN_MS),
             Some("1w, 4d")

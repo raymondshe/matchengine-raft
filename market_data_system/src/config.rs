@@ -26,21 +26,107 @@ pub fn history_table_name(symbol: &str) -> String {
     symbol.replace('-', "_")
 }
 
+/// TDengine regular identifiers cannot start with a digit and reserved words
+/// would need quoting, which this service does not use.
+pub fn is_reserved_tdengine_identifier(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "all"
+            | "alter"
+            | "and"
+            | "as"
+            | "avg"
+            | "between"
+            | "bool"
+            | "by"
+            | "cache"
+            | "cachemodel"
+            | "case"
+            | "count"
+            | "create"
+            | "database"
+            | "databases"
+            | "decimal"
+            | "delete"
+            | "describe"
+            | "distinct"
+            | "drop"
+            | "duration"
+            | "else"
+            | "end"
+            | "exists"
+            | "false"
+            | "first"
+            | "from"
+            | "group"
+            | "having"
+            | "in"
+            | "insert"
+            | "int"
+            | "interval"
+            | "into"
+            | "is"
+            | "keep"
+            | "last"
+            | "like"
+            | "limit"
+            | "max"
+            | "min"
+            | "not"
+            | "now"
+            | "null"
+            | "offset"
+            | "or"
+            | "order"
+            | "partition"
+            | "precision"
+            | "replica"
+            | "select"
+            | "stable"
+            | "stables"
+            | "sum"
+            | "table"
+            | "tables"
+            | "tags"
+            | "then"
+            | "timestamp"
+            | "top"
+            | "true"
+            | "union"
+            | "update"
+            | "using"
+            | "values"
+            | "vgroups"
+            | "where"
+            | "when"
+    )
+}
+
+fn valid_identifier_shape(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_TDENGINE_IDENTIFIER_LEN
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && !is_reserved_tdengine_identifier(name)
+}
+
 /// Early-startup check for a symbol that will be used with `--history`.
 ///
 /// Mirrors `HistoryStore::valid_identifier` after sanitization so a bad name
 /// fails with a clear CLI error instead of inside `ensure_schema`.
 pub fn validate_history_symbol(symbol: &str) -> Result<(), String> {
     let table = history_table_name(symbol);
-    if table.is_empty()
-        || table.len() > MAX_TDENGINE_IDENTIFIER_LEN
-        || !table
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-    {
+    if !valid_identifier_shape(&table) {
         return Err(format!(
-            "historical store requires a lowercase symbol of at most \
-             {MAX_TDENGINE_IDENTIFIER_LEN} ASCII letters, digits, '-' or '_' (got {symbol:?})"
+            "historical store requires a lowercase identifier that does not start with a digit \
+             or use a reserved TDengine word, at most {MAX_TDENGINE_IDENTIFIER_LEN} ASCII \
+             letters, digits, '-' or '_' (got {symbol:?})"
         ));
     }
     Ok(())
@@ -78,6 +164,8 @@ pub struct HistoryConfig {
     pub spool_days: u64,
     /// How far back `/bars?since=` may repair before requiring a full snapshot.
     pub repair_window_secs: u64,
+    /// Re-append open gap notices at this cadence so they outlive `KEEP`.
+    pub gap_refresh_secs: u64,
     /// Opt-in single-writer coordination. A non-empty prefix creates one
     /// Kubernetes Lease per symbol (`<prefix>-<symbol>`).
     pub lease_name_prefix: Option<String>,
@@ -117,6 +205,7 @@ impl Default for HistoryConfig {
             spool_dir: "/tmp/market-data-spool".to_string(),
             spool_days: 7,
             repair_window_secs: 3_600,
+            gap_refresh_secs: 86_400,
             lease_name_prefix: None,
             lease_namespace: "default".to_string(),
             lease_identity: String::new(),
@@ -214,6 +303,14 @@ pub struct Config {
     pub bar_intervals_ms: Vec<u64>,
     /// Maximum concurrent WebSocket connections.
     pub max_connections: usize,
+    /// Maximum live stream subscriptions across the whole process.
+    pub max_subscriptions: usize,
+    /// Maximum bytes queued for one connection.
+    pub max_queue_bytes: usize,
+    /// Maximum bytes queued across every connection.
+    pub max_total_queue_bytes: usize,
+    /// Bound on one WebSocket write/close/control send.
+    pub write_timeout: Duration,
     /// Maximum streams on a terminal (multi-symbol) connection. Binance allows 1024.
     pub max_streams: usize,
     /// Maximum streams on a fast single-symbol connection.
@@ -227,6 +324,8 @@ pub struct Config {
     /// Terminal per-connection frame budget for conflatable streams per second.
     /// 0 disables the budget; sequenced streams are never throttled here.
     pub terminal_max_frames_per_second: u64,
+    /// Maximum concurrent `/klines` and `/bars` TDengine queries.
+    pub max_history_queries: usize,
     /// Per-connection sequenced FIFO capacity.
     pub queue: usize,
     /// Whether the engine extension streams (`@sweep`, `@status`,
@@ -257,6 +356,11 @@ impl Config {
             symbols,
             bar_intervals_ms: DEFAULT_BAR_INTERVALS_MS.to_vec(),
             max_connections: 256,
+            // A 4,096-connection tier must not create millions of receivers.
+            max_subscriptions: 16_384,
+            max_queue_bytes: 1_048_576,
+            max_total_queue_bytes: 268_435_456,
+            write_timeout: Duration::from_secs(10),
             // Binance allows up to 1024 streams on one connection.
             max_streams: 1_024,
             // A fast connection carries one symbol; the full catalogue is ~16 streams.
@@ -265,6 +369,7 @@ impl Config {
             // Terminal clients render at human speed; conflate latest-value streams.
             terminal_conflation_ms: 100,
             terminal_max_frames_per_second: 2_000,
+            max_history_queries: 64,
             queue: 1_024,
             // Public defaults: only Binance-compatible streams are exposed.
             extensions: false,
@@ -295,12 +400,17 @@ impl Config {
 
     fn with_test_limits(mut self) -> Self {
         self.max_connections = 16;
+        self.max_subscriptions = 256;
+        self.max_queue_bytes = 64 * 1024;
+        self.max_total_queue_bytes = 8 * 1024 * 1024;
+        self.write_timeout = Duration::from_millis(500);
         self.max_streams = 8;
         self.fast_max_streams = 8;
         self.fast_only = false;
         self.terminal_conflation_ms = 100;
         self.terminal_max_frames_per_second = 1_000;
         self.queue = 64;
+        self.max_history_queries = 8;
         self.ping_interval = Duration::from_secs(30);
         self.pong_timeout = Duration::from_secs(60);
         self.connection_lifetime = Duration::from_secs(300);

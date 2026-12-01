@@ -112,6 +112,12 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
         rest if rest.starts_with("kline_") => {
             let interval_ms = parse_kline_interval(&rest["kline_".len()..])
                 .ok_or_else(ProtocolError::unknown_stream)?;
+            // Only intervals this process actually publishes. Accepting an
+            // arbitrary `<ms>ms` key would create unbounded registry churn for
+            // a stream that can never carry data.
+            if !config.bar_intervals_ms.contains(&interval_ms) {
+                return Err(ProtocolError::unknown_stream());
+            }
             StreamKind::Kline { interval_ms }
         }
         rest => parse_depth(rest).ok_or_else(ProtocolError::unknown_stream)?,
@@ -412,6 +418,8 @@ pub fn kline_payload(
     quote_volume: Fixed,
     ts_ms: u64,
     closed: bool,
+    seq: u64,
+    rev: u32,
 ) -> Vec<u8> {
     json!({
         "e": "kline",
@@ -430,6 +438,11 @@ pub fn kline_payload(
             "n": bar.trade_count,
             "x": closed,
             "q": quote_volume,
+            // Additive provenance: the engine `market_seq` that last changed
+            // the bar and the history revision. Binance clients ignore unknown
+            // fields; the native repair path uses them to detect missed frames.
+            "seq": seq,
+            "rev": rev,
         }
     })
     .to_string()
@@ -522,6 +535,44 @@ mod tests {
 
     fn config() -> Config {
         Config::for_test("127.0.0.1:0")
+    }
+
+    #[test]
+    fn kline_payload_keeps_the_reference_shape_and_adds_provenance() {
+        let spec = SymbolSpec {
+            symbol: "eurusd".to_string(),
+            symbol_id: 0,
+            base_asset: "EUR".to_string(),
+            quote_asset: "USD".to_string(),
+        };
+        let bar = matchengine_raft::market_data::BarRecord {
+            interval_ms: 60_000,
+            window_start_ms: 1_735_689_600_000,
+            last_ts_ms: 1_735_689_600_500,
+            open: "1.000000000000000001".parse().unwrap(),
+            high: "1.100000000000000002".parse().unwrap(),
+            low: "0.900000000000000003".parse().unwrap(),
+            close: "1.050000000000000004".parse().unwrap(),
+            volume: "2.000000000000000005".parse().unwrap(),
+            trade_count: 3,
+            bar_seq: 42,
+        };
+        let value = as_json(&kline_payload(
+            &spec,
+            &bar,
+            "3.000000000000000006".parse().unwrap(),
+            1_735_689_600_500,
+            false,
+            884_431,
+            2,
+        ));
+        assert_eq!("kline", value["e"]);
+        for field in ["t", "T", "s", "i", "o", "c", "h", "l", "v", "n", "x", "q"] {
+            assert!(!value["k"][field].is_null(), "missing k.{field}");
+        }
+        assert_eq!("1m", value["k"]["i"]);
+        assert_eq!(884_431, value["k"]["seq"]);
+        assert_eq!(2, value["k"]["rev"]);
     }
 
     #[test]
