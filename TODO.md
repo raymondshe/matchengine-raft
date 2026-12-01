@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-11-30. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-01. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -14,83 +14,256 @@ eight `matching.io/v1` CRDs through the API server, with a Lease-elected operato
 rolls, release/capacity gates, cross-shard migration, scheduled signed backups and a manager GUI
 with create/edit/scale/rollback and read-only preview plans for shards, market-data services and the
 terminal. Four fast-only market-data services and one global terminal service feed the React
-terminal, which the operator now renders from a `TradingTerminal` CR. The live lab currently has the `match-observability` stack intentionally scaled to zero
-to save memory requests; restore it before relying on Grafana, Prometheus or Loki.
+terminal, which the operator renders from a `TradingTerminal` CR.
 
-Priority key: **P0** = known correctness/security defect, do next; **P1** = production safety and
-operability; **P2** = evidence, scale and important non-blocking work; **P3** = later/optional.
-Ranking rule: impact, then whether the cheap prevention window is open now, then effort. Items
-marked **blocked** are production gates: they stay in the queue but do not count as progress in
-this lab.
+All 20 Raft edge cases E01–E20 are implemented; the remaining matrix work is acceptance evidence,
+not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02, MDS-I18 and
+MDS-SQL03/05/08/09 were remediated; the 2026-12-01 fence/recovery batch additionally closed
+MDS-I06/I07/I08/I19 and MDS-SQL04, leaving 25 important findings and 7 suggestions active. The
+2,048-client one-stream loopback stress run passed, but the configured 4,096-connection/1,024-stream
+tier remains unverified. A 2026-12-01 review of `docs/MARKET_DATA_PLAN.md` against the code found
+completeness/evidence gaps: U9's sparse first-fill bars and per-entry depth deltas shipped
+(#22, 2026-12-01); multi-instance parity (#23), the Aeron publication lifecycle (#33) and bar
+`q`/wire v8 (#34) remain, with the plan's version drift in #21. Authoritative history was
+live-validated in the OrbStack lab on TDengine 3.3.6.13 (`history-arm64-v17`): event-time sealing,
+durable-gap finality, exact `/klines`/`/bars` values, repair cursors and the `503` outage path pass;
+`410`, `REPLICA 3`/VGROUP and non-UTC `INTERVAL` remain unverified.
+The lab `match-observability` stack was intentionally scaled to zero to save memory requests; restore
+it before relying on Grafana, Prometheus or Loki.
+
+**Working order.** The queue below is lab-first: data-integrity/correctness, WebSocket
+performance/DoS, security depth, then evidence/rollout. Blocked production gates and docs/optional
+work are last. `Rank`, `Class` and `Lab` make the order and the OrbStack validation route explicit;
+stable IDs are unchanged. Immediate top 10: **#1, #16, #2, #6, #5, #4, #19, #18, #14, #7**.
+
+Priority key: **P0** = known correctness/security defect, do next; **P1** = production safety,
+correctness and operability; **P2** = evidence, scale and important non-blocking work; **P3** =
+later/optional. `Rank` is the current working order; `Pri` is production severity. A P2 correctness
+defect can outrank a P1 production gate that is blocked or already partly validated in the lab.
+`Lab` says whether the full item can be reproduced on the single-host OrbStack lab: **yes** =
+end-to-end, **partial** = a meaningful subset, **no** = needs a second host, external object
+storage/CSI or a blocked benchmark, **n/a** = documentation. Ranking rule: lab-validatable
+functional/data-integrity defects first, then WebSocket performance/DoS and security defects, then
+rollout/evidence, then production gates that need infrastructure the lab lacks, then docs/optional.
+Within a tier: impact, cheap prevention window, effort. Items marked **blocked** are production
+gates: they stay in the queue but do not count as progress in this lab.
 
 ## Ranked queue (authoritative)
 
-Nothing is P0. The engine, client and control plane are green on tests and the live lab; all 20
-consensus edge cases (P0/P1/P2) from `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` are closed in History.
-This is the single ranked list; the detail below only explains caveats and deferral decisions.
+This is the single active queue. IDs are stable for history and tracker references; `Rank` is the
+current OrbStack-first work order. #1 remains rank 1 as the only P0 security gate; after it the
+order is functional correctness/data integrity, WebSocket performance/DoS, security depth,
+evidence/rollout, blocked production gates, then docs/optional. Completed implementation is
+retained in History; audit IDs remain in the notes so every active finding stays traceable without
+maintaining a second roadmap.
 
-| # | Pri | Item | Status | Notes |
-|---:|---|---|---|---|
-| 1 | P1 | Control-plane, engine-admin and public-edge security | open | Manager OIDC/mTLS, authorization, per-route permission bits, test/live isolation with a `409` cross-mode refusal, console-proxy auth, destructive-action approvals, idempotency keys, namespace-qualified paths, dry-run diffs and audit. Add TLS/auth, rate limits, origin checks, NetworkPolicy and Pod Security to the order-system, market-data and NATS edges; mTLS/shared-secret for engine `/init`, `/add-learner`, `/change-membership` and gRPC; session-bound `user_id` for the order desk; Secret-backed TDengine credentials and no public REST Ingress. Closes Grafana `admin`/`admin` and the plaintext lab TDengine endpoint. Highest impact and the cheapest prevention window. |
-| 2 | P1 | Supply-chain and namespace hardening | open | Pin Actions to commit SHAs and base images to digests, `permissions: contents: read`, `match-eu-1` restricted with default-deny ingress/egress and a TDengine NetworkPolicy, narrow the bridge ClusterRole and backup pod-create RBAC. Small and self-contained; ride alongside #1. |
-| 3 | P1 | Gateway integration | deferred by decision | Leader-aware routing from `SymbolRoute.status`, shadow/cutover/drain, retries and a canary path. Deferred by `docs/GATEWAY_ROUTING.md`: revisit only when TLS/auth and packaging land, a second client that cannot use the Rust client appears, or cutover needs automating. Retry `Place` with `client_order_id`; include `client_request_id` on `Cancel`/`Amend` retries. |
-| 4 | P1 | Backup, registry and storage close-out | blocked here | One cycle against a real object-storage bucket (upload, retention, alerts), a real registry for digest-pinned images, and one CSI volume-snapshot drill. The local-PVC path, `docker save`/`load` and signed CRD drill are validated. A local `DiskPressure` image GC can otherwise leave a roll with nothing to pull. |
-| 5 | P1 | Multi-node NATS | blocked here | Credentials/NKey in source and sink, a multi-node NATS cluster and optional JetStream retention. The single-node Core NATS path and acceptance `nats` phase pass. |
-| 6 | P1 | Multi-host fabric and bare-metal evidence | blocked here | Second host and Linux four-voter cluster for read/write and lease A/B, forced stale lease to observe the `ReadIndex` fallback, Aeron multicast across hosts, opt-in cgroup v2 supervisor isolation, and the pinned-core `bench-linux` workflow on the bare-metal runner. OrbStack proves the Linux code path but is one host without cgroup delegation. |
-| 7 | P2 | Rollout invariants and acceptance automation | open | Extract the rollout candidate decision into a pure function (one terminating pod, replacement Ready before the next deletion, no skip while old pods remain), then run the nine-phase `scripts/operator-acceptance.sh` in a disposable CI cluster or nightly. Cheap unit tests first. |
-| 8 | P2 | Ordered pre-trade rule pipeline | open | Fixed first-failure-wins edge/gateway gate with typed codes: halt, blacklist, notional cap, per-account/per-market flow windows, cancel-ratio, cancelled-amount-ratio, then self-trade screening. Policy-side only; never put user state in the stateless desk or matching core. |
-| 9 | P2 | Historical bar store, remaining phases | open | P0 and all of P1 are shipped (History). Next: archive importer and reconciler with gap-gated reads; then three-dnode `REPLICA 3`, reader HPAs, backup and offset-anchored intervals. Depends on #1 for Secret-backed DSN and NetworkPolicy. |
-| 10 | P2 | Docs synchronization | open | Keep `AGENTS.md`, READMEs, `docs/API.md`, `docs/ETCD_STORAGE.md`, `docs/TESTING.md`, `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` and runbooks aligned. Fix the known Profile A/NATS drift first (`k8s_control_plane/README.md` still says Profile A is the only rendered transport); add a generated-doc diff guard and paired EN/CN updates when that surface exists. |
-| 11 | P2 | Engine bar emission for sparse markets | open | `BarAgg::new` seeds `last_live_ms` with the trade time, suppressing the opening emit; seed it with `0` and test a single-fill bar. The terminal no longer depends on it, but the engine feed is authoritative for other consumers. |
-| 12 | P2 | Stop-the-world incompatible upgrade execution | open | Automate the coordinated cutover (backup gate, disable routes, stop all symbols, apply image/release, restart, verify, re-enable) and record a drill. The release gate and manual runbook exist. |
-| 13 | P2 | Profile A feed hardening | open | Characterize the Aeron image-registration race and single-node multi-subscriber behavior, make source startup readiness-gated (or add a per-source generation), keep the 5–30 s re-subscribe watchdog without restart loops. |
-| 14 | P2 | CRD scale and soak | open | Thousands of symbols/CRs across shards and cells, status churn, API-server/etcd size, informer memory and operator workqueue latency. No real engine load required. |
-| 15 | P2 | Defence-in-depth hardening | open | Nonce-valued CSRF guards for console/desk actions, manager GUI CSP, correlation IDs instead of internal error strings on 500s, and an admission gate for concurrent `/events` long-polls. Keep separate from the #1 auth workstream. |
-| 16 | P2 | Observability extras | open | Expose the soak's queue-depth, encode-CPU and close-reason counters in Prometheus/Grafana and surface alert state in the manager status view. The JSON→text bridge, alerts and dashboard exist; the lab stack is currently scaled to zero (restore first). |
-| 17 | P2 | Optional Aeron profiles | blocked on benchmark | Only if the NATS benchmark misses the latency target: direct multicast where the multi-node CNI/VPC test passes, or the per-pod IPC bridge. Keep unique stream bases per process, a cell-unique `symbol_id`, distinct Aeron directories and no shared `/dev/shm`. |
-| 18 | P3 | Deferred performance experiments | open | `docs/ORDER_BOOK_PERFORMANCE_REVIEW.md`: depth aggregates (F4b), per-fill copy/fill-buffer reduction and FOK preflight fusion (F6), snapshot-copy/validation micro-costs (F7–F8), `/klines` query coalescing, WebSocket frame precomputation and catalog snapshot reuse. Targeted bench first. Apply-path remainders are in `docs/APPLY_PATH_PERFORMANCE_REVIEW.md`. |
-| 19 | P3 | GUI follow-ups | open | Market-data create/edit/scale/plan/rollback is **done**. Remaining: order-system create/edit and image-rollback actions, migration/promote forms, approvals, filters/pagination, diff/rollback and SSE/WebSocket updates. |
-| 20 | P3 | Lab-only hardening | open | Remove root usage and iptables from `match_engine/docker/linux.Dockerfile`; scope the ingress-nginx ClusterRole's Secrets access. Keep both out of production overlays. |
-| 21 | P3 | Automation surface | open | CLI `create-shard`/`create-symbol`/`migrate`, an OpenAPI client, and admission validation/defaulting beyond the CRD YAML. |
-| 22 | P3 | Multi-cell federation | open | Cell registration/capacity, CR projection and cross-cell migration. The demo has one cell. |
-| 23 | P3 | Engine optional work | open | Wire-version negotiation (keep the release gate until then), exposing `purge_batch_size` with `max_in_snapshot_log_to_keep`, a standalone `STREAM_APPEND_CHANNEL_SIZE` benchmark, `on_leader_change` callbacks, peer preconnect/larger frames/snapshot compression, bounded-admission backpressure, async-WAL productionization, Aeron Raft transport, binary order entry, ITCH replay, binary/compressed WebSocket payloads only after a measured JSON bottleneck, derivative fields, reserve replenishment/collars, protobuf/Avro, and AON/order-mask conformance cases. |
-| 24 | P3 | Optional archive and replay | open | Persist feed archives to object storage or a PVC with retention/checksums and replay through the same assembler. Archives are data, never desired state in etcd. |
-| 25 | P3 | Operator documentation | open | Metrics, troubleshooting, capacity planning and disaster-recovery runbooks. |
-| 26 | P3 | Module renaming | open | Decide whether to rename mixed-style modules (`src/match_result/` → `match_events/`) before 1.0. Import-breaking, no functional benefit today. |
+| Rank | ID | Pri | Class | Item | Status | Lab | Notes / sources |
+|---:|---:|---|---|---|---|---|---|
+| 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
+| 2 | 16 | P1 | Functional | Historical provenance, repair and query contract | open | yes | MDS-SQL01/I04/I05/S06. Row-coherent first/last trade pairs, live `seq`/`rev`, real repair floor, fail-closed reads over open gaps (`409`), interval-scoped gap identity, inclusive/exclusive and alignment rules, documented headers. Trade-log adjacency no longer fabricates gaps and `/history/status` now holds finality over durable open gaps. |
+| 3 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v17`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
+| 4 | 6 | P1 | Func/Sec | Production history schema, HA and network contract | open | partial | MDS-I20/I22/I23/SQL02/SQL07/SQL10/SQL11. Read-only schema verification, rendered/verified replica/vgroup/KEEP policy, UTC windows, policy-selector compatibility, narrow writer egress, independent gap retention and strict identifiers. |
+| 5 | 5 | P1 | Functional | Feed semantic identity and critical-task supervision | open | yes | MDS-I17/I24/S05. Validate `symbol_id`, stream/body/subject consistency, reject duplicate IDs, quarantine mismatches, supervise feed/history/server tasks, and make liveness/readiness reflect critical task state. |
+| 6 | 4 | P1 | Perf/Sec | WebSocket/API abuse and resource bounds before the 4,096-connection tier | open | yes | MDS-I03/I10/I11/I12/I14/I15/I26. Atomic admission permits, write/close deadlines, guaranteed `1013`, global receiver/task/key/request budgets, all-frame rate limiting, bounded/coalesced snapshot requests, queued-byte/global memory admission, bounded SQL and response bytes. |
+| 7 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
+| 8 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
+| 9 | 14 | P1 | Security | Defence in depth | open | yes | MDS-S01 plus remaining console/desk hardening: manager CSP, correlation IDs, `/events` long-poll admission, URL/redirect policy and nonce CSRF where not covered by #1. |
+| 10 | 7 | P1 | Security | Supply-chain and namespace hardening | open | partial | MDS-S02; CODE_REVIEW S9/S10/S15. Pin Actions/base images, `contents: read`, advisory/SBOM job, restricted/default-deny namespaces, TDengine policy and namespace-scoped bridge/backup RBAC. |
+| 11 | 13 | P1 | Functional | Profile A feed hardening | open | partial | Aeron image-registration race, single-node multi-subscriber behavior, readiness-gated source startup or source generation, and the 5–30 s watchdog without restart loops. |
+| 12 | 11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
+| 13 | 15 | P1 | Ops/Perf | Observability integration | open | yes | Metric emission and generic Prometheus exposure are done. Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero lab stack first. |
+| 14 | 23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
+| 15 | 33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
+| 16 | 17 | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| 17 | 31 | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
+| 18 | 20 | P2 | Functional | Stop-the-world incompatible-upgrade drill | open | yes | Automate backup gate, route disable, all-symbol stop, image/release apply, restart, verification and re-enable. |
+| 19 | 26 | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
+| 20 | 24 | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
+| 21 | 25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
+| 22 | 8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | 3-pod Core NATS on OrbStack is feasible; the current lab is single-node. Cluster/failover and optional JetStream retention acceptance remain, and production identity/mTLS is handled in #1. |
+| 23 | 9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are validated. |
+| 24 | 10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is implemented; only real multi-host evidence remains. |
+| 25 | 12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
+| 26 | 21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
+| 27 | 27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
+| 28 | 28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
+| 29 | 29 | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
+| 30 | 30 | P3 | Optional | Engine optional work | open | partial | Wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. Aeron Raft transport is not adopted. |
+| 31 | 32 | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
+| 32 | 34 | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
+
+Done since the last review: **#3** fence/recovery and **#22** engine feed completeness (2026-12-01; details in History).
+
+### First OrbStack passes
+
+#1 is the only P0 production gate, but it is the largest item and only partly reproducible in the
+lab. The first concrete passes therefore start with data integrity. **Completed:** #3
+fence/recovery (live-validated 2026-12-01 on btcusdt).
+
+1. **#16 provenance/query** — replay a late trade, inject an open durable gap, and check `/bars`/`/klines` ranges, `seq`/`rev`, the repair floor and `409` fail-closed behavior.
+2. **#2/#6 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
+3. **#5 feed identity/supervision** — inject mismatched `symbol_id`/stream/body frames, kill the feed/history task, and watch `/health`/`/ready`.
+4. **#4/#19/#18 WS performance/security** — restore the #15 metrics stack, then run 4,096 connections × 1,024 streams, slow/non-reading clients, large/combined frames, final-update timing, queued-byte budgets and the Linux pinned `ws_fanout` run.
+5. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions, CSP/CSRF/redirect/long-poll probes, and namespace/RBAC/default-deny.
+6. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
 
 The `P0`–`P5` phases inside the historical-bar design are implementation phases, not this file's
-P0 defect priority; the historical-bar store (#9 in this queue) is P2 here.
+P0 defect priority; the historical-bar work (#2/#16/#17 active; #3 done) is P1/P2 here.
 
 ## Caveats and deferral decisions
 
-- **Gateway (#3):** no public gateway is built until TLS/auth and packaging land, a second client
+- **Gateway (#12):** no public gateway is built until TLS/auth and packaging land, a second client
   that cannot use the Rust client appears, or cutover needs automating. The design stays in
   `docs/GATEWAY_ROUTING.md`.
-- **Local-lease semantics (Raft matrix, #6):** idempotency keys cover retries; `Place.client_order_id` and
-  `Cancel`/`Amend.client_request_id` share one dedupe namespace, and a follower write returns a typed
-  503 with the leader address. Unkeyed mutations must not be blind-retried. `POST /events` consumers
-  resume from `(log_index, ordinal)` and dedupe on `event_id`.
-- **Control-plane truth (#1, #4, #22):** desired state stays in CRDs through the API server; never
+- **Local-lease semantics (#26, Raft matrix):** idempotency keys cover retries; `Place.client_order_id`
+  and `Cancel`/`Amend.client_request_id` share one dedupe namespace, and a follower write returns a
+  typed 503 with the leader address. Unkeyed mutations must not be blind-retried. `POST /events`
+  consumers resume from `(log_index, ordinal)` and dedupe on `event_id`.
+- **Control-plane truth (#1, #9, #28):** desired state stays in CRDs through the API server; never
   connect to etcd directly and never put WAL/snapshot/order-book/events/market data in etcd. Use
   Postgres/object storage only for audit, a query/read model or long-term history.
-- **Observability:** the lab stack is intentionally off to save memory requests; restore it before
-  starting observability work or relying on alerts/dashboards.
+- **Observability (#15):** the lab stack is intentionally off to save memory requests; restore it
+  before starting observability work or relying on alerts/dashboards.
+- **Market-data plan (#22, #23, #33, #34, #18):** the reference path is live. U9's depth
+  contiguity and sparse first-fill bars are done (#22, 2026-12-01); multi-instance parity and the
+  `/metrics` runbook are #23; Aeron publication lifecycle is #33; bar `q`/wire v8 is deferred in
+  #34 because the service derives kline `q` itself; the Linux pinned fan-out run left open by U15
+  is in #18. The feed still has no bar timer, so a quiet market publishes no kline until a fill.
+- **History writer rollout (#3):** live on `operator-v106`: all four writable history services run
+  `history-arm64-v18` as one `Recreate` replica with an HPA capped at one and a bound 1 Gi
+  `ReadWriteOnce` spool PVC; btcusdt wrote a spool file, rejected a higher fence, restarted, and
+  replayed the post-cursor fill. Remaining: PVC quota/eviction behavior and a true two-writer
+  split-brain drill.
 
 ## History
 
+- **2026-12-01 — History writer fence and exact recovery (#3) implemented.** `bar_state` gained a
+  monotonic `fence BIGINT` (existing stables are upgraded with `ALTER STABLE`), startup allocates
+  `max(fence)+1`, and every bar upsert runs `upsert_fenced` with a pre/post durable-fence check. A
+  stale writer gets `PermissionDenied`, clears pending/blocked work through `fence_out`, holds
+  finality non-authoritative and requires a restart. Writable history is rendered as one replica
+  with `strategy: Recreate` and an HPA capped at one. The REST tail returns
+  `BackfillOutcome { written, complete, resume_from_us }`, follows Binance `/api/v3/klines`
+  inclusive-`endTime`/short-page pagination, and tracks a cursor per `(symbol, interval)` so a page
+  cap resumes at the first unprocessed window. REST and live writes share a per-symbol merge lock
+  across the existing-row read and upsert; spool replay streams day files and repairs a complete
+  unterminated record or truncates a torn tail; audit/gap/revision rows use a strictly increasing
+  process-wide microsecond allocator. Regressions: `page_cap_reports_the_first_unprocessed_window`,
+  `rest_waits_for_the_symbol_merge_lock_before_touching_the_store`,
+  `spool_repairs_a_torn_tail_on_open`, `spool_replay_ignores_a_torn_tail_without_startup_repair`,
+  `spool_repair_keeps_a_complete_unterminated_record`, `audit_timestamps_are_strictly_increasing`,
+  `stale_writer_fence_is_rejected`, `stale_writer_fence_is_rejected_before_the_insert` and
+  `fencing_clears_pending_and_holds_finality`. Service 85 lib + 3 main + 1 archive + 19 history +
+  19 WS tests pass; k8s-control-plane 247 tests, fmt and clippy pass. Live validation on OrbStack
+  (`matchengine-marketdata:history-arm64-v18`, `me-btcusdt-marketdata`): `ensure_schema` added
+  `bar_state.fence`; the writer started at fence 1 and reported authoritative finality; inserting a
+  higher fence 99 made the next upsert log `history writer fenced; restart required` and
+  `/history/status` immediately held finality (`input_incomplete=true`); a pod restart read fence 99,
+  allocated 100, and returned `authoritative_finality=true`. A subsequent fill advanced the durable
+  cursor from 8814 to 8816 and served its kline. That first pass ran on the older `operator-v105`,
+  so `/tmp` was an emptyDir and the intermediate fill at log 8815 could not be replayed. The operator
+  was then rolled to `operator-v106`, the `TradingTerminal` CRD was applied, and the matching RBAC
+  (including PVC create/update) was applied: all four writable services were rolled to
+  `history-arm64-v18` and now run one `Recreate` replica with HPA max 1 and bound 1 Gi
+  `ReadWriteOnce` history-spool PVCs; `global` stays read-only. On btcusdt, the writer created
+  `/tmp/market-data-spool/btcusdt/<writer>.trades` on the PVC; deleting the pod immediately after a
+  fill replayed it from the spool, stored the bar and advanced the durable cursor to 8818 with
+  `authoritative_finality=true`. Fence, PVC and spool replay are live-validated; a true two-writer
+  split-brain drill remains. Working tree only; not committed.
+
+- **2026-12-01 — Queue re-prioritized for OrbStack-lab validation.** Stable IDs retained; added
+  `Rank`, `Class` and `Lab` columns and reordered the active queue around lab-validatable
+  functional/data-integrity defects, then WebSocket performance/DoS and security depth, then
+  rollout/evidence. #1 stays rank 1 as the only P0 security gate. #16 was promoted to P1 and
+  #31/#33 to P2; #8 is now lab-ready for a 3-pod NATS test instead of blocked. Blocked
+  production gates (#9/#10), deferred gateway (#12) and docs/optional work moved below the
+  lab-validatable items. #22 left the active table (done; details above). The new "First OrbStack
+  passes" section records the concrete validation route for the top items. No code changes;
+  working tree only; not committed.
+
+- **2026-12-01 — Engine feed completeness (#22, U9 residual) implemented.** `BarAgg` now seeds
+  `last_live_ms=0`, so the first fill of a window publishes a live BAR immediately and a
+  single-fill window no longer waits for a later fill; the 1 Hz live-bar gate is unchanged and
+  the feed still has no timer. `StateMachineStore` now emits one tap frame for every mutating
+  market request, including parked stops and no-op purges that produce no event and no depth
+  journal entry, and the processor always publishes exactly one `DEPTH_DELTA` per frame (empty
+  when no visible level changed). `market_data_system`'s `DepthWindow` advances its sequence
+  range on an empty delta without marking the window changed, so no empty WS frame is emitted
+  and the next `(U, u)` remains contiguous. Regressions: `first_fill_of_a_window_publishes_a_live_bar`,
+  `every_frame_publishes_a_depth_delta_even_without_depth_changes`,
+  `parked_stop_publishes_an_empty_market_frame`,
+  `empty_depth_updates_keep_the_range_without_a_frame` and
+  `empty_depth_messages_advance_contiguity_without_a_frame`; the wire round-trip and byte
+  assertions now cover an empty `DepthDelta`. Engine 239 lib + 106 cluster tests,
+  service 75 lib + 3 main + 1 archive + 19 history + 19 WS tests, fmt and clippy pass. No wire
+  bump; bar `q` remains #34. Working tree only; not committed.
+
+- **2026-12-01 — `MARKET_DATA_PLAN` reviewed against code; residuals queued, no code changes.**
+  Confirmed done: U8 deterministic keys/wire v7, U10 lazy Aeron publications with periodic snapshot
+  and heartbeat, U11–U13 service assembly/WS/protocol, U14 health/metrics/shutdown, U15
+  engine→service→WS test and `ws_fanout` numbers. Found: `DepthDelta` is emitted only when visible
+  depth changes, so event-only entries are absent from the depth stream (the service derives `U`/`u`
+  itself); `BarRecord` has no `quote_volume` and the wire is already v7, so adding `q` would be a v8
+  break; `BarAgg::new` seeds `last_live_ms` with the trade time and suppresses the first live BAR;
+  Aeron publications never close on leadership loss; there is no two-instance payload-parity test;
+  and the plan's version/status banner is stale. Queued as #22, #23, #33 and #34, with docs in #21
+  and the Linux pinned fan-out run in #18. Working tree only; not committed.
+
+- **2026-12-01 — Historical bars deployed and live-validated (OrbStack, TDengine 3.3.6.13).** Rolled
+  `matchengine-marketdata:history-arm64-v17` to four writer services and the read-only global in
+  `match-eu-1`. Live checks: `sealed_through = event_watermark - 1500 ms`; btcusdt
+  `authoritative_finality=true` with its durable cursor on the last applied fill; the global mirrors
+  the same cursor and reports `writer=null`; gbpusd held 104,464 legacy durable gaps, stayed
+  `input_incomplete=true`/non-final, `/bars` returned `X-Bar-Open-Gaps` plus synthetic windows, and
+  its persisted `last_ord=i32::MAX` remained readable; `/klines`/`/bars` matched TDengine's exact
+  18-decimal values; `/bars?since=` returned `seq`/`rev` repair rows. Deleting the TDengine pod
+  produced an immediate `503` (no silent empty fallback) and the same query recovered with the
+  stored bar. Two live-only defects were fixed: TDengine 3.3 reserves `keep` (now backtick-quoted in
+  the retention probe, with a regression test) and legacy `bar_state.first_ts` could sit ahead of
+  the stored bars, making pre-restart `/klines` ranges look pre-listing (startup now reconciles and
+  persists the earliest stored time). `410`, `REPLICA 3`/VGROUP and non-UTC `INTERVAL` remain
+  unverified. Working tree only; not committed.
+
+- **2026-12-01** — Historical correctness and event-time finality implemented. Every TDengine
+  TIMESTAMP column now uses one strict decoder (exact microseconds or RFC3339 with a timezone) and
+  `bar_gaps.open` requires a JSON boolean. The feed publishes a deterministic event-time watermark
+  only for trade/depth/bar/status events; idle heartbeats, reset snapshots and GAP frames cannot
+  advance it. The builder seals only from that watermark plus the configured lag, `seal_due` reads
+  no clock, and `/klines`/`/bars` derive finality from durable `bar_state` with a lagging floor.
+  Late-window identity now re-derives every prior fill and compares all aggregate/provenance fields,
+  and every independent blocked window stays protected. Rollup selection uses tri-state range
+  probes and returns `503` on query failure; verified KEEP returns `410` for wholly expired ranges
+  while pre-listing ranges stay empty; typed DECIMAL/TIMESTAMP/INT validation quarantines a poison
+  row and persists valid siblings. `/history/status` and `/ready` expose watermark, lag, blocked
+  windows and `authoritative_finality`. A verifier pass then closed four follow-ups: trade-log
+  adjacency no longer fabricates gaps (non-trade Raft entries are normal), plain writer lag no
+  longer writes durable gaps, only exact sealed-window rewrites close repairable local gaps while
+  input-loss ranges stay open, `/history/status` reads durable open gaps even on read-only
+  replicas, a benign `Reconnected` signal no longer poisons finality, and tap drops are attributed
+  per symbol. Follow-up hardening gives every independent source loss its own durable range, bounds
+  the `bar_last_ord` cursor to TDengine `INT` so a blocked `(1,0)` window cannot corrupt
+  `bar_state`, and queues a failed REST gap close for retry on the next poll (MDS-I08, partial).
+  Market-data 74 lib + 19 history + 18 WebSocket tests, fmt and clippy pass. Working
+  tree only; not committed. Live TDengine 3.3.6.13 validation is recorded in the deployment entry
+  above.
+
 - **2026-11-30** — Market-data audit blockers remediated. `docs/MARKET_DATA_SYSTEM_AUDIT_2026-11-30.md`
-  now keeps MDS-B01–B04 and MDS-SQL05 in its remediated-history section rather than the active
-  findings. The fixes reject zero/unsupported historical intervals, force boundary-checked resync
-  after source loss, re-derive late history windows from exact retained fills, and prevent durable
-  cursors advancing beyond successful per-interval writes. Writer spools use a bounded 1 Gi RWX PVC;
-  operator pruning is scoped to market-data claims so shard PVCs are untouched. Malformed/non-2xx
-  TDengine responses no longer acknowledge writes. Market-data, control-plane and Aeron tests,
-  fmt and clippy pass; live TDengine remains unrun and the changes are not committed or deployed.
+  now keeps MDS-B01–B04, MDS-I18 and MDS-SQL05 in its remediated-history section rather than the
+  active findings. The fixes reject zero/unsupported historical intervals, force boundary-checked
+  resync after source loss, re-derive late history windows from exact retained fills, and prevent
+  durable cursors advancing beyond successful per-interval writes. Writer spools use a bounded 1 Gi
+  RWX PVC; operator pruning is scoped to market-data claims so shard PVCs are untouched. Malformed
+  or non-2xx TDengine responses no longer acknowledge writes. Market-data, control-plane and Aeron
+  tests, fmt and clippy pass. Committed in `eedf9e1`; live TDengine remains unrun and the changes are
+  not deployed.
 
 Completed work is summarised here; detailed evidence, measurements and implementation notes remain
 in git history and the linked docs. For the full history, check out `TODO.md` from an earlier commit
 (`git log -- TODO.md`).
 
+- **2026-11-28** — Production-overlay terminal patch cleanup (`717f1f8`): removed the stale
+  `match-terminal` Deployment image patch after the `TradingTerminal` CRD took over rendering.
+  The terminal digest now belongs in `TradingTerminal.spec.image`; all three Kustomize builds pass.
 - **2026-11-28** — Quorum-loss test flake fixed: the write that verifies recovery was pinned to the
   first elected survivor, which could step down before the write landed and return `NoLeader`. It
   now goes through a member-aware client across nodes 2 and 3. Six full-suite runs (two default, four

@@ -15,15 +15,38 @@ use crate::config::SymbolSpec;
 use crate::config::history_table_name;
 
 use super::BarRow;
+use super::BarRowValidationError;
 use super::decimal;
+use super::state;
+
+/// Database KEEP as read back from TDengine, not as requested in configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedRetention {
+    pub keep_days: u64,
+}
+
+impl VerifiedRetention {
+    /// Conservative lower boundary for data that may still be retained.
+    ///
+    /// A half-open request range whose exclusive end is at or before this
+    /// millisecond is wholly expired. This does not assert that data newer than
+    /// the boundary exists; pre-listing emptiness and known gaps are separate.
+    pub fn boundary_ms(&self, now_ms: u64) -> u64 {
+        let retained_ms = u128::from(self.keep_days) * 86_400_000;
+        if retained_ms >= u128::from(now_ms) {
+            0
+        } else {
+            now_ms - retained_ms as u64
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct RestResponse {
     code: Option<i32>,
     #[serde(default)]
     desc: String,
-    #[serde(default)]
-    data: Vec<Vec<Value>>,
+    data: Option<Vec<Vec<Value>>>,
 }
 
 #[derive(Clone)]
@@ -87,11 +110,59 @@ impl HistoryStore {
                 statement.chars().take(180).collect::<String>()
             )));
         }
-        Ok(body.data)
+        match body.data {
+            Some(data) => Ok(data),
+            None if is_query(statement) => Err(io::Error::other(format!(
+                "TDengine query response missing data (statement: {})",
+                statement.chars().take(180).collect::<String>()
+            ))),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub async fn ping(&self) -> io::Result<()> {
         self.sql("SELECT SERVER_VERSION()").await.map(|_| ())
+    }
+
+    /// Verifies the database's actual KEEP setting through TDengine metadata.
+    ///
+    /// TDengine 3.3 exposes `information_schema.ins_databases.keep` as text and
+    /// commonly renders the three storage-tier values as `days,days,days`.
+    /// Only a single positive day count or three identical positive counts are
+    /// accepted. Multi-tier retention has no single safe boundary and is
+    /// rejected rather than guessed. Missing databases, duplicate/malformed rows
+    /// and query failures are errors.
+    pub async fn verified_retention(&self) -> io::Result<VerifiedRetention> {
+        let statement = retention_statement(&self.database);
+        let rows = self.sql(&statement).await?;
+        if rows.len() != 1 {
+            return Err(io::Error::other(format!(
+                "TDengine retention verification expected one database row for {}, got {}",
+                self.database,
+                rows.len()
+            )));
+        }
+        let row = &rows[0];
+        if row.len() != 1 {
+            return Err(io::Error::other(format!(
+                "TDengine retention verification expected one KEEP column, got {}",
+                row.len()
+            )));
+        }
+        let keep_days = parse_keep_days(&row[0]).ok_or_else(|| {
+            io::Error::other(format!(
+                "invalid TDengine KEEP for {}: {:?}",
+                self.database, row[0]
+            ))
+        })?;
+        Ok(VerifiedRetention { keep_days })
+    }
+
+    /// Verified retention cutoff for the supplied wall-clock millisecond.
+    /// Errors mean retention cannot be classified safely; callers must not
+    /// interpret an empty historical result as pre-listing emptiness.
+    pub async fn retention_boundary_ms(&self, now_ms: u64) -> io::Result<u64> {
+        Ok(self.verified_retention().await?.boundary_ms(now_ms))
     }
 
     /// Creates the database and the four tables used by phase P0/P1. Safe to
@@ -130,10 +201,23 @@ impl HistoryStore {
         self.sql(
             "CREATE STABLE IF NOT EXISTS bar_state (\
              ts TIMESTAMP, sealed_through TIMESTAMP, first_ts TIMESTAMP, revision BIGINT, \
-             repair_floor_seq BIGINT, last_log BIGINT, last_ord INT, writer_epoch VARCHAR(64)\
+             repair_floor_seq BIGINT, last_log BIGINT, last_ord INT, writer_epoch VARCHAR(64), \
+             fence BIGINT\
              ) TAGS (symbol VARCHAR(32))",
         )
         .await?;
+        // Upgrade an existing state stable in place. New databases already have
+        // the column; `ALTER STABLE ... ADD COLUMN` is not idempotent.
+        let columns = self.sql("DESCRIBE bar_state").await?;
+        let has_fence = columns.iter().any(|row| {
+            row.first()
+                .and_then(Value::as_str)
+                .is_some_and(|name| name == "fence")
+        });
+        if !has_fence {
+            self.sql("ALTER STABLE bar_state ADD COLUMN fence BIGINT")
+                .await?;
+        }
         self.sql(
             "CREATE STABLE IF NOT EXISTS bar_gaps (\
              ts TIMESTAMP, gap_start TIMESTAMP, gap_end TIMESTAMP, open BOOL\
@@ -214,12 +298,54 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Reads the current state row and rejects a writer whose fencing token is
+    /// older than the persisted one. Returns `PermissionDenied` so callers can
+    /// distinguish a fencing loss from a transient SQL failure.
+    pub async fn fence_check(&self, symbol: &str, fence: u64) -> io::Result<()> {
+        if let Some(state) = state::read_state(self, symbol).await?
+            && state.fence > fence
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "stale history writer fence {fence} for {symbol}; durable fence is {}",
+                    state.fence
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fenced upsert: checks the durable writer fence immediately before and
+    /// after the write. The pre-check rejects a writer that already lost the
+    /// Lease; the post-check detects a takeover that raced the in-flight
+    /// write, so the stale writer cannot advance its cursor or finality.
+    pub async fn upsert_fenced(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        rows: &[BarRow],
+        fence: u64,
+    ) -> io::Result<()> {
+        self.fence_check(symbol, fence).await?;
+        self.upsert(interval_ms, symbol, rows).await?;
+        self.fence_check(symbol, fence).await
+    }
+
     /// Upserts rows into one subtable. An existing `(symbol, ts)` is replaced,
     /// so retries are idempotent. One statement targets one subtable: TDengine
     /// batches are not atomic across subtables.
+    ///
+    /// Every row is validated before any SQL is constructed. The returned
+    /// `io::Error` retains a [`BarRowValidationError`] as its source, identifying
+    /// the window and field to quarantine.
     pub async fn upsert(&self, interval_ms: u64, symbol: &str, rows: &[BarRow]) -> io::Result<()> {
         if rows.is_empty() {
             return Ok(());
+        }
+        for row in rows {
+            decimal::validate_bar(row)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
         let table = table_name(interval_ms, symbol)?;
         let mut statement = format!("INSERT INTO {table} VALUES ");
@@ -232,6 +358,30 @@ impl HistoryStore {
         self.sql(&statement).await.map(|_| ())
     }
 
+    /// Persists all valid rows and returns rejected rows for quarantine.
+    ///
+    /// This is the poison-row isolation boundary for writer/import batches: one
+    /// invalid row is omitted before SQL construction and cannot make valid
+    /// siblings fail repeatedly. If all rows are invalid no SQL is sent. SQL
+    /// failures for the valid subset are still returned as errors.
+    pub async fn upsert_valid_rows(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        rows: &[BarRow],
+    ) -> io::Result<Vec<BarRowValidationError>> {
+        let mut valid = Vec::with_capacity(rows.len());
+        let mut rejected = Vec::new();
+        for row in rows {
+            match decimal::validate_bar(row) {
+                Ok(()) => valid.push(row.clone()),
+                Err(error) => rejected.push(error),
+            }
+        }
+        self.upsert(interval_ms, symbol, &valid).await?;
+        Ok(rejected)
+    }
+
     /// Reads raw stored rows in `[from_us, to_us)`.
     pub async fn bars(
         &self,
@@ -240,6 +390,10 @@ impl HistoryStore {
         from_us: u64,
         to_us: u64,
     ) -> io::Result<Vec<BarRow>> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(Vec::new());
+        }
         let table = self.bar_table(interval_ms, symbol)?;
         let statement = format!(
             "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} ORDER BY ts"
@@ -247,16 +401,65 @@ impl HistoryStore {
         self.query_bars(&statement).await
     }
 
-    /// Whether a materialized source table has any rows at all. Used to fall
-    /// back from `bars_5m` to `bars_1m` on deployments that predate 5m rows.
-    pub async fn has_bars(&self, interval_ms: u64, symbol: &str) -> bool {
-        let Ok(table) = self.bar_table(interval_ms, symbol) else {
-            return false;
-        };
-        matches!(
-            self.sql(&format!("SELECT 1 FROM {table} LIMIT 1")).await,
-            Ok(rows) if !rows.is_empty()
-        )
+    /// Whether a materialized source table has any rows at all.
+    ///
+    /// `Ok(false)` means a successful query found no rows. Identifier and SQL
+    /// failures are returned as errors and must not be treated as emptiness.
+    pub async fn has_bars(&self, interval_ms: u64, symbol: &str) -> io::Result<bool> {
+        let table = self.bar_table(interval_ms, symbol)?;
+        let rows = self.sql(&format!("SELECT 1 FROM {table} LIMIT 1")).await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Whether `interval_ms` has at least one stored row in `[from_us, to_us)`.
+    ///
+    /// This is range-local availability, not proof that every no-trade window
+    /// is complete. Callers must still reject known open gaps and expired
+    /// ranges before densifying. Query errors and reversed ranges are errors;
+    /// an empty half-open range is `Ok(false)` without issuing SQL.
+    pub async fn has_bars_in_range(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        from_us: u64,
+        to_us: u64,
+    ) -> io::Result<bool> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(false);
+        }
+        let table = self.bar_table(interval_ms, symbol)?;
+        let rows = self
+            .sql(&format!(
+                "SELECT 1 FROM {table} WHERE ts >= {from_us} AND ts < {to_us} LIMIT 1"
+            ))
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// Row with the highest `market_seq` in `[from_us, to_us)` (`ts` breaks
+    /// ties), used to compare materialization frontiers when selecting a
+    /// rollup source for a bounded request. Ordering by `seq` rather than `ts`
+    /// also observes late updates to an older window.
+    pub async fn latest_bar_in_range(
+        &self,
+        interval_ms: u64,
+        symbol: &str,
+        from_us: u64,
+        to_us: u64,
+    ) -> io::Result<Option<BarRow>> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(None);
+        }
+        let table = self.bar_table(interval_ms, symbol)?;
+        let rows = self
+            .query_bars(&format!(
+                "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} \
+                 ORDER BY seq DESC, ts DESC LIMIT 1"
+            ))
+            .await?;
+        Ok(rows.into_iter().next())
     }
 
     /// Rolls a materialized source series into a coarser interval at read time.
@@ -271,6 +474,10 @@ impl HistoryStore {
         from_us: u64,
         to_us: u64,
     ) -> io::Result<Vec<BarRow>> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(Vec::new());
+        }
         let table = self.bar_table(source_ms, symbol)?;
         let window = tdengine_interval(interval_ms).ok_or_else(|| {
             io::Error::other(format!("unsupported historical interval {interval_ms}ms"))
@@ -296,17 +503,23 @@ impl HistoryStore {
         symbol: &str,
         ts_us: u64,
     ) -> io::Result<Option<matchengine_raft::order_book::Fixed>> {
+        validate_range(0, ts_us)?;
         let table = self.bar_table(interval_ms, symbol)?;
         let data = self
             .sql(&format!(
                 "SELECT CAST(close AS VARCHAR) FROM {table} WHERE ts < {ts_us} ORDER BY ts DESC LIMIT 1"
             ))
             .await?;
-        Ok(data
-            .first()
-            .and_then(|row| row.first())
-            .and_then(|value| value.as_str())
-            .and_then(decimal::parse))
+        let Some(row) = data.first() else {
+            return Ok(None);
+        };
+        if row.len() != 1 {
+            return Err(io::Error::other(format!(
+                "invalid previous-close row: {} columns",
+                row.len()
+            )));
+        }
+        decimal_at(row, 0).map(Some)
     }
 
     /// Bars whose `seq` is at least `since`, inside a bounded repair slice.
@@ -321,6 +534,10 @@ impl HistoryStore {
         since: u64,
         limit: usize,
     ) -> io::Result<Vec<BarRow>> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(Vec::new());
+        }
         let table = self.bar_table(interval_ms, symbol)?;
         self.query_bars(&format!(
             "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} \
@@ -350,7 +567,37 @@ impl HistoryStore {
         let data = self
             .sql(&format!("SELECT ts FROM {table} ORDER BY ts DESC LIMIT 1"))
             .await?;
-        Ok(data.first().and_then(|row| row.first()).and_then(json_u64))
+        let Some(row) = data.first() else {
+            return Ok(None);
+        };
+        if row.len() != 1 {
+            return Err(io::Error::other(format!(
+                "invalid last-timestamp row: {} columns",
+                row.len()
+            )));
+        }
+        timestamp_us(&row[0], "ts").map(Some)
+    }
+
+    /// First stored open time.
+    ///
+    /// Used to classify a range as pre-listing rather than expired. `MIN()` is
+    /// rejected on TDengine TIMESTAMP, so this is an ordered point read.
+    pub async fn earliest_ts(&self, interval_ms: u64, symbol: &str) -> io::Result<Option<u64>> {
+        let table = self.bar_table(interval_ms, symbol)?;
+        let data = self
+            .sql(&format!("SELECT ts FROM {table} ORDER BY ts ASC LIMIT 1"))
+            .await?;
+        let Some(row) = data.first() else {
+            return Ok(None);
+        };
+        if row.len() != 1 {
+            return Err(io::Error::other(format!(
+                "invalid first-timestamp row: {} columns",
+                row.len()
+            )));
+        }
+        timestamp_us(&row[0], "ts").map(Some)
     }
 
     fn bar_table(&self, interval_ms: u64, symbol: &str) -> io::Result<String> {
@@ -360,8 +607,10 @@ impl HistoryStore {
     async fn query_bars(&self, statement: &str) -> io::Result<Vec<BarRow>> {
         let data = self.sql(statement).await?;
         let mut rows = Vec::with_capacity(data.len());
-        for values in data {
-            rows.push(parse_row(&values)?);
+        for (index, values) in data.into_iter().enumerate() {
+            rows.push(parse_row(&values).map_err(|error| {
+                io::Error::other(format!("invalid TDengine bar row {index}: {error}"))
+            })?);
         }
         Ok(rows)
     }
@@ -408,11 +657,10 @@ fn row_values(row: &BarRow) -> String {
 }
 
 fn decimal_at(values: &[Value], index: usize) -> io::Result<matchengine_raft::order_book::Fixed> {
-    values
-        .get(index)
-        .and_then(|value| value.as_str())
-        .and_then(decimal::parse)
-        .ok_or_else(|| io::Error::other(format!("invalid DECIMAL at column {index}")))
+    let value = value_at(values, index, "DECIMAL")?;
+    let text = required_string(value, &format!("DECIMAL column {index}"))?;
+    decimal::parse(text)
+        .ok_or_else(|| io::Error::other(format!("invalid DECIMAL at column {index}: {text:?}")))
 }
 
 fn parse_row(values: &[Value]) -> io::Result<BarRow> {
@@ -422,10 +670,7 @@ fn parse_row(values: &[Value]) -> io::Result<BarRow> {
             values.len()
         )));
     }
-    let mut row = BarRow::new(
-        json_u64(&values[0])
-            .ok_or_else(|| io::Error::other(format!("invalid timestamp: {:?}", values[0])))?,
-    );
+    let mut row = BarRow::new(timestamp_us(&values[0], "ts")?);
     row.open = decimal_at(values, 1)?;
     row.high = decimal_at(values, 2)?;
     row.low = decimal_at(values, 3)?;
@@ -434,80 +679,277 @@ fn parse_row(values: &[Value]) -> io::Result<BarRow> {
     row.quote_volume = decimal_at(values, 6)?;
     row.taker_base = decimal_at(values, 7)?;
     row.taker_quote = decimal_at(values, 8)?;
-    row.trades = json_u64(&values[9]).unwrap_or(0);
-    row.last_ts_us = values.get(10).and_then(json_u64);
-    row.first_log = values.get(11).and_then(json_u64);
-    row.first_ord = values.get(12).and_then(json_u64).map(|v| v as u32);
-    row.last_log = values.get(13).and_then(json_u64);
-    row.last_ord = values.get(14).and_then(json_u64).map(|v| v as u32);
-    row.rev = values.get(15).and_then(json_i64).unwrap_or(0) as i32;
-    row.source = values.get(16).and_then(json_i64).unwrap_or(0) as i8;
-    row.sealed = matches!(values.get(17), Some(Value::Bool(true)))
-        || matches!(values.get(17).and_then(Value::as_i64), Some(1));
-    row.seq = values.get(18).and_then(json_u64).unwrap_or(0);
+    row.trades = required_u64(&values[9], "trades")?;
+    row.last_ts_us = optional_timestamp_us(&values[10], "last_ts")?;
+    row.first_log = optional_bigint_u64(&values[11], "first_log")?;
+    row.first_ord = optional_int_u32(&values[12], "first_ord")?;
+    row.last_log = optional_bigint_u64(&values[13], "last_log")?;
+    row.last_ord = optional_int_u32(&values[14], "last_ord")?;
+    row.rev = required_i32(&values[15], "rev")?;
+    row.source = required_i8(&values[16], "source")?;
+    row.sealed = bar_sealed(&values[17])?;
+    row.seq = required_bigint_u64(&values[18], "seq")?;
     Ok(row)
 }
 
-fn json_u64(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(number) => number
-            .as_u64()
-            .or_else(|| number.as_i64().and_then(|v| u64::try_from(v).ok())),
-        Value::String(text) => parse_timestamp_us(text).or_else(|| text.parse().ok()),
+fn value_at<'a>(values: &'a [Value], index: usize, column: &str) -> io::Result<&'a Value> {
+    values
+        .get(index)
+        .ok_or_else(|| io::Error::other(format!("missing TDengine column {index} ({column})")))
+}
+
+/// Strict TIMESTAMP decoder shared by bars, state and gap rows.
+///
+/// Accepted forms are an exact non-negative integer microsecond value (JSON
+/// number or digit-only string), or an RFC3339/ISO-8601 UTC date-time with `T`
+/// or a space separator, optional 1-6 digit fractional seconds, and either `Z`
+/// or a numeric `+HH:MM`/`-HH:MM` offset. Values outside TDengine's signed
+/// 64-bit microsecond TIMESTAMP range, pre-epoch values, nulls, floats and
+/// timestamps without a timezone are rejected.
+pub(crate) fn timestamp_us(value: &Value, column: &str) -> io::Result<u64> {
+    let parsed = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => parse_timestamp_us(text),
         _ => None,
+    };
+    parsed
+        .filter(|value| *value <= i64::MAX as u64)
+        .ok_or_else(|| {
+            io::Error::other(format!("invalid TDengine TIMESTAMP in {column}: {value:?}"))
+        })
+}
+
+/// Nullable counterpart of [`timestamp_us`]. Only JSON null means absent;
+/// every other value goes through the same strict decoder.
+pub(crate) fn optional_timestamp_us(value: &Value, column: &str) -> io::Result<Option<u64>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        timestamp_us(value, column).map(Some)
     }
 }
 
-fn json_i64(value: &Value) -> Option<i64> {
+/// Canonical BOOL decoder. TDengine's REST adapter emits JSON booleans; integer
+/// and string lookalikes are intentionally not accepted.
+pub(crate) fn boolean(value: &Value, column: &str) -> io::Result<bool> {
+    value
+        .as_bool()
+        .ok_or_else(|| io::Error::other(format!("invalid TDengine BOOL in {column}: {value:?}")))
+}
+
+/// Bar rollups explicitly cast `sealed` to INT for `MAX`. Accept only that
+/// documented 0/1 representation in addition to the canonical JSON BOOL.
+fn bar_sealed(value: &Value) -> io::Result<bool> {
     match value {
+        Value::Bool(value) => Ok(*value),
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err(io::Error::other(format!(
+            "invalid TDengine BOOL in sealed: {value:?}"
+        ))),
+    }
+}
+
+/// Exact unsigned integer decoder. Digit-only strings are accepted because
+/// taosAdapter versions differ in their numeric JSON mapping.
+pub(crate) fn required_u64(value: &Value, column: &str) -> io::Result<u64> {
+    let parsed = match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text)
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse().ok()
+        }
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        io::Error::other(format!(
+            "invalid TDengine unsigned integer in {column}: {value:?}"
+        ))
+    })
+}
+
+fn required_i64(value: &Value, column: &str) -> io::Result<i64> {
+    let parsed = match value {
         Value::Number(number) => number.as_i64(),
         Value::String(text) => text.parse().ok(),
         _ => None,
+    };
+    parsed
+        .ok_or_else(|| io::Error::other(format!("invalid TDengine integer in {column}: {value:?}")))
+}
+
+fn optional_i64(value: &Value, column: &str) -> io::Result<Option<i64>> {
+    if value.is_null() {
+        Ok(None)
+    } else {
+        required_i64(value, column).map(Some)
     }
 }
 
-/// Parses TDengine's REST timestamp form `2025-01-02T00:00:00.123456Z`.
+pub(crate) fn required_bigint_u64(value: &Value, column: &str) -> io::Result<u64> {
+    u64::try_from(required_i64(value, column)?)
+        .map_err(|_| io::Error::other(format!("negative TDengine BIGINT in {column}: {value:?}")))
+}
+
+fn optional_bigint_u64(value: &Value, column: &str) -> io::Result<Option<u64>> {
+    optional_i64(value, column)?
+        .map(|value| {
+            u64::try_from(value).map_err(|_| {
+                io::Error::other(format!("negative TDengine BIGINT in {column}: {value:?}"))
+            })
+        })
+        .transpose()
+}
+
+pub(crate) fn required_int_u32(value: &Value, column: &str) -> io::Result<u32> {
+    let value = required_i64(value, column)?;
+    u32::try_from(value)
+        .ok()
+        .filter(|value| *value <= i32::MAX as u32)
+        .ok_or_else(|| io::Error::other(format!("TDengine INT out of range in {column}: {value}")))
+}
+
+fn optional_int_u32(value: &Value, column: &str) -> io::Result<Option<u32>> {
+    optional_i64(value, column)?
+        .map(|value| required_int_u32(&Value::from(value), column))
+        .transpose()
+}
+
+fn required_i32(value: &Value, column: &str) -> io::Result<i32> {
+    i32::try_from(required_i64(value, column)?)
+        .map_err(|_| io::Error::other(format!("TDengine INT out of range in {column}: {value:?}")))
+}
+
+fn required_i8(value: &Value, column: &str) -> io::Result<i8> {
+    i8::try_from(required_i64(value, column)?).map_err(|_| {
+        io::Error::other(format!(
+            "TDengine TINYINT out of range in {column}: {value:?}"
+        ))
+    })
+}
+
+pub(crate) fn required_string<'a>(value: &'a Value, column: &str) -> io::Result<&'a str> {
+    value
+        .as_str()
+        .ok_or_else(|| io::Error::other(format!("invalid TDengine string in {column}: {value:?}")))
+}
+
+/// Parses exact numeric microseconds or a supported RFC3339/ISO-8601 form.
 fn parse_timestamp_us(text: &str) -> Option<u64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 21 || bytes.get(19) != Some(&b'.') || bytes.last() != Some(&b'Z') {
-        return None;
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return text
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value <= i64::MAX as u64);
     }
-    let number = |range: std::ops::Range<usize>| -> Option<u64> {
-        std::str::from_utf8(bytes.get(range)?).ok()?.parse().ok()
-    };
-    let year = number(0..4)? as i64;
-    let month = number(5..7)? as u32;
-    let day = number(8..10)? as u32;
-    let hour = number(11..13)?;
-    let minute = number(14..16)?;
-    let second = number(17..19)?;
-    let fraction_text = std::str::from_utf8(&bytes[20..bytes.len() - 1]).ok()?;
-    if fraction_text.is_empty()
-        || fraction_text.len() > 6
-        || !fraction_text.bytes().all(|b| b.is_ascii_digit())
+    let bytes = text.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T') | Some(b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
     {
         return None;
     }
-    let micros: u64 =
-        fraction_text.parse::<u64>().ok()? * 10u64.pow((6 - fraction_text.len()) as u32);
+    let number = |range: std::ops::Range<usize>| -> Option<u64> {
+        let text = std::str::from_utf8(bytes.get(range)?).ok()?;
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let year = i64::try_from(number(0..4)?).ok()?;
+    let month = u32::try_from(number(5..7)?).ok()?;
+    let day = u32::try_from(number(8..10)?).ok()?;
+    let hour = number(11..13)?;
+    let minute = number(14..16)?;
+    let second = number(17..19)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+
+    let (fraction_micros, timezone_start) = if bytes.get(19) == Some(&b'.') {
+        let mut end = 20;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        let fraction = std::str::from_utf8(bytes.get(20..end)?).ok()?;
+        if fraction.is_empty() || fraction.len() > 6 {
+            return None;
+        }
+        let micros = fraction.parse::<u64>().ok()? * 10u64.pow((6 - fraction.len()) as u32);
+        (micros, end)
+    } else {
+        (0, 19)
+    };
+
+    let offset_seconds = match bytes.get(timezone_start..) {
+        Some([b'Z']) => 0_i64,
+        Some([sign, hour_h, hour_l, b':', minute_h, minute_l])
+            if *sign == b'+' || *sign == b'-' =>
+        {
+            let offset_hour = digit(*hour_h)? as i64 * 10 + digit(*hour_l)? as i64;
+            let offset_minute = digit(*minute_h)? as i64 * 10 + digit(*minute_l)? as i64;
+            if offset_hour > 23 || offset_minute > 59 {
+                return None;
+            }
+            let seconds = offset_hour * 3_600 + offset_minute * 60;
+            if *sign == b'-' { -seconds } else { seconds }
+        }
+        _ => return None,
+    };
+
     let days = days_from_civil(year, month, day)?;
-    let seconds = days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64;
-    u64::try_from(seconds)
+    let local_seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour as i64 * 3_600)?
+        .checked_add(minute as i64 * 60)?
+        .checked_add(second as i64)?;
+    let utc_seconds = local_seconds.checked_sub(offset_seconds)?;
+    let micros = u64::try_from(utc_seconds)
         .ok()?
         .checked_mul(1_000_000)?
-        .checked_add(micros)
+        .checked_add(fraction_micros)?;
+    (micros <= i64::MAX as u64).then_some(micros)
+}
+
+fn digit(byte: u8) -> Option<u64> {
+    byte.is_ascii_digit().then(|| u64::from(byte - b'0'))
 }
 
 /// Howard Hinnant's civil-date algorithm; days since 1970-01-01.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    if !(1..=12).contains(&month) {
         return None;
     }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let month = usize::try_from(month).ok()?.checked_sub(1)?;
+    let day = i64::from(day);
+    if day < 1 || day > month_days[month] {
+        return None;
+    }
+    let month = month as i64 + 1;
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let m = month as i64;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let m = month;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
 }
@@ -549,6 +991,71 @@ pub fn tdengine_interval(interval_ms: u64) -> Option<&'static str> {
     }
 }
 
+fn validate_range(from_us: u64, to_us: u64) -> io::Result<()> {
+    if from_us > to_us {
+        return Err(io::Error::other(format!(
+            "invalid TDengine time range [{from_us}, {to_us})"
+        )));
+    }
+    if to_us > i64::MAX as u64 {
+        return Err(io::Error::other(format!(
+            "TDengine time range endpoint {to_us} exceeds TIMESTAMP capacity"
+        )));
+    }
+    Ok(())
+}
+
+fn is_query(statement: &str) -> bool {
+    let statement = statement.trim_start();
+    let keyword = statement
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(keyword.as_str(), "SELECT" | "SHOW" | "DESCRIBE")
+}
+
+/// Escapes a runtime string for a single-quoted TDengine SQL literal.
+pub(crate) fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// TDengine 3.3 treats `keep` as a reserved keyword, so the column has to be
+/// backtick-quoted. An unquoted `CAST(keep AS VARCHAR)` is a syntax error on a
+/// real server even though the wire response shape is identical.
+fn retention_statement(database: &str) -> String {
+    format!(
+        "SELECT CAST(`keep` AS VARCHAR) FROM information_schema.ins_databases \
+         WHERE name = {}",
+        sql_literal(database)
+    )
+}
+
+fn parse_keep_days(value: &Value) -> Option<u64> {
+    let text = match value {
+        Value::Number(number) => return number.as_u64().filter(|days| *days > 0),
+        Value::String(text) => text,
+        _ => return None,
+    };
+    let parts = text.split(',').collect::<Vec<_>>();
+    if parts.len() != 1 && parts.len() != 3 {
+        return None;
+    }
+    let mut days = None;
+    for part in parts {
+        let part = part.strip_suffix('d').unwrap_or(part);
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let parsed = part.parse::<u64>().ok().filter(|value| *value > 0)?;
+        if days.is_some_and(|current| current != parsed) {
+            return None;
+        }
+        days = Some(parsed);
+    }
+    days
+}
+
 /// Every table/tag identifier is derived through this one path so a symbol
 /// accepted by the CLI (`btc-usdt`) always maps to the same TDengine name
 /// (`bars_1s_btc_usdt`) in schema creation, upserts and queries.
@@ -582,10 +1089,17 @@ fn valid_identifier(name: &str) -> io::Result<&str> {
 }
 
 #[cfg(test)]
+pub(super) use tests::respond_once;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::FIVE_MIN_MS;
+    use crate::history::MIN_MS;
+    use matchengine_raft::order_book::Fixed;
+    use serde_json::json;
 
-    async fn respond_once(status: &str, body: &str) -> String {
+    pub(crate) async fn respond_once(status: &str, body: &str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let status = status.to_string();
@@ -637,6 +1151,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_writer_fence_is_rejected() {
+        let state = r#"{"code":0,"desc":"Success","data":[["2025-01-02T00:00:00.000001Z","2025-01-02T00:00:00.123456Z",1735776000000000,7,99,123,4,"writer-b",5]]}"#;
+        let url = respond_once("200 OK", state).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let error = store.fence_check("btc-usdt", 4).await.unwrap_err();
+        assert_eq!(std::io::ErrorKind::PermissionDenied, error.kind());
+
+        // Equal fences are the same writer process; only a higher durable fence
+        // fences it out.
+        let url = respond_once("200 OK", state).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        assert!(store.fence_check("btc-usdt", 5).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stale_writer_fence_is_rejected_before_the_insert() {
+        let state = r#"{"code":0,"desc":"Success","data":[["2025-01-02T00:00:00.000001Z","2025-01-02T00:00:00.123456Z",1735776000000000,7,99,123,4,"writer-b",5]]}"#;
+        let url = respond_once("200 OK", state).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let row = BarRow::new(1_735_776_000_000_000);
+        let error = store
+            .upsert_fenced(MIN_MS, "btc-usdt", std::slice::from_ref(&row), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(std::io::ErrorKind::PermissionDenied, error.kind());
+    }
+
+    #[tokio::test]
     async fn malformed_success_responses_are_not_durable_acknowledgements() {
         for (status, body, expected) in [
             ("200 OK", "{}", "missing code"),
@@ -656,6 +1210,15 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+
+        let url = respond_once("200 OK", r#"{"code":0,"desc":"Success"}"#).await;
+        let config = HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        };
+        let store = HistoryStore::new(&config).unwrap();
+        let error = store.sql("SELECT 1").await.unwrap_err();
+        assert!(error.to_string().contains("missing data"), "{error}");
 
         let url = respond_once("200 OK", r#"{"code":0,"desc":"Success","data":[]}"#).await;
         let config = HistoryConfig {
@@ -705,6 +1268,282 @@ mod tests {
         assert_eq!("market_bars", store.database);
         let sanitized_db = history_table_name(&store.database);
         assert_eq!("market_bars", valid_identifier(&sanitized_db).unwrap());
+    }
+
+    #[test]
+    fn strict_timestamp_decoder_accepts_supported_exact_forms() {
+        let expected = 1_735_776_000_123_456u64;
+        for value in [
+            json!(expected),
+            json!("1735776000123456"),
+            json!("2025-01-02T00:00:00.123456Z"),
+            json!("2025-01-02 00:00:00.123456Z"),
+            json!("2025-01-02T01:00:00.123456+01:00"),
+            json!("2025-01-01T19:00:00.123456-05:00"),
+        ] {
+            assert_eq!(timestamp_us(&value, "ts").unwrap(), expected, "{value}");
+        }
+        assert_eq!(
+            timestamp_us(&json!("2025-01-02T00:00:00Z"), "ts").unwrap(),
+            1_735_776_000_000_000
+        );
+        assert_eq!(
+            timestamp_us(&json!("2025-01-02T00:00:00.1Z"), "ts").unwrap(),
+            1_735_776_000_100_000
+        );
+    }
+
+    #[test]
+    fn strict_timestamp_decoder_rejects_missing_null_wrong_and_ambiguous_values() {
+        for value in [
+            Value::Null,
+            json!(true),
+            json!(1.5),
+            json!(-1),
+            json!("-1"),
+            json!("2025-01-02T00:00:00"),
+            json!("2025-02-30T00:00:00Z"),
+            json!("2025-01-02T00:00:60Z"),
+            json!("2025-01-02T00:00:00.1234567Z"),
+            json!("2025-01-02T00:00:00+24:00"),
+            json!("2025-01-02T00:00:00+00:99"),
+            json!("1969-12-31T23:59:59Z"),
+        ] {
+            assert!(timestamp_us(&value, "ts").is_err(), "{value}");
+        }
+        assert!(
+            optional_timestamp_us(&Value::Null, "last_ts")
+                .unwrap()
+                .is_none()
+        );
+        assert!(optional_timestamp_us(&json!(true), "last_ts").is_err());
+    }
+
+    #[test]
+    fn strict_bool_decoder_separates_canonical_and_rollup_forms() {
+        assert!(boolean(&json!(true), "open").unwrap());
+        assert!(!boolean(&json!(false), "open").unwrap());
+        for value in [json!(1), json!(0), json!("true"), Value::Null] {
+            assert!(boolean(&value, "open").is_err(), "{value}");
+        }
+        assert!(bar_sealed(&json!(true)).unwrap());
+        assert!(!bar_sealed(&json!(false)).unwrap());
+        assert!(bar_sealed(&json!(1)).unwrap());
+        assert!(!bar_sealed(&json!(0)).unwrap());
+        assert!(bar_sealed(&json!(2)).is_err());
+        assert!(bar_sealed(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn bar_row_rejects_null_timestamp_instead_of_using_epoch() {
+        let mut row = vec![
+            json!(1_735_689_600_000_000u64),
+            json!("1"),
+            json!("1"),
+            json!("1"),
+            json!("1"),
+            json!("0"),
+            json!("0"),
+            json!("0"),
+            json!("0"),
+            json!(1),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            json!(0),
+            json!(0),
+            json!(true),
+            json!(1),
+        ];
+        assert!(parse_row(&row).is_ok());
+        row[0] = Value::Null;
+        assert!(parse_row(&row).is_err());
+    }
+
+    #[tokio::test]
+    async fn has_bars_distinguishes_empty_rows_from_query_errors() {
+        for (body, expected) in [
+            (r#"{"code":0,"desc":"Success","data":[]}"#, Some(false)),
+            (r#"{"code":0,"desc":"Success","data":[[1]]}"#, Some(true)),
+            (r#"{"code":0,"desc":"Success"}"#, None),
+            (r#"{"code":1,"desc":"probe failed"}"#, None),
+        ] {
+            let url = respond_once("200 OK", body).await;
+            let store = HistoryStore::new(&HistoryConfig {
+                url,
+                ..HistoryConfig::default()
+            })
+            .unwrap();
+            match expected {
+                Some(expected) => assert_eq!(
+                    store.has_bars(FIVE_MIN_MS, "btc-usdt").await.unwrap(),
+                    expected
+                ),
+                None => assert!(store.has_bars(FIVE_MIN_MS, "btc-usdt").await.is_err()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn range_probe_is_half_open_and_propagates_errors() {
+        let store = HistoryStore::new(&HistoryConfig::default()).unwrap();
+        assert!(
+            !store
+                .has_bars_in_range(MIN_MS, "btc-usdt", 10, 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .has_bars_in_range(MIN_MS, "btc-usdt", 11, 10)
+                .await
+                .is_err()
+        );
+
+        for (body, expected) in [
+            (r#"{"code":0,"desc":"Success","data":[]}"#, Some(false)),
+            (r#"{"code":0,"desc":"Success","data":[[1]]}"#, Some(true)),
+            (r#"{"code":1,"desc":"range probe failed"}"#, None),
+        ] {
+            let url = respond_once("200 OK", body).await;
+            let store = HistoryStore::new(&HistoryConfig {
+                url,
+                ..HistoryConfig::default()
+            })
+            .unwrap();
+            match expected {
+                Some(expected) => assert_eq!(
+                    store
+                        .has_bars_in_range(MIN_MS, "btc-usdt", 10, 20)
+                        .await
+                        .unwrap(),
+                    expected
+                ),
+                None => assert!(
+                    store
+                        .has_bars_in_range(MIN_MS, "btc-usdt", 10, 20)
+                        .await
+                        .is_err()
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_is_verified_from_database_metadata() {
+        for keep in ["365", "365,365,365", "365d,365d,365d"] {
+            let body = format!(r#"{{"code":0,"desc":"Success","data":[["{keep}"]]}}"#);
+            let url = respond_once("200 OK", &body).await;
+            let store = HistoryStore::new(&HistoryConfig {
+                url,
+                ..HistoryConfig::default()
+            })
+            .unwrap();
+            let retention = store.verified_retention().await.unwrap();
+            assert_eq!(retention.keep_days, 365);
+            assert_eq!(retention.boundary_ms(400 * 86_400_000), 35 * 86_400_000);
+            assert_eq!(retention.boundary_ms(86_400_000), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_verification_fails_closed_on_missing_or_malformed_rows() {
+        for body in [
+            r#"{"code":0,"desc":"Success","data":[]}"#,
+            r#"{"code":0,"desc":"Success","data":[[]]}"#,
+            r#"{"code":0,"desc":"Success","data":[[null]]}"#,
+            r#"{"code":0,"desc":"Success","data":[[true]]}"#,
+            r#"{"code":0,"desc":"Success","data":[["0"]]}"#,
+            r#"{"code":0,"desc":"Success","data":[["365,366,365"]]}"#,
+            r#"{"code":0,"desc":"Success","data":[["365","365"]]}"#,
+            r#"{"code":0,"desc":"Success","data":[["365"],["365"]]}"#,
+        ] {
+            let url = respond_once("200 OK", body).await;
+            let store = HistoryStore::new(&HistoryConfig {
+                url,
+                ..HistoryConfig::default()
+            })
+            .unwrap();
+            assert!(store.verified_retention().await.is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn retention_parser_and_boundary_arithmetic_are_strict() {
+        assert_eq!(parse_keep_days(&json!(365)), Some(365));
+        assert_eq!(parse_keep_days(&json!("365")), Some(365));
+        assert_eq!(parse_keep_days(&json!("365,365,365")), Some(365));
+        for value in [
+            json!(0),
+            json!(1.5),
+            json!(" 365"),
+            json!("365h"),
+            json!("365,365"),
+            json!("365,366,367"),
+            json!("forever"),
+        ] {
+            assert_eq!(parse_keep_days(&value), None, "{value}");
+        }
+        let retention = VerifiedRetention { keep_days: 2 };
+        assert_eq!(retention.boundary_ms(3 * 86_400_000), 86_400_000);
+        assert_eq!(retention.boundary_ms(86_400_000), 0);
+        assert_eq!(retention.boundary_ms(0), 0);
+        assert_eq!(
+            VerifiedRetention {
+                keep_days: u64::MAX
+            }
+            .boundary_ms(u64::MAX),
+            0
+        );
+    }
+
+    #[test]
+    fn retention_statement_quotes_the_reserved_keep_column() {
+        let statement = retention_statement("market_bars");
+        assert!(
+            statement.contains("CAST(`keep` AS VARCHAR)"),
+            "unquoted KEEP is a syntax error on TDengine 3.3: {statement}"
+        );
+        assert!(statement.contains("WHERE name = 'market_bars'"));
+    }
+
+    #[tokio::test]
+    async fn decimal_validation_is_typed_and_poison_rows_are_isolated() {
+        let store = HistoryStore::new(&HistoryConfig::default()).unwrap();
+        let mut poison = BarRow::new(42);
+        poison.volume = Fixed::from_raw(decimal::DECIMAL_MAX_RAW);
+        let error = store
+            .upsert(MIN_MS, "btc-usdt", std::slice::from_ref(&poison))
+            .await
+            .unwrap_err();
+        let validation = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<BarRowValidationError>())
+            .expect("typed row validation error");
+        assert_eq!(validation.window_us, 42);
+        assert_eq!(validation.field, "volume");
+        assert!(validation.is_decimal_out_of_range());
+
+        let url = respond_once("200 OK", r#"{"code":0,"desc":"Success","data":[]}"#).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let rejected = store
+            .upsert_valid_rows(MIN_MS, "btc-usdt", &[BarRow::new(43), poison])
+            .await
+            .unwrap();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].window_us, 42);
+    }
+
+    #[test]
+    fn sql_literals_remain_escaped() {
+        assert_eq!(sql_literal("market_bars"), "'market_bars'");
+        assert_eq!(sql_literal("a'b\\c"), "'a\\'b\\\\c'");
     }
 
     #[test]

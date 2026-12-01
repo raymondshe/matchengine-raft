@@ -1214,7 +1214,11 @@ impl BarAgg {
             close: first_price,
             volume: Fixed::ZERO,
             trade_count: 0,
-            last_live_ms: ts_ms,
+            // Zero, not `ts_ms`: the first fill of a window must publish a
+            // live bar immediately. Seeding with the trade time made the
+            // 1 Hz gate suppress that first emit, so a window with a single
+            // fill stayed invisible until a later fill closed it.
+            last_live_ms: 0,
         }
     }
 
@@ -1595,50 +1599,51 @@ impl MarketDataProcessor {
             });
         }
 
-        if !touched.is_empty() {
-            let mut updates = Vec::new();
-            if let Some(book) = self.shadow.get(&symbol) {
-                for (side, price) in &touched {
-                    let side = if *side == 0 {
-                        OrderSide::Buy
-                    } else {
-                        OrderSide::Sell
-                    };
-                    // A level disappears from the shadow book when its last
-                    // order is filled or cancelled. Consumers apply absolute
-                    // levels, so publish the removal explicitly instead of
-                    // dropping the update: otherwise their books keep the
-                    // stale level forever.
-                    let level = book.level(side, *price).unwrap_or(LevelState {
-                        price: *price,
-                        volume: Fixed::ZERO,
-                        orders: 0,
-                    });
-                    updates.push(LevelUpdate {
-                        side,
-                        level: DepthLevel {
-                            price: level.price,
-                            volume: level.volume,
-                            orders: level.orders,
-                        },
-                    });
-                }
-            }
-            if !updates.is_empty() {
-                self.emit(
-                    STREAM_DEPTH_DELTA,
-                    flags::END_OF_BATCH,
-                    frame.market_seq,
-                    0,
-                    frame.log_index,
-                    ordinal,
-                    frame.ts_ms,
-                    symbol,
-                    MessageBody::DepthDelta(updates),
-                );
-                self.stats.depth_deltas.fetch_add(1, Ordering::Relaxed);
+        // Every frame publishes exactly one depth message, even when the
+        // entry changed no visible level (a rejection, a parked stop or an
+        // amendment that only changed hidden state). Consumers use the frame
+        // for per-entry `(U, u)` contiguity; an empty update list means the
+        // book is unchanged, not that the sequence was skipped.
+        let mut updates = Vec::new();
+        if let Some(book) = self.shadow.get(&symbol) {
+            for (side, price) in &touched {
+                let side = if *side == 0 {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                };
+                // A level disappears from the shadow book when its last
+                // order is filled or cancelled. Consumers apply absolute
+                // levels, so publish the removal explicitly instead of
+                // dropping the update: otherwise their books keep the
+                // stale level forever.
+                let level = book.level(side, *price).unwrap_or(LevelState {
+                    price: *price,
+                    volume: Fixed::ZERO,
+                    orders: 0,
+                });
+                updates.push(LevelUpdate {
+                    side,
+                    level: DepthLevel {
+                        price: level.price,
+                        volume: level.volume,
+                        orders: level.orders,
+                    },
+                });
             }
         }
+        self.emit(
+            STREAM_DEPTH_DELTA,
+            flags::END_OF_BATCH,
+            frame.market_seq,
+            0,
+            frame.log_index,
+            ordinal,
+            frame.ts_ms,
+            symbol,
+            MessageBody::DepthDelta(updates),
+        );
+        self.stats.depth_deltas.fetch_add(1, Ordering::Relaxed);
 
         if !touched.is_empty() || !trades.is_empty() {
             self.emit_bbo(

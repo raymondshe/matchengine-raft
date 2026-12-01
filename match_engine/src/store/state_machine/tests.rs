@@ -1633,6 +1633,53 @@ async fn apply_publishes_market_data_frames_and_captures_snapshots() {
     assert_eq!(0, status["dropped_frames"]);
 }
 
+/// A parked stop consumes a market sequence but changes no visible level and
+/// emits no lifecycle event. It must still produce a frame so the processor
+/// publishes its empty per-entry depth delta.
+#[tokio::test]
+async fn parked_stop_publishes_an_empty_market_frame() {
+    use crate::market_data::Ingest;
+    use crate::market_data::MarketDataTap;
+    use crate::match_result::NoopSink;
+    use crate::order_book::Order;
+    use crate::order_book::OrderSide;
+
+    let dir = tempdir();
+    let (tap, mut channels) = MarketDataTap::channel(4);
+    let mut store = StateMachineStore::<MatchEngineTypeConfig>::open_with_sinks(
+        dir.path(),
+        Arc::new(NoopSink),
+        Some(tap),
+    )
+    .unwrap();
+
+    let mut stop = Order::new(OrderSide::Buy, 110.0, 1.0, 0);
+    stop.stop_price = 110.0.into();
+    stop.timestamp = 1_234;
+    let entries = futures::stream::iter(vec![Ok((
+        Entry {
+            log_id: log_id(1, 1),
+            payload: EntryPayload::Normal(MatchEngineRequest::place(stop)),
+        },
+        None,
+    ))]);
+    store.apply(entries).await.unwrap();
+
+    let frame = match channels.receiver.recv().await {
+        Some(Ingest::Frame(frame)) => frame,
+        other => panic!("expected a frame, got {other:?}"),
+    };
+    assert_eq!(1, frame.log_index);
+    assert_eq!(0, frame.market_seq);
+    assert_eq!(1_234, frame.ts_ms);
+    assert!(
+        frame.events.is_empty(),
+        "a parked stop emits no lifecycle event"
+    );
+    assert!(frame.depth.is_empty(), "a parked stop is off the book");
+    assert_eq!(1, store.inner().lock().await.orderbook.stops.len());
+}
+
 /// A batch produces one sink publish but one tap frame per sub-request. Each
 /// frame must carry only its own events and depth changes now that the event
 /// copy happens after the state-machine lock is released.

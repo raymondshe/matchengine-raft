@@ -32,8 +32,8 @@ use crate::feed::Stats;
 use crate::feed::SymbolRuntime;
 use crate::history::FIVE_MIN_MS;
 use crate::history::HistoryRuntime;
+use crate::history::HistoryStatus;
 use crate::history::MIN_MS;
-use crate::history::SEC_MS;
 use crate::history::is_materialized;
 use crate::history::query;
 use crate::history::query::BarsWindow;
@@ -73,6 +73,9 @@ pub struct AppState {
     pub stop: watch::Sender<bool>,
     /// Present only with `--history`; serves `GET /klines` from TDengine.
     pub history: Option<Arc<HistoryStore>>,
+    /// Writer-local durability progress. Read-only deployments leave this empty
+    /// and derive lag from the durable frontier versus the feed watermark.
+    pub history_status: Option<HistoryStatus>,
 }
 
 /// A running service. Call [`RunningService::shutdown`] to stop cleanly.
@@ -170,6 +173,7 @@ pub async fn start_with_snapshot_requesters(
         Some(Arc::new(HistoryStore::new(&config.history)?))
     };
     let history_tx = history.as_ref().map(|runtime| runtime.tx.clone());
+    let history_status = history.as_ref().map(|runtime| runtime.status.clone());
 
     let mut symbols = HashMap::new();
     let mut feeds = Vec::with_capacity(sources.len());
@@ -210,6 +214,7 @@ pub async fn start_with_snapshot_requesters(
         stats,
         stop: stop_tx.clone(),
         history: history_store,
+        history_status,
     };
     let bind = state.config.addr.clone();
     let listener = std::net::TcpListener::bind(bind.as_str())?;
@@ -224,6 +229,7 @@ pub async fn start_with_snapshot_requesters(
             .service(info)
             .service(health)
             .service(ready)
+            .service(history_status_endpoint)
             .service(metrics)
             .service(klines)
             .service(bars)
@@ -321,10 +327,16 @@ async fn health() -> HttpResponse {
 async fn ready(state: Data<AppState>) -> HttpResponse {
     let mut symbols = serde_json::Map::new();
     let mut all_ready = true;
+    let history_progress = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
     for (name, runtime) in state.symbols.iter() {
         let state = runtime.shared.lock().expect("state lock");
         let ready = state.ready();
         all_ready &= ready;
+        let progress = history_progress.get(name);
         symbols.insert(
             name.clone(),
             json!({
@@ -335,6 +347,8 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
                     .heartbeat_deadline
                     .is_some_and(|deadline| std::time::Instant::now() <= deadline),
                 "last_ts_ms": state.last_ts_ms,
+                "event_watermark_ms": state.event_watermark_ms,
+                "history": progress,
                 "epoch": state.epoch,
                 "leader_id": state.leader_id,
             }),
@@ -346,6 +360,120 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
         StatusCode::SERVICE_UNAVAILABLE
     };
     HttpResponse::build(status).json(json!({"ready": all_ready, "symbols": symbols}))
+}
+
+/// Durable history progress, separated from feed heartbeat liveness. A writer
+/// reports its local pending/blocked frontier; a read-only instance compares
+/// the persisted frontier with the deterministic feed watermark.
+#[get("/history/status")]
+async fn history_status_endpoint(state: Data<AppState>) -> HttpResponse {
+    let Some(store) = state.history.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    let mut local = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
+    let mut symbols = serde_json::Map::new();
+    let seal_lag_ms = state.config.history.seal_lag_ms;
+    for spec in &state.config.symbols {
+        let durable = match state::read_state(store, &spec.symbol).await {
+            Ok(value) => value.unwrap_or_default(),
+            Err(error) => {
+                tracing::error!(%error, symbol = %spec.symbol, "history status state read failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        };
+        // A read-only instance has no writer progress, so the durable gap table
+        // is the only evidence that inputs were lost. Never report
+        // authoritative finality over an open hole.
+        let open_gaps: Vec<(u64, u64)> = match state::load_gaps(store, &spec.symbol).await {
+            Ok(gaps) => gaps
+                .into_iter()
+                .filter(|gap| gap.open)
+                .map(|gap| (gap.start_us, gap.end_us))
+                .collect(),
+            Err(error) => {
+                tracing::error!(%error, symbol = %spec.symbol, "history status gap read failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        };
+        let durable_incomplete = !open_gaps.is_empty();
+        let progress = local.remove(&spec.symbol);
+        let (event_watermark_ms, feed_stale, heartbeat_fresh) = state
+            .symbols
+            .get(&spec.symbol.to_lowercase())
+            .map(|runtime| {
+                let shared = runtime.shared.lock().expect("state lock");
+                (
+                    shared.event_watermark_ms,
+                    shared.depth_stale,
+                    shared
+                        .heartbeat_deadline
+                        .is_some_and(|deadline| std::time::Instant::now() <= deadline),
+                )
+            })
+            .unwrap_or((0, true, false));
+        let observed_watermark_us =
+            progress
+                .as_ref()
+                .map_or(event_watermark_ms.saturating_mul(1_000), |value| {
+                    value
+                        .observed_watermark_us
+                        .max(event_watermark_ms.saturating_mul(1_000))
+                });
+        let expected_sealed_us =
+            observed_watermark_us.saturating_sub(seal_lag_ms.saturating_mul(1_000));
+        let writer_lagging = progress.as_ref().is_some_and(|value| {
+            value.lagging || value.blocked_windows > 0 || value.input_incomplete
+        });
+        let input_incomplete = progress
+            .as_ref()
+            .is_some_and(|value| value.input_incomplete)
+            || durable_incomplete;
+        let lagging =
+            writer_lagging || durable_incomplete || expected_sealed_us > durable.sealed_through_us;
+        let sealed_through_us =
+            effective_sealed_through(durable.sealed_through_us, progress.as_ref());
+        symbols.insert(
+            spec.symbol.clone(),
+            json!({
+                "event_watermark_ms": event_watermark_ms,
+                "observed_watermark_us": observed_watermark_us,
+                "sealed_through_us": sealed_through_us,
+                "durable_cursor": [durable.last_log, durable.last_ord],
+                "revision": durable.revision,
+                "feed_stale": feed_stale,
+                "heartbeat_fresh": heartbeat_fresh,
+                "input_incomplete": input_incomplete,
+                "open_gap_count": open_gaps.len(),
+                "open_gaps": open_gaps
+                    .iter()
+                    .take(16)
+                    .map(|(start, end)| json!([start, end]))
+                    .collect::<Vec<_>>(),
+                "lagging": lagging,
+                "authoritative_finality": !lagging
+                    && (observed_watermark_us > 0 || durable.sealed_through_us > 0),
+                "writer": progress,
+            }),
+        );
+    }
+    HttpResponse::Ok().json(json!({"symbols": symbols}))
+}
+
+fn effective_sealed_through(
+    durable_us: u64,
+    progress: Option<&crate::history::runtime::HistorySymbolStatus>,
+) -> u64 {
+    progress
+        .filter(|value| value.lagging)
+        .map_or(durable_us, |value| {
+            durable_us.min(value.durable_sealed_through_us)
+        })
 }
 
 #[get("/metrics")]
@@ -370,18 +498,25 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
         (body, counts)
     };
     let mut symbols = serde_json::Map::new();
+    let history_progress = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
     for (name, streams, subscribers) in registry_counts {
         let Some(runtime) = state.symbols.get(&name) else {
             continue;
         };
         let shared = runtime.shared.lock().expect("state lock");
         symbols.insert(
-            name,
+            name.clone(),
             json!({
                 "ready": shared.ready(),
                 "snapshot_seen": shared.snapshot_seen,
                 "depth_stale": shared.depth_stale,
                 "last_ts_ms": shared.last_ts_ms,
+                "event_watermark_ms": shared.event_watermark_ms,
+                "history": history_progress.get(&name),
                 "streams": streams,
                 "subscribers": subscribers,
             }),
@@ -420,6 +555,74 @@ fn parse_history_interval(label: &str) -> Result<u64, &'static str> {
     Ok(interval_ms)
 }
 
+async fn global_rollup_source(
+    store: &HistoryStore,
+    target_ms: u64,
+    symbol: &str,
+) -> io::Result<u64> {
+    if is_materialized(target_ms) {
+        return Ok(target_ms);
+    }
+    if query::rollup_source_interval(target_ms) != FIVE_MIN_MS {
+        return Ok(MIN_MS);
+    }
+    match store.has_bars(FIVE_MIN_MS, symbol).await? {
+        true => {
+            let five = store.latest_bar(FIVE_MIN_MS, symbol).await?;
+            let minute = store.latest_bar(MIN_MS, symbol).await?;
+            Ok(match (five, minute) {
+                (Some(five), Some(minute)) if minute.seq > five.seq => MIN_MS,
+                (Some(_), _) => FIVE_MIN_MS,
+                (None, _) => MIN_MS,
+            })
+        }
+        false => Ok(MIN_MS),
+    }
+}
+
+/// Selects one rollup source for the whole bounded request. A 5m table with
+/// only an old prefix must not hide newer 1m children, and an empty successful
+/// probe remains distinct from a failed query.
+async fn range_rollup_source(
+    store: &HistoryStore,
+    target_ms: u64,
+    symbol: &str,
+    from_us: u64,
+    to_us: u64,
+) -> io::Result<u64> {
+    query::rollup_source_for_range(store, target_ms, symbol, from_us, to_us).await
+}
+
+fn retention_gone_response(keep_days: u64) -> HttpResponse {
+    HttpResponse::Gone()
+        .insert_header(("Retry-After", "60"))
+        .insert_header(("X-Bar-Retention-Days", keep_days.to_string()))
+        .json(json!({"error": "requested range is outside verified retention"}))
+}
+
+/// Classifies only wholly expired ranges. A range wholly before the first
+/// stored event keeps the documented pre-listing empty response.
+async fn retention_gone(
+    store: &HistoryStore,
+    durable: &state::BarState,
+    start_ms: u64,
+    end_exclusive_ms: u64,
+) -> io::Result<Option<HttpResponse>> {
+    if end_exclusive_ms <= start_ms {
+        return Ok(None);
+    }
+    let retention = store.verified_retention().await?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let boundary_ms = retention.boundary_ms(now_ms);
+    let pre_listing =
+        durable.first_ts_us > 0 && end_exclusive_ms <= durable.first_ts_us.saturating_div(1_000);
+    Ok((end_exclusive_ms <= boundary_ms && !pre_listing)
+        .then(|| retention_gone_response(retention.keep_days)))
+}
+
 /// Binance-compatible `GET /klines`, served from TDengine rather than from a
 /// process-local ring. A reader that joins mid-day therefore sees the morning.
 #[get("/klines")]
@@ -447,24 +650,28 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
     };
     let limit = params.limit.unwrap_or(500).clamp(1, 1_000);
-    // Prefer 5m rows for targets that are whole multiples of 5 minutes, but
-    // keep old 1s/1m-only deployments working when bars_5m is still empty.
-    let preferred_source = if interval_ms <= SEC_MS {
-        SEC_MS
-    } else {
-        query::rollup_source_interval(interval_ms)
+    let progress = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
+    let durable = match state::read_state(store, &spec.symbol).await {
+        Ok(value) => value.unwrap_or_default(),
+        Err(error) => {
+            tracing::error!(%error, symbol = %spec.symbol, "kline state read failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
     };
-    let source_interval =
-        if preferred_source == FIVE_MIN_MS && !store.has_bars(FIVE_MIN_MS, &spec.symbol).await {
-            MIN_MS
-        } else {
-            preferred_source
-        };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let sealed_through_ms = now_ms.saturating_sub(state.config.history.seal_lag_ms);
+    let sealed_through_ms =
+        effective_sealed_through(durable.sealed_through_us, progress.get(&spec.symbol)) / 1_000;
+    let revision = durable.revision;
+    let default_source = match global_rollup_source(store, interval_ms, &spec.symbol).await {
+        Ok(source) => source,
+        Err(error) => {
+            tracing::error!(%error, "historical source probe failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
     let align = |value: u64| value / interval_ms * interval_ms;
 
     let (start_ms, end_ms) = match (params.start_time, params.end_time) {
@@ -487,7 +694,7 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             let end = align(end);
             (end.saturating_sub(interval_ms * (limit as u64 - 1)), end)
         }
-        (None, None) => match store.last_ts(source_interval, &spec.symbol).await {
+        (None, None) => match store.last_ts(default_source, &spec.symbol).await {
             Ok(Some(last_us)) => {
                 let end = align(last_us / 1_000);
                 (end.saturating_sub(interval_ms * (limit as u64 - 1)), end)
@@ -501,17 +708,47 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
         },
     };
 
-    if start_ms == 0 && end_ms == 0 {
+    if start_ms == 0 && end_ms == 0
+        || (durable.first_ts_us > 0
+            && end_ms.saturating_add(interval_ms) <= durable.first_ts_us.saturating_div(1_000))
+    {
         return HttpResponse::Ok()
             .insert_header(("X-Bar-Schema", "1"))
             .insert_header(("X-Bar-Sealed-Through", sealed_through_ms.to_string()))
+            .insert_header(("X-Bar-Revision", revision.to_string()))
             .json(Vec::<Value>::new());
     }
+    let from_us = start_ms.saturating_mul(1_000);
+    let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
+    let source_interval = if params.start_time.is_some() || params.end_time.is_some() {
+        match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::error!(%error, "historical range-coverage probe failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        }
+    } else {
+        default_source
+    };
+    match retention_gone(
+        store,
+        &durable,
+        start_ms,
+        end_ms.saturating_add(interval_ms),
+    )
+    .await
+    {
+        Ok(Some(response)) => return response,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%error, "verified retention query failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    }
     let rows = {
-        let from_us = start_ms.saturating_mul(1_000);
-        let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
-        let result = if interval_ms == SEC_MS || interval_ms == MIN_MS || interval_ms == FIVE_MIN_MS
-        {
+        let result = if is_materialized(interval_ms) {
             store.bars(interval_ms, &spec.symbol, from_us, to_us).await
         } else {
             store
@@ -537,8 +774,8 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     {
         Ok(close) => close,
         Err(error) => {
-            tracing::warn!(%error, "historical previous-close lookup failed");
-            None
+            tracing::error!(%error, "historical previous-close lookup failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
     let window = KlineWindow {
@@ -552,6 +789,7 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     HttpResponse::Ok()
         .insert_header(("X-Bar-Schema", "1"))
         .insert_header(("X-Bar-Sealed-Through", sealed_through_ms.to_string()))
+        .insert_header(("X-Bar-Revision", revision.to_string()))
         .json(kline_rows)
 }
 
@@ -580,20 +818,20 @@ fn default_true() -> bool {
 /// Open gap ranges overlapping a read, surfaced as a header so clients can
 /// tell "no trade in this window" from "a frame was dropped". Queries are not
 /// refused yet: reconciling a gap is the next phase.
-async fn open_gap_header(store: &HistoryStore, symbol: &str, start_us: u64, end_us: u64) -> String {
-    match state::load_gaps(store, symbol).await {
-        Ok(gaps) => gaps
-            .into_iter()
-            .filter(|gap| gap.open && gap.end_us > start_us && gap.start_us < end_us)
-            .take(16)
-            .map(|gap| format!("{}:{}", gap.start_us, gap.end_us))
-            .collect::<Vec<_>>()
-            .join(","),
-        Err(error) => {
-            tracing::warn!(%error, %symbol, "bar_gaps read failed");
-            String::new()
-        }
-    }
+async fn open_gap_header(
+    store: &HistoryStore,
+    symbol: &str,
+    start_us: u64,
+    end_us: u64,
+) -> io::Result<String> {
+    Ok(state::load_gaps(store, symbol)
+        .await?
+        .into_iter()
+        .filter(|gap| gap.open && gap.end_us > start_us && gap.start_us < end_us)
+        .take(16)
+        .map(|gap| format!("{}:{}", gap.start_us, gap.end_us))
+        .collect::<Vec<_>>()
+        .join(","))
 }
 
 /// Native bar API: exact microseconds, trade ids, `rev`, `seq` and `since`
@@ -613,23 +851,20 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
     };
     let limit = params.limit.unwrap_or(1_000).clamp(1, 10_000);
+    let progress = state
+        .history_status
+        .as_ref()
+        .map(HistoryStatus::snapshot)
+        .unwrap_or_default();
     let durable = match state::read_state(store, &spec.symbol).await {
         Ok(value) => value.unwrap_or_default(),
         Err(error) => {
-            tracing::warn!(%error, symbol = %spec.symbol, "bar_state read failed");
-            state::BarState::default()
+            tracing::error!(%error, symbol = %spec.symbol, "bar state read failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
-    let now_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
-    let seal_lag_us = state.config.history.seal_lag_ms.saturating_mul(1_000);
-    let sealed_through_us = if durable.sealed_through_us > 0 {
-        durable.sealed_through_us
-    } else {
-        now_us.saturating_sub(seal_lag_us)
-    };
+    let sealed_through_us =
+        effective_sealed_through(durable.sealed_through_us, progress.get(&spec.symbol));
     let revision = durable.revision;
 
     if let Some(since) = params.since {
@@ -656,6 +891,22 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
                 .saturating_mul(1_000_000),
         );
         let to_us = sealed_through_us.saturating_add(interval_ms.saturating_mul(1_000));
+        match retention_gone(
+            store,
+            &durable,
+            from_us.saturating_div(1_000),
+            to_us.saturating_add(999).saturating_div(1_000),
+        )
+        .await
+        {
+            Ok(Some(response)) => return response,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(%error, "verified retention query failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        }
         let rows = match store
             .bars_since(interval_ms, &spec.symbol, from_us, to_us, since, limit)
             .await
@@ -684,17 +935,26 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         response.insert_header(("X-Bar-Schema", "2"));
         response.insert_header(("X-Bar-Sealed-Through", sealed_header));
         response.insert_header(("X-Bar-Revision", revision_header));
-        let gaps = open_gap_header(store, &spec.symbol, from_us, to_us).await;
+        let gaps = match open_gap_header(store, &spec.symbol, from_us, to_us).await {
+            Ok(gaps) => gaps,
+            Err(error) => {
+                tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        };
         if !gaps.is_empty() {
             response.insert_header(("X-Bar-Open-Gaps", gaps));
         }
         return response.json(result_bars);
     }
 
-    let source_interval = if interval_ms <= SEC_MS {
-        SEC_MS
-    } else {
-        query::rollup_source_interval(interval_ms)
+    let default_source = match global_rollup_source(store, interval_ms, &spec.symbol).await {
+        Ok(source) => source,
+        Err(error) => {
+            tracing::error!(%error, "historical source probe failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
     };
     let width_us = interval_ms.saturating_mul(1_000).max(1);
     let (start_us, end_us) = match (
@@ -705,7 +965,10 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     ) {
         (Some(start), Some(end), _, _) => (start, end.max(start)),
         (Some(start), None, _, _) => (start, start.saturating_add(width_us * limit as u64)),
-        (None, Some(end), _, _) => (end.saturating_sub(width_us * limit as u64), end),
+        (None, Some(end), _, _) => (
+            end.saturating_sub(width_us * (limit as u64).saturating_sub(1)),
+            end,
+        ),
         (None, None, Some(start), Some(end)) => (
             start.saturating_mul(1_000),
             end.saturating_mul(1_000).max(start * 1_000),
@@ -716,9 +979,12 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         }
         (None, None, None, Some(end)) => {
             let end = end.saturating_mul(1_000);
-            (end.saturating_sub(width_us * limit as u64), end)
+            (
+                end.saturating_sub(width_us * (limit as u64).saturating_sub(1)),
+                end,
+            )
         }
-        (None, None, None, None) => match store.last_ts(source_interval, &spec.symbol).await {
+        (None, None, None, None) => match store.last_ts(default_source, &spec.symbol).await {
             Ok(Some(last_us)) => {
                 let end = last_us / 1_000 * 1_000 + width_us;
                 (end.saturating_sub(width_us * limit as u64), end)
@@ -736,13 +1002,48 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     } else {
         end_us.min(sealed_through_us.saturating_add(1))
     };
-    if start_us == 0 && end_us == 0 {
+    if start_us == 0 && end_us == 0
+        || (durable.first_ts_us > 0 && end_us.saturating_add(width_us) <= durable.first_ts_us)
+    {
         return HttpResponse::Ok()
             .insert_header(("X-Bar-Schema", "2"))
+            .insert_header(("X-Bar-Sealed-Through", sealed_through_us.to_string()))
+            .insert_header(("X-Bar-Revision", revision.to_string()))
             .json(Vec::<Value>::new());
     }
     let from_us = start_us;
     let to_us = end_us.saturating_add(width_us);
+    let explicit_range = params.start_time_us.is_some()
+        || params.end_time_us.is_some()
+        || params.start_time.is_some()
+        || params.end_time.is_some();
+    let source_interval = if explicit_range {
+        match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::error!(%error, "historical range-coverage probe failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        }
+    } else {
+        default_source
+    };
+    match retention_gone(
+        store,
+        &durable,
+        from_us.saturating_div(1_000),
+        to_us.saturating_add(999).saturating_div(1_000),
+    )
+    .await
+    {
+        Ok(Some(response)) => return response,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(%error, "verified retention query failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    }
     let rows = if source_interval == interval_ms {
         store.bars(interval_ms, &spec.symbol, from_us, to_us).await
     } else {
@@ -763,8 +1064,8 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     {
         Ok(close) => close,
         Err(error) => {
-            tracing::warn!(%error, "bars previous-close lookup failed");
-            None
+            tracing::error!(%error, "bars previous-close lookup failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
     let window = BarsWindow {
@@ -774,14 +1075,27 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         sealed_through_us,
         initial_close,
     };
-    let native = query::native_bars(rows, interval_ms, &window);
+    let mut native = query::native_bars(rows, interval_ms, &window);
+    if !params.include_open {
+        native.retain(|row| {
+            row.get("T_us")
+                .and_then(Value::as_u64)
+                .is_some_and(|close_us| close_us <= sealed_through_us)
+        });
+    }
     let sealed_header = sealed_through_us.to_string();
     let revision_header = revision.to_string();
     let mut response = HttpResponse::Ok();
     response.insert_header(("X-Bar-Schema", "2"));
     response.insert_header(("X-Bar-Sealed-Through", sealed_header));
     response.insert_header(("X-Bar-Revision", revision_header));
-    let gaps = open_gap_header(store, &spec.symbol, from_us, to_us).await;
+    let gaps = match open_gap_header(store, &spec.symbol, from_us, to_us).await {
+        Ok(gaps) => gaps,
+        Err(error) => {
+            tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
     if !gaps.is_empty() {
         response.insert_header(("X-Bar-Open-Gaps", gaps));
     }

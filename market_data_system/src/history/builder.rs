@@ -5,6 +5,7 @@
 //! Each interval folds the same fills; the `1m` row is therefore identical to
 //! a rollup of the traded `1s` children, and `5m` to a rollup of `1m` children.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::BarRow;
@@ -26,6 +27,11 @@ pub struct Builder {
     open_1m: BarRow,
     open_5m: BarRow,
     last_ts_us: u64,
+    /// Highest replicated event time observed on the deterministic feed path.
+    /// This is independent of wall time and idle-heartbeat freshness.
+    event_watermark_us: u64,
+    /// Closed windows waiting for the configured event-time seal lag.
+    unsealed: HashMap<(u64, u64), BarRow>,
     sealed_1s_emitted: bool,
     sealed_1m_emitted: bool,
     sealed_5m_emitted: bool,
@@ -44,6 +50,8 @@ impl Builder {
             open_1m: BarRow::new(0),
             open_5m: BarRow::new(0),
             last_ts_us: 0,
+            event_watermark_us: 0,
+            unsealed: HashMap::new(),
             sealed_1s_emitted: false,
             sealed_1m_emitted: false,
             sealed_5m_emitted: false,
@@ -57,6 +65,20 @@ impl Builder {
 
     pub fn last_ts_us(&self) -> u64 {
         self.last_ts_us
+    }
+
+    pub fn event_watermark_us(&self) -> u64 {
+        self.event_watermark_us
+    }
+
+    /// Restores only the durable boundary known at startup. It never invents a
+    /// newer watermark from the wall clock.
+    pub fn restore_watermark_us(&mut self, watermark_us: u64) {
+        self.event_watermark_us = self.event_watermark_us.max(watermark_us);
+    }
+
+    pub fn advance_watermark_ms(&mut self, ts_ms: u64) {
+        self.event_watermark_us = self.event_watermark_us.max(ts_ms.saturating_mul(1_000));
     }
 
     pub fn knows_window(&self, interval_ms: u64, window_us: u64) -> bool {
@@ -73,8 +95,8 @@ impl Builder {
         self.dirty.contains(&(interval_ms, window_us))
     }
 
-    /// Whether event time has moved past this window. Wall-clock sealing is
-    /// still handled by `seal_due`; this predicate labels an old late window.
+    /// Whether replicated event time has passed the window plus seal lag.
+    /// Heartbeat freshness and wall time are intentionally not consulted.
     pub fn window_closed(&self, interval_ms: u64, window_us: u64) -> bool {
         let width_us = match interval_ms {
             SEC_MS => SEC_US,
@@ -82,7 +104,16 @@ impl Builder {
             FIVE_MIN_MS => FIVE_MIN_US,
             _ => return false,
         };
-        window_us.saturating_add(width_us) <= self.last_ts_us
+        window_us
+            .saturating_add(width_us)
+            .saturating_add(self.seal_lag_us)
+            <= self.event_watermark_us
+    }
+
+    pub fn is_late(&self, ts_ms: u64) -> bool {
+        let ts_us = ts_ms.saturating_mul(1_000);
+        (self.last_ts_us > 0 && ts_us < self.last_ts_us)
+            || self.window_closed(SEC_MS, ts_us / SEC_US * SEC_US)
     }
 
     /// Replaces a current open aggregate after an exact spool-backed revision.
@@ -90,6 +121,7 @@ impl Builder {
     /// trade will take the revision path again.
     pub fn restore_row(&mut self, interval_ms: u64, row: &BarRow) {
         self.dirty.remove(&(interval_ms, row.ts_us));
+        let key = (interval_ms, row.ts_us);
         let open = match interval_ms {
             SEC_MS => &mut self.open_1s,
             MIN_MS => &mut self.open_1m,
@@ -98,6 +130,11 @@ impl Builder {
         };
         if open.trades > 0 && open.ts_us == row.ts_us {
             *open = row.clone();
+            self.unsealed.remove(&key);
+        } else if row.sealed {
+            self.unsealed.remove(&key);
+        } else {
+            self.unsealed.insert(key, row.clone());
         }
     }
 
@@ -110,8 +147,9 @@ impl Builder {
         let window_1s = ts_us / SEC_US * SEC_US;
         let window_1m = ts_us / MIN_US * MIN_US;
         let window_5m = ts_us / FIVE_MIN_US * FIVE_MIN_US;
-        let out_of_order = self.last_ts_us > 0 && ts_us < self.last_ts_us;
+        let out_of_order = self.is_late(trade.ts_ms);
         self.last_ts_us = self.last_ts_us.max(ts_us);
+        self.advance_watermark_ms(trade.ts_ms);
 
         if out_of_order {
             for (interval_ms, window_us) in [
@@ -128,25 +166,38 @@ impl Builder {
         if self.open_1s.trades == 0 {
             self.open_1s = BarRow::new(window_1s);
         } else if self.open_1s.ts_us != window_1s {
-            let mut sealed = self.open_1s.clone();
-            sealed.sealed = true;
-            rows.push((SEC_MS, sealed));
+            let mut previous = self.open_1s.clone();
+            previous.sealed = self.window_closed(SEC_MS, previous.ts_us);
+            if previous.sealed {
+                rows.push((SEC_MS, previous));
+            } else if !self.dirty.contains(&(SEC_MS, previous.ts_us)) {
+                self.unsealed.insert((SEC_MS, previous.ts_us), previous);
+            }
             self.open_1s = BarRow::new(window_1s);
         }
         if self.open_1m.trades == 0 {
             self.open_1m = BarRow::new(window_1m);
         } else if self.open_1m.ts_us != window_1m {
-            let mut sealed = self.open_1m.clone();
-            sealed.sealed = true;
-            rows.push((MIN_MS, sealed));
+            let mut previous = self.open_1m.clone();
+            previous.sealed = self.window_closed(MIN_MS, previous.ts_us);
+            if previous.sealed {
+                rows.push((MIN_MS, previous));
+            } else if !self.dirty.contains(&(MIN_MS, previous.ts_us)) {
+                self.unsealed.insert((MIN_MS, previous.ts_us), previous);
+            }
             self.open_1m = BarRow::new(window_1m);
         }
         if self.open_5m.trades == 0 {
             self.open_5m = BarRow::new(window_5m);
         } else if self.open_5m.ts_us != window_5m {
-            let mut sealed = self.open_5m.clone();
-            sealed.sealed = true;
-            rows.push((FIVE_MIN_MS, sealed));
+            let mut previous = self.open_5m.clone();
+            previous.sealed = self.window_closed(FIVE_MIN_MS, previous.ts_us);
+            if previous.sealed {
+                rows.push((FIVE_MIN_MS, previous));
+            } else if !self.dirty.contains(&(FIVE_MIN_MS, previous.ts_us)) {
+                self.unsealed
+                    .insert((FIVE_MIN_MS, previous.ts_us), previous);
+            }
             self.open_5m = BarRow::new(window_5m);
         }
 
@@ -165,25 +216,45 @@ impl Builder {
         rows
     }
 
-    /// Seals open windows once the event-time watermark has passed them.
-    pub fn seal_due(&mut self, now_us: u64) -> Vec<(u64, BarRow)> {
-        if self.last_ts_us == 0 || self.last_ts_us.saturating_add(self.seal_lag_us) > now_us {
-            return Vec::new();
+    /// Seals windows only from the replicated event-time watermark. The
+    /// writer's cadence decides when to call this, never which windows close.
+    pub fn seal_due(&mut self) -> Vec<(u64, BarRow)> {
+        let mut due: Vec<(u64, u64)> = self
+            .unsealed
+            .keys()
+            .copied()
+            .filter(|(interval_ms, window_us)| self.window_closed(*interval_ms, *window_us))
+            .collect();
+        due.sort_unstable();
+        let mut rows = Vec::with_capacity(due.len() + 3);
+        for (interval_ms, window_us) in due {
+            if let Some(mut row) = self.unsealed.remove(&(interval_ms, window_us)) {
+                row.sealed = true;
+                rows.push((interval_ms, row));
+            }
         }
-        let mut rows = Vec::with_capacity(3);
-        if self.open_1s.trades > 0 && !self.sealed_1s_emitted {
+        if self.open_1s.trades > 0
+            && !self.sealed_1s_emitted
+            && self.window_closed(SEC_MS, self.open_1s.ts_us)
+        {
             let mut sealed = self.open_1s.clone();
             sealed.sealed = true;
             rows.push((SEC_MS, sealed));
             self.sealed_1s_emitted = true;
         }
-        if self.open_1m.trades > 0 && !self.sealed_1m_emitted {
+        if self.open_1m.trades > 0
+            && !self.sealed_1m_emitted
+            && self.window_closed(MIN_MS, self.open_1m.ts_us)
+        {
             let mut sealed = self.open_1m.clone();
             sealed.sealed = true;
             rows.push((MIN_MS, sealed));
             self.sealed_1m_emitted = true;
         }
-        if self.open_5m.trades > 0 && !self.sealed_5m_emitted {
+        if self.open_5m.trades > 0
+            && !self.sealed_5m_emitted
+            && self.window_closed(FIVE_MIN_MS, self.open_5m.ts_us)
+        {
             let mut sealed = self.open_5m.clone();
             sealed.sealed = true;
             rows.push((FIVE_MIN_MS, sealed));
@@ -215,7 +286,7 @@ mod tests {
 
     #[test]
     fn separate_windows_seal_and_roll_up() {
-        let mut builder = Builder::new("eurusd".to_string(), 0, 2_000);
+        let mut builder = Builder::new("eurusd".to_string(), 0, 0);
         let t0 = 1_735_689_600_000; // aligned minute
         let mut rows = Vec::new();
         rows.extend(builder.on_trade(trade(t0, "1.1", "2", 1)));
@@ -247,9 +318,32 @@ mod tests {
         let mut builder = Builder::new("eurusd".to_string(), 0, 2_000);
         let t = 1_735_689_600_000;
         builder.on_trade(trade(t, "1.1", "2", 1));
-        let now = (t + 3_000) * 1_000;
-        assert_eq!(builder.seal_due(now).len(), 3);
-        assert!(builder.seal_due(now).is_empty());
+        assert!(builder.seal_due().is_empty(), "wall time is not an input");
+        builder.advance_watermark_ms(t + 3_000);
+        let rows = builder.seal_due();
+        assert_eq!(rows.len(), 1, "only the one-second window is due");
+        assert_eq!(rows[0].0, SEC_MS);
+        assert!(builder.seal_due().is_empty());
+    }
+
+    #[test]
+    fn stopped_feed_does_not_seal_until_a_new_event_watermark_arrives() {
+        let mut builder = Builder::new("eurusd".to_string(), 0, 2_000);
+        let t = 1_735_689_600_000;
+        builder.on_trade(trade(t, "1.1", "2", 1));
+
+        // Simulate any number of wall-clock cadence ticks without advancing the
+        // replicated event watermark.
+        for _ in 0..100 {
+            assert!(builder.seal_due().is_empty());
+        }
+        assert_eq!(builder.event_watermark_us(), t * 1_000);
+
+        builder.advance_watermark_ms(t + 3_000);
+        let rows = builder.seal_due();
+        assert_eq!(rows.len(), 1, "only the one-second window is due");
+        assert_eq!(rows[0].0, SEC_MS);
+        assert!(rows.iter().all(|(_, row)| row.sealed));
     }
 
     #[test]

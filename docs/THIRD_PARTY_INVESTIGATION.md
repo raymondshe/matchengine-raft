@@ -1212,7 +1212,7 @@ Four findings from those samples change how a loader must be written:
 
 | Aspect | Binance Spot | matchengine-raft today | Consequence for a historical system |
 |---|---|---|---|
-| Open-bar emission | timer, 1 s (`1s`) / 2 s (others) *(doc)* | only when a fill lands, gated to ≤1 Hz, first fill of a window suppressed | a quiet market publishes no bars at all (logged as TODO P2 #11) |
+| Open-bar emission | timer, 1 s (`1s`) / 2 s (others) *(doc)* | only when a fill lands, gated to ≤1 Hz; the first fill of a window was suppressed until the 2026-12-01 fix, and there is still no timer | a quiet market publishes no bar until its next fill (first-fill fixed 2026-12-01; timer remains open) |
 | Empty intervals | dense flat bar, `v = 0` | absent | charts must synthesise flat candles or show gaps |
 | Open-bar refresh for a late joiner | next timer tick | replay on subscribe only | a subscriber can hold a stale open bar until the next fill |
 | Identity | `(symbol, interval, openTime)` | `(symbol, interval, window_start_ms)` | same shape, both in milliseconds |
@@ -1443,8 +1443,8 @@ does not exercise FOK, stops, icebergs, fees, persistence or consensus.
   frame is invisible; consumers reconcile on `t` or on the trade ids (`f`/`L`). Do not invent a
   cursor into the Binance shape — expose ours as an extension instead (Part VII §1, §4).
 - **Publish on a cadence, not only on activity.** The reference feed re-pushes the open bar every
-  1-2 s regardless of trades. Our feed emits only on fills and suppresses each window's first emit,
-  which is why a quiet market produces no candles (TODO P2 #11).
+  1-2 s regardless of trades. Our feed emits only on fills: the first-fill suppression was fixed
+  on 2026-12-01, but with no timer a quiet market still produces no candles until the next fill.
 - **Dense is the public contract.** Empty intervals are flat bars carrying the previous close, not
   omitted bars; a sparse series draws gaps where the reference draws candles. Store what the source
   gave, densify when serving.

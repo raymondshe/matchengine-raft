@@ -149,6 +149,17 @@ fn delta(seq: u64, price: &str, volume: &str) -> MarketMessage {
     )
 }
 
+fn empty_delta(seq: u64) -> MarketMessage {
+    message(
+        STREAM_DEPTH_DELTA,
+        0,
+        seq,
+        0,
+        1_200,
+        MessageBody::DepthDelta(Vec::new()),
+    )
+}
+
 fn bar(seq: u64, window_start_ms: u64, close: &str, closed: bool) -> MarketMessage {
     let price = fixed(close);
     message(
@@ -374,6 +385,51 @@ async fn serves_snapshots_streams_and_conflated_depth() {
         fill["S"].is_null(),
         "internal symbol id must not be public: {fill}"
     );
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_depth_messages_advance_contiguity_without_a_frame() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(16);
+    let running = start_single(config, source).await;
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    wait_ready(&running.addr).await;
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("connect");
+    assert_eq!("depthSnapshot", next_json(&mut ws).await["e"]);
+
+    tx.send(Ok(delta(2, "1.084", "3"))).await.unwrap();
+    let first = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(3, first["u"]);
+
+    // The engine emits one depth message per entry; a no-op must advance the
+    // sequence range without publishing an empty WS frame.
+    tx.send(Ok(empty_delta(3))).await.unwrap();
+    let silent = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
+    assert!(
+        silent.is_err(),
+        "an empty depth delta must not produce a depthUpdate"
+    );
+
+    tx.send(Ok(delta(4, "1.083", "2"))).await.unwrap();
+    let next = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["e"] == "depthUpdate" {
+            break frame;
+        }
+    };
+    assert_eq!(4, next["U"], "the no-op sequence must stay contiguous");
+    assert_eq!(5, next["u"]);
 
     running.shutdown().await;
 }

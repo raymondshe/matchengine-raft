@@ -1057,6 +1057,12 @@ mod tests {
         assert_eq!(fixed("99").raw(), reader.i128());
         assert_eq!(fixed("4").raw(), reader.i128());
         assert_eq!(1, reader.u32());
+
+        // No-op entries publish an empty level list; the count is still on the
+        // wire so consumers can distinguish "unchanged" from a missing frame.
+        let bytes = encode(&message(MessageBody::DepthDelta(Vec::new())));
+        let mut reader = Reader::new(&bytes, HEADER_LEN);
+        assert_eq!(0, reader.u32());
     }
 
     #[test]
@@ -1320,6 +1326,7 @@ mod tests {
                 orders: 1,
             },
         }]));
+        assert_round_trip(MessageBody::DepthDelta(Vec::new()));
         assert_round_trip(MessageBody::Lifecycle(vec![sample_lifecycle()]));
         assert_round_trip(MessageBody::Status(StatusRecord {
             last_market_seq: 12,

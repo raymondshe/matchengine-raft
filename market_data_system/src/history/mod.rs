@@ -16,9 +16,36 @@ pub mod spool;
 pub mod state;
 pub mod tdengine;
 
+pub use decimal::BarRowValidationError;
 pub use runtime::HistoryRuntime;
+pub use runtime::HistoryStatus;
+pub use runtime::HistorySymbolStatus;
 
 use matchengine_raft::order_book::Fixed;
+
+/// Per-symbol serialization for the live writer and the REST tail.
+///
+/// Both paths read "which windows already exist" and then upsert missing rows.
+/// Holding this lock across that read/modify/write sequence prevents REST from
+/// overwriting a live row that arrived between its existence check and its
+/// insert. Keys are local symbols; the map is shared by one process only.
+#[derive(Clone, Default)]
+pub struct MergeLocks {
+    inner: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
+}
+
+impl MergeLocks {
+    pub fn lock(&self, symbol: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        self.inner
+            .lock()
+            .expect("merge lock map")
+            .entry(symbol.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
 
 /// Interval labels are in milliseconds, matching the Binance wire contract.
 pub const SEC_MS: u64 = 1_000;
@@ -130,6 +157,17 @@ pub enum HistoryEvent {
     Trade(HistoryTrade),
     /// Already present in the durable spool; ingest without appending it again.
     Replay(HistoryTrade),
+    /// Replicated event time from a deterministic feed frame. Idle heartbeats
+    /// and reset snapshots are deliberately never sent as watermarks.
+    Watermark {
+        symbol: String,
+        ts_ms: u64,
+    },
+    /// A source loss/gap means later event timestamps cannot prove that every
+    /// prior fill reached the writer. Finality stays held until restart replay.
+    Incomplete {
+        symbol: String,
+    },
 }
 
 /// Intervals materialized by the writer. `5m` is the optional intermediate
@@ -149,5 +187,20 @@ pub fn rollup_source_interval(interval_ms: u64) -> u64 {
         FIVE_MIN_MS
     } else {
         MIN_MS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MergeLocks;
+
+    #[test]
+    fn merge_locks_are_shared_per_symbol() {
+        let locks = MergeLocks::default();
+        let first = locks.lock("btc-usdt");
+        let same = locks.lock("btc-usdt");
+        let other = locks.lock("eur-usd");
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        assert!(!std::sync::Arc::ptr_eq(&first, &other));
     }
 }

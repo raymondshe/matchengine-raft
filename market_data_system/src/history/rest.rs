@@ -34,6 +34,7 @@ use crate::feed::Stats;
 use super::BarRow;
 use super::FIVE_MIN_MS;
 use super::MIN_MS;
+use super::MergeLocks;
 use super::SEC_MS;
 use super::decimal;
 use super::state;
@@ -45,8 +46,31 @@ use super::tdengine::HistoryStore;
 pub const SOURCE_REST: i8 = 2;
 /// Published `GET /api/v3/klines` request weight.
 const KLINE_WEIGHT: u32 = 2;
-/// Upper bound on pages fetched in one poll, per symbol and interval.
+/// Default upper bound on pages fetched in one poll, per symbol and interval.
 const MAX_PAGES_PER_POLL: usize = 64;
+
+#[derive(Debug, Default)]
+struct KlinePage {
+    rows: Vec<BarRow>,
+    /// Number of klines returned by the upstream before zero-trade windows are
+    /// filtered. Binance pagination is based on this, not `rows.len()`.
+    raw_count: usize,
+    last_ts_ms: Option<u64>,
+    throttled: bool,
+}
+
+/// Result of one REST backfill poll.
+///
+/// `complete` is false when the page cap, a budget denial or a short read
+/// stopped the cursor before `to_us`; the caller must advance only to
+/// `resume_from_us` and retry the remainder on the next poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackfillOutcome {
+    pub written: usize,
+    pub complete: bool,
+    /// First unprocessed window start in microseconds.
+    pub resume_from_us: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct RestTailConfig {
@@ -60,6 +84,8 @@ pub struct RestTailConfig {
     /// Share of the published 6000 weight/min ceiling assigned to this tail.
     pub weight_per_min: u32,
     pub page_limit: usize,
+    /// Maximum Binance kline pages fetched per interval in one poll.
+    pub max_pages_per_poll: usize,
 }
 
 impl RestTailConfig {
@@ -72,6 +98,7 @@ impl RestTailConfig {
             poll_secs: config.rest_tail_poll_secs.max(5),
             weight_per_min: config.rest_tail_weight_per_min.max(KLINE_WEIGHT),
             page_limit: config.rest_tail_page_limit.clamp(1, 1_000),
+            max_pages_per_poll: MAX_PAGES_PER_POLL,
         }
     }
 
@@ -136,10 +163,29 @@ pub struct RestTail {
     http: Client,
     config: RestTailConfig,
     budget: Mutex<Budget>,
+    /// Shared with the live writer so a REST existence check and its upsert
+    /// cannot race a live row for the same symbol.
+    merge_locks: MergeLocks,
+    /// Durable writer fence used for every REST upsert.
+    fence: u64,
+    /// Ranges whose rows were upserted but whose closing `bar_gaps` row could
+    /// not be written. The rows are durable, so the poll may still advance its
+    /// high-water mark; the close is retried on the next poll so a transient
+    /// failure cannot leave the gap open forever. A process restart drops this
+    /// list and fails closed: the durable gap stays open until an exact repair.
+    pending_closes: Mutex<Vec<(String, u64, u64)>>,
 }
 
 impl RestTail {
     pub fn new(config: RestTailConfig) -> io::Result<Self> {
+        Self::with_context(config, MergeLocks::default(), 0)
+    }
+
+    pub fn with_context(
+        config: RestTailConfig,
+        merge_locks: MergeLocks,
+        fence: u64,
+    ) -> io::Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -149,7 +195,58 @@ impl RestTail {
             http,
             config,
             budget: Mutex::new(budget),
+            merge_locks,
+            fence,
+            pending_closes: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Retries closing ranges whose rows are already durable. Called at the
+    /// start of every backfill poll, including an empty range, so the retry is
+    /// not coupled to the high-water mark that has already advanced past them.
+    async fn retry_pending_closes(&self, store: &HistoryStore, symbol: &str) {
+        let pending: Vec<(u64, u64)> = {
+            let mut queued = self.pending_closes.lock().expect("pending close lock");
+            let mut mine = Vec::new();
+            queued.retain(|(queued_symbol, start, end)| {
+                if queued_symbol == symbol {
+                    mine.push((*start, *end));
+                    false
+                } else {
+                    true
+                }
+            });
+            mine
+        };
+        for (start, end) in pending {
+            match state::append_gap(store, symbol, start, end, false).await {
+                Ok(()) => tracing::info!(
+                    %symbol,
+                    start_us = start,
+                    end_us = end,
+                    "REST tail closed a previously unclosed gap"
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        %symbol,
+                        start_us = start,
+                        end_us = end,
+                        "REST tail gap close retry failed; will retry"
+                    );
+                    self.queue_close(symbol, start, end);
+                }
+            }
+        }
+    }
+
+    fn queue_close(&self, symbol: &str, start_us: u64, end_us: u64) {
+        let mut queued = self.pending_closes.lock().expect("pending close lock");
+        if !queued.iter().any(|(queued_symbol, start, end)| {
+            queued_symbol == symbol && *start == start_us && *end == end_us
+        }) {
+            queued.push((symbol.to_string(), start_us, end_us));
+        }
     }
 
     /// Converts one Binance kline array to a stored row. Empty candles are
@@ -184,28 +281,24 @@ impl RestTail {
         Some(row)
     }
 
-    /// True when the request budget has been exhausted or the upstream has
-    /// banned this client. The caller must not advance its high-water mark
-    /// while throttled, or the skipped window would never be retried.
-    pub fn is_throttled(&self) -> bool {
-        self.budget.lock().expect("budget lock").last_denied
-    }
-
     async fn fetch(
         &self,
         symbol: &str,
         interval_ms: u64,
         from_ms: u64,
         to_ms: u64,
-    ) -> io::Result<Vec<BarRow>> {
+    ) -> io::Result<KlinePage> {
         if !self.budget.lock().expect("budget lock").allow(KLINE_WEIGHT) {
-            return Ok(Vec::new());
+            return Ok(KlinePage {
+                throttled: true,
+                ..KlinePage::default()
+            });
         }
         let interval = match interval_ms {
             SEC_MS => "1s",
             MIN_MS => "1m",
             FIVE_MIN_MS => "5m",
-            _ => return Ok(Vec::new()),
+            _ => return Ok(KlinePage::default()),
         };
         // reqwest is built without the URL-encoding helper here; every value
         // in this query is an ASCII number or an upstream symbol identifier.
@@ -230,12 +323,18 @@ impl RestTail {
                 .unwrap_or(60);
             self.budget.lock().expect("budget lock").ban(secs);
             tracing::warn!(secs, "REST tail rate limited");
-            return Ok(Vec::new());
+            return Ok(KlinePage {
+                throttled: true,
+                ..KlinePage::default()
+            });
         }
         if status == StatusCode::IM_A_TEAPOT {
             self.budget.lock().expect("budget lock").ban(60);
             tracing::warn!("REST tail banned by upstream");
-            return Ok(Vec::new());
+            return Ok(KlinePage {
+                throttled: true,
+                ..KlinePage::default()
+            });
         }
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -248,12 +347,32 @@ impl RestTail {
             .json()
             .await
             .map_err(|error| io::Error::other(format!("REST klines decode: {error}")))?;
-        Ok(values.iter().filter_map(Self::parse_kline).collect())
+        let raw_count = values.len();
+        // Binance returns the open time in the first kline element. Use the
+        // raw list for pagination even when zero-trade windows are filtered.
+        let last_ts_ms = values
+            .last()
+            .and_then(|value| value.get(0))
+            .and_then(Value::as_u64);
+        let rows = values.iter().filter_map(Self::parse_kline).collect();
+        Ok(KlinePage {
+            rows,
+            raw_count,
+            last_ts_ms,
+            throttled: false,
+        })
     }
 
     /// Fills windows with no stored row in `[from_us, to_us)`, recording the
     /// repaired range in `bar_gaps` before and after the upsert. Live rows are
-    /// never replaced. Returns the number of rows written.
+    /// never replaced. Returns the number of rows written and whether the
+    /// requested range was fully processed.
+    ///
+    /// The loop follows Binance `/api/v3/klines` pagination: `endTime` is
+    /// inclusive, a full page continues at the next window, and a short page
+    /// means the upstream has no more rows in the requested range. When the
+    /// local page cap is reached the outcome resumes at the first unprocessed
+    /// window instead of pretending the whole range completed.
     pub async fn backfill(
         &self,
         store: &HistoryStore,
@@ -261,62 +380,114 @@ impl RestTail {
         interval_ms: u64,
         from_us: u64,
         to_us: u64,
-    ) -> io::Result<usize> {
+    ) -> io::Result<BackfillOutcome> {
+        // Retry a close that failed after a successful upsert on an earlier
+        // poll. This runs even for an empty range: the rows are already
+        // durable and the high-water mark may have moved past them.
+        self.retry_pending_closes(store, symbol).await;
         if to_us <= from_us {
-            return Ok(0);
+            return Ok(BackfillOutcome {
+                written: 0,
+                complete: true,
+                resume_from_us: to_us,
+            });
         }
         let upstream = self.config.symbol_for(symbol);
         let width_us = interval_ms.saturating_mul(1_000);
         let mut cursor_ms = from_us / 1_000;
         let end_ms = to_us / 1_000;
         let mut written = 0;
-        for _ in 0..MAX_PAGES_PER_POLL {
-            if cursor_ms >= end_ms {
+        let mut complete = false;
+        let max_pages = self.config.max_pages_per_poll.max(1);
+        for _ in 0..max_pages {
+            if cursor_ms > end_ms {
+                complete = true;
                 break;
             }
-            let rows = self
+            let page = self
                 .fetch(&upstream, interval_ms, cursor_ms, end_ms)
                 .await?;
-            if rows.is_empty() {
+            if page.throttled {
+                return Ok(BackfillOutcome {
+                    written,
+                    complete: false,
+                    resume_from_us: cursor_ms.saturating_mul(1_000),
+                });
+            }
+            if page.raw_count == 0 {
+                complete = true;
                 break;
             }
-            let first_ts = rows.first().map(|row| row.ts_us).unwrap_or(0);
-            let last_ts = rows.last().map(|row| row.ts_us).unwrap_or(first_ts);
-            let existing = store
-                .bars(
-                    interval_ms,
-                    symbol,
-                    first_ts,
-                    last_ts.saturating_add(width_us),
-                )
-                .await?;
-            let known: HashSet<u64> = existing.iter().map(|row| row.ts_us).collect();
-            let missing: Vec<BarRow> = rows
-                .into_iter()
-                .filter(|row| !known.contains(&row.ts_us))
-                .collect();
-            let mut group: Vec<BarRow> = Vec::new();
-            for row in missing {
-                let contiguous = group
-                    .last()
-                    .is_some_and(|previous| row.ts_us == previous.ts_us.saturating_add(width_us));
-                if !contiguous && !group.is_empty() {
+            let Some(last_ts_ms) = page.last_ts_ms else {
+                return Err(io::Error::other(
+                    "REST klines page has rows but no open time",
+                ));
+            };
+            let lock = self.merge_locks.lock(symbol);
+            let _merge = lock.lock().await;
+            if !page.rows.is_empty() {
+                let first_ts = page.rows.first().map(|row| row.ts_us).unwrap_or(0);
+                let last_ts = page.rows.last().map(|row| row.ts_us).unwrap_or(first_ts);
+                let existing = store
+                    .bars(
+                        interval_ms,
+                        symbol,
+                        first_ts,
+                        last_ts.saturating_add(width_us),
+                    )
+                    .await?;
+                let known: HashSet<u64> = existing.iter().map(|row| row.ts_us).collect();
+                let missing: Vec<BarRow> = page
+                    .rows
+                    .into_iter()
+                    .filter(|row| !known.contains(&row.ts_us))
+                    .collect();
+                let mut group: Vec<BarRow> = Vec::new();
+                for row in missing {
+                    let contiguous = group.last().is_some_and(|previous| {
+                        row.ts_us == previous.ts_us.saturating_add(width_us)
+                    });
+                    if !contiguous && !group.is_empty() {
+                        written += self
+                            .persist_group(store, symbol, interval_ms, width_us, &group)
+                            .await?;
+                        group.clear();
+                    }
+                    group.push(row);
+                }
+                if !group.is_empty() {
                     written += self
                         .persist_group(store, symbol, interval_ms, width_us, &group)
                         .await?;
-                    group.clear();
                 }
-                group.push(row);
             }
-            if !group.is_empty() {
-                written += self
-                    .persist_group(store, symbol, interval_ms, width_us, &group)
-                    .await?;
+            let next_ms = last_ts_ms.saturating_add(interval_ms);
+            if next_ms <= cursor_ms {
+                return Err(io::Error::other(format!(
+                    "REST klines pagination did not advance: last={last_ts_ms} cursor={cursor_ms}"
+                )));
             }
-            let next = last_ts.saturating_add(width_us) / 1_000;
-            cursor_ms = next.max(cursor_ms.saturating_add(1));
+            cursor_ms = next_ms;
+            if cursor_ms > end_ms {
+                complete = true;
+                break;
+            }
+            if page.raw_count < self.config.page_limit {
+                // Binance returned fewer rows than requested: the range is
+                // exhausted even though the wall-clock end is still ahead.
+                complete = true;
+                break;
+            }
         }
-        Ok(written)
+        Ok(BackfillOutcome {
+            written,
+            complete,
+            resume_from_us: if complete {
+                to_us
+            } else {
+                cursor_ms.saturating_mul(1_000)
+            },
+        })
     }
 
     async fn persist_group(
@@ -336,11 +507,25 @@ impl RestTail {
             .map(|row| row.ts_us.saturating_add(width_us))
             .unwrap_or(start);
         state::append_gap(store, symbol, start, end, true).await?;
-        if let Err(error) = store.upsert(interval_ms, symbol, group).await {
+        if let Err(error) = store
+            .upsert_fenced(interval_ms, symbol, group, self.fence)
+            .await
+        {
             tracing::warn!(%error, %symbol, "REST tail upsert failed; gap left open");
             return Err(error);
         }
-        state::append_gap(store, symbol, start, end, false).await?;
+        if let Err(error) = state::append_gap(store, symbol, start, end, false).await {
+            // The rows are durable, so this poll is complete; the gap stays
+            // open (fail-closed) until the retry succeeds.
+            tracing::warn!(
+                %error,
+                %symbol,
+                start_us = start,
+                end_us = end,
+                "REST tail gap close failed; queued for retry"
+            );
+            self.queue_close(symbol, start, end);
+        }
         Ok(group.len())
     }
 }
@@ -365,7 +550,8 @@ pub fn spawn(
         let mut tick = tokio::time::interval(Duration::from_secs(poll_secs));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;
-        let mut last_end: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut last_end: std::collections::HashMap<(String, u64), u64> =
+            std::collections::HashMap::new();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -390,39 +576,39 @@ pub fn spawn(
                         continue;
                     }
                 };
-                let from_us = last_end
-                    .get(&spec.symbol)
-                    .copied()
-                    .unwrap_or_else(|| durable.sealed_through_us.saturating_sub(repair_us));
-                let to_us = now_ms()
-                    .saturating_mul(1_000)
-                    .saturating_sub(seal_lag_us)
-                    .max(from_us);
-                let mut failed = false;
+                let to_us = now_ms().saturating_mul(1_000).saturating_sub(seal_lag_us);
                 for interval_ms in &tail.config.intervals {
+                    let key = (spec.symbol.clone(), *interval_ms);
+                    let from_us = last_end
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| durable.sealed_through_us.saturating_sub(repair_us))
+                        .min(to_us);
                     match tail
                         .backfill(&store, &spec.symbol, *interval_ms, from_us, to_us)
                         .await
                     {
-                        Ok(rows) => {
-                            if rows > 0 {
+                        Ok(outcome) => {
+                            if outcome.written > 0 {
                                 stats
                                     .history_rest_rows
-                                    .fetch_add(rows as u64, Ordering::Relaxed);
-                                tracing::info!(symbol = %spec.symbol, rows, interval_ms, "REST tail filled bars");
+                                    .fetch_add(outcome.written as u64, Ordering::Relaxed);
+                                tracing::info!(
+                                    symbol = %spec.symbol,
+                                    rows = outcome.written,
+                                    interval_ms,
+                                    "REST tail filled bars"
+                                );
                             }
+                            // Advance only over the contiguous processed
+                            // prefix. A page-cap stop leaves the next poll at
+                            // the first unprocessed Binance window.
+                            last_end.insert(key, outcome.resume_from_us);
                         }
                         Err(error) => {
-                            failed = true;
                             tracing::warn!(%error, symbol = %spec.symbol, interval_ms, "REST tail backfill failed");
                         }
                     }
-                }
-                // Keep the high-water mark when any interval failed or the
-                // upstream budget ran out: the next poll retries the same
-                // window, skipping rows that are already stored.
-                if !failed && !tail.is_throttled() {
-                    last_end.insert(spec.symbol.clone(), to_us);
                 }
             }
         }
@@ -507,20 +693,27 @@ mod tests {
             poll_secs: 5,
             weight_per_min: 60,
             page_limit: 100,
+            max_pages_per_poll: 64,
         })
         .unwrap();
-        let rows = tail
+        let page = tail
             .fetch("BTCUSDT", SEC_MS, 1_700_000_000_000, 1_700_000_010_000)
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].trades, 3);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].trades, 3);
+        assert_eq!(page.raw_count, 1);
+        assert_eq!(page.last_ts_ms, Some(1_700_000_000_000));
         handle.await.unwrap();
     }
 
-    async fn mock_http(
-        body: String,
-        record: Option<Arc<Mutex<Vec<String>>>>,
+    /// Mock Binance `/api/v3/klines` over a fixed series. It honours
+    /// `startTime`, the inclusive `endTime` and the requested `limit`, so page
+    /// boundaries exercise the real cursor rule.
+    async fn mock_klines_pages(
+        first_ms: u64,
+        total: usize,
+        step_ms: u64,
     ) -> (String, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -529,8 +722,80 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    use tokio::io::AsyncWriteExt;
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8_192];
+                    let header_end = loop {
+                        let Ok(size) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if size == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..size]);
+                        if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break position + 4;
+                        }
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+                    let mut start = first_ms;
+                    let mut end = first_ms.saturating_add(total as u64 * step_ms);
+                    let mut limit = 100usize;
+                    for pair in query.split('&') {
+                        let Some((name, value)) = pair.split_once('=') else {
+                            continue;
+                        };
+                        match name {
+                            "startTime" => start = value.parse().unwrap_or(first_ms),
+                            "endTime" => end = value.parse().unwrap_or(end),
+                            "limit" => limit = value.parse().unwrap_or(limit),
+                            _ => {}
+                        }
+                    }
+                    let from = start.saturating_sub(first_ms) / step_ms;
+                    let last = end.saturating_sub(first_ms) / step_ms;
+                    let available = (last.saturating_add(1) as usize).min(total);
+                    let from = (from as usize).min(available);
+                    let to = from.saturating_add(limit).min(available);
+                    let rows: Vec<Value> = (from..to)
+                        .map(|index| kline(first_ms + index as u64 * step_ms, 1))
+                        .collect();
+                    let body = serde_json::json!(rows).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn mock_http(
+        body: String,
+        record: Option<Arc<Mutex<Vec<String>>>>,
+        fail_first_close: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let close_failed = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let body = body.clone();
                 let record = record.clone();
+                let close_failed = close_failed.clone();
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     use tokio::io::AsyncWriteExt;
@@ -569,12 +834,19 @@ mod tests {
                         }
                         buffer.extend_from_slice(&chunk[..size]);
                     }
+                    let statement = String::from_utf8_lossy(&buffer[header_end..]).to_string();
                     if let Some(record) = record {
-                        record
-                            .lock()
-                            .unwrap()
-                            .push(String::from_utf8_lossy(&buffer[header_end..]).to_string());
+                        record.lock().unwrap().push(statement.clone());
                     }
+                    let fail_this_close = fail_first_close
+                        && statement.contains("bar_gaps")
+                        && statement.contains("false")
+                        && !close_failed.swap(true, Ordering::SeqCst);
+                    let body = if fail_this_close {
+                        r#"{"code":9751,"desc":"mock close failure"}"#
+                    } else {
+                        body.as_str()
+                    };
                     let response = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -589,12 +861,17 @@ mod tests {
     #[tokio::test]
     async fn backfill_fills_missing_rows_and_brackets_gaps() {
         let ts_ms = 1_700_000_000_000;
-        let (rest_url, rest_handle) =
-            mock_http(serde_json::json!([kline(ts_ms, 1)]).to_string(), None).await;
+        let (rest_url, rest_handle) = mock_http(
+            serde_json::json!([kline(ts_ms, 1)]).to_string(),
+            None,
+            false,
+        )
+        .await;
         let statements = Arc::new(Mutex::new(Vec::new()));
         let (td_url, td_handle) = mock_http(
             r#"{"code":0,"data":[]}"#.to_string(),
             Some(statements.clone()),
+            false,
         )
         .await;
         let config = HistoryConfig {
@@ -610,6 +887,7 @@ mod tests {
             poll_secs: 5,
             weight_per_min: 60,
             page_limit: 100,
+            max_pages_per_poll: 64,
         })
         .unwrap();
         let filled = tail
@@ -622,7 +900,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(filled, 1);
+        assert_eq!(filled.written, 1);
+        assert!(filled.complete);
         let sql = statements.lock().unwrap().clone();
         assert_eq!(
             sql.iter()
@@ -634,6 +913,187 @@ mod tests {
         assert!(
             sql.iter()
                 .any(|statement| statement.contains("INSERT INTO bars_1s_btcusdt"))
+        );
+        rest_handle.abort();
+        td_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rest_waits_for_the_symbol_merge_lock_before_touching_the_store() {
+        let ts_ms = 1_700_000_000_000u64;
+        let (rest_url, rest_handle) = mock_http(
+            serde_json::json!([kline(ts_ms, 1)]).to_string(),
+            None,
+            false,
+        )
+        .await;
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let (td_url, td_handle) = mock_http(
+            r#"{"code":0,"data":[]}"#.to_string(),
+            Some(statements.clone()),
+            false,
+        )
+        .await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url: td_url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let locks = MergeLocks::default();
+        let tail = RestTail::with_context(
+            RestTailConfig {
+                enabled: true,
+                base_url: rest_url,
+                symbol: "BTCUSDT".to_string(),
+                intervals: vec![SEC_MS],
+                poll_secs: 5,
+                weight_per_min: 60,
+                page_limit: 100,
+                max_pages_per_poll: 64,
+            },
+            locks.clone(),
+            0,
+        )
+        .unwrap();
+        let guard = locks.lock("btcusdt").lock_owned().await;
+        let from_us = ts_ms.saturating_mul(1_000);
+        let to_us = from_us.saturating_add(1_000_000);
+        let task_store = store.clone();
+        let task = tokio::spawn(async move {
+            tail.backfill(&task_store, "btcusdt", SEC_MS, from_us, to_us)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            statements.lock().unwrap().is_empty(),
+            "REST must not read or write the store while the merge lock is held"
+        );
+        drop(guard);
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome.written, 1);
+        assert!(!statements.lock().unwrap().is_empty());
+        rest_handle.abort();
+        td_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn page_cap_reports_the_first_unprocessed_window() {
+        let first_ms = 1_700_000_000_000u64;
+        let total = 6usize;
+        let page_limit = 2usize;
+        let (rest_url, rest_handle) = mock_klines_pages(first_ms, total, 1_000).await;
+        let (td_url, td_handle) =
+            mock_http(r#"{"code":0,"data":[]}"#.to_string(), None, false).await;
+        let config = HistoryConfig {
+            url: td_url,
+            ..HistoryConfig::default()
+        };
+        let store = HistoryStore::new(&config).unwrap();
+        let tail = RestTail::new(RestTailConfig {
+            enabled: true,
+            base_url: rest_url,
+            symbol: "BTCUSDT".to_string(),
+            intervals: vec![SEC_MS],
+            poll_secs: 5,
+            weight_per_min: 60,
+            page_limit,
+            max_pages_per_poll: 2,
+        })
+        .unwrap();
+        let from_us = first_ms.saturating_mul(1_000);
+        let to_us = (first_ms + total as u64 * 1_000).saturating_mul(1_000);
+
+        let first = tail
+            .backfill(&store, "btcusdt", SEC_MS, from_us, to_us)
+            .await
+            .unwrap();
+        assert_eq!(4, first.written);
+        assert!(!first.complete, "page cap must not claim completion");
+        assert_eq!(
+            (first_ms + 4_000).saturating_mul(1_000),
+            first.resume_from_us
+        );
+
+        let second = tail
+            .backfill(&store, "btcusdt", SEC_MS, first.resume_from_us, to_us)
+            .await
+            .unwrap();
+        assert_eq!(2, second.written);
+        assert!(second.complete);
+        assert_eq!(to_us, second.resume_from_us);
+        rest_handle.abort();
+        td_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_gap_close_is_retried_on_the_next_poll() {
+        let ts_ms = 1_700_000_000_000;
+        let (rest_url, rest_handle) = mock_http(
+            serde_json::json!([kline(ts_ms, 1)]).to_string(),
+            None,
+            false,
+        )
+        .await;
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let (td_url, td_handle) = mock_http(
+            r#"{"code":0,"data":[]}"#.to_string(),
+            Some(statements.clone()),
+            true,
+        )
+        .await;
+        let config = HistoryConfig {
+            url: td_url,
+            ..HistoryConfig::default()
+        };
+        let store = HistoryStore::new(&config).unwrap();
+        let tail = RestTail::new(RestTailConfig {
+            enabled: true,
+            base_url: rest_url,
+            symbol: "BTCUSDT".to_string(),
+            intervals: vec![SEC_MS],
+            poll_secs: 5,
+            weight_per_min: 60,
+            page_limit: 100,
+            max_pages_per_poll: 64,
+        })
+        .unwrap();
+        let from_us = ts_ms.saturating_mul(1_000);
+        let to_us = from_us.saturating_add(1_000_000);
+        // The rows are durable, so the poll reports the write even though the
+        // closing bracket failed; the range is queued instead of failing the
+        // whole poll.
+        let filled = tail
+            .backfill(&store, "btcusdt", SEC_MS, from_us, to_us)
+            .await
+            .unwrap();
+        assert_eq!(filled.written, 1);
+        assert!(filled.complete);
+        assert_eq!(tail.pending_closes.lock().unwrap().len(), 1);
+        let sql = statements.lock().unwrap().clone();
+        assert_eq!(
+            sql.iter()
+                .filter(|statement| statement.contains("INSERT INTO bar_gaps_btcusdt"))
+                .count(),
+            2,
+            "open bracket plus one failed close: {sql:?}"
+        );
+
+        // An empty poll still retries the close, because the high-water mark
+        // has already advanced past the repaired range.
+        tail.backfill(&store, "btcusdt", SEC_MS, from_us, from_us)
+            .await
+            .unwrap();
+        assert!(tail.pending_closes.lock().unwrap().is_empty());
+        let sql = statements.lock().unwrap().clone();
+        let gaps: Vec<&String> = sql
+            .iter()
+            .filter(|statement| statement.contains("INSERT INTO bar_gaps_btcusdt"))
+            .collect();
+        assert_eq!(gaps.len(), 3, "retried close: {sql:?}");
+        assert!(
+            gaps.last()
+                .is_some_and(|statement| statement.contains("false")),
+            "retry must close the range: {sql:?}"
         );
         rest_handle.abort();
         td_handle.abort();

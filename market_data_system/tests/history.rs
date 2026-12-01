@@ -5,6 +5,7 @@
 //! drops it afterwards, so it never touches the lab's `market_bars`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -25,13 +26,19 @@ use matchengine_marketdata::history::MIN_MS;
 use matchengine_marketdata::history::SEC_MS;
 use matchengine_marketdata::history::decimal;
 use matchengine_marketdata::history::query;
+use matchengine_marketdata::history::spool::TradeSpool;
 use matchengine_marketdata::history::state::BarState;
 use matchengine_marketdata::history::tdengine::HistoryStore;
 use matchengine_marketdata::start;
+use matchengine_raft::market_data::GAP_SUB_SEQ;
+use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::MarketMessage;
 use matchengine_raft::market_data::MessageBody;
+use matchengine_raft::market_data::STREAM_STATUS;
 use matchengine_raft::market_data::STREAM_TRADE;
+use matchengine_raft::market_data::StatusRecord;
 use matchengine_raft::market_data::TradeRecord;
+use matchengine_raft::market_data::flags;
 use matchengine_raft::order_book::FeeAsset;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::MatchErrors;
@@ -76,15 +83,40 @@ fn trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> MarketMessage {
     }
 }
 
-async fn get_json(addr: &str, path: &str) -> Option<Value> {
+struct TestResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+async fn get_response(addr: &str, path: &str) -> Option<TestResponse> {
     let mut stream = TcpStream::connect(addr).await.ok()?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.ok()?;
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response).await;
     let text = String::from_utf8_lossy(&response);
-    let body = text.split_once("\r\n\r\n")?.1;
-    serde_json::from_str(body).ok()
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut lines = head.lines();
+    let status = lines
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u16>()
+        .ok()?;
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    Some(TestResponse {
+        status,
+        headers,
+        body: serde_json::from_str(body).ok()?,
+    })
+}
+
+async fn get_json(addr: &str, path: &str) -> Option<Value> {
+    get_response(addr, path).await.map(|response| response.body)
 }
 
 async fn wait_for_bars(addr: &str, path: &str, minimum: usize) -> Vec<Value> {
@@ -232,6 +264,43 @@ fn history_trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> HistoryTrad
     }
 }
 
+fn watermark_message(ts_ms: u64) -> MarketMessage {
+    MarketMessage {
+        stream: STREAM_STATUS,
+        flags: 0,
+        market_seq: 1,
+        sub_seq: 0,
+        log_index: 1,
+        ordinal: 0,
+        epoch: 1,
+        leader_id: 1,
+        ts_ms,
+        symbol_id: 0,
+        body: MessageBody::Status(StatusRecord {
+            last_log_index: 1,
+            last_ordinal: 0,
+            last_market_seq: 1,
+            last_sub_seq: 0,
+            applied_index: 1,
+            book_sequence: 1,
+            pending_stops: 0,
+        }),
+    }
+}
+
+fn heartbeat_message(ts_ms: u64) -> MarketMessage {
+    let mut message = watermark_message(ts_ms);
+    message.sub_seq = HEARTBEAT_SUB_SEQ;
+    message
+}
+
+fn gap_message(ts_ms: u64) -> MarketMessage {
+    let mut message = watermark_message(ts_ms);
+    message.flags = flags::GAP;
+    message.sub_seq = GAP_SUB_SEQ;
+    message
+}
+
 fn trade_message(trade: HistoryTrade) -> MarketMessage {
     MarketMessage {
         stream: STREAM_TRADE,
@@ -263,18 +332,33 @@ fn trade_message(trade: HistoryTrade) -> MarketMessage {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct MockHistoryState {
     bars: BTreeMap<(u64, String, u64), BarRow>,
     state: Option<BarState>,
     statements: Vec<String>,
     gaps: Vec<(u64, u64, bool)>,
+    keep_days: u64,
+}
+
+impl Default for MockHistoryState {
+    fn default() -> Self {
+        Self {
+            bars: BTreeMap::new(),
+            state: None,
+            statements: Vec::new(),
+            gaps: Vec::new(),
+            keep_days: 3650,
+        }
+    }
 }
 
 struct MockHistory {
     url: String,
     state: Arc<Mutex<MockHistoryState>>,
     fail_minute: Arc<AtomicBool>,
+    fail_all: Arc<AtomicBool>,
+    fail_range_probe: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -291,8 +375,12 @@ impl MockHistory {
                 .insert((*interval, "eurusd".to_string(), row.ts_us), row.clone());
         }
         let fail_minute = Arc::new(AtomicBool::new(false));
+        let fail_all = Arc::new(AtomicBool::new(false));
+        let fail_range_probe = Arc::new(AtomicBool::new(false));
         let task_state = state.clone();
         let task_fail = fail_minute.clone();
+        let task_fail_all = fail_all.clone();
+        let task_fail_range_probe = fail_range_probe.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -300,6 +388,8 @@ impl MockHistory {
                 };
                 let state = task_state.clone();
                 let fail_minute = task_fail.clone();
+                let fail_all = task_fail_all.clone();
+                let fail_range_probe = task_fail_range_probe.clone();
                 tokio::spawn(async move {
                     use tokio::io::AsyncReadExt;
                     use tokio::io::AsyncWriteExt;
@@ -342,7 +432,14 @@ impl MockHistory {
                     let body = {
                         let mut guard = state.lock().unwrap();
                         guard.statements.push(sql.clone());
-                        let response = if sql.starts_with("INSERT INTO bars_1m_")
+                        let response = if fail_all.load(Ordering::SeqCst) {
+                            serde_json::json!({"code": 1, "desc": "injected query failure", "data": []})
+                        } else if sql.starts_with("SELECT 1 FROM bars_")
+                            && sql.contains("ts >= ")
+                            && fail_range_probe.load(Ordering::SeqCst)
+                        {
+                            serde_json::json!({"code": 1, "desc": "injected range probe failure", "data": []})
+                        } else if sql.starts_with("INSERT INTO bars_1m_")
                             && fail_minute.load(Ordering::SeqCst)
                         {
                             serde_json::json!({"code": 1, "desc": "injected 1m failure", "data": []})
@@ -367,6 +464,8 @@ impl MockHistory {
             url,
             state,
             fail_minute,
+            fail_all,
+            fail_range_probe,
             handle,
         }
     }
@@ -399,6 +498,8 @@ impl Drop for MockHistory {
 fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Value {
     let data = if sql == "SELECT SERVER_VERSION()" {
         serde_json::json!([["mock"]])
+    } else if sql.contains("information_schema.ins_databases") {
+        serde_json::json!([[state.keep_days.to_string()]])
     } else if sql.starts_with("SELECT ts, sealed_through") {
         state.state.as_ref().map_or_else(
             || serde_json::json!([]),
@@ -411,7 +512,8 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
                     value.repair_floor_seq,
                     value.last_log,
                     value.last_ord,
-                    value.writer_epoch
+                    value.writer_epoch,
+                    value.fence
                 ]])
             },
         )
@@ -425,6 +527,7 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
             last_log: values[5].parse().unwrap(),
             last_ord: values[6].parse().unwrap(),
             writer_epoch: values[7].trim_matches('\'').to_string(),
+            fence: values.get(8).map_or(0, |value| value.parse().unwrap()),
         });
         serde_json::json!([])
     } else if sql.starts_with("INSERT INTO bars_") {
@@ -443,9 +546,18 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
         state.gaps.push((
             values[1].parse().unwrap(),
             values[2].parse().unwrap(),
-            values[3].parse::<u32>().unwrap() != 0,
+            values[3] == "true" || values[3] == "1",
         ));
         serde_json::json!([])
+    } else if sql.starts_with("SELECT ts, gap_start, gap_end, open") {
+        serde_json::json!(
+            state
+                .gaps
+                .iter()
+                .rev()
+                .map(|(start, end, open)| serde_json::json!([0, start, end, open]))
+                .collect::<Vec<_>>()
+        )
     } else if sql.contains("COUNT(*)") && sql.contains("FROM bar_revisions_") {
         serde_json::json!([[0]])
     } else if sql.starts_with("SELECT ts, last_log, last_ord, last_ts") {
@@ -468,19 +580,28 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
         )
     } else if sql.starts_with("SELECT ts FROM bars_") {
         let (interval, symbol) = selected_bar_table(sql);
-        state
+        let rows = state
             .bars
             .keys()
             .filter(|(candidate_interval, name, _)| {
                 *candidate_interval == interval && name.as_str() == symbol
             })
-            .map(|(_, _, ts)| *ts)
-            .max()
-            .map_or_else(|| serde_json::json!([]), |ts| serde_json::json!([[ts]]))
+            .map(|(_, _, ts)| *ts);
+        let ts = if sql.contains("ORDER BY ts ASC") {
+            rows.min()
+        } else {
+            rows.max()
+        };
+        ts.map_or_else(|| serde_json::json!([]), |ts| serde_json::json!([[ts]]))
     } else if sql.starts_with("SELECT 1 FROM bars_") {
         let (interval, symbol) = selected_bar_table(sql);
-        let exists = state.bars.keys().any(|(candidate_interval, name, _)| {
-            *candidate_interval == interval && name.as_str() == symbol
+        let (from, to) = if sql.contains("ts >= ") {
+            selected_range(sql)
+        } else {
+            (0, u64::MAX)
+        };
+        let exists = state.bars.keys().any(|(candidate_interval, name, ts)| {
+            *candidate_interval == interval && name.as_str() == symbol && *ts >= from && *ts < to
         });
         serde_json::json!(if exists {
             vec![serde_json::json!([1])]
@@ -751,6 +872,10 @@ async fn late_trade_redrives_exact_windows_and_audits_revisions() {
         ))))
         .await
         .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 300_000)))
+        .await
+        .unwrap();
     mock.wait_for(|state| {
         state
             .bars
@@ -837,6 +962,28 @@ async fn late_trade_redrives_exact_windows_and_audits_revisions() {
             && statement.contains("\"rev\":2")
             && statement.contains("\"trades\":2")
     }));
+
+    // A duplicated feed frame is ignored by both the feed and writer cursors;
+    // it must not create another revision or change the exact aggregate.
+    source_tx
+        .send(Ok(trade_message(history_trade(
+            3,
+            base + 61_000,
+            "3.000000000000000005",
+            "0.300000000000000006",
+        ))))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let snapshot = mock.snapshot();
+    assert_eq!(
+        snapshot
+            .statements
+            .iter()
+            .filter(|statement| statement.starts_with("INSERT INTO bar_revisions_"))
+            .count(),
+        audits.len()
+    );
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -928,6 +1075,9 @@ async fn startup_rewinds_state_cursor_to_actual_interval_rows() {
             .is_some_and(|state| state.last_log == 0)
     })
     .await;
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
 
     // Log 2 would be incorrectly deduplicated by the stale state cursor. It is
     // in entirely new windows, so no late-input fallback is involved.
@@ -951,6 +1101,12 @@ async fn startup_rewinds_state_cursor_to_actual_interval_rows() {
         })
         .await;
     assert_eq!(snapshot.state.unwrap().last_log, 2);
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(
+        status["symbols"]["eurusd"]["writer"]["recovery_target_cursor"],
+        serde_json::json!([5, 0])
+    );
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
@@ -993,7 +1149,12 @@ async fn failed_interval_does_not_advance_state_and_empty_spool_restart_replays(
             .contains_key(&(MIN_MS, "eurusd".to_string(), base * 1_000))
     );
     assert!(snapshot.state.as_ref().unwrap().sealed_through_us < base * 1_000);
-    assert!(snapshot.gaps.iter().any(|(_, _, open)| *open));
+    // A retryable write failure is writer lag, not lost input: it holds
+    // finality but must not fabricate a durable gap.
+    assert!(!snapshot.gaps.iter().any(|(_, _, open)| *open));
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
 
     // Shutdown retries the pending 1m row once more while the mock still fails.
     service.shutdown().await;
@@ -1029,6 +1190,855 @@ async fn failed_interval_does_not_advance_state_and_empty_spool_restart_replays(
         })
         .await;
     assert_eq!(snapshot.state.unwrap().last_log, 1);
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], true);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn heartbeat_and_wall_time_do_not_advance_event_time_finality() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.seal_lag_ms = 500;
+    config.heartbeat_timeout = Duration::from_millis(200);
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+    let base = 1_735_689_600_000;
+
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+    })
+    .await;
+
+    // The source is quiet long enough for many writer ticks and for heartbeat
+    // freshness to expire. Wall time is now far beyond this 2025 window.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let path = format!("/klines?symbol=eurusd&interval=1s&startTime={base}&limit=1");
+    let response = get_response(&addr, &path).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body[0][11], "0");
+    assert!(
+        response
+            .headers
+            .get("x-bar-sealed-through")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|value| value < base)
+    );
+    let native_path = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}",
+        base * 1_000,
+        base * 1_000
+    );
+    let native = get_response(&addr, &native_path).await.unwrap();
+    assert_eq!(native.body[0]["x"], false);
+
+    // A fresh heartbeat proves liveness only, even with a wall-clock-looking
+    // timestamp far ahead of the tape.
+    source_tx
+        .send(Ok(heartbeat_message(base + 86_400_000)))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let status: Value = get_json(&addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["event_watermark_ms"], base);
+    let response = get_response(&addr, &path).await.unwrap();
+    assert_eq!(response.body[0][11], "0");
+
+    // A deterministic status frame carries a newer replicated event time and
+    // normal sealing resumes.
+    source_tx
+        .send(Ok(watermark_message(base + 2_000)))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .get(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+            .is_some_and(|row| row.sealed)
+            && state
+                .state
+                .as_ref()
+                .is_some_and(|state| state.sealed_through_us >= (base + 1_500) * 1_000)
+    })
+    .await;
+    let response = get_response(&addr, &path).await.unwrap();
+    assert_eq!(response.body[0][11], "1");
+    let native = get_response(&addr, &native_path).await.unwrap();
+    assert_eq!(native.body[0]["x"], true);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn substituted_middle_input_cannot_overwrite_a_sealed_window() {
+    let base = 1_735_689_600_000;
+    let original = [
+        history_trade(1, base + 100, "1", "1"),
+        history_trade(2, base + 200, "2", "1"),
+        history_trade(5, base + 300, "3", "1"),
+    ];
+    let mut old = BarRow::new(base * 1_000);
+    for trade in &original {
+        old.apply_trade(trade);
+    }
+    old.sealed = true;
+    let mock = MockHistory::start(&[
+        (SEC_MS, old.clone()),
+        (MIN_MS, old.clone()),
+        (FIVE_MIN_MS, old),
+    ])
+    .await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 5,
+        ..BarState::default()
+    });
+
+    let dir = spool_dir();
+    {
+        let mut spool = TradeSpool::open(&dir, 7, "seed").unwrap();
+        // Same count and same first/last IDs as the stored row, but fill 2 is
+        // replaced by fill 4 with a different price.
+        for trade in [
+            history_trade(1, base + 100, "1", "1"),
+            history_trade(4, base + 200, "9", "1"),
+            history_trade(5, base + 300, "3", "1"),
+        ] {
+            spool.append(&trade).unwrap();
+        }
+        spool.sync().unwrap();
+    }
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    source_tx
+        .send(Ok(trade_message(history_trade(6, base + 400, "4", "1"))))
+        .await
+        .unwrap();
+    let snapshot = mock
+        .wait_for(|state| {
+            state.gaps.iter().filter(|(_, _, open)| *open).count() >= 3
+                && state
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.last_log == 5)
+        })
+        .await;
+    for interval in [SEC_MS, MIN_MS, FIVE_MIN_MS] {
+        let row = snapshot
+            .bars
+            .get(&(interval, "eurusd".to_string(), base * 1_000))
+            .unwrap();
+        assert_eq!(row.trades, 3);
+        assert_eq!(row.high, fixed("3"));
+        assert_eq!(row.rev, 0);
+    }
+    assert!(
+        !snapshot
+            .statements
+            .iter()
+            .any(|statement| statement.starts_with("INSERT INTO bars_"))
+    );
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["writer"]["blocked_windows"], 3);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn all_independent_blocked_windows_remain_protected() {
+    let base = 1_735_689_600_000;
+    let later = base + 300_000;
+    let mut first = BarRow::new(base * 1_000);
+    first.apply_trade(&history_trade(1, base + 100, "1", "1"));
+    first.sealed = true;
+    let mut second = BarRow::new(later * 1_000);
+    second.apply_trade(&history_trade(2, later + 100, "2", "1"));
+    second.sealed = true;
+    let mock = MockHistory::start(&[
+        (SEC_MS, first.clone()),
+        (MIN_MS, first.clone()),
+        (FIVE_MIN_MS, first),
+        (SEC_MS, second.clone()),
+        (MIN_MS, second.clone()),
+        (FIVE_MIN_MS, second),
+    ])
+    .await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (later + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 2,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    for trade in [
+        history_trade(3, base + 200, "3", "1"),
+        history_trade(4, later + 200, "4", "1"),
+    ] {
+        source_tx.send(Ok(trade_message(trade))).await.unwrap();
+    }
+    let snapshot = mock
+        .wait_for(|state| {
+            state.gaps.iter().filter(|(_, _, open)| *open).count() >= 6
+                && state
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.last_log == 2)
+        })
+        .await;
+    assert_eq!(
+        snapshot
+            .bars
+            .get(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+            .unwrap()
+            .trades,
+        1
+    );
+    assert_eq!(
+        snapshot
+            .bars
+            .get(&(SEC_MS, "eurusd".to_string(), later * 1_000))
+            .unwrap()
+            .trades,
+        1
+    );
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["writer"]["blocked_windows"], 6);
+    assert_eq!(status["symbols"]["eurusd"]["writer"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn poison_decimal_row_is_quarantined_and_later_valid_rows_persist() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.batch_rows = 10;
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+    let mut poison = history_trade(1, base, "1", "1");
+    poison.price = Fixed::from_raw(decimal::DECIMAL_MAX_RAW);
+    poison.quote_volume = poison.price;
+    source_tx.send(Ok(trade_message(poison))).await.unwrap();
+    source_tx
+        .send(Ok(trade_message(history_trade(
+            2,
+            base + 300_000,
+            "2.000000000000000001",
+            "1.000000000000000001",
+        ))))
+        .await
+        .unwrap();
+    let snapshot = mock
+        .wait_for(|state| {
+            [SEC_MS, MIN_MS, FIVE_MIN_MS].iter().all(|interval| {
+                state
+                    .bars
+                    .get(&(*interval, "eurusd".to_string(), (base + 300_000) * 1_000))
+                    .is_some_and(|row| row.trades == 1)
+            }) && state.gaps.iter().filter(|(_, _, open)| *open).count() >= 3
+        })
+        .await;
+    assert!(
+        !snapshot
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), base * 1_000))
+    );
+    let metrics: Value = get_json(&service.addr, "/metrics").await.unwrap();
+    assert_eq!(metrics["bar_decimal_rejected_total"], 3);
+    assert_eq!(metrics["history_blocked_windows"], 3);
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(
+        status["symbols"]["eurusd"]["lagging"],
+        true,
+        "status: {status} statements: {:#?}",
+        mock.snapshot().statements
+    );
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn verified_retention_separates_expired_and_pre_listing_ranges() {
+    let base = 1_735_689_600_000;
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(1, base, "1", "1"));
+    row.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, row)]).await;
+    mock.state.lock().unwrap().keep_days = 1;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 1,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    let before_listing = format!(
+        "/klines?symbol=eurusd&interval=1s&startTime={}&endTime={}&limit=1",
+        base - 2_000,
+        base - 1_000
+    );
+    let response = get_response(&addr, &before_listing).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, serde_json::json!([]));
+
+    let expired = format!("/klines?symbol=eurusd&interval=1s&startTime={base}&limit=1");
+    let response = get_response(&addr, &expired).await.unwrap();
+    assert_eq!(response.status, 410);
+    assert_eq!(response.headers.get("x-bar-retention-days").unwrap(), "1");
+    let expired_bars = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}",
+        base * 1_000,
+        base * 1_000
+    );
+    let response = get_response(&addr, &expired_bars).await.unwrap();
+    assert_eq!(response.status, 410);
+
+    // Once any required query fails, neither endpoint may silently degrade to
+    // an empty or wall-clock-final response.
+    mock.fail_all.store(true, Ordering::SeqCst);
+    assert_eq!(get_response(&addr, &expired).await.unwrap().status, 503);
+    assert_eq!(
+        get_response(&addr, &expired_bars).await.unwrap().status,
+        503
+    );
+    assert_eq!(
+        get_response(&addr, "/history/status").await.unwrap().status,
+        503
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn read_only_status_reports_durable_open_gaps() {
+    let base = 1_735_689_600_000;
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(1, base, "1", "1"));
+    row.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, row)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 1,
+        ..BarState::default()
+    });
+    let start_us = base * 1_000;
+    let end_us = (base + 10_000) * 1_000;
+    mock.state
+        .lock()
+        .unwrap()
+        .gaps
+        .push((start_us, end_us, true));
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+
+    // No writer runs here, so only the durable gap table can hold finality.
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["input_incomplete"], true);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+    assert_eq!(status["symbols"]["eurusd"]["open_gap_count"], 1);
+    assert_eq!(
+        status["symbols"]["eurusd"]["open_gaps"][0],
+        serde_json::json!([start_us, end_us])
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn empty_spool_restart_holds_finality_until_missing_intervals_replay() {
+    let base = 1_735_689_600_000;
+    let mut first = BarRow::new(base * 1_000);
+    first.apply_trade(&history_trade(1, base, "1", "1"));
+    first.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, first)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 3,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    let status: Value = get_json(&addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+    assert!(
+        status["symbols"]["eurusd"]["sealed_through_us"]
+            .as_u64()
+            .unwrap()
+            < base * 1_000
+    );
+
+    // The replacement has no spool. Only an ordered source replay from the
+    // missing interval frontier can reconstruct the absent 1m/5m windows.
+    for trade in [
+        history_trade(1, base, "1", "1"),
+        history_trade(2, base + 100, "2", "1"),
+        history_trade(3, base + 200, "3", "1"),
+    ] {
+        source_tx.send(Ok(trade_message(trade))).await.unwrap();
+    }
+    let snapshot = mock
+        .wait_for(|state| {
+            state
+                .state
+                .as_ref()
+                .is_some_and(|state| state.last_log == 3)
+                && [SEC_MS, MIN_MS, FIVE_MIN_MS].iter().all(|interval| {
+                    state
+                        .bars
+                        .get(&(*interval, "eurusd".to_string(), base * 1_000))
+                        .is_some_and(|row| row.trades == 3)
+                })
+        })
+        .await;
+    assert_eq!(snapshot.state.unwrap().last_log, 3);
+    let status: Value = get_json(&addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], true);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn rollup_range_probe_errors_return_503_instead_of_falling_back() {
+    let base = 1_735_689_600_000;
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(1, base, "1", "1"));
+    row.sealed = true;
+    let mock = MockHistory::start(&[(MIN_MS, row)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 60_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 1,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    mock.fail_range_probe.store(true, Ordering::SeqCst);
+
+    let path = format!("/klines?symbol=eurusd&interval=30m&startTime={base}&limit=1");
+    let response = get_response(&service.addr, &path).await.unwrap();
+    assert_eq!(response.status, 503);
+    assert_eq!(response.body["error"], "store unavailable");
+    assert!(mock.snapshot().statements.iter().any(|statement| {
+        statement.starts_with("SELECT 1 FROM bars_5m_") && statement.contains("ts >= ")
+    }));
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn source_gap_holds_finality_even_when_later_event_time_arrives() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+    let base = 1_735_689_600_000;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 1_000)))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .state
+            .as_ref()
+            .is_some_and(|state| state.sealed_through_us == (base + 1_000) * 1_000)
+    })
+    .await;
+
+    source_tx
+        .send(Ok(gap_message(base + 10_000)))
+        .await
+        .unwrap();
+    let mut later = watermark_message(base + 20_000);
+    later.market_seq = 2;
+    later.log_index = 3;
+    source_tx.send(Ok(later)).await.unwrap();
+    mock.wait_for(|state| state.gaps.iter().filter(|(_, _, open)| *open).count() >= 1)
+        .await;
+    let mut observed = None;
+    for _ in 0..100 {
+        let status: Value = get_json(&addr, "/history/status").await.unwrap();
+        if status["symbols"]["eurusd"]["writer"]["observed_watermark_us"] == (base + 20_000) * 1_000
+        {
+            observed = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = observed.expect("later event watermark reached the writer");
+    assert_eq!(
+        status["symbols"]["eurusd"]["event_watermark_ms"],
+        base + 20_000
+    );
+    assert_eq!(status["symbols"]["eurusd"]["input_incomplete"], true);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+    assert_eq!(
+        status["symbols"]["eurusd"]["sealed_through_us"],
+        (base + 1_000) * 1_000
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn non_trade_log_entries_do_not_create_history_gaps() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+
+    // Raft log indices advance for every applied entry, including cancels and
+    // rest-only batches that produce no fill. Only fills reach history, so a
+    // 1 -> 5 jump (and an ordinal jump inside one entry) is normal and must
+    // never be recorded as a lost input range.
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    let mut second = history_trade(5, base + 2_000, "2", "2");
+    second.ordinal = 3;
+    source_tx.send(Ok(trade_message(second))).await.unwrap();
+    let snapshot = mock
+        .wait_for(|state| {
+            [SEC_MS, MIN_MS, FIVE_MIN_MS].iter().all(|interval| {
+                state
+                    .bars
+                    .contains_key(&(*interval, "eurusd".to_string(), base * 1_000))
+            }) && state
+                .bars
+                .contains_key(&(SEC_MS, "eurusd".to_string(), (base + 2_000) * 1_000))
+        })
+        .await;
+    assert!(
+        snapshot.gaps.is_empty(),
+        "normal log-index jumps produced gaps: {:?}",
+        snapshot.gaps
+    );
+
+    // A real continuity signal still records an input-loss range.
+    source_tx
+        .send(Ok(gap_message(base + 10_000)))
+        .await
+        .unwrap();
+    let snapshot = mock
+        .wait_for(|state| state.gaps.iter().any(|(_, _, open)| *open))
+        .await;
+    let (start, end, _) = snapshot
+        .gaps
+        .iter()
+        .find(|(_, _, open)| *open)
+        .copied()
+        .unwrap();
+    assert!(end > start);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn startup_single_window_gap_closes_after_exact_rewrite() {
+    let base = 1_735_689_600_000;
+    let mut old = BarRow::new(base * 1_000);
+    old.apply_trade(&history_trade(1, base, "1", "1"));
+    old.sealed = true;
+    old.seq = 1;
+    let mock = MockHistory::start(&[
+        (SEC_MS, old.clone()),
+        (MIN_MS, old.clone()),
+        (FIVE_MIN_MS, old),
+    ])
+    .await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: base * 1_000 - 1,
+        first_ts_us: base * 1_000,
+        ..BarState::default()
+    });
+    // A previous attempt left the exact one-second window open (for example a
+    // crash between the row upsert and the gap close).
+    mock.state
+        .lock()
+        .unwrap()
+        .gaps
+        .push((base * 1_000, (base + 1_000) * 1_000, true));
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+
+    // The durable cursor is behind the blocked window, so the exact trade is
+    // replayed; rewriting the sealed window is the proof that closes the gap.
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    let snapshot = mock
+        .wait_for(|state| {
+            state.gaps.iter().any(|(start, end, open)| {
+                *start == base * 1_000 && *end == (base + 1_000) * 1_000 && !*open
+            })
+        })
+        .await;
+    assert!(
+        snapshot
+            .gaps
+            .iter()
+            .rfind(|(start, end, _)| { *start == base * 1_000 && *end == (base + 1_000) * 1_000 })
+            .is_some_and(|(_, _, open)| !*open),
+        "repaired window left an open gap: {:?}",
+        snapshot.gaps
+    );
+    let mut final_status = None;
+    for _ in 0..300 {
+        let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+        if status["symbols"]["eurusd"]["authoritative_finality"] == true {
+            final_status = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = final_status.expect("gap close restored authoritative finality");
+    assert_eq!(status["symbols"]["eurusd"]["input_incomplete"], false);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert_eq!(status["symbols"]["eurusd"]["open_gap_count"], 0);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unrelated_durable_gap_holds_finality_after_full_replay() {
+    let base = 1_735_689_600_000;
+    let start_us = base * 1_000;
+    let end_us = (base + 30_000) * 1_000;
+    let mock = MockHistory::start(&[]).await;
+    mock.state
+        .lock()
+        .unwrap()
+        .gaps
+        .push((start_us, end_us, true));
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    for trade in [
+        history_trade(1, base, "1", "1"),
+        history_trade(2, base + 2_000, "2", "2"),
+    ] {
+        source_tx.send(Ok(trade_message(trade))).await.unwrap();
+    }
+    mock.wait_for(|state| {
+        [SEC_MS, MIN_MS, FIVE_MIN_MS].iter().all(|interval| {
+            state
+                .bars
+                .contains_key(&(*interval, "eurusd".to_string(), base * 1_000))
+        }) && state
+            .bars
+            .contains_key(&(SEC_MS, "eurusd".to_string(), (base + 2_000) * 1_000))
+    })
+    .await;
+
+    // Replaying every retained trade does not prove that the frames lost
+    // inside the unrelated range were recovered. The gap stays open and
+    // finality stays held until an exact repair closes it.
+    let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+    assert_eq!(status["symbols"]["eurusd"]["input_incomplete"], true);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], true);
+    assert_eq!(status["symbols"]["eurusd"]["authoritative_finality"], false);
+    assert_eq!(status["symbols"]["eurusd"]["open_gap_count"], 1);
+    assert_eq!(
+        status["symbols"]["eurusd"]["open_gaps"][0],
+        serde_json::json!([start_us, end_us])
+    );
+    assert!(
+        mock.snapshot()
+            .gaps
+            .iter()
+            .any(|(start, end, open)| *start == start_us && *end == end_us && *open)
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn benign_reconnect_does_not_hold_history_finality() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 1_000)))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .state
+            .as_ref()
+            .is_some_and(|state| state.sealed_through_us == (base + 1_000) * 1_000)
+    })
+    .await;
+
+    // The transport telling us it reconnected after a successful resync is a
+    // liveness event. The preceding `Reconnect` already marked the history
+    // incomplete if frames could have been missed.
+    source_tx
+        .send(Err(
+            matchengine_marketdata::source::SourceError::reconnected("test", "resubscribed").into(),
+        ))
+        .await
+        .unwrap();
+    let mut later = watermark_message(base + 3_000);
+    later.market_seq = 2;
+    later.log_index = 2;
+    source_tx.send(Ok(later)).await.unwrap();
+    let mut observed = None;
+    for _ in 0..300 {
+        let status: Value = get_json(&service.addr, "/history/status").await.unwrap();
+        if status["symbols"]["eurusd"]["event_watermark_ms"] == base + 3_000
+            && status["symbols"]["eurusd"]["authoritative_finality"] == true
+        {
+            observed = Some(status);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = observed.expect("benign reconnect kept authoritative finality");
+    assert_eq!(status["symbols"]["eurusd"]["input_incomplete"], false);
+    assert_eq!(status["symbols"]["eurusd"]["lagging"], false);
+    assert!(mock.snapshot().gaps.iter().all(|(_, _, open)| !*open));
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_second_loss_gets_its_own_durable_gap() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir.clone());
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let base = 1_735_689_600_000;
+    source_tx
+        .send(Ok(trade_message(history_trade(1, base, "1", "1"))))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(watermark_message(base + 1_000)))
+        .await
+        .unwrap();
+    source_tx
+        .send(Ok(gap_message(base + 10_000)))
+        .await
+        .unwrap();
+    let first = mock
+        .wait_for(|state| state.gaps.iter().filter(|(_, _, open)| *open).count() >= 1)
+        .await;
+    let first_start = first
+        .gaps
+        .iter()
+        .find(|(_, _, open)| *open)
+        .map(|(start, _, _)| *start)
+        .unwrap();
+
+    // A later loss must not be folded into the first range: repairing the
+    // first gap cannot prove that the second loss was recovered.
+    let mut later = watermark_message(base + 20_000);
+    later.market_seq = 2;
+    later.log_index = 2;
+    source_tx.send(Ok(later)).await.unwrap();
+    let mut second_gap = gap_message(base + 30_000);
+    second_gap.market_seq = 3;
+    second_gap.log_index = 3;
+    source_tx.send(Ok(second_gap)).await.unwrap();
+    let snapshot = mock
+        .wait_for(|state| {
+            let mut starts: Vec<u64> = state
+                .gaps
+                .iter()
+                .filter(|(_, _, open)| *open)
+                .map(|(start, _, _)| *start)
+                .collect();
+            starts.sort_unstable();
+            starts.dedup();
+            starts.len() >= 2
+        })
+        .await;
+    let mut starts: Vec<u64> = snapshot
+        .gaps
+        .iter()
+        .filter(|(_, _, open)| *open)
+        .map(|(start, _, _)| *start)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    assert!(starts.contains(&first_start));
+    assert!(starts.iter().any(|start| *start > first_start));
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);

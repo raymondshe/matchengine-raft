@@ -1,6 +1,7 @@
 //! The single historical writer task and the REST query handle.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -49,6 +51,10 @@ use super::tdengine::HistoryStore;
 const INTERVALS: [u64; 3] = [SEC_MS, MIN_MS, FIVE_MIN_MS];
 const FIVE_MIN_US: u64 = 5 * MIN_US;
 const MAX_PENDING_ROWS: usize = 10_000;
+/// How often a held durable gap is re-read while no local repair has occurred.
+/// An external repair (for example the REST tail) closes its own row, and this
+/// probe is how the writer notices without restarting.
+const GAP_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 
 type Cursor = (u64, u32);
 type PendingKey = (String, u64);
@@ -57,11 +63,64 @@ type PendingRows = BTreeMap<u64, BarRow>;
 pub struct HistoryRuntime {
     pub tx: mpsc::Sender<HistoryEvent>,
     pub store: Arc<HistoryStore>,
+    pub status: HistoryStatus,
     handle: JoinHandle<()>,
     spool: JoinHandle<()>,
     lease: Option<LeaseManager>,
     rest: Option<JoinHandle<()>>,
     rest_stop: Option<watch::Sender<bool>>,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct HistorySymbolStatus {
+    pub observed_watermark_us: u64,
+    pub durable_sealed_through_us: u64,
+    pub observed_cursor: Cursor,
+    pub durable_cursor: Cursor,
+    pub recovery_target_cursor: Option<Cursor>,
+    pub pending_rows: usize,
+    pub blocked_windows: usize,
+    pub input_incomplete: bool,
+    pub lagging: bool,
+    pub authoritative_finality: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HistoryStatus {
+    inner: Arc<Mutex<HashMap<String, HistorySymbolStatus>>>,
+}
+
+impl HistoryStatus {
+    pub fn snapshot(&self) -> HashMap<String, HistorySymbolStatus> {
+        self.inner.lock().expect("history status lock").clone()
+    }
+
+    fn seed(&self, symbol: &str, status: HistorySymbolStatus) {
+        self.inner
+            .lock()
+            .expect("history status lock")
+            .insert(symbol.to_string(), status);
+    }
+
+    fn update(&self, symbol: &str, status: HistorySymbolStatus) {
+        self.seed(symbol, status);
+    }
+
+    /// Adjust the live blocked-window count between checkpoints. The next
+    /// checkpoint recomputes it from the writer map, so this only removes the
+    /// up-to-one-tick lag in `/history/status`.
+    fn adjust_blocked(&self, symbol: &str, delta: isize) {
+        let mut inner = self.inner.lock().expect("history status lock");
+        if let Some(status) = inner.get_mut(symbol) {
+            status.blocked_windows = status.blocked_windows.saturating_add_signed(delta);
+            if delta > 0 {
+                // A newly blocked window is not safe to finalize even before
+                // the next checkpoint recomputes the writer frontier.
+                status.lagging = true;
+                status.authoritative_finality = false;
+            }
+        }
+    }
 }
 
 impl HistoryRuntime {
@@ -99,6 +158,7 @@ pub async fn start(
     let store = Arc::new(HistoryStore::new(&config)?);
     store.ping().await?;
     store.ensure_schema(&config, symbols).await?;
+    let history_status = HistoryStatus::default();
 
     let writer_identity = if config.lease_identity.is_empty() {
         std::env::var("POD_NAME")
@@ -149,40 +209,64 @@ pub async fn start(
         })
         .collect();
 
-    let mut writer = WriterState::default();
+    let mut writer = WriterState {
+        status: history_status.clone(),
+        ..WriterState::default()
+    };
+    let merge_locks = super::MergeLocks::default();
     let specs: HashMap<String, SymbolSpec> = symbols
         .iter()
         .map(|spec| (spec.symbol.clone(), spec.clone()))
         .collect();
 
+    let mut max_fence = 0u64;
     for spec in symbols {
         let state = state::read_state(&store, &spec.symbol).await?;
+        max_fence = max_fence.max(state.as_ref().map_or(0, |value| value.fence));
+        let open_gaps: BTreeSet<(u64, u64)> = state::load_gaps(&store, &spec.symbol)
+            .await?
+            .into_iter()
+            .filter(|gap| gap.open)
+            .map(|gap| (gap.start_us, gap.end_us))
+            .collect();
+        let has_open_gap = !open_gaps.is_empty();
+        if has_open_gap {
+            writer.durable_gap_symbols.insert(spec.symbol.clone());
+            writer.open_gaps.insert(spec.symbol.clone(), open_gaps);
+        }
         let cursor = state.as_ref().map(|value| (value.last_log, value.last_ord));
         let cursor = cursor.unwrap_or((0, 0));
         writer.revisions.insert(
             spec.symbol.clone(),
             state.as_ref().map_or(0, |v| v.revision),
         );
-        writer.first_ts.insert(
-            spec.symbol.clone(),
-            state.as_ref().map_or(0, |v| v.first_ts_us),
-        );
-        writer.last_ts.insert(
-            spec.symbol.clone(),
-            state.as_ref().map_or(0, |v| v.sealed_through_us),
-        );
+        // `bar_state` is only a checkpoint. Older writers could persist the
+        // first trade they observed rather than the first stored bar, which
+        // makes every earlier range look pre-listing and silently empty.
+        // Trust the older of the stored checkpoint and the actual first row.
+        let state_first_ts = state.as_ref().map_or(0, |v| v.first_ts_us);
+        let earliest_ts = store.earliest_ts(MIN_MS, &spec.symbol).await?;
+        let first_ts = reconcile_first_ts(state_first_ts, earliest_ts);
+        if first_ts != state_first_ts {
+            tracing::info!(
+                symbol = %spec.symbol,
+                state_first_ts,
+                first_ts,
+                "reconciled history first timestamp against stored bars"
+            );
+        }
+        writer.first_ts.insert(spec.symbol.clone(), first_ts);
         writer.persisted.watermarks.insert(
             spec.symbol.clone(),
             state.as_ref().map_or(0, |v| v.sealed_through_us),
         );
-        writer.builders.insert(
+        let mut builder = Builder::new(
             spec.symbol.clone(),
-            Builder::new(
-                spec.symbol.clone(),
-                u64::from(spec.symbol_id),
-                config.seal_lag_ms,
-            ),
+            u64::from(spec.symbol_id),
+            config.seal_lag_ms,
         );
+        builder.restore_watermark_us(state.as_ref().map_or(0, |value| value.sealed_through_us));
+        writer.builders.insert(spec.symbol.clone(), builder);
         for interval_ms in INTERVALS {
             let key = (spec.symbol.clone(), interval_ms);
             let latest = store.latest_bar(interval_ms, &spec.symbol).await?;
@@ -201,6 +285,43 @@ pub async fn start(
                     .insert((spec.symbol.clone(), interval_ms), row);
             }
         }
+        for interval_ms in INTERVALS {
+            let key = (spec.symbol.clone(), interval_ms);
+            if writer
+                .persisted
+                .cursors
+                .get(&key)
+                .copied()
+                .unwrap_or((0, 0))
+                < cursor
+                && !writer.persisted.latest_bars.contains_key(&key)
+            {
+                let target = writer
+                    .persisted
+                    .latest_bars
+                    .values()
+                    .map(|row| row.ts_us)
+                    .min()
+                    .or_else(|| {
+                        state
+                            .as_ref()
+                            .map(|value| value.first_ts_us)
+                            .filter(|ts| *ts > 0)
+                    })
+                    .or_else(|| {
+                        state
+                            .as_ref()
+                            .map(|value| value.sealed_through_us)
+                            .filter(|ts| *ts > 0)
+                    })
+                    .unwrap_or(0);
+                if target > 0 {
+                    writer
+                        .recovery_windows
+                        .insert(key, trade_window(interval_ms, target));
+                }
+            }
+        }
         let replay_cursor = INTERVALS
             .iter()
             .filter_map(|interval| {
@@ -213,7 +334,43 @@ pub async fn start(
             .min()
             .unwrap_or((0, 0));
         writer.cursors.insert(spec.symbol.clone(), replay_cursor);
+        let owned = owns
+            .get(&spec.symbol)
+            .is_some_and(|flag| flag.load(Ordering::Acquire));
+        if cursor == (0, 0) || replay_cursor < cursor {
+            writer.gap_repair_pending.insert(spec.symbol.clone());
+        }
+        if replay_cursor < cursor {
+            writer.recovery_targets.insert(spec.symbol.clone(), cursor);
+        }
+        history_status.seed(
+            &spec.symbol,
+            HistorySymbolStatus {
+                observed_watermark_us: state.as_ref().map_or(0, |value| value.sealed_through_us),
+                durable_sealed_through_us: state
+                    .as_ref()
+                    .map_or(0, |value| value.sealed_through_us),
+                observed_cursor: replay_cursor,
+                durable_cursor: replay_cursor,
+                recovery_target_cursor: (replay_cursor < cursor).then_some(cursor),
+                pending_rows: 0,
+                blocked_windows: 0,
+                input_incomplete: has_open_gap,
+                lagging: replay_cursor < cursor || has_open_gap || !owned,
+                authoritative_finality: owned
+                    && replay_cursor >= cursor
+                    && !has_open_gap
+                    && state
+                        .as_ref()
+                        .is_some_and(|value| value.sealed_through_us > 0),
+            },
+        );
     }
+
+    // Allocate the next process fence before replay/checkpoint. A replacement
+    // writer starts above every durable fence; a stale writer sees the higher
+    // value on its next pre/post check and stops.
+    writer.fence = max_fence.saturating_add(1);
 
     // Replaying a day of JSONL trades is blocking file I/O; keep it off Tokio
     // workers and hand the opened spool back for the live blocking actor.
@@ -232,13 +389,23 @@ pub async fn start(
 
     let (spool_tx, spool_task) = super::spool::actor(spool);
     let task_spool = spool_tx.clone();
+    let seal_lag_us = config.seal_lag_ms.saturating_mul(1_000);
+
+    // Reconcile a stale `bar_state` cursor before the HTTP listener starts. A
+    // replacement pod with an empty spool must not expose the old finality
+    // frontier while an interval is known to be missing rows.
+    writer
+        .checkpoint(&store, &owns, &stats, seal_lag_us, &epoch, &history_status)
+        .await;
 
     let task_store = store.clone();
     let task_epoch = epoch.clone();
     let task_owns = owns.clone();
     let task_stats = stats.clone();
+    let task_status = history_status.clone();
+    let task_merge_locks = merge_locks.clone();
+    let writer_fence = writer.fence;
     let batch_rows = config.batch_rows;
-    let seal_lag_us = config.seal_lag_ms.saturating_mul(1_000);
     let handle = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -279,6 +446,37 @@ pub async fn start(
                                 )
                                 .await;
                         }
+                        HistoryEvent::Watermark { symbol, ts_ms } => {
+                            if let Some(builder) = writer.builders.get_mut(&symbol) {
+                                builder.advance_watermark_ms(ts_ms);
+                            }
+                        }
+                        HistoryEvent::Incomplete { symbol } => {
+                            let at = writer
+                                .builders
+                                .get(&symbol)
+                                .map_or(0, |builder| builder.event_watermark_us());
+                            let persisted = writer.loss_gap_at.get(&symbol).copied();
+                            match writer.incomplete_at.get(&symbol).copied() {
+                                // The first loss is not durable yet: keep the
+                                // earliest start so one gap covers every loss
+                                // seen before the next checkpoint.
+                                Some(first)
+                                    if persisted.is_none_or(|persisted| persisted < first) =>
+                                {
+                                    writer
+                                        .incomplete_at
+                                        .insert(symbol.clone(), first.min(at));
+                                }
+                                // No loss yet, or the previous loss already has
+                                // a durable gap. Record this one as its own
+                                // range so repairing the first cannot clear it.
+                                _ => {
+                                    writer.incomplete_at.insert(symbol.clone(), at);
+                                }
+                            }
+                            writer.incomplete_symbols.insert(symbol);
+                        }
                     }
                     let full: Vec<_> = writer
                         .pending
@@ -295,6 +493,8 @@ pub async fn start(
                                 &task_store,
                                 &key,
                                 &mut writer,
+                                &task_merge_locks,
+                                &task_owns,
                                 &shared,
                                 &registry,
                                 &task_stats,
@@ -312,11 +512,11 @@ pub async fn start(
                     let now_us = now_us();
                     let mut sealed_rows = Vec::new();
                     for (symbol, builder) in writer.builders.iter_mut() {
-                        for (interval_ms, row) in builder.seal_due(now_us) {
+                        for (interval_ms, row) in builder.seal_due() {
                             if writer
                                 .blocked_windows
                                 .get(&(symbol.clone(), interval_ms))
-                                .is_some_and(|blocked| *blocked == row.ts_us)
+                                .is_some_and(|blocked| blocked.contains_key(&row.ts_us))
                             {
                                 continue;
                             }
@@ -336,6 +536,8 @@ pub async fn start(
                                 &task_store,
                                 &key,
                                 &mut writer,
+                                &task_merge_locks,
+                                &task_owns,
                                 &shared,
                                 &registry,
                                 &task_stats,
@@ -368,6 +570,7 @@ pub async fn start(
                             &task_stats,
                             seal_lag_us,
                             &task_epoch,
+                            &task_status,
                         )
                         .await;
                 }
@@ -383,6 +586,8 @@ pub async fn start(
                     &task_store,
                     &key,
                     &mut writer,
+                    &task_merge_locks,
+                    &task_owns,
                     &shared,
                     &registry,
                     &task_stats,
@@ -399,6 +604,7 @@ pub async fn start(
                 &task_stats,
                 seal_lag_us,
                 &task_epoch,
+                &task_status,
             )
             .await;
     });
@@ -414,7 +620,11 @@ pub async fn start(
     }
 
     let (rest, rest_stop) = if config.rest_tail_enabled {
-        let tail = Arc::new(RestTail::new(RestTailConfig::from_config(&config))?);
+        let tail = Arc::new(RestTail::with_context(
+            RestTailConfig::from_config(&config),
+            merge_locks,
+            writer_fence,
+        )?);
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = rest::spawn(
             tail,
@@ -433,6 +643,7 @@ pub async fn start(
     Ok(HistoryRuntime {
         tx,
         store,
+        status: history_status,
         handle,
         spool: spool_task,
         lease,
@@ -454,21 +665,64 @@ struct PersistedHistory {
 
 #[derive(Default)]
 struct WriterState {
+    /// Shared writer progress, updated immediately for blocked-window changes
+    /// and recomputed authoritatively at each checkpoint.
+    status: HistoryStatus,
+    /// Monotonic storage fence allocated at startup. It is written into every
+    /// `bar_state` row and checked before/after every bar upsert.
+    fence: u64,
+    /// Symbols that lost the writer lease (or observed a higher durable fence).
+    /// They stay fenced until a process restart rebuilds state from TDengine.
+    fenced: HashSet<String>,
     builders: HashMap<String, Builder>,
     cursors: HashMap<String, Cursor>,
     revisions: HashMap<String, u64>,
     first_ts: HashMap<String, u64>,
-    last_ts: HashMap<String, u64>,
     pending: HashMap<PendingKey, PendingRows>,
     /// Explicit `flush_one` failures consumed by checkpointing.
     failed_flushes: HashSet<PendingKey>,
     persisted: PersistedHistory,
     /// A row whose exact inputs were unavailable must never be overwritten by
-    /// a later partial aggregate in this process.
-    blocked_cursors: HashMap<PendingKey, Cursor>,
-    blocked_windows: HashMap<PendingKey, u64>,
-    /// Open durability-gap notices, closed only after a successful checkpoint.
-    frontier_gaps: HashMap<String, (u64, u64)>,
+    /// a later partial aggregate. Every independent window is retained until
+    /// an exact replacement is durably written.
+    blocked_windows: HashMap<PendingKey, BTreeMap<u64, Cursor>>,
+    /// Startup found `bar_state` ahead of at least one materialized interval.
+    /// Finality stays held until source replay reaches this cursor.
+    recovery_targets: HashMap<String, Cursor>,
+    /// An interval had no row at all. Its first required window must be
+    /// reconstructed exactly; merely observing a later cursor is not recovery.
+    recovery_windows: HashMap<PendingKey, u64>,
+    /// Durable open gap ranges, loaded at startup and maintained as this
+    /// writer opens and closes them. A range exactly one materialized window
+    /// wide is a local repair candidate and is closed when that exact window
+    /// is durably rewritten. Any other range records lost inputs and only an
+    /// explicit external repair may close it.
+    open_gaps: HashMap<String, BTreeSet<(u64, u64)>>,
+    /// Last observed per-symbol tap drop counter. A newer drop means a trade
+    /// never reached this writer, so that symbol's event-time completeness is
+    /// unknown.
+    observed_dropped_events: HashMap<String, u64>,
+    /// The event watermark at which each symbol first lost input continuity.
+    /// The durable loss gap starts here, not at the (older) persisted
+    /// watermark.
+    incomplete_at: HashMap<String, u64>,
+    /// Loss watermark already persisted as an open gap, so repeated
+    /// checkpoints do not append duplicate rows.
+    loss_gap_at: HashMap<String, u64>,
+    /// A source loss/gap invalidates event-time completeness until a fresh
+    /// process replays from the durable cursor or an explicit repair closes
+    /// the durable gap.
+    incomplete_symbols: HashSet<String>,
+    /// Open gap notices found at startup. Unlike a live source loss these can
+    /// clear after the missing interval/frontier is durably repaired.
+    durable_gap_symbols: HashSet<String>,
+    /// A startup gap may clear only after an ordered replay or an exact
+    /// interval/frontier repair proves the missing inputs were rebuilt.
+    gap_repair_pending: HashSet<String>,
+    /// Rate-limits durable-gap reconciliation while an open gap is held.
+    gap_probe_at: HashMap<String, Instant>,
+    /// Symbols already logged as lagging, so the transition is reported once.
+    lagging_notified: HashSet<String>,
 }
 
 impl WriterState {
@@ -477,6 +731,75 @@ impl WriterState {
             .entry((symbol.to_string(), interval_ms))
             .or_default()
             .insert(row.ts_us, row);
+    }
+
+    fn is_fenced(&self, symbol: &str) -> bool {
+        self.fenced.contains(symbol)
+    }
+
+    /// Drops all local work for a symbol that lost the writer lease or saw a
+    /// higher durable fence. It must not resume from in-memory builders: a
+    /// restart re-reads `bar_state`, the latest interval rows and the spool.
+    fn fence_out(&mut self, symbol: &str, reason: &str) {
+        if !self.fenced.insert(symbol.to_string()) {
+            return;
+        }
+        self.pending.retain(|key, _| key.0 != symbol);
+        self.failed_flushes.retain(|key| key.0 != symbol);
+        self.blocked_windows.retain(|key, _| key.0 != symbol);
+        self.recovery_targets.remove(symbol);
+        self.recovery_windows.retain(|key, _| key.0 != symbol);
+        self.incomplete_at.remove(symbol);
+        self.incomplete_symbols.remove(symbol);
+        self.loss_gap_at.remove(symbol);
+        self.gap_repair_pending.remove(symbol);
+        let mut status = self
+            .status
+            .snapshot()
+            .get(symbol)
+            .cloned()
+            .unwrap_or_default();
+        status.pending_rows = 0;
+        status.blocked_windows = 0;
+        status.input_incomplete = true;
+        status.lagging = true;
+        status.authoritative_finality = false;
+        self.status.update(symbol, status);
+        tracing::error!(
+            %symbol,
+            reason,
+            "history writer fenced; restart required to rebuild from durable rows"
+        );
+    }
+
+    /// Mark one window as blocked by a row whose exact inputs are unavailable.
+    /// Returns whether this is a newly blocked window so the shared status can
+    /// be adjusted without waiting for the next checkpoint.
+    fn block_window(&mut self, key: &PendingKey, window_us: u64, cursor: Cursor) -> bool {
+        match self
+            .blocked_windows
+            .entry(key.clone())
+            .or_default()
+            .entry(window_us)
+        {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                *current = (*current).min(cursor);
+                false
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(cursor);
+                true
+            }
+        }
+    }
+
+    fn block_row(&mut self, key: &PendingKey, row: &BarRow) -> bool {
+        self.block_window(
+            key,
+            row.ts_us,
+            row_cursor(row).unwrap_or((u64::MAX, u32::MAX)),
+        )
     }
 
     async fn ingest(
@@ -488,6 +811,9 @@ impl WriterState {
     ) {
         let symbol = trade.symbol.clone();
         let position = (trade.log_index, trade.ordinal);
+        if self.is_fenced(&symbol) {
+            return;
+        }
         let Some(builder) = self.builders.get_mut(&symbol) else {
             return;
         };
@@ -495,26 +821,13 @@ impl WriterState {
         if position <= previous {
             return; // replayed live frame
         }
-        // A jump in (log index, ordinal) means frames were dropped before they
-        // reached this writer. Record the range for the REST tail / reconciler.
-        let jumped = previous.0 > 0
-            && (position.0 > previous.0.saturating_add(1)
-                || (position.0 == previous.0 && position.1 > previous.1.saturating_add(1)));
+        // A gap between trade positions is *not* evidence of lost frames:
+        // `log_index` is the Raft entry index, and entries that produce no
+        // fills (cancels, config, rest-only batches) legitimately sit between
+        // trades. Input loss is signalled by the engine's GAP frame, a typed
+        // source error, or a dropped tap event, never by adjacency here.
         self.cursors.insert(symbol.clone(), position);
         let ts_us = trade.ts_ms.saturating_mul(1_000);
-        if jumped {
-            let from_us = self.last_ts.get(&symbol).copied().unwrap_or(0);
-            if ts_us > from_us
-                && let Err(error) = state::append_gap(store, &symbol, from_us, ts_us, true).await
-            {
-                tracing::warn!(%error, %symbol, "bar gap record failed");
-            }
-            stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
-        }
-        self.last_ts
-            .entry(symbol.clone())
-            .and_modify(|value| *value = (*value).max(ts_us))
-            .or_insert(ts_us);
         self.first_ts
             .entry(symbol.clone())
             .and_modify(|value| {
@@ -524,7 +837,7 @@ impl WriterState {
             })
             .or_insert(ts_us);
 
-        let late = builder.last_ts_us() > 0 && ts_us < builder.last_ts_us();
+        let late = builder.is_late(trade.ts_ms);
         let known: HashMap<u64, bool> = INTERVALS
             .iter()
             .map(|interval| {
@@ -575,7 +888,11 @@ impl WriterState {
                     stats,
                 )
                 .await;
-            } else {
+            } else if !self
+                .blocked_windows
+                .get(&key)
+                .is_some_and(|windows| windows.contains_key(&row.ts_us))
+            {
                 self.queue_row(&symbol, interval_ms, row);
             }
         }
@@ -593,13 +910,6 @@ impl WriterState {
         stats: &Arc<Stats>,
     ) {
         let key = (symbol.to_string(), interval_ms);
-        if self
-            .blocked_windows
-            .get(&key)
-            .is_some_and(|blocked| *blocked == window_us)
-        {
-            return;
-        }
         let from_ms = window_us / 1_000;
         let to_ms = from_ms.saturating_add(interval_ms);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -717,7 +1027,7 @@ impl WriterState {
             return;
         }
         if let Some(old) = &existing
-            && !inputs_cover_existing(old, &trades)
+            && !inputs_cover_existing(old, interval_ms, &trades)
         {
             self.block_unavailable(
                 store,
@@ -794,27 +1104,40 @@ impl WriterState {
         stats: &Arc<Stats>,
         reason: &str,
     ) {
-        self.blocked_cursors
-            .entry(key.clone())
-            .and_modify(|cursor| *cursor = (*cursor).min(position))
-            .or_insert(position);
-        self.blocked_windows
-            .entry(key.clone())
-            .and_modify(|window| *window = (*window).min(window_us))
-            .or_insert(window_us);
+        if let Some(pending) = self.pending.get_mut(key) {
+            pending.remove(&window_us);
+        }
+        if self.block_window(key, window_us, position) {
+            self.status.adjust_blocked(&key.0, 1);
+        }
         let width_us = interval_ms.saturating_mul(1_000);
-        if let Err(error) = state::append_gap(
-            store,
-            &key.0,
-            window_us,
-            window_us.saturating_add(width_us),
-            true,
-        )
-        .await
+        let range = (window_us, window_us.saturating_add(width_us));
+        // A blocked window is retried on every later input so an exact replay
+        // can heal it. Only the first retry that finds the durable range still
+        // open needs to append another row; otherwise a burst of late trades
+        // would grow the append-only gap table with identical rows.
+        if self
+            .open_gaps
+            .get(&key.0)
+            .is_some_and(|gaps| gaps.contains(&range))
         {
+            tracing::warn!(
+                symbol = %key.0,
+                interval_ms,
+                window_us,
+                reason,
+                "late-window revision blocked; stored row left unchanged"
+            );
+            return;
+        }
+        if let Err(error) = state::append_gap(store, &key.0, range.0, range.1, true).await {
             tracing::warn!(%error, symbol = %key.0, interval_ms, "late-window gap record failed");
         } else {
             stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
+            self.open_gaps
+                .entry(key.0.clone())
+                .or_default()
+                .insert(range);
         }
         tracing::warn!(
             symbol = %key.0,
@@ -833,10 +1156,14 @@ impl WriterState {
         stats: &Arc<Stats>,
         seal_lag_us: u64,
         epoch: &str,
+        status: &HistoryStatus,
     ) {
         let mut symbols: Vec<_> = self.builders.keys().cloned().collect();
         symbols.sort();
         for symbol in symbols {
+            if self.is_fenced(&symbol) {
+                continue;
+            }
             if !owns
                 .get(&symbol)
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -852,11 +1179,13 @@ impl WriterState {
             for interval_ms in INTERVALS {
                 let key = (symbol.clone(), interval_ms);
                 durable = durable.min(self.persisted.cursors.get(&key).copied().unwrap_or((0, 0)));
-                if let Some(cursor) = self.blocked_cursors.get(&key).copied() {
-                    durable = durable.min(cursor);
+                if let Some(windows) = self.blocked_windows.get(&key) {
+                    blocked += windows.len();
                     lagging = true;
-                    blocked += 1;
-                    if let Some(window) = self.blocked_windows.get(&key).copied() {
+                    if let Some(cursor) = windows.values().copied().min() {
+                        durable = durable.min(cursor);
+                    }
+                    if let Some(window) = windows.keys().next().copied() {
                         unsafe_floor = Some(unsafe_floor.map_or(window, |v| v.min(window)));
                     }
                 }
@@ -876,10 +1205,133 @@ impl WriterState {
                     }
                 }
             }
+            let recovery_target = self.recovery_targets.get(&symbol).copied();
+            let recovery_windows: Vec<(PendingKey, u64)> = self
+                .recovery_windows
+                .iter()
+                .filter(|(key, _)| key.0 == symbol)
+                .map(|(key, window)| (key.clone(), *window))
+                .collect();
+            let recovery_pending = recovery_target.is_some_and(|target| observed < target)
+                || !recovery_windows.is_empty();
+            if recovery_pending {
+                lagging = true;
+                // A missing interval has no safe row boundary at all. Otherwise
+                // the oldest actual interval row is the first window that may
+                // need re-derivation.
+                for interval_ms in INTERVALS {
+                    let key = (symbol.clone(), interval_ms);
+                    let floor = self
+                        .persisted
+                        .latest_bars
+                        .get(&key)
+                        .map_or(0, |row| row.ts_us);
+                    unsafe_floor = Some(unsafe_floor.map_or(floor, |v| v.min(floor)));
+                }
+                for (_, window) in &recovery_windows {
+                    unsafe_floor = Some(unsafe_floor.map_or(*window, |v| v.min(*window)));
+                }
+            }
             lagging |= durable < observed;
             let builder = &self.builders[&symbol];
-            let candidate_watermark = builder.last_ts_us().saturating_sub(seal_lag_us);
+            let observed_watermark_us = builder.event_watermark_us();
+            let candidate_watermark = observed_watermark_us.saturating_sub(seal_lag_us);
             let current_watermark = self.persisted.watermarks.get(&symbol).copied().unwrap_or(0);
+            let dropped_events = stats.history_dropped_for(&symbol);
+            let seen_dropped = self
+                .observed_dropped_events
+                .entry(symbol.clone())
+                .or_insert(0);
+            if dropped_events > *seen_dropped {
+                *seen_dropped = dropped_events;
+                self.incomplete_symbols.insert(symbol.clone());
+                self.incomplete_at
+                    .entry(symbol.clone())
+                    .or_insert(observed_watermark_us);
+            }
+
+            // Reconcile durable gaps before deciding finality. A local repair
+            // sets `gap_repair_pending`; the periodic probe also notices a
+            // close appended by an external repair such as the REST tail.
+            if self.durable_gap_symbols.contains(&symbol) {
+                let probe_due = self
+                    .gap_probe_at
+                    .get(&symbol)
+                    .is_none_or(|at| at.elapsed() >= GAP_PROBE_INTERVAL);
+                if self.gap_repair_pending.contains(&symbol) || probe_due {
+                    self.gap_probe_at.insert(symbol.clone(), Instant::now());
+                    match state::load_gaps(store, &symbol).await {
+                        Ok(gaps) => {
+                            let open: BTreeSet<(u64, u64)> = gaps
+                                .into_iter()
+                                .filter(|gap| gap.open)
+                                .map(|gap| (gap.start_us, gap.end_us))
+                                .collect();
+                            if open.is_empty() {
+                                self.durable_gap_symbols.remove(&symbol);
+                                self.gap_repair_pending.remove(&symbol);
+                                self.open_gaps.remove(&symbol);
+                                // An externally closed gap also clears the
+                                // live loss it recorded, but only when that
+                                // loss was already persisted. A newer,
+                                // unpersisted loss must keep finality held
+                                // even when an older gap closes.
+                                let loss_repaired = match (
+                                    self.incomplete_at.get(&symbol),
+                                    self.loss_gap_at.get(&symbol),
+                                ) {
+                                    (Some(at), Some(persisted)) => persisted >= at,
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                };
+                                if loss_repaired {
+                                    self.incomplete_symbols.remove(&symbol);
+                                    self.incomplete_at.remove(&symbol);
+                                    self.loss_gap_at.remove(&symbol);
+                                }
+                            } else {
+                                self.open_gaps.insert(symbol.clone(), open);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, %symbol, "history gap reconciliation failed");
+                        }
+                    }
+                }
+            }
+
+            // A live loss is durable only once its open gap is written. The
+            // gap starts at the event watermark where continuity was lost, so
+            // a restart cannot mistake the replay tail for complete input.
+            if let Some(loss_at) = self.incomplete_at.get(&symbol).copied()
+                && self
+                    .loss_gap_at
+                    .get(&symbol)
+                    .is_none_or(|persisted| *persisted < loss_at)
+            {
+                let end = loss_range_end(loss_at, candidate_watermark);
+                match state::append_gap(store, &symbol, loss_at, end, true).await {
+                    Ok(()) => {
+                        self.loss_gap_at.insert(symbol.clone(), loss_at);
+                        self.durable_gap_symbols.insert(symbol.clone());
+                        self.open_gaps
+                            .entry(symbol.clone())
+                            .or_default()
+                            .insert((loss_at, end));
+                        stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %symbol, "history loss gap record failed");
+                    }
+                }
+            }
+
+            let input_incomplete = self.incomplete_symbols.contains(&symbol)
+                || self.durable_gap_symbols.contains(&symbol);
+            if input_incomplete {
+                lagging = true;
+                unsafe_floor = Some(current_watermark.saturating_add(1));
+            }
             let sealed_through_us = if lagging {
                 let floor = unsafe_floor
                     .map(|window| window.saturating_sub(1))
@@ -893,31 +1345,37 @@ impl WriterState {
                 current_watermark.max(candidate_watermark)
             };
 
-            if lagging && !self.frontier_gaps.contains_key(&symbol) {
-                let end = sealed_through_us.saturating_add(1).max(candidate_watermark);
-                match state::append_gap(store, &symbol, sealed_through_us, end, true).await {
-                    Ok(()) => {
-                        self.frontier_gaps
-                            .insert(symbol.clone(), (sealed_through_us, end));
-                        stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(
-                            %symbol,
-                            observed_log = observed.0,
-                            observed_ord = observed.1,
-                            durable_log = durable.0,
-                            durable_ord = durable.1,
-                            pending_rows,
-                            blocked_windows = blocked,
-                            sealed_through_us,
-                            "history durable frontier lagging; finality held"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, %symbol, "history frontier gap record failed");
-                    }
+            if lagging {
+                if self.lagging_notified.insert(symbol.clone()) {
+                    tracing::warn!(
+                        %symbol,
+                        observed_log = observed.0,
+                        observed_ord = observed.1,
+                        durable_log = durable.0,
+                        durable_ord = durable.1,
+                        pending_rows,
+                        blocked_windows = blocked,
+                        input_incomplete,
+                        sealed_through_us,
+                        "history durable frontier lagging; finality held"
+                    );
                 }
+            } else {
+                self.lagging_notified.remove(&symbol);
             }
 
+            let mut progress = HistorySymbolStatus {
+                observed_watermark_us,
+                durable_sealed_through_us: current_watermark,
+                observed_cursor: observed,
+                durable_cursor: durable,
+                recovery_target_cursor: recovery_target,
+                pending_rows,
+                blocked_windows: blocked,
+                input_incomplete,
+                lagging,
+                authoritative_finality: !lagging,
+            };
             if let Err(error) = state::write_state(
                 store,
                 &symbol,
@@ -928,34 +1386,40 @@ impl WriterState {
                 durable.0,
                 durable.1,
                 epoch,
+                self.fence,
             )
             .await
             {
                 tracing::warn!(%error, %symbol, "bar_state write failed");
+                progress.lagging = true;
+                progress.authoritative_finality = false;
+                status.update(&symbol, progress);
                 continue;
             }
             self.persisted
                 .watermarks
                 .insert(symbol.clone(), sealed_through_us);
+            progress.durable_sealed_through_us = sealed_through_us;
+            status.update(&symbol, progress.clone());
 
-            if !lagging && let Some((start, end)) = self.frontier_gaps.remove(&symbol) {
-                match state::append_gap(store, &symbol, start, end, false).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            %symbol,
-                            durable_log = durable.0,
-                            durable_ord = durable.1,
-                            sealed_through_us,
-                            "history durable frontier recovered"
-                        );
-                    }
-                    Err(error) => {
-                        self.frontier_gaps.insert(symbol, (start, end));
-                        tracing::warn!(%error, "history frontier gap close failed");
-                    }
-                }
+            if !lagging && recovery_target.is_some_and(|target| observed >= target) {
+                self.recovery_targets.remove(&symbol);
+                progress.recovery_target_cursor = None;
+                status.update(&symbol, progress.clone());
             }
         }
+        let snapshot = status.snapshot();
+        stats.history_lagging_symbols.store(
+            snapshot.values().filter(|value| value.lagging).count() as u64,
+            Ordering::Relaxed,
+        );
+        stats.history_blocked_windows.store(
+            snapshot
+                .values()
+                .map(|value| value.blocked_windows as u64)
+                .sum(),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -974,6 +1438,52 @@ fn row_cursor(row: &BarRow) -> Option<Cursor> {
         (Some(log), Some(ord)) => Some((log, ord)),
         _ => None,
     }
+}
+
+/// Chooses the listing timestamp used for pre-listing/expired classification.
+///
+/// The checkpoint can be missing (`0`) or later than the actual oldest bar
+/// when an older writer seeded it from its first observed trade. In both cases
+/// the stored bar is authoritative. A checkpoint that is older than the oldest
+/// retained row is kept: retention may have purged newer evidence, but the
+/// symbol's listing time did not move forward.
+fn reconcile_first_ts(state_first_ts: u64, earliest_bar_ts: Option<u64>) -> u64 {
+    match earliest_bar_ts {
+        Some(actual) if state_first_ts == 0 || state_first_ts > actual => actual,
+        _ => state_first_ts,
+    }
+}
+
+/// Largest cursor strictly before `cursor`, used to keep replay from skipping a
+/// blocked window. Log positions are lexicographic `(log_index, ordinal)`.
+///
+/// `last_ord` is a TDengine `INT`, so the returned ordinal must stay within
+/// `i32::MAX`; a saturating `u32::MAX` would make the persisted `bar_state`
+/// row unreadable and fail its write.
+fn cursor_before(cursor: Cursor) -> Cursor {
+    if cursor.1 > 0 {
+        (cursor.0, cursor.1 - 1)
+    } else if cursor.0 > 0 {
+        (cursor.0 - 1, i32::MAX as u32)
+    } else {
+        (0, 0)
+    }
+}
+
+/// End of a durable input-loss gap. A loss range must never look like a
+/// repairable single window: the writer closes exactly-one-interval ranges when
+/// that window is rewritten, and rewriting one window cannot prove that lost
+/// frames were recovered.
+fn loss_range_end(start_us: u64, candidate_us: u64) -> u64 {
+    let mut end = candidate_us.max(start_us.saturating_add(1));
+    for interval_ms in INTERVALS {
+        let width = interval_ms.saturating_mul(1_000);
+        if end.saturating_sub(start_us) == width && start_us.is_multiple_of(width) {
+            end = end.saturating_add(1);
+            break;
+        }
+    }
+    end
 }
 
 fn interval_label(interval_ms: u64) -> &'static str {
@@ -1043,26 +1553,56 @@ fn derive_window(interval_ms: u64, window_us: u64, trades: &[HistoryTrade]) -> O
         .find(|row| row.ts_us == window_us)
 }
 
-fn inputs_cover_existing(existing: &BarRow, trades: &[HistoryTrade]) -> bool {
+/// Proves that the spool contains the complete prior input set, not merely a
+/// set with the same cardinality and endpoints. The prior subset is isolated by
+/// the stored cursor, re-derived exactly, and compared with every aggregate and
+/// provenance field exposed by the stored row. Newer fills are then allowed to
+/// revise that proven prefix.
+fn inputs_cover_existing(existing: &BarRow, interval_ms: u64, trades: &[HistoryTrade]) -> bool {
+    let Some(last) = row_cursor(existing) else {
+        return false;
+    };
+    let Some(first) = existing.first_log.zip(existing.first_ord) else {
+        return false;
+    };
     if trades.len() < existing.trades as usize {
         return false;
     }
-    let positions: HashSet<_> = trades
-        .iter()
-        .map(|trade| (trade.log_index, trade.ordinal))
-        .collect();
-    for required in [
-        existing.first_log.zip(existing.first_ord),
-        existing.last_log.zip(existing.last_ord),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !positions.contains(&required) {
+    let mut prior: BTreeMap<Cursor, HistoryTrade> = BTreeMap::new();
+    for trade in trades {
+        let position = (trade.log_index, trade.ordinal);
+        if position <= last && prior.insert(position, trade.clone()).is_some() {
             return false;
         }
     }
-    true
+    if prior.len() != existing.trades as usize
+        || !prior.contains_key(&first)
+        || prior.keys().next_back().copied() != Some(last)
+    {
+        return false;
+    }
+    let prior: Vec<HistoryTrade> = prior.into_values().collect();
+    derive_window(interval_ms, existing.ts_us, &prior)
+        .is_some_and(|derived| same_bar_aggregate(existing, &derived))
+}
+
+fn same_bar_aggregate(a: &BarRow, b: &BarRow) -> bool {
+    a.ts_us == b.ts_us
+        && a.open == b.open
+        && a.high == b.high
+        && a.low == b.low
+        && a.close == b.close
+        && a.volume == b.volume
+        && a.quote_volume == b.quote_volume
+        && a.taker_base == b.taker_base
+        && a.taker_quote == b.taker_quote
+        && a.trades == b.trades
+        && a.last_ts_us == b.last_ts_us
+        && a.first_log == b.first_log
+        && a.first_ord == b.first_ord
+        && a.last_log == b.last_log
+        && a.last_ord == b.last_ord
+        && a.seq == b.seq
 }
 
 fn same_bar_data(a: &BarRow, b: &BarRow) -> bool {
@@ -1101,6 +1641,8 @@ async fn flush_one(
     store: &HistoryStore,
     key: &PendingKey,
     writer: &mut WriterState,
+    merge_locks: &super::MergeLocks,
+    owns: &HashMap<String, Arc<AtomicBool>>,
     shared: &HashMap<String, Arc<Mutex<SharedState>>>,
     registry: &Arc<Mutex<Registry>>,
     stats: &Arc<Stats>,
@@ -1111,7 +1653,72 @@ async fn flush_one(
     };
     let rows: Vec<BarRow> = rows.into_values().collect();
     let (symbol, &interval_ms) = (key.0.as_str(), &key.1);
-    if let Err(error) = store.upsert(interval_ms, symbol, &rows).await {
+    if !owns
+        .get(symbol)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        writer.fence_out(symbol, "lease not owned before flush");
+        return false;
+    }
+    let mut valid = Vec::with_capacity(rows.len());
+    let mut rejected = Vec::new();
+    for row in rows {
+        match super::decimal::validate_bar(&row) {
+            Ok(()) => valid.push(row),
+            Err(error) => rejected.push((row, error)),
+        }
+    }
+    for (row, error) in &rejected {
+        if writer.block_row(key, row) {
+            writer.status.adjust_blocked(symbol, 1);
+        }
+        stats
+            .history_decimal_rejected
+            .fetch_add(1, Ordering::Relaxed);
+        if let Err(gap_error) = state::append_gap(
+            store,
+            symbol,
+            row.ts_us,
+            row.ts_us.saturating_add(interval_ms.saturating_mul(1_000)),
+            true,
+        )
+        .await
+        {
+            tracing::warn!(%gap_error, %symbol, interval_ms, "poison-row gap record failed");
+        } else {
+            stats.history_gaps_detected.fetch_add(1, Ordering::Relaxed);
+            writer
+                .open_gaps
+                .entry(symbol.to_string())
+                .or_default()
+                .insert((
+                    row.ts_us,
+                    row.ts_us.saturating_add(interval_ms.saturating_mul(1_000)),
+                ));
+        }
+        tracing::error!(
+            %error,
+            %symbol,
+            interval_ms,
+            window_us = row.ts_us,
+            "quarantined invalid historical bar row; valid siblings will still persist"
+        );
+    }
+    if valid.is_empty() {
+        return false;
+    }
+    let rows = valid;
+    let lock = merge_locks.lock(symbol);
+    let merge = lock.lock().await;
+    if let Err(error) = store
+        .upsert_fenced(interval_ms, symbol, &rows, writer.fence)
+        .await
+    {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            writer.fence_out(symbol, "stale storage fence");
+            drop(merge);
+            return false;
+        }
         writer.failed_flushes.insert(key.clone());
         tracing::error!(%error, %symbol, interval_ms, "historical bar upsert failed");
         // Keep the rows for the next tick: upserts are idempotent by key.
@@ -1122,19 +1729,10 @@ async fn flush_one(
         }
         let dropped: Vec<_> = rows.collect();
         if !dropped.is_empty() {
-            if let Some(cursor) = dropped.iter().filter_map(row_cursor).min() {
-                writer
-                    .blocked_cursors
-                    .entry(key.clone())
-                    .and_modify(|current| *current = (*current).min(cursor))
-                    .or_insert(cursor);
-            }
-            if let Some(window) = dropped.iter().map(|row| row.ts_us).min() {
-                writer
-                    .blocked_windows
-                    .entry(key.clone())
-                    .and_modify(|current| *current = (*current).min(window))
-                    .or_insert(window);
+            for row in &dropped {
+                if writer.block_row(key, row) {
+                    writer.status.adjust_blocked(symbol, 1);
+                }
             }
             stats
                 .history_dropped_rows
@@ -1147,14 +1745,117 @@ async fn flush_one(
         }
         return false;
     }
-    writer.failed_flushes.remove(key);
-    if let Some(cursor) = rows.iter().filter_map(row_cursor).max() {
+    if !owns
+        .get(symbol)
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        writer.fence_out(symbol, "lease lost during upsert");
+        drop(merge);
+        return false;
+    }
+    if writer.failed_flushes.remove(key) {
+        writer.gap_repair_pending.insert(symbol.to_string());
+    }
+    if let Some(target) = writer.recovery_windows.get(key).copied()
+        && rows.iter().any(|row| row.ts_us == target)
+    {
+        writer.recovery_windows.remove(key);
+        writer.gap_repair_pending.insert(symbol.to_string());
+    }
+    let recovered_windows: Vec<u64> = writer
+        .blocked_windows
+        .get(key)
+        .into_iter()
+        .flat_map(|windows| windows.keys().copied())
+        .filter(|window| rows.iter().any(|row| row.ts_us == *window))
+        .collect();
+    if !recovered_windows.is_empty() {
         writer
+            .status
+            .adjust_blocked(symbol, -(recovered_windows.len() as isize));
+    }
+    if let Some(windows) = writer.blocked_windows.get_mut(key) {
+        for window in &recovered_windows {
+            windows.remove(window);
+        }
+        if windows.is_empty() {
+            writer.blocked_windows.remove(key);
+        }
+    }
+
+    // Close every open gap whose exact, *sealed* window was just rewritten.
+    // That is the durable proof a late-window or poison repair needs, and it
+    // also closes a gap whose close was lost in a crash because the range was
+    // loaded at startup. A still-open window is not proof: more trades may
+    // belong to it, so its gap stays until the window seals or an external
+    // repair closes it. Input-loss ranges are never one window wide, so they
+    // are not closed here.
+    let width_us = interval_ms.saturating_mul(1_000);
+    let mut closed_any = false;
+    for row in rows.iter().filter(|row| row.sealed) {
+        let range = (row.ts_us, row.ts_us.saturating_add(width_us));
+        if !writer
+            .open_gaps
+            .get(symbol)
+            .is_some_and(|gaps| gaps.contains(&range))
+        {
+            continue;
+        }
+        match state::append_gap(store, symbol, range.0, range.1, false).await {
+            Ok(()) => {
+                let now_empty = if let Some(gaps) = writer.open_gaps.get_mut(symbol) {
+                    gaps.remove(&range);
+                    gaps.is_empty()
+                } else {
+                    false
+                };
+                if now_empty {
+                    writer.open_gaps.remove(symbol);
+                }
+                closed_any = true;
+            }
+            Err(error) => {
+                writer.durable_gap_symbols.insert(symbol.to_string());
+                tracing::warn!(
+                    %error,
+                    %symbol,
+                    interval_ms,
+                    window_us = range.0,
+                    "late-window gap close failed"
+                );
+            }
+        }
+    }
+    if !recovered_windows.is_empty() || closed_any {
+        writer.gap_repair_pending.insert(symbol.to_string());
+    }
+    // REST/live row merge is complete; publishing and cursor bookkeeping do
+    // not need to block the other writer path.
+    drop(merge);
+
+    // Never advance this interval's durable cursor past a window whose exact
+    // inputs are still unavailable. Otherwise a restart would replay only the
+    // tail and never re-derive the blocked window.
+    let blocked_floor = writer
+        .blocked_windows
+        .get(key)
+        .and_then(|windows| windows.values().copied().min());
+    if let Some(mut cursor) = rows.iter().filter_map(row_cursor).max() {
+        if let Some(floor) = blocked_floor {
+            cursor = cursor.min(cursor_before(floor));
+        }
+        let current = writer
             .persisted
             .cursors
             .entry(key.clone())
-            .and_modify(|current| *current = (*current).max(cursor))
             .or_insert(cursor);
+        *current = (*current).max(cursor);
+        if let Some(floor) = blocked_floor {
+            let cap = cursor_before(floor);
+            if *current > cap {
+                *current = cap;
+            }
+        }
     }
     for row in &rows {
         let latest = writer
@@ -1210,5 +1911,145 @@ fn bar_record(interval_ms: u64, row: &BarRow) -> BarRecord {
         volume: row.volume,
         trade_count: row.trades as u32,
         bar_seq: row.seq,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trade(log: u64, ts_ms: u64, price: &str) -> HistoryTrade {
+        HistoryTrade {
+            symbol: "eurusd".to_string(),
+            symbol_id: 0,
+            ts_ms,
+            price: super::super::decimal::parse(price).unwrap(),
+            volume: super::super::decimal::parse("1").unwrap(),
+            quote_volume: super::super::decimal::parse(price).unwrap(),
+            taker_buy: true,
+            log_index: log,
+            ordinal: 0,
+            market_seq: log,
+        }
+    }
+
+    #[test]
+    fn exact_identity_rejects_a_substituted_middle_fill() {
+        let base = 1_735_689_600_000;
+        let original = [
+            trade(1, base + 100, "1"),
+            trade(2, base + 200, "2"),
+            trade(3, base + 300, "3"),
+        ];
+        let existing = derive_window(SEC_MS, base * 1_000, &original).unwrap();
+        let substituted = [
+            original[0].clone(),
+            trade(4, base + 200, "9"),
+            original[2].clone(),
+            trade(5, base + 400, "4"),
+        ];
+        assert_eq!(substituted.len(), existing.trades as usize + 1);
+        assert_eq!(substituted.first().unwrap().log_index, 1);
+        assert_eq!(substituted[2].log_index, 3);
+        assert!(
+            !inputs_cover_existing(&existing, SEC_MS, &substituted),
+            "same endpoints and prior cardinality must not prove identity"
+        );
+        assert!(inputs_cover_existing(
+            &existing,
+            SEC_MS,
+            &[
+                original[0].clone(),
+                original[1].clone(),
+                original[2].clone(),
+                trade(5, base + 400, "4")
+            ]
+        ));
+    }
+
+    #[test]
+    fn exact_identity_rederives_parent_rows_from_the_proven_prefix() {
+        let base = 1_735_689_600_000;
+        let original = [
+            trade(1, base + 1_000, "1"),
+            trade(2, base + 2_000, "2"),
+            trade(3, base + 3_000, "3"),
+        ];
+        let existing = derive_window(FIVE_MIN_MS, base * 1_000, &original).unwrap();
+        assert!(inputs_cover_existing(
+            &existing,
+            FIVE_MIN_MS,
+            &[
+                original[0].clone(),
+                original[1].clone(),
+                original[2].clone(),
+                trade(4, base + 4_000, "4")
+            ]
+        ));
+    }
+
+    #[test]
+    fn blocked_window_marks_finality_unauthoritative_immediately() {
+        let status = HistoryStatus::default();
+        status.seed(
+            "eurusd",
+            HistorySymbolStatus {
+                authoritative_finality: true,
+                ..HistorySymbolStatus::default()
+            },
+        );
+        status.adjust_blocked("eurusd", 1);
+        let snapshot = status.snapshot();
+        let symbol = snapshot.get("eurusd").unwrap();
+        assert_eq!(symbol.blocked_windows, 1);
+        assert!(symbol.lagging);
+        assert!(!symbol.authoritative_finality);
+    }
+
+    #[test]
+    fn fencing_clears_pending_and_holds_finality() {
+        let status = HistoryStatus::default();
+        status.seed(
+            "eurusd",
+            HistorySymbolStatus {
+                authoritative_finality: true,
+                ..HistorySymbolStatus::default()
+            },
+        );
+        let mut writer = WriterState {
+            status: status.clone(),
+            ..WriterState::default()
+        };
+        writer.queue_row("eurusd", SEC_MS, BarRow::new(1_000_000));
+        writer.failed_flushes.insert(("eurusd".to_string(), SEC_MS));
+        writer
+            .blocked_windows
+            .entry(("eurusd".to_string(), SEC_MS))
+            .or_default()
+            .insert(1_000_000, (1, 0));
+        writer.fence_out("eurusd", "test takeover");
+        assert!(writer.is_fenced("eurusd"));
+        assert!(writer.pending.is_empty());
+        assert!(writer.failed_flushes.is_empty());
+        assert!(writer.blocked_windows.is_empty());
+        let symbol = status.snapshot().remove("eurusd").unwrap();
+        assert!(symbol.input_incomplete);
+        assert!(symbol.lagging);
+        assert!(!symbol.authoritative_finality);
+    }
+
+    #[test]
+    fn first_timestamp_reconciliation_prefers_the_older_bar() {
+        // A legacy checkpoint seeded from the writer's first observed trade
+        // must not hide bars that predate this process.
+        assert_eq!(reconcile_first_ts(1_700, Some(1_000)), 1_000);
+        // Missing checkpoint is seeded from the stored bar.
+        assert_eq!(reconcile_first_ts(0, Some(1_000)), 1_000);
+        // A checkpoint older than the oldest retained row is the listing time
+        // and must survive retention purges.
+        assert_eq!(reconcile_first_ts(900, Some(1_000)), 900);
+        // No stored rows and no checkpoint stays zero (pre-listing unknown).
+        assert_eq!(reconcile_first_ts(0, None), 0);
+        assert_eq!(reconcile_first_ts(1_700, None), 1_700);
     }
 }

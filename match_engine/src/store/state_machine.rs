@@ -1172,16 +1172,16 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
         market_seq: u64,
         ts_ms: u64,
         symbol_id: u32,
-        events: &[MatchEvent],
     ) -> Option<(MarketDataTap, MarketFrameMeta)> {
         let tap = inner.market_data.clone()?;
         let depth = inner.orderbook.take_depth_journal();
         if !tap.is_enabled() {
             return None;
         }
-        if events.is_empty() && depth.is_empty() {
-            return None;
-        }
+        // Every mutating market request consumes a market sequence, even when
+        // it changes no level and emits no event (a parked stop, or a purge
+        // that found nothing due). Keep the frame so the processor can publish
+        // its per-entry empty depth delta and preserve `(U, u)` contiguity.
         Some((
             tap,
             MarketFrameMeta {
@@ -1519,7 +1519,6 @@ where
                     outcome.market_seq,
                     o.timestamp,
                     o.symbol_id,
-                    &events,
                 );
                 let count = events.len();
                 let response = Self::response_or_none(respond, || {
@@ -1599,7 +1598,6 @@ where
                     market_seq,
                     order.timestamp,
                     order.symbol_id,
-                    &events,
                 );
                 let count = events.len();
                 let response = Self::response_or_none(respond, || {
@@ -1683,7 +1681,6 @@ where
                     market_seq,
                     order.timestamp,
                     order.symbol_id,
-                    &events,
                 );
                 let count = events.len();
                 let response = Self::response_or_none(respond, || {
@@ -1715,8 +1712,8 @@ where
                 );
                 inner.record_events(&events);
                 let symbol_id = inner.symbol_config.symbol_id;
-                let market = self
-                    .take_market_frame(inner, log_index, market_seq, *now_ms, symbol_id, &events);
+                let market =
+                    self.take_market_frame(inner, log_index, market_seq, *now_ms, symbol_id);
                 let count = events.len();
                 let response = Self::response_or_none(respond, || {
                     MatchEngineResponse::applied(market_seq, &events)

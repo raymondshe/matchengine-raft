@@ -1,6 +1,7 @@
 use super::*;
 use crate::order_book::MatchResult;
 use crate::order_book::Order;
+use crate::order_book::RejectReason;
 use crate::order_book::fixed::SCALE;
 
 #[derive(Clone, Default)]
@@ -209,9 +210,7 @@ fn publishes_all_products_for_one_frame() {
 
     let messages = h.messages();
     assert!(
-        messages
-            .iter()
-            .all(|message| message.market_seq == 7 && message.sub_seq == 0),
+        messages.iter().all(|message| message.market_seq == 7),
         "every message is anchored to the frame: {messages:?}"
     );
 
@@ -432,17 +431,17 @@ fn bars_close_from_event_time_and_are_anchored() {
         vec![fill_event(3, OrderSide::Buy, 99.0, 1.0, 5, 6)],
     ));
 
-    let bars: Vec<(u64, BarRecord)> = h
+    let bars: Vec<(u64, u16, BarRecord)> = h
         .messages()
         .into_iter()
         .filter_map(|message| match message.body {
-            MessageBody::Bar(bar) => Some((message.market_seq, bar)),
+            MessageBody::Bar(bar) => Some((message.market_seq, message.flags, bar)),
             _ => None,
         })
         .collect();
-    let (anchor, closed) = bars
+    let (anchor, _, closed) = bars
         .iter()
-        .find(|(_, bar)| bar.window_start_ms == 1_000 && bar.trade_count > 0)
+        .find(|(_, flags, bar)| *flags & flags::BAR_CLOSE != 0 && bar.window_start_ms == 1_000)
         .expect("closed bar");
     assert_eq!(3, *anchor, "the frame that rolled the window");
     assert_eq!(100.0, closed.open);
@@ -451,6 +450,76 @@ fn bars_close_from_event_time_and_are_anchored() {
     assert_eq!(102.0, closed.close);
     assert_eq!(3.0, closed.volume);
     assert_eq!(2, closed.trade_count);
+}
+
+#[test]
+fn first_fill_of_a_window_publishes_a_live_bar() {
+    let config = MarketDataConfig {
+        bar_intervals_ms: vec![1_000],
+        ..MarketDataConfig::default()
+    };
+    let mut h = harness(config);
+    h.processor.ingest(frame(
+        1,
+        1_000,
+        vec![],
+        vec![fill_event(1, OrderSide::Buy, 100.0, 2.0, 1, 2)],
+    ));
+
+    let bars: Vec<(u16, BarRecord)> = h
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message.body {
+            MessageBody::Bar(bar) => Some((message.flags, bar)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(1, bars.len(), "one live bar for the first fill");
+    let (message_flags, bar) = &bars[0];
+    assert_ne!(0, *message_flags & flags::PARTIAL_BAR);
+    assert_eq!(0, *message_flags & flags::BAR_CLOSE);
+    assert_eq!(1_000, bar.window_start_ms);
+    assert_eq!(1, bar.trade_count);
+    assert_eq!(100.0, bar.open);
+    assert_eq!(100.0, bar.close);
+    assert_eq!(2.0, bar.volume);
+
+    // A second fill inside the same second must not publish another live bar;
+    // the 1 Hz gate still applies after the immediate first fill.
+    h.processor.ingest(frame(
+        2,
+        1_100,
+        vec![],
+        vec![fill_event(2, OrderSide::Buy, 101.0, 1.0, 3, 4)],
+    ));
+    let bars: Vec<(u16, BarRecord)> = h
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message.body {
+            MessageBody::Bar(bar) => Some((message.flags, bar)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(1, bars.len(), "the 1 Hz gate suppresses a second live emit");
+}
+
+#[test]
+fn every_frame_publishes_a_depth_delta_even_without_depth_changes() {
+    let mut h = harness(MarketDataConfig::default());
+    let order = Order::new(OrderSide::Buy, 100.0, 1.0, 0);
+    let rejected = MatchEvent::for_rejected(2, 0, &order, RejectReason::FokUnfillable);
+    h.processor.ingest(frame(1, 1_000, vec![], vec![rejected]));
+
+    let deltas: Vec<Vec<LevelUpdate>> = h
+        .messages()
+        .into_iter()
+        .filter_map(|message| match message.body {
+            MessageBody::DepthDelta(updates) => Some(updates),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(1, deltas.len(), "one depth message per processed entry");
+    assert!(deltas[0].is_empty(), "a rejection changes no visible level");
 }
 
 #[test]

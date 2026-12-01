@@ -1463,11 +1463,11 @@ fn market_data_history_spool_pvc(ctx: &MarketDataCtx<'_>) -> Value {
             "labels": labels_value(&labels),
         },
         "spec": {
-            // Deliberately omit storageClassName: the generic service uses the
-            // cluster default. That default must support ReadWriteMany; a
-            // node-local/RWO default will leave this claim Pending rather than
-            // silently weakening the multi-writer durability contract.
-            "accessModes": ["ReadWriteMany"],
+            // The writer is pinned to one replica with Recreate, so the spool
+            // needs only ReadWriteOnce. That is the common default (for example
+            // local-path); a replacement pod mounts it after the old pod is
+            // gone. Do not weaken the single-writer gate to share this volume.
+            "accessModes": ["ReadWriteOnce"],
             "resources": { "requests": { "storage": "1Gi" } },
         },
     })
@@ -1745,6 +1745,14 @@ fn market_data_deployment(ctx: &MarketDataCtx<'_>, config: &Value) -> Value {
         deployment["spec"]["template"]["spec"]["automountServiceAccountToken"] = json!(true);
         deployment["spec"]["template"]["spec"]["serviceAccountName"] = json!("match-marketdata");
     }
+    // A writable history service is the single TDengine writer for its
+    // symbols. Until storage-level compare-and-set exists, enforce one replica
+    // and Recreate so a rolling update cannot overlap two writers. The Lease
+    // remains the failover signal; the writer fence rejects a stale takeover.
+    if market_data_history_writer(ctx) {
+        deployment["spec"]["replicas"] = json!(1);
+        deployment["spec"]["strategy"] = json!({ "type": "Recreate" });
+    }
     // The HPA owns the replica count; pin it when the service is paused or when
     // every symbol it serves has been stopped.
     if ctx.service.spec.paused || !ctx.has_active_symbols {
@@ -1834,8 +1842,13 @@ fn market_data_pdb(ctx: &MarketDataCtx<'_>) -> Value {
 
 fn market_data_hpa(ctx: &MarketDataCtx<'_>) -> Value {
     let spec = &ctx.service.spec;
-    let min_replicas = spec.min_replicas();
-    let max_replicas = spec.max_replicas();
+    // A writable history service must stay at one replica until the storage
+    // fence is a true compare-and-set. Keep the HPA object but cap it at one.
+    let (min_replicas, max_replicas) = if market_data_history_writer(ctx) {
+        (1, 1)
+    } else {
+        (spec.min_replicas(), spec.max_replicas())
+    };
     json!({
         "apiVersion": "autoscaling/v2",
         "kind": "HorizontalPodAutoscaler",
@@ -3979,6 +3992,65 @@ mod tests {
     }
 
     #[test]
+    fn operator_rbac_can_create_history_spool_pvcs() {
+        use serde::Deserialize;
+        let docs: Vec<serde_yaml::Value> =
+            serde_yaml::Deserializer::from_str(include_str!("../deploy/rbac.yaml"))
+                .map(|doc| serde_yaml::Value::deserialize(doc).unwrap())
+                .collect();
+        let role = docs
+            .iter()
+            .find(|object| {
+                object["kind"] == "ClusterRole" && object["metadata"]["name"] == "match-operator"
+            })
+            .expect("match-operator ClusterRole");
+        let rules = role["rules"].as_sequence().expect("rules");
+        let pvc_rule = rules
+            .iter()
+            .find(|rule| {
+                rule["resources"].as_sequence().is_some_and(|resources| {
+                    resources
+                        .iter()
+                        .any(|resource| resource == "persistentvolumeclaims")
+                })
+            })
+            .expect("PVC rule");
+        let verbs: Vec<&str> = pvc_rule["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|verb| verb.as_str().unwrap())
+            .collect();
+        for verb in [
+            "get", "list", "watch", "create", "update", "patch", "delete",
+        ] {
+            assert!(verbs.contains(&verb), "PVC verbs missing {verb}: {verbs:?}");
+        }
+        let crd_rule = rules
+            .iter()
+            .find(|rule| {
+                rule["resources"].as_sequence().is_some_and(|resources| {
+                    resources
+                        .iter()
+                        .any(|resource| resource == "tradingterminals")
+                })
+            })
+            .expect("tradingterminals rule");
+        let crd_verbs: Vec<&str> = crd_rule["verbs"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|verb| verb.as_str().unwrap())
+            .collect();
+        for verb in ["get", "list", "watch", "patch", "update"] {
+            assert!(
+                crd_verbs.contains(&verb),
+                "tradingterminals verbs missing {verb}: {crd_verbs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn history_service_renders_tdengine_args() {
         use crate::model::MarketDataHistory;
         let mut catalog = demo_catalog();
@@ -3998,6 +4070,14 @@ mod tests {
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
         let deployment = object(&objects, "Deployment");
+        assert_eq!(deployment["spec"]["replicas"], 1, "one TDengine writer");
+        assert_eq!(
+            deployment["spec"]["strategy"]["type"], "Recreate",
+            "no rolling overlap between writers"
+        );
+        let hpa = object(&objects, "HorizontalPodAutoscaler");
+        assert_eq!(hpa["spec"]["minReplicas"], 1);
+        assert_eq!(hpa["spec"]["maxReplicas"], 1);
         let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
             .unwrap()
@@ -4034,7 +4114,7 @@ mod tests {
         assert!(spool_volume["emptyDir"].is_null());
         let pvc = object(&objects, "PersistentVolumeClaim");
         assert_eq!(pvc["spec"]["resources"]["requests"]["storage"], "1Gi");
-        assert_eq!(pvc["spec"]["accessModes"][0], "ReadWriteMany");
+        assert_eq!(pvc["spec"]["accessModes"][0], "ReadWriteOnce");
         assert!(pvc["spec"]["storageClassName"].is_null());
         let policy = object(&objects, "NetworkPolicy");
         let allowed = policy["spec"]["egress"]
@@ -4072,6 +4152,10 @@ mod tests {
         let objects =
             render_market_data_service(&catalog, "btc-marketdata", Some("match-eu-1")).unwrap();
         let deployment = object(&objects, "Deployment");
+        assert_eq!(
+            deployment["spec"]["strategy"]["type"], "RollingUpdate",
+            "read-only history keeps the fan-out rollout"
+        );
         let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
             .unwrap()

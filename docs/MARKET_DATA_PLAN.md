@@ -4,7 +4,7 @@
 > `--manifest-path match_engine/Cargo.toml`; market-data-system commands use
 > `market_data_system/Cargo.toml` from the repository root.
 
-Status: **implemented for U1–U6, U8 and the U11–U14 reference service; U7 deferred; U9, U10 and U15 partial.** Design rationale lives in
+Status: **implemented for U1–U6 and U8 plus the U11–U13 reference service; U7 deferred; U9, U10, U14 and U15 partial.** Design rationale lives in
 [`AERON_SOLUTION.md`](./AERON_SOLUTION.md) Part II (§11–26). This file turns that design into
 ordered, testable units of work. The consumer side of U7 — a **separate market-data system** that
 subscribes to the Aeron multicast feed and serves Binance-style WebSocket streams — is designed in
@@ -195,28 +195,38 @@ connection can hold several symbols' streams and switch symbols with live
 `UNSUBSCRIBE`/`SUBSCRIBE` on the same socket. On the engine side, `start_with_sink`, the
 `market-data-aeron` `AeronSink` (embedded or external driver, one exclusive publication per
 stream, periodic reset snapshot, idle heartbeat and snapshot-request stream 2010) and the
-periodic reset snapshot are in place; U9's empty depth deltas and bar `q` and U15's `ws_fanout`
-numbers remain open — the service derives depth contiguity and kline quote volume itself.
+periodic reset snapshot are in place. U9's per-entry empty depth deltas and immediate
+first-fill bar are implemented (2026-12-01); bar `q` remains open because it requires wire v8
+(TODO #34), and U15's Linux pinned `ws_fanout` run remains open. The service advances a depth
+window's `U`/`u` range on an empty delta without publishing an empty WS frame, and still derives
+kline quote volume from trades.
 
 ### U9 — Engine feed prerequisites for distribution (P0)
 
 Make the feed consumable by Binance-style clients without touching matching.
 
-- **Per-entry depth contiguity (FP-E1):** the processor emits one `DEPTH_DELTA` per mutating
-  entry, with an empty level list when no visible depth changed (rejections, parked-stop
-  activity, a `Day` purge of stops). The catalogue table below becomes "one message per entry,
-  possibly empty". Golden and processor tests cover the empty case.
+- **Per-entry depth contiguity (FP-E1) — done (2026-12-01):** every mutating entry yields one
+  `DEPTH_DELTA`, with an empty level list when no visible depth changed (rejections, parked-stop
+  activity, a `Day` purge of stops). Parked stops and no-op purges now produce a frame. The
+  catalogue table below is "one message per entry, possibly empty"; golden and processor tests
+  cover the empty case.
+- **First-fill bar emission — done (2026-12-01):** `BarAgg` no longer seeds `last_live_ms` with
+  the trade timestamp, so the first fill of a window publishes a live BAR immediately and a
+  single-fill window is visible before the next fill closes it. The feed still has no timer, so a
+  quiet market publishes no bar until a fill arrives.
 - **Custom sink seam (FP-E2):** `MarketDataHandle::start_with_sink(config, sink)`; `log_path`
   keeps selecting `JsonlSink`, and a caller may install a custom sink (Aeron in U10, test sinks
   in tests) alongside it.
-- **Bar quote volume (FP-E3):** `BarRecord` gains summed quote notional for the kline `q` field.
-  This is a wire body change, so the wire version bumps v6 → v7 with updated golden frames and a
-  strict decoder that rejects v6; the JSONL serde output gains the field additively.
+- **Bar quote volume (FP-E3) — deferred:** `BarRecord` gains summed quote notional for the kline
+  `q` field. This is a wire body change, so the wire version bumps v7 → v8 with updated golden
+  frames and a strict decoder that rejects v7; the JSONL serde output gains the field additively.
+  Deferred until a native consumer needs `q` or the next planned wire break (TODO #34).
 
 **Done when:** every mutating entry yields exactly one depth message (empty allowed, rejections
 and parked stops included); two processors fed identical frames still emit identical messages;
-`start_with_sink` installs a test sink; bar goldens carry `q`; wire v7 rejects v6; no
-matching-path change (`cargo bench --bench matchengine` gate).
+the first fill of a sparse window emits a live bar; `start_with_sink` installs a test sink; bar
+goldens carry `q`; wire v8 rejects v7; no matching-path change (`cargo bench --bench matchengine`
+gate). Contiguity and first-fill are done; the bar `q`/v8 half is deferred.
 
 ### U10 — Aeron publication adapter (P1a, feature `market-data-aeron`)
 
@@ -361,7 +371,7 @@ CI is green including the new crate.
 
 | Layer | Tests |
 |---|---|
-| Engine processor (U9) | per-entry depth contiguity incl. empty deltas; identical output across two processors; bar `q` goldens; wire v7 golden + v6 rejection |
+| Engine processor (U9) | per-entry depth contiguity incl. empty deltas; first-fill live bar; identical output across two processors; bar `q` goldens and wire v8 golden + v7 rejection (deferred) |
 | Engine Aeron adapter (U10) | golden bytes per stream; embedded driver round-trip; backpressure → `GAP`, no `apply` stall; leadership lifecycle; snapshot/heartbeat cadence; stream-2010 request round-trip |
 | Service ingestion (U11) | `FrameSource` channel driver; dedupe (duplicates, two sessions); snapshot reset; delta totals; watermark; gap→re-sync; heartbeat timeout |
 | Service hub (U12) | conflation windows; serialize-once; snapshot-on-subscribe; golden payloads per stream |
@@ -376,7 +386,7 @@ CI is green including the new crate.
 | 2001 | `TRADE` | one per taker, all fills, never sampled |
 | 2002 | `BBO` | one per book-changing entry |
 | 2003 | `DEPTH_SNAPSHOT` | takeover/startup reset + recovery path |
-| 2004 | `DEPTH_DELTA` | post-entry totals per touched level |
+| 2004 | `DEPTH_DELTA` | post-entry totals per touched level; empty when nothing changed |
 | 2005 | `LIFECYCLE` | one per entry; `rested` shed first above the cap |
 | 2006 | `STATUS` | every `status_every` (default 100) sequences; gap flags |
 | 2007 | `BAR` | trade OHLCV, closed + live (`partial`) |
@@ -392,7 +402,7 @@ PARTIAL_BAR|BAR_CLOSE`; bit 4 reserved), `market_seq`, `log_index`, `ordinal`, b
 |---|---|
 | Book | journal per mutation; journal off costs nothing; amend deltas |
 | Events | side on every kind; amended/fill JSON fields |
-| Wire | each message header + body encoding, flags, lengths; reference decoder round-trips every body; a pinned v6 golden frame; malformed-frame rejection |
+| Wire | each message header + body encoding, flags, lengths; reference decoder round-trips every body; a pinned v7 golden frame; malformed-frame rejection |
 | Processor | shadow/BBO, per-entry depth totals, bar windows (closed/live), lifecycle shedding, gap, snapshot reset, identical keys across replicas |
 | Apply | tap frame carries events/deltas/timestamp; status counters |
 | End-to-end | JSONL node: trade, BBO, depth, bar, status; leader-only gate |
@@ -420,7 +430,7 @@ PARTIAL_BAR|BAR_CLOSE`; bit 4 reserved), `market_seq`, `log_index`, `ordinal`, b
 | U5 | **done** | `MarketDataConfig` on `StorageConfig`, all CLI flags (incl. `--market-data-leader-only`), leader watcher, source-gated tap, end-to-end test on 21303 |
 | U6 | **done** | README/README_CN/AGENTS/TODO/AERON updates; bench `rest 1k bids + journal` |
 | U8 | **done** | deterministic `(market_seq, sub_seq)` across replicas; all mutations sequenced; auto GTD purge; one TRADE per taker; wire v7 encoder + reference decoder |
-| U9 | **partial** | `start_with_sink` seam done; per-entry empty depth deltas and bar quote volume still open (the service derives contiguity and kline `q`) |
+| U9 | **partial** | `start_with_sink` seam, per-entry empty depth deltas and immediate first-fill bar are done (2026-12-01); bar quote volume (`q`) is deferred to wire v8 (TODO #34) |
 | U10 | **partial** | `AeronSink` (rusteron 0.2.13, embedded/external driver, one publication per stream, blocking publisher task, periodic reset snapshot, idle heartbeat, stream-2010 request subscription) and the external-driver runbook are done; Linux external-driver IPC and loopback-multicast fan-out are validated by `scripts/aeron-linux-lab.sh` (2026-11-11), while a real multi-host fabric and the leadership-scoped publication lifecycle remain open |
 | U11 | **done (demo)** | `market_data_system/`: `FrameSource` (JSONL + Aeron + channel), per-symbol feeds, assembler, dedupe/watermark/gap policy, caches |
 | U12 | **done (demo)** | shared WS hub: serialize-once broadcast, 100/1000 ms conflation, snapshot-on-subscribe, Binance payloads, multi-symbol keys |

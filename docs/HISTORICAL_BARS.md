@@ -12,6 +12,13 @@ P0 implements the TDengine schema, the trade-derived `1s`/`1m`/`5m` writer, exac
 seeded from TDengine. Targets that are whole multiples of 5 minutes roll up from `bars_5m` when it
 has data (`30m` → `5m` → `1m`), and fall back to `bars_1m` on older deployments.
 
+The 2026-12-01 correctness batch makes event time the only sealing authority, decodes every
+TDengine TIMESTAMP strictly (and `bar_gaps.open` as a JSON boolean), selects rollup sources with
+range-local probes that fail closed, returns `410` for wholly expired ranges from verified `KEEP`,
+quarantines out-of-range DECIMAL rows without blocking valid siblings, and exposes durable-history
+lag/finality through `/history/status` and `/ready`. Live TDengine 3.3.6.13 acceptance is still
+required before history is authoritative.
+
 **Lab deployment ownership (2026-11-25):** the global terminal service is a **read-only querier**
 (`--history-read-only`): it serves `/klines` from TDengine but never taps trades or writes rows.
 Each per-symbol fast `MarketDataService` owns the writer for the symbols it receives, so a bar
@@ -74,8 +81,10 @@ Eight decisions carry the design:
 2. **Bars are a derived view of trades, never the source of truth.** The durable fact is the fill;
    a bar is a deterministic aggregation of fills over a window. That makes every interval exact,
    makes revisions tractable (re-derive one window), and removes the dependency on the engine's
-   `Bar` emission, which currently suppresses each window's first emit
-   ([`THIRD_PARTY_INVESTIGATION.md`](./THIRD_PARTY_INVESTIGATION.md) Part VII §5, `TODO.md` P2 #11).
+   `Bar` emission, which now publishes a live bar on the first fill of a window but still has no
+   timer, so a quiet market can lag until its next fill
+   ([`THIRD_PARTY_INVESTIGATION.md`](./THIRD_PARTY_INVESTIGATION.md) Part VII §5; `TODO.md` #22,
+   fixed 2026-12-01).
 
 3. **Sparse at rest, dense at the edge.** Only windows that actually traded are stored. Empty
    intervals are synthesised on read by carrying the previous close forward — exactly the behaviour
@@ -199,8 +208,10 @@ of adding a second one to operate.
 
 Exactly one process may write bars at a time. The writer holds a Kubernetes `Lease`
 (`historical-bars/<cell>`) and renews it every 5 s with a 15 s TTL. This is the same pattern the
-control-plane operator already uses. The writer Deployment runs **one** replica, because its spool
-PVC is `ReadWriteOnce`: a second pod cannot mount it while the first is alive. "Failover" therefore
+control-plane operator already uses. The renderer pins a writable history service to **one**
+replica, `strategy: Recreate`, and an HPA capped at one replica, so a rolling update cannot overlap
+two writers. The reference spool PVC is `ReadWriteOnce`; the writer is pinned to one
+`Recreate` replica, so a replacement mounts it after the old pod terminates. "Failover" therefore
 means "the replacement pod that is created after the old one terminates", not a hot standby.
 
 **Implementation note (2026-11-25):** because the lab assigns one fast writer per symbol/feed
@@ -243,13 +254,16 @@ Failover safety comes from the bar row's own cursor, not from the Lease and not 
   or REST (§9, §10) and is marked `source=rest` until reconciled.
 - Upserts are idempotent by key: re-writing identical values rewrites the same row.
 
-The Lease is advisory, so treat a partitioned old writer as possible. It checks the Lease before
-every flush and stops renewing on failure; a zombie that keeps writing for a few seconds can only
-rewrite the **open** row with an older (but self-consistent) value, which the live writer's next
-cadence overwrites with a newer one. It cannot corrupt a sealed row: its cursor is behind, so the
-only window it can seal is one the new writer has already sealed with the same trade prefix and
-therefore the same values. The result is a visible-but-transient flap in the open bar, not a lost
-trade.
+The Lease is the failover signal, but it is not the storage fence. At startup the writer reads the
+newest `bar_state.fence` and allocates `max(fence) + 1`; every bar upsert checks that fence
+immediately before and after the SQL write. A writer that lost a takeover gets
+`PermissionDenied`, clears its pending aggregates, keeps finality non-authoritative, and requires a
+restart to rebuild from durable rows. The one-replica `Recreate` renderer prevents overlap in a
+normal rollout; the pre/post fence covers the partition window. A stale writer that races an
+in-flight upsert can still rewrite a row before the post-check notices, but it cannot advance its
+cursor or advertise finality, and the replacement re-reads the newest interval rows at startup.
+This is a storage-boundary guard, not a claim that TDengine `INSERT` is compare-and-set: true
+conditional writes are still a future improvement.
 
 Readers are **stateless**. They hold no bar state, mount no volume, take no Lease and cache
 nothing. A reader restart is a reconnect; a reader that joins mid-day queries TDengine and is
@@ -263,18 +277,20 @@ mnodes, each vgroup a Raft group) is the shared HA substrate for both; the contr
 
 | | **Writer** (one active) | **Querier / reader** (N stateless) |
 |---|---|---|
-| Detection | Lease renewal failure (5 s renew / 15 s TTL), `bar_state.writer_epoch` change, spool open failure, TDengine write timeout | `/ready` probes, TDengine query timeout, feed freshness (`--feed-timeout-secs`) |
+| Detection | Lease renewal failure (5 s renew / 15 s TTL), `bar_state.fence` higher than this writer, spool open failure, TDengine write timeout | `/ready` probes, TDengine query timeout, feed freshness (`--feed-timeout-secs`) |
 | Recovery | Replacement pod resumes from the newest bar row's `last_log`/`last_ord`; a same-pod restart also replays the spool; upserts are idempotent | Reconnect, re-verify schema, query TDengine, join snapshot to buffered live frames (§4.8) |
 | RTO | Lease TTL + pod scheduling; no hot standby (the spool PVC is `ReadWriteOnce`) | One pod replacement or an HPA scale-out; new pods stay `503` until the snapshot is in hand |
 | Data safety | Every bar row is its own checkpoint; sealed rows are immutable; a revision is audited in `bar_revisions` | No local state to lose; no cache to invalidate; TDengine is the single source of truth |
-| Degraded mode | DB down → keep spooling trades, retry with backoff, `/ready=false`; DB up but Lease lost → stop before the next flush | DB down → `503` with `Retry-After`, never a partial array; existing WS frames may finish the current window; new subscribes refused |
+| Degraded mode | DB down → keep spooling trades, retry with backoff, `/ready=false`; DB up but Lease lost/fenced → stop before the next flush and hold finality until restart | DB down → `503` with `Retry-After`, never a partial array; existing WS frames may finish the current window; new subscribes refused |
 | Independence | A reader crash never affects the writer | A reader never needs the writer to be up to answer a query (§4.8.1) |
 
 The deliberate non-goals matter as much as the guarantees: there is **no hot writer standby**, so
 writer RTO is scheduling time rather than sub-second; there is **no reader-side cache**, so a reader
 cannot serve stale history after the writer moves; and a network-partitioned writer is assumed
-possible, so the Lease is checked before every flush and the worst overlap is a transient flap of
-the open row (the live writer's next cadence overwrites it). See §13 for the full failure table.
+possible, so the one-replica `Recreate` gate plus the monotonic storage fence bound the overlap. A
+stale in-flight write may still land before the post-check, but its writer stops, holds finality and
+requires a restart; the replacement re-reads the newest interval rows. See §13 for the full failure
+table.
 
 ### 4.3 Components
 
@@ -327,7 +343,11 @@ So the writer keeps its own **trade spool**: every consumed `TradeRecord` — wh
 `(log_index, ordinal)`, price, volume, quote volume and taker side — is appended to
 `spool/<symbol>/<YYYY-MM-DD>.trades` together with the enclosing `MarketMessage.market_seq` (the
 trade body itself does not carry it), fsynced on a short cadence and retained for `--spool-days`
-(default 7). One file serves three needs:
+(default 7). Reads stream each day file line by line instead of loading it whole. On startup,
+`TradeSpool::open` repairs every writer file's tail: a complete JSON record missing only its
+newline is terminated, and a partial record is truncated to the previous newline. Replay also
+skips a torn final line defensively, so a crash during an append cannot fail the whole restart.
+One file serves three needs:
 
 1. **Restart.** Read the newest bar row's `last_log`/`last_ord` (or `bar_state`), replay the spool
    from there while it is available, then attach to the live feed. Exact by construction, because
@@ -508,10 +528,13 @@ or a Parquet/CSV export can live in the existing object store; queries never tou
   that spans subtables is not; the writer therefore emits one statement per `(symbol, interval)`
   and retries the failed statement. Every retry is idempotent because the values are identical
   (a duplicate writer) or the revision is already recorded (a retry after a lost acknowledgement).
-- **Last write wins.** Two writers with the same cursor produce identical rows, so the winner does
-  not matter. A stale writer that lost the Lease cannot corrupt a newer value: it would have to
-  write a *different* value for the same key, which means its trade prefix diverged, which the
-  cursor and the spool prevent.
+- **Last write wins only inside one writer.** The live writer and REST tail hold the same per-symbol
+  merge lock across the "read existing rows, decide missing, upsert" sequence, so REST cannot
+  overwrite a live row that arrived between its check and its insert. Across writers, a monotonic
+  `bar_state.fence` is checked before and after every upsert; a stale writer cannot advance its
+  cursor or finality, and a detected takeover clears its pending work and requires a restart. The
+  fence is a storage-boundary guard, not an atomic compare-and-set; the one-replica `Recreate`
+  renderer bounds the overlap.
 - **No cross-row transaction.** A revision writes the audit row first, then the `1s` row, then the
   `1m` row. A crash between them is repaired on startup by comparing each bar's `rev` with the
   newest `bar_revisions` row for `(open_ts, rev)`; a reader may briefly see the old `1m` with the new
@@ -588,6 +611,11 @@ TDengine deletes data older than the database's `KEEP`. The bar database is crea
 **before** the first old row is written (`ALTER DATABASE … KEEP` is allowed upward). A write older
 than `KEEP` is rejected by TDengine; the importer treats that as a hard configuration error, not a
 row to skip.
+
+The retained boundary is read from `information_schema.ins_databases.keep` and verified, not assumed
+from the configured flag. On TDengine 3.3 `keep` is a reserved word and must be backtick-quoted;
+only a single positive day count or three identical positive counts are accepted, so multi-tier
+retention fails closed rather than guessing a boundary.
 
 `KEEP` is the only retention knob on the read path. There is no warm/cold tier, no segment
 compaction and no cache eviction. The API advertises the retention window from `KEEP` and returns
@@ -805,10 +833,12 @@ frames are still consumed, but only as a **cross-check**: a mismatch increments
 `bar_engine_mismatch_total` and is logged with both values. They are not stored and never served.
 
 This is the decision that fixes the reference's biggest practical gap. In the engine,
-`update_bars` suppresses the first emit of every window (`last_live_ms` is seeded to `ts_ms`) and
-nothing closes a window on a timer, so a quiet market publishes no klines at all and the newest
-candle always lags one trade. Deriving from trades makes the historical path correct regardless of
-when that engine bug is fixed, and lets us emit the cadence unconditionally.
+`update_bars` used to suppress the first emit of every window (`last_live_ms` was seeded to
+`ts_ms`) and nothing closes a window on a timer. The first-emit suppression was fixed on
+2026-12-01, so the first fill of a window now publishes a live bar, but a quiet market still
+publishes no klines until a fill arrives and the newest candle can lag one trade. Deriving from
+trades makes the historical path correct regardless of the engine's emit cadence, and lets us
+emit the cadence unconditionally.
 
 ### 6.2 Builder algorithm
 
@@ -864,7 +894,7 @@ sustains 257k rows/s, so the live open-bar write is noise.
 Closing is watermark-driven, not ticker-driven:
 
 ```text
-watermark_us = max(event_time_seen)      // advanced by trades and by the feed heartbeat
+watermark_us = max(deterministic_event_time_seen)  // trades/depth/bars/status; never an idle heartbeat or reset snapshot
 close all windows with window + interval_us + seal_lag <= watermark_us
 ```
 
@@ -1044,8 +1074,14 @@ CREATE STABLE IF NOT EXISTS market_bars.bar_state (
   repair_floor_seq BIGINT,          -- max seq outside the `since` repair slice (§8.2)
   last_log        BIGINT,
   last_ord        INT,
-  writer_epoch    VARCHAR(64)       -- writer instance that owns the cursor
+  writer_epoch    VARCHAR(64),      -- writer instance that owns the cursor
+  fence           BIGINT            -- monotonic storage fence; a lower fence is stale
 ) TAGS (symbol VARCHAR(32));
+
+An existing `bar_state` stable is upgraded in place with
+`ALTER STABLE bar_state ADD COLUMN fence BIGINT`. Legacy rows keep a null fence, which is decoded
+as 0; the next writer allocates `max(fence)+1`. Read-only startup also falls back to the legacy
+eight-column state query if the writer has not applied the migration yet.
 
 CREATE STABLE IF NOT EXISTS market_bars.bar_gaps (
   ts         TIMESTAMP,             -- when the gap was noticed or closed (never a bar time:
@@ -1056,6 +1092,11 @@ CREATE STABLE IF NOT EXISTS market_bars.bar_gaps (
   reason     TINYINT,               -- 1 spool lost, 2 feed gap, 3 import missing
   detail     VARCHAR(256)
 ) TAGS (symbol VARCHAR(32), interval VARCHAR(4));
+
+> **Implemented 2026-12-01:** the live `bar_gaps` stable is `(ts, gap_start, gap_end, open)` tagged
+> by `symbol` only. `interval`, `reason` and `detail` remain the target schema (MDS-I05). Until they
+> exist, an input-loss range is held open until an explicit exact repair; only an exact sealed
+> one-window rewrite closes a local late-window or poison gap.
 
 CREATE STABLE IF NOT EXISTS market_bars.bar_revisions (
   at        TIMESTAMP,              -- revision time (writer clock), audit only
@@ -1084,7 +1125,12 @@ CREATE TABLE IF NOT EXISTS market_bars.bar_meta (
 ```
 
 `bar_state` is read with `LAST_ROW` per symbol and is the source of the `X-Bar-Sealed-Through`,
-`X-Bar-Revision` and cursor headers. `bar_gaps` makes an ingestion hole explicit instead of a flat
+`X-Bar-Revision` and cursor headers. `first_ts` is the symbol's listing time, used to tell a
+pre-listing empty range from one that expired under `KEEP`. On startup the writer reconciles it with
+the earliest stored `1s` row: a checkpoint that is missing or later than the bars (legacy writers
+could seed it from the first trade they observed) is replaced, while an older checkpoint is kept
+because retention can purge rows but cannot move the listing time. `bar_gaps` makes an ingestion
+hole explicit instead of a flat
 stretch; a query whose range overlaps a gap returns `409` with the gap bounds (§8.1). `bar_revisions`
 is the audit trail; `bar_imports` is the importer's file ledger. `bar_meta.schema_version` is the
 deployment gate.
@@ -1226,6 +1272,8 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
 - **`bar_state`** — one current row per symbol, read with `LAST_ROW`. It carries the event-time
   watermark, the first stored bar, the global revision counter, the repair floor, the last applied
   trade id and the writer epoch. The writer updates it after each seal and on startup.
+  `last_ord` is a TDengine `INT`: the persisted cursor is clamped to `i32::MAX`, so a blocked
+  window at ordinal `0` cannot write an out-of-range value that makes the row unreadable.
 - **`bar_gaps`** — append-only and keyed by the time the gap was **noticed**, not by the gap's own
   window: TDengine deletes rows older than `KEEP`, and an unrepaired 2025 hole must not disappear
   from the table in 2035 merely because its bars aged out. `gap_start`/`gap_end` carry the missing
@@ -1233,7 +1281,11 @@ The `CAST` columns are the exactness boundary (§7.2); no other read path decode
   repaired bar and then appends a second row with the same `gap_start`, a newer `ts` and
   `open=false` — the record of the hole survives the repair. Gaps are rare, so the reader loads the
   symbol's rows and reduces them by `gap_start` (newest `ts` wins); there is no online aggregate to
-  get wrong.
+  get wrong. Every independent source loss is appended as its own range, so repairing the first
+  cannot clear a later one. Only an exact **sealed-window** rewrite closes a repairable local gap
+  (late-window or poison repair); a multi-window input-loss range stays open until an explicit
+  exact repair. If a REST close fails after its rows are durable, the close is queued and retried on
+  the next poll while the gap remains open (fail-closed).
 - **`bar_revisions`** — append-only audit. `old_json`/`new_json` are canonical serializations of the
   full bar, so a disputed value can be reconstructed exactly without a second table. TDengine has
   no unique constraint beyond the timestamp, so retry idempotence is explicit: the writer first
@@ -1472,17 +1524,36 @@ backfill loop on a writer. It starts with one `repair_window` look-back and then
 per-symbol high-water mark, fetches `/api/v3/klines` pages for `1s`/`1m`/`5m`, skips candles with
 zero trades and windows that already have a stored row, and upserts missing rows as
 `source=rest` with no trade ids or engine sequence. Each contiguous repaired range is bracketed
-by an open/closed pair in `bar_gaps`; a live-position jump in the feed also records an open gap
-and increments `history_gaps_detected`. `429` honours `Retry-After` and `418` disables the source
-for a minute. `/bars` surfaces open gaps overlapping a read as `X-Bar-Open-Gaps` (it does not yet
-refuse them). The archive importer and reconciler that would confirm `source=rest` rows remain
-deferred.
+by an open/closed pair in `bar_gaps`. A closing row that fails after the bar rows are already
+durable is queued and retried on the next poll (including an empty poll); the gap stays open until
+the retry succeeds, so a transient store error cannot leave it open forever or make the poll rewrite
+data that is already stored. Both the live writer and the REST tail use the same per-symbol merge
+lock and `upsert_fenced` path, so REST cannot overwrite a live row between its existence check and
+its insert and a stale writer cannot advance a fenced cursor. A gap in the **trade log position is
+not evidence of lost
+frames** (non-trade Raft entries sit between fills); only an engine GAP frame, a typed
+source-loss/decode signal, or a dropped history-tap event marks inputs incomplete. A live input
+loss is written as an open range that is deliberately never exactly one materialized window wide;
+the writer closes an open gap only when the exact **sealed** window is durably rewritten (a
+late-window or poison repair, including one loaded after restart), so a loss range stays open
+until an exact repair closes it. Startup loads every open gap and `/history/status` re-reads the
+durable gap table (including on a read-only replica) and reports `input_incomplete`,
+`open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. `429` honours
+`Retry-After` and `418` disables the source for a minute. `/bars` surfaces open gaps overlapping a
+read as `X-Bar-Open-Gaps` (it does not yet refuse them). The archive importer and reconciler that
+would confirm `source=rest` rows remain deferred.
 
 REST is used only for the window between the last archive file and the live feed — typically one
 day, and only when the archive is unavailable or the live feed missed a window.
 
-- Cursor: `startTime = last_sealed_open + interval`, `limit = 1000`, repeat until the response is
-  short or reaches `now - seal_lag`.
+- Cursor: `startTime = last contiguous processed window`, `limit = 1000`, following Binance
+  `/api/v3/klines` semantics: `endTime` is inclusive, a full page continues at
+  `last_open + interval`, and a short page means the range is exhausted. A page-cap stop returns
+  `complete=false` plus the first unprocessed window; the next poll resumes there instead of
+  jumping to the wall-clock end. Cursors are tracked per `(symbol, interval)`, so a slow `5m`
+  backfill cannot be skipped by a completed `1s` pass.
+- The page and row clocks use the Binance open time from the raw response, not the filtered
+  zero-trade rows, so a page of empty candles still advances correctly.
 - Budget: `klines` has weight 2 and the published ceiling is 6000 `REQUEST_WEIGHT`/min per IP, so a
   dedicated backfill identity is allocated at most 25% of that (750/min) and stops on the first
   `429`, honouring `Retry-After`. `418` disables the source for the ban duration and raises an
@@ -1696,6 +1767,8 @@ elections are expected and short.
 | Gap | Integration: write a `bar_gaps` row and assert a query overlapping it returns `409` with the bounds; repair it and assert the query succeeds |
 | Crash | SIGKILL the writer during a flush; restart; reopen must serve either the old or the new row, never a torn value |
 | Failover | Kill the writer mid-window; a replacement (same PVC) must replay the spool and produce a bar identical to an uninterrupted run; a replacement with a fresh PVC must resume from the row cursor and produce the same sealed bars |
+| Fence | Integration/live: a higher persisted `bar_state.fence` rejects the stale writer before the insert; the writer clears pending work and holds finality; restart allocates above the durable fence and recovers. Live btcusdt check on 2026-12-01 raised the fence to 99, observed the stale-writer fence, restarted, and observed fence 100 with finality restored. |
+| Spool/PVC | Integration/live: the writer mounts a 1 Gi `ReadWriteOnce` PVC, creates a per-writer day file, and a pod deleted immediately after a fill replays it on restart. Live btcusdt check on 2026-12-01 advanced the durable cursor to 8818 with finality true after the replay. |
 | Sequence | Drop every Nth frame in the hub; a client using `since` must reconstruct the exact end state |
 | API conformance | `GET /klines` output parsed by a Binance client library; defaults, caps, error codes, headers asserted |
 | Differential | Live vs REST for one full day per symbol; every difference must be explainable as a revision |
@@ -1739,8 +1812,9 @@ with its spool PVC, and points both at the DSN. TDengine itself is installed onc
 
 ## 18. Decisions
 
-1. **Bars derive from trades, not from the engine's `Bar` messages.** The engine's bar emission is
-   incomplete by construction (first emit suppressed, no timer); trades are the durable fact and
+1. **Bars derive from trades, not from the engine's `Bar` messages.** The engine's bar emission
+   remains incomplete for history (no timer; a quiet market publishes no bars), even though the
+   fixed 2026-12-01 first-fill emit removed the sparse-window bug; trades are the durable fact and
    make every interval exact. The engine's bars stay as a diagnostic cross-check.
 2. **Sparse storage, dense reads.** Storage keeps only traded windows; one densification
    implementation serves REST, WS and export. This matches measured reference output while keeping

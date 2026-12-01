@@ -467,10 +467,13 @@ The Dockerfile installs CMake 3.31 and builds `--features aeron`. The
 Depth payloads use a 1-based update id (`market_seq + 1`). A subscribe-time
 `depthSnapshot` carries `lastUpdateId`; clients apply Binance rules: drop
 `u <= lastUpdateId`, require `U <= lastUpdateId + 1 <= u` for the first update,
-then `U == previous u + 1`; a `resync` notice means re-snapshot. Because the
-engine emits depth deltas only for entries that change visible depth, the
-service widens a window's `U` to `previous u + 1`, so the range is contiguous
-even when entries in between did not touch the book.
+then `U == previous u + 1`; a `resync` notice means re-snapshot. The engine
+emits one depth message per mutating entry, with an empty level list when no
+visible level changed (rejections, parked stops, no-op purges). The service
+advances the window's `U`/`u` range on an empty delta without publishing an
+empty frame, and widens `U` to `previous u + 1` when a coarser window or the
+other speed already covered intervening ids, so the emitted range stays
+contiguous.
 
 ## 📊 Historical bars (TDengine, phase P0)
 
@@ -483,12 +486,34 @@ that consumes the same typed trade tap as the live feed and stores sparse traded
 client decimal is involved. `30m` and other 5-minute multiples roll up from
 `bars_5m` when present and fall back to `bars_1m`; the `1m` → `5m` → `30m`
 chain has a field-by-field unit test against a direct `1m` → `30m` rollup. Finality (`x`) always comes from the
-event-time watermark, never from a sealed child, so the open 30m window stays open. Run
+deterministic event-time watermark, never from wall time, a heartbeat or a sealed child, so the open
+30m window stays open. Idle STATUS heartbeats and reset snapshots are excluded from the watermark,
+and `/history/status` plus `/ready` expose lag and `authoritative_finality`. TIMESTAMP/BOOL decoding
+is strict, rollup source probes are range-local and return `503` on failure, wholly expired ranges
+return `410` from verified `KEEP`, and a row outside `DECIMAL(38,18)` is quarantined without
+blocking valid siblings. A jump between trade log positions is **not** treated as lost input
+(non-trade Raft entries are normal); only a GAP frame, a typed source-loss/decode signal or a
+dropped history-tap event marks the symbol incomplete. Plain writer lag writes no durable gap.
+Startup and `/history/status` (including read-only replicas) load durable open gaps and hold
+finality while any remain; only an exact sealed-window rewrite closes a local late-window or poison
+gap, so an input-loss range stays open until an explicit exact repair. A failed REST gap close is
+retried on the next poll while the gap stays open. On startup the writer reconciles `bar_state.first_ts`
+with the oldest stored `1s` bar, so a legacy checkpoint seeded from a later observed trade cannot
+make pre-restart history look pre-listing. The retention probe reads
+`information_schema.ins_databases.keep` with the reserved column backtick-quoted. Run
 `./scripts/check-30m-rollup.py` (with `TERMINAL_URL`/`SYMBOL` overrides) to compare the live 30m
 klines against the rollup of their traded 5m children.
 With history on, the service derives klines from trades instead of the engine's
 partial `Bar` frames, seeds the WebSocket subscribe replay from the stored rows
-and publishes the same unchanged `kline` payloads.
+and publishes the same unchanged `kline` payloads. A writable history service is
+rendered as one replica with `Recreate` and an HPA capped at one; the writer
+allocates a monotonic `bar_state.fence` and checks it before and after every
+upsert, so a stale writer is fenced out. The live writer and REST tail share a
+per-symbol merge lock across "read existing rows, upsert missing", so REST cannot
+overwrite a concurrently arrived live row. The REST tail follows Binance
+`/api/v3/klines` pagination and reports an incomplete page-cap result with the
+first unprocessed window; spool replay streams day files and repairs a torn
+tail on open.
 
 `GET /klines?symbol=eurusd&interval=1s&startTime=...&limit=500` returns
 Binance-shaped dense arrays straight from TDengine; empty windows carry the
@@ -508,7 +533,7 @@ cargo run -- --addr 127.0.0.1:24700 \
 skips; it creates and drops its own database.
 
 The OrbStack lab runs a single dnode from
-`k8s_control_plane/deploy/tdengine.yaml` (localhost FQDN, disposable `emptyDir`).
+`k8s_control_plane/deploy/tdengine.yaml` (localhost FQDN, 8 Gi `local-path` PVC).
 `taosadapter` 3.3.6 binds an IPv6-only `:::6041` listener that this IPv4
 ClusterIP cannot reach, so the manifest moves the adapter to 6042 and adds a
 tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to

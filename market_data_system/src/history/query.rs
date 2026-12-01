@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::io;
 
 pub use super::rollup_source_interval;
 
@@ -15,7 +16,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::BarRow;
+use super::FIVE_MIN_MS;
+use super::MIN_MS;
 use super::decimal;
+use super::tdengine::HistoryStore;
 
 #[derive(Clone, Debug)]
 pub struct KlineWindow {
@@ -28,6 +32,61 @@ pub struct KlineWindow {
     /// Close of the last stored bar before the requested range, used to carry
     /// the correct price into the first synthetic window.
     pub initial_close: Option<Fixed>,
+}
+
+/// Selects a rollup source using only rows inside the requested half-open
+/// range. Query failures are propagated; they are never interpreted as an
+/// empty 5m table.
+///
+/// A 5m source is used only when it has data in the range and its newest
+/// `market_seq` is at least the newest 1m child's sequence. This catches a
+/// partially migrated/lagging 5m frontier without relying on table-global data.
+/// The result selects an available source; it does not certify gap-free
+/// coverage. Callers must separately reject known open gaps and wholly expired
+/// ranges before densifying missing windows.
+pub async fn rollup_source_for_range(
+    store: &HistoryStore,
+    interval_ms: u64,
+    symbol: &str,
+    from_us: u64,
+    to_us: u64,
+) -> io::Result<u64> {
+    if super::is_materialized(interval_ms) {
+        return Ok(interval_ms);
+    }
+    if super::tdengine::tdengine_interval(interval_ms).is_none() {
+        return Err(io::Error::other(format!(
+            "unsupported historical interval {interval_ms}ms"
+        )));
+    }
+    let preferred = rollup_source_interval(interval_ms);
+    if preferred != FIVE_MIN_MS {
+        return Ok(MIN_MS);
+    }
+    if !store
+        .has_bars_in_range(FIVE_MIN_MS, symbol, from_us, to_us)
+        .await?
+    {
+        return Ok(MIN_MS);
+    }
+    let preferred = store
+        .latest_bar_in_range(FIVE_MIN_MS, symbol, from_us, to_us)
+        .await?;
+    let fallback = store
+        .latest_bar_in_range(MIN_MS, symbol, from_us, to_us)
+        .await?;
+    Ok(choose_range_rollup_source(
+        preferred.as_ref(),
+        fallback.as_ref(),
+    ))
+}
+
+fn choose_range_rollup_source(preferred: Option<&BarRow>, fallback: Option<&BarRow>) -> u64 {
+    match (preferred, fallback) {
+        (Some(preferred), Some(fallback)) if fallback.seq > preferred.seq => MIN_MS,
+        (None, _) => MIN_MS,
+        _ => FIVE_MIN_MS,
+    }
 }
 
 /// Reference rollup of materialized rows into a coarser interval.
@@ -226,8 +285,25 @@ mod tests {
     use super::*;
     use crate::history::FIVE_MIN_MS;
     use crate::history::MIN_MS;
+    use crate::history::MIN_US;
     use crate::history::decimal;
     use matchengine_raft::order_book::Fixed;
+
+    #[test]
+    fn range_rollup_source_detects_a_lagging_five_minute_frontier() {
+        let mut five = BarRow::new(1_735_689_600_000_000);
+        five.seq = 10;
+        let mut one = BarRow::new(1_735_689_600_000_000 + MIN_US);
+        one.seq = 11;
+        assert_eq!(choose_range_rollup_source(Some(&five), Some(&one)), MIN_MS);
+
+        one.seq = 10;
+        assert_eq!(
+            choose_range_rollup_source(Some(&five), Some(&one)),
+            FIVE_MIN_MS
+        );
+        assert_eq!(choose_range_rollup_source(None, Some(&one)), MIN_MS);
+    }
 
     #[test]
     fn native_bars_keep_microseconds_and_trade_ids() {

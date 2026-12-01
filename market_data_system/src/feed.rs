@@ -131,6 +131,9 @@ pub struct SharedState {
     /// Update id (= `market_seq + 1`) of the last applied diff depth.
     pub last_update_id: u64,
     pub last_ts_ms: u64,
+    /// Highest deterministic feed event time. Unlike `last_ts_ms`, this never
+    /// advances from an idle heartbeat or a reset snapshot's wall-clock stamp.
+    pub event_watermark_ms: u64,
     pub snapshot_seen: bool,
     pub depth_stale: bool,
     /// Local deadline refreshed by every frame (including the idle heartbeat).
@@ -297,6 +300,10 @@ pub struct Stats {
     pub close_code_policy: AtomicU64,
     /// Trades dropped by the best-effort history tap when its queue is full.
     pub history_dropped_events: AtomicU64,
+    /// The same drops attributed to the symbol whose tap failed. The writer
+    /// marks only that symbol incomplete; a global counter would hold every
+    /// symbol's finality after one symbol's queue filled.
+    pub history_dropped_by_symbol: Mutex<HashMap<String, u64>>,
     /// Bar rows dropped when a failed upsert cannot be requeued.
     pub history_dropped_rows: AtomicU64,
     /// Flushes skipped because the per-symbol Lease was held by another writer.
@@ -305,10 +312,39 @@ pub struct Stats {
     pub history_gaps_detected: AtomicU64,
     /// Rows recovered from the REST tail.
     pub history_rest_rows: AtomicU64,
+    /// Poison DECIMAL rows rejected before they can block a later valid batch.
+    pub history_decimal_rejected: AtomicU64,
+    /// Current independent late windows protected from partial overwrite.
+    pub history_blocked_windows: AtomicU64,
+    /// Current symbols whose durable history frontier is behind observation.
+    pub history_lagging_symbols: AtomicU64,
     pub last_ts_ms: AtomicU64,
 }
 
 impl Stats {
+    /// Count one history-tap drop for `symbol`, both globally and per symbol.
+    pub fn note_history_drop(&self, symbol: &str) {
+        self.history_dropped_events.fetch_add(1, Ordering::Relaxed);
+        *self
+            .history_dropped_by_symbol
+            .lock()
+            .expect("history drop lock")
+            .entry(symbol.to_string())
+            .or_default() += 1;
+    }
+
+    /// Drops observed for one symbol. The writer compares this with the value
+    /// it last acted on so only the affected symbol loses authoritative
+    /// finality.
+    pub fn history_dropped_for(&self, symbol: &str) -> u64 {
+        self.history_dropped_by_symbol
+            .lock()
+            .expect("history drop lock")
+            .get(symbol)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn metrics_json(&self, registry: &Registry) -> serde_json::Value {
         json!({
             "connections": self.connections.load(Ordering::Relaxed),
@@ -343,6 +379,9 @@ impl Stats {
                 .load(Ordering::Relaxed),
             "history_gaps_detected": self.history_gaps_detected.load(Ordering::Relaxed),
             "history_rest_rows": self.history_rest_rows.load(Ordering::Relaxed),
+            "bar_decimal_rejected_total": self.history_decimal_rejected.load(Ordering::Relaxed),
+            "history_blocked_windows": self.history_blocked_windows.load(Ordering::Relaxed),
+            "history_lagging_symbols": self.history_lagging_symbols.load(Ordering::Relaxed),
             "last_ts_ms": self.last_ts_ms.load(Ordering::Relaxed),
         })
     }
@@ -381,6 +420,12 @@ impl DepthWindow {
             self.last_seq
                 .map_or(msg.market_seq, |seq| seq.max(msg.market_seq)),
         );
+        // The engine publishes one depth message per entry, including entries
+        // that changed no visible level. Keep the sequence range contiguous
+        // for the next real update, but do not turn a no-op into a WS frame.
+        if updates.is_empty() {
+            return;
+        }
         self.ts_ms = msg.ts_ms;
         self.changed = true;
     }
@@ -475,6 +520,18 @@ impl Feed {
         self
     }
 
+    fn mark_history_incomplete(&self) {
+        if let Some(tx) = &self.history_tx
+            && tx
+                .try_send(HistoryEvent::Incomplete {
+                    symbol: self.symbol.symbol.clone(),
+                })
+                .is_err()
+        {
+            self.stats.note_history_drop(&self.symbol.symbol);
+        }
+    }
+
     /// Asks the engine for a fresh snapshot when the optional transport
     /// requester exists. Returns false when no requester is configured or the
     /// request queue is full.
@@ -526,6 +583,13 @@ impl Feed {
         }
 
         self.stats.source_losses.fetch_add(1, Ordering::Relaxed);
+        // A successful reconnect is a liveness event. The preceding
+        // `Reconnect` already marked the history incomplete if frames could
+        // have been missed; marking again here would permanently poison
+        // finality on a benign reconnect notification.
+        if !matches!(kind, SourceErrorKind::Reconnected) {
+            self.mark_history_incomplete();
+        }
         match kind {
             SourceErrorKind::Decode => {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -692,12 +756,21 @@ impl Feed {
             .last_ts_ms
             .store(message.ts_ms, Ordering::Relaxed);
 
+        let snapshot_bbo = matches!(&message.body, MessageBody::Bbo(_)) && message.sub_seq != 0;
+        let deterministic_event = !heartbeat
+            && !is_snapshot
+            && !snapshot_bbo
+            && message.flags & flags::GAP == 0
+            && !matches!(&message.body, MessageBody::Gap(_));
         {
             let mut state = self.shared.lock().expect("state lock");
             state.last_ts_ms = message.ts_ms;
             state.epoch = message.epoch;
             state.leader_id = message.leader_id;
             state.heartbeat_deadline = Some(std::time::Instant::now() + self.heartbeat_timeout);
+            if deterministic_event {
+                state.event_watermark_ms = state.event_watermark_ms.max(message.ts_ms);
+            }
         }
 
         match &message.body {
@@ -737,9 +810,7 @@ impl Feed {
                         // rejection so /metrics exposes the loss instead of
                         // silently dropping trades.
                         if tx.try_send(event).is_err() {
-                            self.stats
-                                .history_dropped_events
-                                .fetch_add(1, Ordering::Relaxed);
+                            self.stats.note_history_drop(&self.symbol.symbol);
                         }
                     }
                 }
@@ -759,26 +830,28 @@ impl Feed {
             MessageBody::Bar(bar) => {
                 // With history enabled the kline path is derived from trades by
                 // the writer task; engine bars stay as a diagnostic frame only.
-                if self.history_tx.is_some() {
-                    return;
+                if self.history_tx.is_none() {
+                    let closed = message.flags & flags::BAR_CLOSE != 0;
+                    let quote = {
+                        let mut state = self.shared.lock().expect("state lock");
+                        state.bars.insert(bar.interval_ms, bar.clone());
+                        state.record_bar(bar, closed);
+                        state
+                            .bar_quote
+                            .get(&(bar.interval_ms, bar.window_start_ms))
+                            .copied()
+                            .unwrap_or(Fixed::ZERO)
+                    };
+                    let payload =
+                        protocol::kline_payload(&self.symbol, bar, quote, message.ts_ms, closed);
+                    let key = format!("kline_{}", protocol::kline_label(bar.interval_ms));
+                    self.publish(&key, payload);
                 }
-                let closed = message.flags & flags::BAR_CLOSE != 0;
-                let quote = {
-                    let mut state = self.shared.lock().expect("state lock");
-                    state.bars.insert(bar.interval_ms, bar.clone());
-                    state.record_bar(bar, closed);
-                    state
-                        .bar_quote
-                        .get(&(bar.interval_ms, bar.window_start_ms))
-                        .copied()
-                        .unwrap_or(Fixed::ZERO)
-                };
-                let payload =
-                    protocol::kline_payload(&self.symbol, bar, quote, message.ts_ms, closed);
-                let key = format!("kline_{}", protocol::kline_label(bar.interval_ms));
-                self.publish(&key, payload);
             }
             MessageBody::Status(status) => {
+                if message.flags & flags::GAP != 0 {
+                    self.mark_history_incomplete();
+                }
                 {
                     let mut state = self.shared.lock().expect("state lock");
                     state.status = Some(status.clone());
@@ -802,8 +875,20 @@ impl Feed {
             }
             MessageBody::Gap(gap) => {
                 self.stats.gaps.fetch_add(1, Ordering::Relaxed);
+                self.mark_history_incomplete();
                 self.mark_depth_stale("gap", gap.dropped);
             }
+        }
+        if deterministic_event
+            && let Some(tx) = &self.history_tx
+            && tx
+                .try_send(HistoryEvent::Watermark {
+                    symbol: self.symbol.symbol.clone(),
+                    ts_ms: message.ts_ms,
+                })
+                .is_err()
+        {
+            self.stats.note_history_drop(&self.symbol.symbol);
         }
     }
 
@@ -1135,7 +1220,76 @@ fn update_range(first_seq: u64, last_seq: u64, previous: Option<u64>) -> (u64, u
 
 #[cfg(test)]
 mod tests {
+    use super::DepthWindow;
+    use super::Stats;
     use super::update_range;
+    use matchengine_raft::market_data::LevelUpdate;
+    use matchengine_raft::market_data::MarketMessage;
+    use matchengine_raft::market_data::MessageBody;
+    use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
+    use matchengine_raft::order_book::DepthLevel;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::OrderSide;
+
+    fn depth_message(market_seq: u64) -> MarketMessage {
+        MarketMessage {
+            stream: STREAM_DEPTH_DELTA,
+            flags: 0,
+            market_seq,
+            sub_seq: 0,
+            log_index: market_seq + 1,
+            ordinal: 0,
+            epoch: 1,
+            leader_id: 1,
+            ts_ms: 1_200,
+            symbol_id: 0,
+            body: MessageBody::DepthDelta(Vec::new()),
+        }
+    }
+
+    fn level(price: &str, volume: &str) -> LevelUpdate {
+        LevelUpdate {
+            side: OrderSide::Buy,
+            level: DepthLevel {
+                price: price.parse::<Fixed>().unwrap(),
+                volume: volume.parse::<Fixed>().unwrap(),
+                orders: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn empty_depth_updates_keep_the_range_without_a_frame() {
+        let mut window = DepthWindow::default();
+        window.add(&depth_message(3), &[]);
+        assert!(!window.changed, "a no-op is not a frame");
+        assert_eq!(Some(3), window.first_seq);
+        assert_eq!(Some(3), window.last_seq);
+        assert_eq!(0, window.ts_ms, "no-op timestamps do not win");
+
+        window.add(&depth_message(4), &[level("1.084", "3")]);
+        assert!(window.changed);
+        assert_eq!(Some(3), window.first_seq);
+        assert_eq!(Some(4), window.last_seq);
+        assert_eq!(1_200, window.ts_ms);
+    }
+
+    #[test]
+    fn history_drops_are_attributed_per_symbol() {
+        let stats = Stats::default();
+        stats.note_history_drop("eurusd");
+        stats.note_history_drop("eurusd");
+        stats.note_history_drop("btcusd");
+        assert_eq!(
+            stats
+                .history_dropped_events
+                .load(std::sync::atomic::Ordering::Relaxed),
+            3
+        );
+        assert_eq!(stats.history_dropped_for("eurusd"), 2);
+        assert_eq!(stats.history_dropped_for("btcusd"), 1);
+        assert_eq!(stats.history_dropped_for("ethusd"), 0);
+    }
 
     #[test]
     fn update_range_continues_from_the_same_speed_boundary() {

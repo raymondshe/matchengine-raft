@@ -10,7 +10,12 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::BufWriter;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -23,8 +28,93 @@ use super::HistoryTrade;
 use crate::config::history_table_name;
 
 const DAY_MS: u64 = 86_400_000;
+const TAIL_SCAN_BYTES: usize = 64 * 1024;
+const MAX_TAIL_BYTES: u64 = 1024 * 1024;
 
 type Writer = (u64, BufWriter<File>);
+
+/// Finds the last newline at or before `len`, scanning backwards in bounded
+/// chunks instead of loading the whole day file.
+fn last_newline(file: &mut File, len: u64) -> std::io::Result<Option<u64>> {
+    let mut buffer = vec![0u8; TAIL_SCAN_BYTES];
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(buffer.len() as u64);
+        let count = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..count])?;
+        if let Some(position) = buffer[..count].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(Some(start + position as u64));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+/// Repairs one spool file ending:
+/// - a complete JSON record without its trailing newline is kept and terminated;
+/// - a partial/torn record is truncated to the previous newline.
+fn repair_tail(path: &std::path::Path) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let tail_start = last_newline(&mut file, len)?.map_or(0, |position| position + 1);
+    let tail_len = len.saturating_sub(tail_start);
+    if tail_len == 0 {
+        return Ok(());
+    }
+    if tail_len > MAX_TAIL_BYTES {
+        file.set_len(tail_start)?;
+        file.sync_data()?;
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail)?;
+    if serde_json::from_slice::<HistoryTrade>(&tail).is_ok() {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+    } else {
+        file.set_len(tail_start)?;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Repairs every writer file under the spool root. Called before the writer
+/// actor starts, so no local append can race the truncation.
+fn repair_tails(dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let files = match std::fs::read_dir(&path) {
+            Ok(files) => files,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "spool directory scan failed");
+                continue;
+            }
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("trades") {
+                continue;
+            }
+            if let Err(error) = repair_tail(&path) {
+                tracing::warn!(%error, path = %path.display(), "spool tail repair failed");
+            }
+        }
+    }
+    Ok(())
+}
 
 pub struct TradeSpool {
     dir: PathBuf,
@@ -40,6 +130,7 @@ impl TradeSpool {
     pub fn open(dir: impl Into<PathBuf>, days: u64, writer_id: &str) -> std::io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        repair_tails(&dir)?;
         Ok(Self {
             dir,
             days: days.max(1),
@@ -178,13 +269,38 @@ impl TradeSpool {
         files.sort();
         let mut by_position: BTreeMap<(u64, u32), HistoryTrade> = BTreeMap::new();
         for path in files {
-            let content = std::fs::read_to_string(path)?;
-            for line in content.lines() {
+            let file = File::open(&path)?;
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line)?;
+                if read == 0 {
+                    break;
+                }
                 if line.trim().is_empty() {
                     continue;
                 }
-                let trade: HistoryTrade =
-                    serde_json::from_str(line).map_err(std::io::Error::other)?;
+                let trade: HistoryTrade = match serde_json::from_str(&line) {
+                    Ok(trade) => trade,
+                    Err(error) if !line.ends_with('\n') => {
+                        // A replacement pod can observe the last append after
+                        // the JSON bytes but before the newline. That record is
+                        // incomplete for replay; the next restart repairs it.
+                        tracing::warn!(
+                            %error,
+                            path = %path.display(),
+                            "ignoring torn spool tail"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(std::io::Error::other(format!(
+                            "invalid spool record in {}: {error}",
+                            path.display()
+                        )));
+                    }
+                };
                 if from_ms.is_some_and(|from| trade.ts_ms < from)
                     || to_ms.is_some_and(|to| trade.ts_ms >= to)
                     || through.is_some_and(|cursor| (trade.log_index, trade.ordinal) > cursor)
@@ -329,6 +445,76 @@ mod tests {
             ordinal,
             market_seq: log_index,
         }
+    }
+
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn spool_repairs_a_torn_tail_on_open() {
+        let dir = temp_dir("md-spool-torn");
+        let mut spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        spool.append(&trade("eurusd", 100, 1, 0)).unwrap();
+        spool.append(&trade("eurusd", 100, 2, 0)).unwrap();
+        spool.sync().unwrap();
+        let path = spool.path("eurusd", 100);
+        drop(spool);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"log_index":3"#).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        assert_eq!(spool.replay("eurusd", None).unwrap().len(), 2);
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.ends_with('\n'));
+        assert!(!content.contains(r#""log_index":3"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_replay_ignores_a_torn_tail_without_startup_repair() {
+        let dir = temp_dir("md-spool-torn-read");
+        let mut spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        spool.append(&trade("eurusd", 100, 1, 0)).unwrap();
+        spool.append(&trade("eurusd", 100, 2, 0)).unwrap();
+        spool.sync().unwrap();
+        let path = spool.path("eurusd", 100);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"log_index":3"#).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(spool.replay("eurusd", None).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_repair_keeps_a_complete_unterminated_record() {
+        let dir = temp_dir("md-spool-unterminated");
+        let mut spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        spool.append(&trade("eurusd", 100, 1, 0)).unwrap();
+        spool.append(&trade("eurusd", 100, 2, 0)).unwrap();
+        spool.sync().unwrap();
+        let path = spool.path("eurusd", 100);
+        drop(spool);
+        let mut content = std::fs::read(&path).unwrap();
+        assert_eq!(content.last(), Some(&b'\n'));
+        content.pop();
+        std::fs::write(&path, &content).unwrap();
+
+        let spool = TradeSpool::open(&dir, 2, "writer-a").unwrap();
+        assert_eq!(spool.replay("eurusd", None).unwrap().len(), 2);
+        let repaired = std::fs::read(&path).unwrap();
+        assert_eq!(repaired.last(), Some(&b'\n'));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

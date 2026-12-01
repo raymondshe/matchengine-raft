@@ -4,9 +4,9 @@
 
 Audited `market_data_system/` and its rendered deployment path in `k8s_control_plane/`, with emphasis on WebSocket/API abuse, async correctness, ingestion recovery, TDengine history, leases, REST tail, deployment controls, tests, and observability. The audit itself changed no production source; subsequent remediation is recorded separately under “Remediated findings (history)” and in `TODO.md`. The pre-existing modification to `market_data_system/benches/ws_fanout.rs` was left untouched by the audit; neither the fan-out benchmark nor the soak/stress workload was run as part of the audit. The separate `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md` report appeared during the audit and was read only as corroborating context; the original findings below remain based on code, existing tests, and the isolated probes listed here.
 
-**Current verdict: request changes before treating the implementation as production-ready.** The original audit found 4 blocking, 37 important and 7 suggestion-level findings. The 2026-11-30 working tree remediates all four blocking findings and MDS-SQL05; **36 important findings and 7 suggestions remain open**. Remediated findings are preserved under “Remediated findings (history)” rather than counted as active work.
+**Current verdict: request changes before treating the implementation as production-ready.** The original audit found 4 blocking, 37 important and 7 suggestion-level findings. Commit `eedf9e1` remediates all four blocking findings, MDS-I18 and MDS-SQL05; the 2026-12-01 working tree additionally remediates MDS-I01, MDS-I02, MDS-SQL03, MDS-SQL08, MDS-SQL09, MDS-I06, MDS-I07, MDS-I08, MDS-I19 and MDS-SQL04. **25 important findings and 7 suggestions remain open**. Remediated findings are preserved under “Remediated findings (history)” rather than counted as active work.
 
-**Remediation status (2026-11-30, working tree):** MDS-B01–B04 and MDS-SQL05 are fixed and covered by regression tests; they are not yet committed or deployed. B01 now rejects zero/unsupported historical intervals before arithmetic or store access. B02 adds typed source-loss/reconnect/decode signals, stale-depth gating, coalesced snapshot requests and boundary-checked recovery. B03 re-derives late windows from exact retained fills and leaves stored rows unchanged when exact inputs are unavailable. B04 advances per-interval durable cursors only after successful upserts, holds/rewinds finality while lagging, reconciles startup cursors against actual rows, and mounts a bounded 1 Gi writer-spool PVC. TDengine write acknowledgement is also tightened (MDS-SQL05): non-2xx statuses and successful responses missing `code` are rejected, so they cannot advance the durable frontier. The operator applies/prunes that PVC with a market-data-only selector so shard data PVCs cannot be selected. Remaining important and SQL findings are still open.
+**Remediation status (2026-12-01):** MDS-B01–B04, MDS-I18 and MDS-SQL05 are fixed in commit `eedf9e1`; MDS-I01, MDS-I02, MDS-SQL03, MDS-SQL08 and MDS-SQL09 are fixed in the 2026-12-01 working tree. All are covered by regression tests and were deployed to the OrbStack lab on TDengine 3.3.6.13 (`matchengine-marketdata:history-arm64-v17`) for live end-to-end validation, which found and fixed two deployment-only defects (see the live addendum below). B01 now rejects zero/unsupported historical intervals before arithmetic or store access. B02 adds typed source-loss/reconnect/decode signals, stale-depth gating, coalesced snapshot requests and boundary-checked recovery. B03 re-derives late windows from exact retained fills and leaves stored rows unchanged when exact inputs are unavailable. B04 advances per-interval durable cursors only after successful upserts, holds/rewinds finality while lagging, reconciles startup cursors against actual rows, and mounts a bounded 1 Gi writer-spool PVC. TDengine write acknowledgement is also tightened (MDS-SQL05): non-2xx statuses and successful responses missing `code` are rejected, so they cannot advance the durable frontier. The operator applies/prunes that PVC with a market-data-only selector so shard data PVCs cannot be selected. The B03 exact-identity and B04 readiness/finality caveats are now closed in the 2026-12-01 working tree; the remaining important/SQL findings are still open. A verifier pass over the B03/B04 work closed four follow-ups in the same tree: trade-log adjacency no longer fabricates gaps (MDS-I05), plain writer lag no longer writes durable gaps, only exact sealed-window rewrites close repairable local gaps while input-loss ranges stay open, `/history/status` reads durable open gaps even on read-only replicas, a benign `Reconnected` signal no longer poisons finality, and tap drops are attributed per symbol instead of globally. Follow-up hardening in the same tree also gives every independent source loss its own durable range (repairing the first cannot clear a later one), bounds the `bar_last_ord` cursor to TDengine `INT` (`i32::MAX`) so a blocked window at `(1,0)` cannot make `bar_state` unreadable, and makes a failed REST gap close independently retryable on the next poll (MDS-I08, partial). The 2026-12-01 #3 batch closes the remaining fence/recovery findings: MDS-I06 adds a monotonic `bar_state.fence` with pre/post upsert checks plus a one-replica `Recreate`/HPA-max-1 writer gate; MDS-I07 returns an explicit incomplete page-cap result and resumes at the first unprocessed Binance window per interval; MDS-I08 serializes REST and live read/upsert through a per-symbol lock; MDS-I19 streams spool files and repairs a torn tail on open; MDS-SQL04 allocates strictly increasing audit timestamps. Market-data 85 lib + 19 history + 19 WebSocket tests and k8s-control-plane 247 tests pass; fmt and clippy pass.
 
 Severity meanings:
 
@@ -40,8 +40,7 @@ The existing suite is useful functional coverage, but it does not exercise the s
 # Remediated findings (history)
 
 The following findings are retained for audit history and regression context.
-They are **fixed in the 2026-11-30 working tree**, with normal CI tests covering
-the remediation; they have not yet been committed or deployed.
+The blockers and MDS-I18/MDS-SQL05 are **fixed in commit `eedf9e1`**; MDS-I01, MDS-I02, MDS-SQL03, MDS-SQL08, MDS-SQL09, MDS-I06, MDS-I07, MDS-I08, MDS-I19 and MDS-SQL04 are **fixed in the 2026-12-01 working tree**. Normal CI tests cover every remediation. Live OrbStack validation on btcusdt exercised the `bar_state.fence` migration, stale-writer rejection, restart recovery, the one-replica `Recreate`/RWO-PVC rollout and spool replay; the REST page-cap and torn-tail paths remain unit/integration-tested.
 
 ## MDS-B01 — `interval=0ms` causes a remote divide-by-zero panic
 
@@ -96,27 +95,77 @@ the remediation; they have not yet been committed or deployed.
 - **Regression test:** mock `200 {}`, `200 {"desc":"..."}`, and `500 {"code":0}`; all must return an error and leave the durable cursor unchanged.
 
 
-# Important findings
+## MDS-I18 — Malformed feed frames are dropped without a gap or completeness signal
+
+- **Severity/category:** important · correctness/observability
+- **Status:** confirmed defect by code path.
+- **Evidence:** `market_data_system/src/nats_source.rs:112-120`; `market_data_system/src/aeron_source.rs:345-362`; `market_data_system/src/source.rs:184-206`; `market_data_system/src/feed.rs:468-471`.
+- **Failure scenario:** malformed NATS/Aeron/JSONL input is logged or emitted as `Err` and skipped. Later valid frames/heartbeats restore readiness, but the missing trade/delta is never recorded. A single corrupt frame can therefore create a permanently incomplete book or tape with no `gaps`/`resyncs` counter.
+- **Current controls:** transport decoders reject malformed data rather than panicking, and logs retain local evidence. There is no structured decode-error metric or recovery action.
+- **Fix:** count decode errors by source/symbol, treat depth-affecting errors as a loss signal, mark stale/resync, and expose the counter in `/metrics` and alerts.
+- **Regression test:** inject malformed input between valid snapshot/delta/trade frames and assert resync plus `decode_errors`/gap metrics.
 
 ## MDS-I01 — TDengine timestamp strings decode as zero in state and gap tables
 
 - **Severity/category:** important · correctness
 - **Status:** confirmed defect; runtime reproduced.
+- **Remediation (2026-12-01, working tree):** every TIMESTAMP column in bar, state and gap decoding now goes through one strict `timestamp_us` decoder that accepts exact microseconds or RFC3339/ISO-8601 with a timezone and rejects null, missing, wrong-type, floating-point, pre-epoch and timezone-less values. `bar_gaps.open` now requires a JSON boolean. Unit tests cover ISO strings, numeric values, booleans, nulls and wrong types; live TDengine 3.3.6.13 remains required.
 - **Evidence:** `market_data_system/src/history/state.rs:47-92,175-198`; compare the working timestamp decoder in `market_data_system/src/history/tdengine.rs:417-465`.
 - **Failure scenario:** `u64_at` only accepts JSON numbers. TDengine REST returns TIMESTAMP values as strings such as `2023-11-14T22:13:20.000000Z`. Consequently `sealed_through_us`, `first_ts_us`, gap bounds, and `noticed_us` become zero. `/bars` falls back to wall time, REST tail starts at the epoch, and `X-Bar-Open-Gaps` filtering sees `0..0`, hiding real gaps.
 - **Current controls:** numeric cursor/revision fields still parse, which is why the happy-path integration test can pass. The bar-row decoder handles timestamps, but state/gap accessors do not use it.
 - **Fix:** use one strict timestamp decoder for every TDengine TIMESTAMP column, or cast timestamps to an exact numeric representation in these queries. Fail the query if a required timestamp is not parseable.
 - **Regression test:** mock REST rows with ISO timestamp strings; assert exact state/gap microseconds and headers. Add a real-TDengine gated case.
 
+
 ## MDS-I02 — Bar sealing and `/klines` finality use wall-clock time, not the event-time watermark
 
 - **Severity/category:** important · correctness
 - **Status:** confirmed defect by code path.
+- **Remediation (2026-12-01, working tree):** the feed now advances a deterministic `event_watermark_ms` only for trade/depth/bar/status events, excluding idle heartbeats, reset snapshots and GAP frames. The builder seals only from that event-time watermark plus `seal_lag_ms`; `seal_due` no longer reads a clock, and `/klines`/`/bars` derive finality from the durable `bar_state.sealed_through_us` (lowered while the writer reports lag). `/history/status` and `/ready` expose the watermark, lag, blocked windows and `authoritative_finality`. Tests stop the feed and advance wall time to prove no seal, then resume with a newer event watermark and prove normal sealing.
 - **Evidence:** `market_data_system/src/history/builder.rs:109-133`; `market_data_system/src/history/runtime.rs:309-318,442-447`; `market_data_system/src/server.rs:451-455,614-623`; `market_data_system/src/history/query.rs:116-133,215-219`.
 - **Failure scenario:** `seal_due(now_us())` is driven by `SystemTime`, and `/klines` computes `sealed_through = now - seal_lag`. If the feed stops, wall time eventually seals open windows and `x=true` is served even though no newer replicated event proves the window complete. `/bars` attempts a durable watermark but falls back to wall time when state is absent/zero (see MDS-I01).
 - **Current controls:** feed heartbeat freshness makes `/ready` false, but history queries and the writer do not gate sealing on it. The design's event-time watermark is not tapped into the history writer.
 - **Fix:** feed the replicated status/watermark into the writer and readers; seal only from event time plus lag. On stale feed, keep open windows non-final and return the documented retry/conflict response.
 - **Regression test:** stop the feed, advance the test clock, and assert no open window becomes sealed/final; resume with a newer watermark and assert normal sealing.
+
+
+## MDS-SQL03 — 5m rollup source selection is global and fails open on query errors
+
+- **Severity/category:** important · correctness/availability
+- **Status:** confirmed defect by code path.
+- **Remediation (2026-12-01, working tree):** `has_bars` is now `io::Result<bool>`; range-local `has_bars_in_range` and `latest_bar_in_range` drive `query::rollup_source_for_range`, and `/klines`/`/bars` propagate probe failures as `503`. A 5m source is selected only when it has rows in the requested range and its newest `seq` is not behind the 1m frontier. Tests inject probe errors and assert `503` with no silent fallback.
+- **Evidence:** `market_data_system/src/history/tdengine.rs:229-238` returns `false` both for an empty table and for every error. `/klines` uses that table-global boolean at `market_data_system/src/server.rs:450-462`; `/bars` selects 5m without any availability check at `server.rs:694-698`.
+- **Scenario:** a partially migrated store has an old 5m row but recent data only in 1m. A recent 30m request chooses 5m, receives no relevant children, and densification fabricates flat bars despite valid 1m data. Separately, a timeout/permission/corruption error on the 5m probe is treated as “empty,” silently downgrading to 1m instead of returning `503`.
+- **Current mitigation:** `/klines` falls back when the whole 5m subtable is empty, and 1m is normally materialized. Neither handles range coverage nor distinguishes an error from emptiness; `/bars` lacks even the global fallback (also noted under MDS-S06).
+- **Recommendation:** make the probe return a tri-state `Result<bool>`, propagate errors, and choose the source per requested range/coverage. If neither source covers the range, return a typed incomplete-history response rather than synthesizing over known missing children.
+- **Regression test:** seed only old 5m data plus recent 1m data and query the recent range; inject a 5m probe error and assert `503` with no silent 1m answer.
+
+
+## MDS-SQL08 — Expired history is served as plausible synthetic bars instead of `410`
+
+- **Severity/category:** important · correctness/API contract
+- **Status:** confirmed defect by code path.
+- **Remediation (2026-12-01, working tree):** `HistoryStore::verified_retention` reads `information_schema.ins_databases.keep`, accepts only a positive day count or three identical tiers, and fails closed on malformed or missing metadata. `/klines` and `/bars` return `410` with `X-Bar-Retention-Days` for wholly expired ranges, while ranges ending at or before `bar_state.first_ts` keep the documented pre-listing empty response. Tests cover expired versus pre-listing ranges and malformed KEEP rows.
+- **Evidence:** `keep_days` is used only in `CREATE DATABASE` (`market_data_system/src/history/tdengine.rs:97-103`). The `/klines` range/query/response path (`server.rs:470-555`) and `/bars` path (`server.rs:700-788`) never compare the request with a retention boundary, despite the documented `410` contract at `docs/HISTORICAL_BARS.md:1326-1328`.
+- **Scenario:** a request older than KEEP finds no stored rows. With no earlier close, densification emits zero-priced flat bars (or carries an available prior close forward), making expired data look like a legitimate no-trade period. `/bars` cannot distinguish pre-listing emptiness from data that aged out.
+- **Current mitigation:** TDengine enforces KEEP, and `bar_state.first_ts` exists, but the query path does not use either to classify the range. MDS-I01 can also make `first_ts` zero.
+- **Recommendation:** verify the database KEEP at startup, compute the exact oldest retained boundary, and return `410` with `X-Bar-Retention-Days` for ranges wholly outside it. Use a trustworthy `first_ts` to distinguish pre-listing ranges. Define boundary behavior for ranges that straddle retention.
+- **Regression test:** configure a short KEEP or mock verified retention metadata; query before the boundary and assert `410`, while a pre-listing range still returns the documented empty result.
+
+
+## MDS-SQL09 — The documented pre-write DECIMAL range guard does not exist
+
+- **Severity/category:** important · correctness/availability
+- **Status:** confirmed defect by code path.
+- **Remediation (2026-12-01, working tree):** `decimal::validate_bar` checks all eight `DECIMAL(38,18)` fields plus TIMESTAMP/BIGINT/INT storage bounds before SQL construction and returns a typed row/field error. `HistoryStore::upsert` validates first, `upsert_valid_rows` filters siblings, and `flush_one` quarantines a poison row with a gap and `bar_decimal_rejected_total` while persisting valid rows. Tests cover exact positive/negative boundaries, 21-integer-digit overflow and sibling persistence.
+- **Evidence:** `decimal::to_sql` formats any `Fixed` without checking the `DECIMAL(38,18)` bound (`market_data_system/src/history/decimal.rs:20-27`). The bound check exists only in the read/REST parser (`decimal.rs:66-72`). `row_values` emits every value directly (`tdengine.rs:358-390`) and `upsert` performs no validation (`tdengine.rs:199-211`), contrary to `docs/HISTORICAL_BARS.md:1129-1132`.
+- **Scenario:** a malformed feed/import or cumulative volume above `10^20` creates one poison row. TDengine rejects the statement; the runtime requeues it and retries (`runtime.rs:1065-1098`), so the poison row can repeatedly fail its interval batch and block later valid history. No `bar_decimal_rejected_total` is incremented.
+- **Current mitigation:** TDengine returns a decimal-overflow error rather than silently rounding, retries are logged, and the pending map is capped. Those controls bound damage but do not isolate the bad row or implement the promised guard.
+- **Recommendation:** validate every row before SQL construction, quarantine/reject the offending row with a gap and metric, and never include it in a batch with valid rows. Test the exact positive/negative `DECIMAL(38,18)` boundaries and aggregate overflow.
+- **Regression test:** inject a 21-integer-digit price and an overflowing cumulative volume; assert a controlled row-level rejection/metric and that subsequent valid rows still persist.
+
+
+# Important findings
 
 ## MDS-I03 — `/bars` permits unbounded TDengine work and response amplification
 
@@ -141,42 +190,47 @@ the remediation; they have not yet been committed or deployed.
 ## MDS-I05 — Gap detection creates false gaps, while known gaps are not fail-closed
 
 - **Severity/category:** important · correctness/observability
-- **Status:** confirmed defect by code path.
-- **Evidence:** `market_data_system/src/history/runtime.rs:224-260`; `market_data_system/src/server.rs:568-584,775-778`; `market_data_system/src/history/state.rs:158-198`.
+- **Status:** partially remediated in the 2026-12-01 working tree; query refusal and interval-scoped gap identity remain.
+- **Evidence:** `market_data_system/src/history/runtime.rs:700-740,1120-1220`; `market_data_system/src/server.rs:369-467`; `market_data_system/src/history/state.rs:158-230`.
 - **Failure scenario:** the writer treats a jump between consecutive **trade** log positions as lost frames. Non-trade Raft entries legitimately sit between trades, so ordinary order/cancel/config activity records false open gaps. Conversely, `/klines` never checks `bar_gaps`, and `/bars` only adds a best-effort header that clients may ignore; synthetic flat bars can be served across known missing ranges. MDS-I01 also makes real gap bounds disappear.
 - **Current controls:** `history_gaps_detected` and `X-Bar-Open-Gaps` provide diagnostics, and the code comments acknowledge queries are not refused yet. They do not meet a no-silent-holes contract.
-- **Fix:** detect holes from a contiguous feed/status watermark or engine event cursor, not log-index adjacency between trades. Make gap reads bounded and exact; return `409` with bounds for affected ranges until repaired, or expose an explicit per-bar completeness field that cannot be ignored.
-- **Regression test:** trades at log 1 and log 5 with known non-trade entries produce no gap; an actual dropped trade does. A query overlapping a stored gap returns `409`, then succeeds after an idempotent close.
+- **Remediation (2026-12-01, working tree):** trade-log adjacency no longer records a gap; only the engine GAP frame, a typed source-loss/decode signal, or a dropped history-tap event can mark inputs incomplete. A plain writer lag (pending rows or a retryable flush failure) holds finality but writes no durable gap. Loss ranges are deliberately never exactly one materialized window wide, so the writer closes only exact **sealed-window** rewrites (late-window and poison repairs, including gaps loaded at startup) and leaves input-loss ranges open until an exact repair closes them. Startup loads every open gap; `/history/status` re-reads the durable gap table even on a read-only replica and returns `503` on a read failure; `input_incomplete`, `open_gap_count` and up to 16 `open_gaps` are exposed, and any open gap holds `authoritative_finality`. A benign `Reconnected` signal no longer marks history incomplete, and tap drops are counted per symbol so one symbol cannot poison another's finality. Regression tests cover log 1→5 with non-trade entries, a real GAP signal, a single-window gap closing across restart, an unrelated multi-window gap surviving a full replay, read-only durable-gap status, benign reconnect, and per-symbol drop attribution.
+- **Remaining:** `/klines`/`/bars` still do not return `409` for ranges overlapping an open gap, and `bar_gaps` still lacks the documented interval/reason/detail columns, so a 1s hole is reported identically to a 5m hole and cannot be repaired precisely. A real source-loss gap is therefore held fail-closed until an explicit exact repair; the REST tail currently closes only its own bracket and does not prove every interval.
+- **Fix (remaining):** add interval/reason/detail (idempotent `ALTER STABLE ... ADD COLUMN` or a new stable), return `409` with bounds for affected ranges until repaired, or expose an explicit per-bar completeness field that cannot be ignored.
+- **Regression test:** a query overlapping a stored gap returns `409`, then succeeds after an idempotent close.
 
 ## MDS-I06 — Lease coordination is advisory but the stale writer can still overwrite newer state
 
 - **Severity/category:** important · correctness/concurrency
-- **Status:** confirmed defect by code path; split-brain impact is a deployment-dependent risk.
+- **Status:** remediated in the 2026-12-01 working tree.
 - **Evidence:** `market_data_system/src/history/lease.rs:121-142,284-332,395-429`; `market_data_system/src/history/runtime.rs:224-331,372-410`; `market_data_system/src/history/tdengine.rs:196-211`; `k8s_control_plane/src/model.rs:1081-1092`; `k8s_control_plane/src/render.rs:1785-1827`.
 - **Failure scenario:** the ownership flag is checked before an awaited upsert, with no fencing token or compare-and-set at TDengine. A partitioned old writer can complete an in-flight write after a replacement takes the Lease. While not owner, the old writer still advances in-memory cursors/builders and retains `pending`; if it reacquires, it can flush stale aggregates over newer rows. Clock skew can also make `can_take_over` expire a live holder early. Writer services are not prevented from scaling above one replica.
 - **Current controls:** resourceVersion protects the Lease object, and flags gate most flushes/state writes. They do not fence DB writes, clear stale pending state, or enforce a single writer replica.
+- **Remediation (2026-12-01):** `bar_state` gained a monotonic `fence BIGINT`; startup allocates `max(fence)+1` and every bar upsert calls `upsert_fenced`, checking the durable fence before and after the INSERT. A stale writer gets `PermissionDenied`, clears pending/blocked work, holds finality and requires a restart to rebuild from durable rows. Writable history is rendered as one replica with `strategy: Recreate` and an HPA capped at one. The fence is a pre/post storage guard, not an atomic compare-and-set; the one-replica gate bounds the race window.
 - **Fix:** add a monotonically increasing fencing epoch and reject stale writes at the storage boundary (or serialize through a single fenced writer); on lease loss stop/rebuild builder state from durable rows; clear pending work; force writer HPA/Deployment max replicas to one until fencing exists.
-- **Regression test:** pause renewal, let another identity acquire, complete the old in-flight upsert, and assert the stale row is rejected. Test reacquire after loss does not replay stale pending aggregates.
+- **Regression test:** `stale_writer_fence_is_rejected` and `stale_writer_fence_is_rejected_before_the_insert` cover the durable-fence comparison; `fencing_clears_pending_and_holds_finality` covers the writer-state cleanup. A live higher-fence rejection and restart recovery were validated on btcusdt; a true concurrent two-writer split-brain remains a lab acceptance item.
 
 ## MDS-I07 — REST tail advances its high-water mark after hitting the page cap
 
 - **Severity/category:** important · correctness
-- **Status:** confirmed defect by code path.
+- **Status:** remediated in the 2026-12-01 working tree.
 - **Evidence:** `market_data_system/src/history/rest.rs:48-49,257-319,348-429`.
 - **Failure scenario:** `backfill` stops after `MAX_PAGES_PER_POLL = 64` but reports only the number written, not whether it reached `to_ms`. If the upstream budget still has tokens, `spawn` treats the poll as complete and advances `last_end` to `to_us`. A long outage/first backfill can therefore skip the unprocessed tail permanently. With MDS-I01, the initial range can begin at the epoch, making this especially easy to hit.
 - **Current controls:** request-weight budgeting and retrying while throttled/failed help, but a successful truncated page loop is indistinguishable from completion.
+- **Remediation (2026-12-01):** `backfill` returns `BackfillOutcome { written, complete, resume_from_us }`. The loop follows Binance `/api/v3/klines` semantics: `endTime` is inclusive, a full page continues at `last open + interval`, and a short page completes the range. A page-cap stop returns the first unprocessed window, and `spawn` tracks a separate cursor per `(symbol, interval)` and advances only over the contiguous processed prefix.
 - **Fix:** return an explicit `complete/reached_end` result and advance the cursor only to the last contiguous processed boundary. Persist the cursor or recompute from durable state after restart.
-- **Regression test:** mock more than 64 pages within budget; assert the next poll resumes at the first unprocessed timestamp rather than jumping to `to_us`.
+- **Regression test:** `page_cap_reports_the_first_unprocessed_window` mocks two pages per poll and asserts the second poll resumes at the first unprocessed Binance window rather than jumping to `to_us`.
 
 ## MDS-I08 — REST backfill can overwrite a concurrently written live row and can leave gaps open forever
 
 - **Severity/category:** important · correctness/concurrency
-- **Status:** confirmed defect by code path.
-- **Evidence:** `market_data_system/src/history/rest.rs:277-345`; `market_data_system/src/history/runtime.rs:266-287,503-559`.
+- **Status:** remediated in the 2026-12-01 working tree.
+- **Evidence:** `market_data_system/src/history/rest.rs:257-470`; `market_data_system/src/history/runtime.rs:266-287,503-559`.
 - **Failure scenario:** REST checks existing rows and later upserts missing rows while the live writer runs independently. A live row inserted between the check and REST upsert is overwritten without a revision. Separately, if the closing `append_gap(..., false)` fails after a successful REST upsert, the next poll sees the row as already known, skips `persist_group`, and never retries the close.
 - **Current controls:** Lease ownership is shared by both tasks but does not serialize them; the comment “live rows are never replaced” is not enforced atomically. Audit rows are not written for REST/live conflicts.
-- **Fix:** merge under a per-symbol writer lock or use conditional/fenced storage operations; compare source/cursor before overwrite and route differences through revision auditing. Make gap closure idempotently retryable from known repaired ranges.
-- **Regression test:** inject a live upsert between REST read and write; assert live authority/revision behavior. Fail the gap-close write once; rerun and assert the gap closes.
+- **Remediation (2026-12-01):** the live writer and REST tail share a per-symbol `MergeLocks` mutex across the complete “read existing rows → filter missing → upsert → close gap” sequence. REST cannot observe an absent row, pause, and then overwrite a live insert; the live flush waits for the same lock. The failed-close retry remains in place, and both paths write through `upsert_fenced`.
+- **Fix (applied):** merge under a per-symbol writer lock or use conditional/fenced storage operations; compare source/cursor before overwrite and route differences through revision auditing.
+- **Regression test:** `rest_waits_for_the_symbol_merge_lock_before_touching_the_store` holds the shared lock and asserts REST issues no store read/write until it is released; `failed_gap_close_is_retried_on_the_next_poll` covers the close retry.
 
 ## MDS-I09 — The service boundary has no Origin/Host/per-IP policy, and the Ingress is catch-all
 
@@ -268,25 +322,16 @@ the remediation; they have not yet been committed or deployed.
 - **Fix:** validate `symbol_id`, stream id, and body/stream compatibility before dedupe/apply; reject duplicate symbol ids and unsafe/ambiguous NATS prefixes at startup; quarantine mismatches and mark the symbol unready.
 - **Regression test:** send a valid wire message with the wrong symbol id/stream/body and assert rejection, a metric increment, and no client payload.
 
-## MDS-I18 — Malformed feed frames are dropped without a gap or completeness signal
-
-- **Severity/category:** important · correctness/observability
-- **Status:** confirmed defect by code path.
-- **Evidence:** `market_data_system/src/nats_source.rs:112-120`; `market_data_system/src/aeron_source.rs:345-362`; `market_data_system/src/source.rs:184-206`; `market_data_system/src/feed.rs:468-471`.
-- **Failure scenario:** malformed NATS/Aeron/JSONL input is logged or emitted as `Err` and skipped. Later valid frames/heartbeats restore readiness, but the missing trade/delta is never recorded. A single corrupt frame can therefore create a permanently incomplete book or tape with no `gaps`/`resyncs` counter.
-- **Current controls:** transport decoders reject malformed data rather than panicking, and logs retain local evidence. There is no structured decode-error metric or recovery action.
-- **Fix:** count decode errors by source/symbol, treat depth-affecting errors as a loss signal, mark stale/resync, and expose the counter in `/metrics` and alerts.
-- **Regression test:** inject malformed input between valid snapshot/delta/trade frames and assert resync plus `decode_errors`/gap metrics.
-
 ## MDS-I19 — Spool recovery is fragile and the rendered writer spool is ephemeral/unbounded
 
 - **Severity/category:** important · correctness/performance/deployment
-- **Status:** confirmed defects and deployment risk.
+- **Status:** remediated in the 2026-12-01 working tree.
 - **Evidence:** `market_data_system/src/history/spool.rs:96-129,131-163,176-199`; `market_data_system/src/history/runtime.rs:176-201`; `k8s_control_plane/src/render.rs:1588-1592,1671-1681`; `market_data_system/src/config.rs:115-118`.
 - **Failure scenario:** replay reads each whole file with `read_to_string` and collects all retained trades into a `Vec`, so seven days of high-volume trades can exhaust memory/startup time. A torn final JSON line makes startup fail indefinitely; there is no valid-prefix truncation. Append/sync errors are only logged, not surfaced as a health/metric failure. The default `/tmp` `emptyDir` has no size limit or PVC, allowing node disk pressure and losing same-pod recovery on replacement.
 - **Current controls:** a blocking actor keeps file I/O off Tokio workers, fsync runs on a cadence, retention pruning exists, and TDengine remains the system of record. These do not provide torn-tail recovery, bounded replay, or durable writer-local storage.
+- **Remediation (2026-12-01):** replay streams each day file with `BufReader` instead of `read_to_string`, so memory is bounded by one line. `TradeSpool::open` repairs each writer file's tail before the actor starts: a complete JSON line missing only its newline is terminated, a partial record is truncated to the previous newline, and replay defensively skips a torn final line. The 1 Gi `ReadWriteOnce` spool PVC is retained for the one-replica writer.
 - **Fix:** stream replay with byte/row limits, validate/truncate a torn tail, persist a checksum/commit marker, expose spool errors/lag, mount a size-limited PVC for writers, and alert before disk saturation.
-- **Regression test:** partial final line plus valid prefix reopens cleanly; replay a large spool under a memory bound; render-test PVC/sizeLimit and simulate append/fsync failure.
+- **Regression test:** `spool_repairs_a_torn_tail_on_open`, `spool_replay_ignores_a_torn_tail_without_startup_repair` and `spool_repair_keeps_a_complete_unterminated_record` cover the valid-prefix and repaired-tail paths; the PVC render test remains.
 
 ## MDS-I20 — `--tdengine-auto-create=false` still performs DDL and metadata writes
 
@@ -456,25 +501,16 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 - **Recommendation:** add `replica`, `vgroups`, `keepDays` and `autoCreate` to `MarketDataHistory`; render the corresponding flags; require `replica=3` in the production profile; and verify existing database precision/KEEP/replica/cache settings before serving. Keep DDL in a migration/job path for production.
 - **Regression test:** render a production history service and assert the exact TDengine flags; pre-create a `REPLICA 1` database and assert startup refuses it under a `REPLICA 3` expectation.
 
-### MDS-SQL03 — 5m rollup source selection is global and fails open on query errors
-
-- **Severity/category:** important · correctness/availability
-- **Status:** confirmed defect by code path.
-- **Evidence:** `market_data_system/src/history/tdengine.rs:229-238` returns `false` both for an empty table and for every error. `/klines` uses that table-global boolean at `market_data_system/src/server.rs:450-462`; `/bars` selects 5m without any availability check at `server.rs:694-698`.
-- **Scenario:** a partially migrated store has an old 5m row but recent data only in 1m. A recent 30m request chooses 5m, receives no relevant children, and densification fabricates flat bars despite valid 1m data. Separately, a timeout/permission/corruption error on the 5m probe is treated as “empty,” silently downgrading to 1m instead of returning `503`.
-- **Current mitigation:** `/klines` falls back when the whole 5m subtable is empty, and 1m is normally materialized. Neither handles range coverage nor distinguishes an error from emptiness; `/bars` lacks even the global fallback (also noted under MDS-S06).
-- **Recommendation:** make the probe return a tri-state `Result<bool>`, propagate errors, and choose the source per requested range/coverage. If neither source covers the range, return a typed incomplete-history response rather than synthesizing over known missing children.
-- **Regression test:** seed only old 5m data plus recent 1m data and query the recent range; inject a 5m probe error and assert `503` with no silent 1m answer.
-
 ### MDS-SQL04 — Audit/gap rows can overwrite each other within one microsecond
 
 - **Severity/category:** important · durability/audit integrity
-- **Status:** confirmed schema risk under documented TDengine 3.x duplicate-timestamp semantics; occurrence probability was not measured without a live database.
+- **Status:** remediated in the 2026-12-01 working tree.
 - **Evidence:** the database is microsecond precision (`market_data_system/src/history/tdengine.rs:97-103`). `bar_state`, `bar_gaps` and `bar_revisions` use `NOW` as their sole row key (`state.rs:107-115,146-155,167-172`; schemas at `tdengine.rs:120-145`). TDengine 3.x replaces an existing row when the same subtable timestamp is inserted again.
 - **Scenario:** concurrent live/REST gap notices, two revision intervals, or an open/close pair can receive the same microsecond timestamp. The later write replaces the earlier audit/gap row. A lost close can leave a gap apparently open; a lost open can hide a real hole; a revision audit can disappear while the revised bar remains.
 - **Current mitigation:** revisions use a `COUNT(*)` pre-check and gaps are reduced by newest `(start,end)` notice, but there is no unique logical key, timestamp allocator or writer serialization across the live and REST tasks. The revision pre-check also has no secondary index on `(open_ts,rev,i)` and scans retained audit rows.
+- **Remediation (2026-12-01):** `state::audit_ts_us()` allocates a strictly increasing microsecond timestamp from a process-wide `AtomicU64`; `bar_state`, `bar_gaps` and `bar_revisions` inserts use it instead of `NOW`. The live writer and REST tail also share the per-symbol merge lock, so gap/revision writes do not race within the process.
 - **Recommendation:** allocate a monotonically increasing per-symbol audit timestamp under a lock/fence, or use a schema whose row key includes the logical audit identity. Nanosecond precision would reduce but not eliminate the race and requires a database migration. Ensure retries remain idempotent.
-- **Regression test:** against real TDengine, insert two different gap/revision records with the same explicit microsecond timestamp and demonstrate the required behavior; add a concurrent live/REST test that preserves both notices.
+- **Regression test:** `audit_timestamps_are_strictly_increasing` covers the allocator. A real-TDengine concurrent gap/revision test remains a live acceptance item.
 
 ### MDS-SQL06 — `bar_state` is append-only at 1 Hz, not one current row per symbol
 
@@ -495,26 +531,6 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 - **Current mitigation:** the production pod requests UTC, and only UTC is accepted from clients. The lab and an externally managed adapter are not checked, and the SQL uses calendar units rather than fixed durations.
 - **Recommendation:** use `INTERVAL(24h)`/`INTERVAL(72h)` for UTC fixed-width requests, or verify/enforce UTC on both adapter and server and request UTC timestamp formatting explicitly. Reject startup on a timezone mismatch.
 - **Regression test:** run the same 1d/3d query against UTC and UTC+8 TDengine configurations and assert identical `_wstart`/OHLCV results and parseable timestamps.
-
-### MDS-SQL08 — Expired history is served as plausible synthetic bars instead of `410`
-
-- **Severity/category:** important · correctness/API contract
-- **Status:** confirmed defect by code path.
-- **Evidence:** `keep_days` is used only in `CREATE DATABASE` (`market_data_system/src/history/tdengine.rs:97-103`). The `/klines` range/query/response path (`server.rs:470-555`) and `/bars` path (`server.rs:700-788`) never compare the request with a retention boundary, despite the documented `410` contract at `docs/HISTORICAL_BARS.md:1326-1328`.
-- **Scenario:** a request older than KEEP finds no stored rows. With no earlier close, densification emits zero-priced flat bars (or carries an available prior close forward), making expired data look like a legitimate no-trade period. `/bars` cannot distinguish pre-listing emptiness from data that aged out.
-- **Current mitigation:** TDengine enforces KEEP, and `bar_state.first_ts` exists, but the query path does not use either to classify the range. MDS-I01 can also make `first_ts` zero.
-- **Recommendation:** verify the database KEEP at startup, compute the exact oldest retained boundary, and return `410` with `X-Bar-Retention-Days` for ranges wholly outside it. Use a trustworthy `first_ts` to distinguish pre-listing ranges. Define boundary behavior for ranges that straddle retention.
-- **Regression test:** configure a short KEEP or mock verified retention metadata; query before the boundary and assert `410`, while a pre-listing range still returns the documented empty result.
-
-### MDS-SQL09 — The documented pre-write DECIMAL range guard does not exist
-
-- **Severity/category:** important · correctness/availability
-- **Status:** confirmed defect by code path.
-- **Evidence:** `decimal::to_sql` formats any `Fixed` without checking the `DECIMAL(38,18)` bound (`market_data_system/src/history/decimal.rs:20-27`). The bound check exists only in the read/REST parser (`decimal.rs:66-72`). `row_values` emits every value directly (`tdengine.rs:358-390`) and `upsert` performs no validation (`tdengine.rs:199-211`), contrary to `docs/HISTORICAL_BARS.md:1129-1132`.
-- **Scenario:** a malformed feed/import or cumulative volume above `10^20` creates one poison row. TDengine rejects the statement; the runtime requeues it and retries (`runtime.rs:1065-1098`), so the poison row can repeatedly fail its interval batch and block later valid history. No `bar_decimal_rejected_total` is incremented.
-- **Current mitigation:** TDengine returns a decimal-overflow error rather than silently rounding, retries are logged, and the pending map is capped. Those controls bound damage but do not isolate the bad row or implement the promised guard.
-- **Recommendation:** validate every row before SQL construction, quarantine/reject the offending row with a gap and metric, and never include it in a batch with valid rows. Test the exact positive/negative `DECIMAL(38,18)` boundaries and aggregate overflow.
-- **Regression test:** inject a 21-integer-digit price and an overflowing cumulative volume; assert a controlled row-level rejection/metric and that subsequent valid rows still persist.
 
 ### MDS-SQL10 — Open gap notices age out under the same KEEP as bars
 
@@ -540,17 +556,17 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 
 | Existing ID | SQL review result / refinement | Evidence and regression focus |
 |---|---|---|
-| **MDS-B03** | The working tree now rejects out-of-order builder rows and re-derives affected windows from the spool, so the original overwrite path is substantially mitigated. It is not fully closed: `inputs_cover_existing` proves only count plus first/last IDs, not identity of every middle fill; `blocked_windows` retains only the minimum blocked window per interval. | `builder.rs:108-125`; `runtime.rs:631-684,997-1017`. Test a same-count/same-endpoints spool with a substituted middle fill and multiple independently blocked windows. |
-| **MDS-B04** | Per-interval persisted cursors, lagging-frontier gaps and dropped-row cursor blocking are now present, and the renderer now creates/mounts a 1 Gi RWX spool PVC. Remaining upgrade risk: startup initializes every persisted interval cursor solely from `bar_state` and does not clamp it to each `latest_bar`; an already-corrupted state cursor can therefore survive the fix. | `runtime.rs:157-195,872-882,1065-1109`; `render.rs:1455-1469,1574-1581,1647-1653`. Seed state ahead of actual rows, restart with an empty spool, and assert reconciliation rewinds safely. |
-| **MDS-I01** | Still present: state/gap timestamp accessors accept only JSON numbers. SQL-specific addition: `open` is decoded by `i64_at`, but taosAdapter maps BOOL to JSON `true`/`false`, so `Value::Bool` becomes zero and every gap appears closed even after timestamps are fixed. | `state.rs:51-56,186-195`; official taosAdapter type mapping. Mock ISO timestamps **and** `open:true`; fail closed on unknown types. |
-| **MDS-I02** | Still present: `seal_due(now_us())`, the one-second wall-clock tick, and `/klines` wall-clock watermark remain. SQL state carries event time but is not the sealing authority. | `builder.rs:169-171`; `runtime.rs:290-294`; `server.rs:463-467`. Stop the feed, advance the clock, and assert no seal/final header advances. |
+| **MDS-B03** | Closed in the 2026-12-01 working tree. `inputs_cover_existing` isolates every prior fill by stored cursor, re-derives the window and compares all aggregate/provenance fields; `blocked_windows` retains every independent window per interval. A substituted middle fill is rejected and multiple windows stay protected. | `builder.rs:108-125`; `runtime.rs:631-684,997-1017`. Covered by `substituted_middle_input_cannot_overwrite_a_sealed_window` and `all_independent_blocked_windows_remain_protected`. |
+| **MDS-B04** | Remediated. Per-interval persisted cursors, lagging-frontier gaps, dropped-row blocking, startup clamping to each interval's actual `latest_bar`, the 1 Gi `ReadWriteOnce` spool PVC, and live `/history/status` plus `/ready` lag/finality reporting are present. Remaining acceptance is live TDengine validation. | `runtime.rs:188-215,872-882,1065-1109`; `render.rs:1455-1469,1574-1581,1647-1653`. Covered by the empty-spool restart and failed-interval finality tests. |
+| **MDS-I01** | Remediated in the 2026-12-01 working tree: one strict TIMESTAMP decoder covers bar/state/gap rows and `open` requires a JSON boolean. See remediated history. | `state.rs:66-89`; `tdengine.rs:644-707`. Mock ISO timestamps **and** `open:true`; unknown types fail closed. |
+| **MDS-I02** | Remediated in the 2026-12-01 working tree: sealing and query finality use the deterministic event-time watermark, never wall time or heartbeat freshness. See remediated history. | `builder.rs:95-116,219-252`; `feed.rs:719-846`; `server.rs:368-457`. Stop the feed, advance the clock, and assert no seal/final header advances. |
 | **MDS-I03** | Still present and SQL-amplified: `/bars` does not clamp its SQL range, `load_gaps` scans the entire append-only table, each request performs several serial store calls, and `sql()` buffers an unbounded response body under a fixed 10 s timeout. `batch_rows` is only a flush threshold; after an outage `flush_one` can send the whole pending map (up to 10,000 rows) in one statement. | `server.rs:583-595,700-788`; `tdengine.rs:40-44,68-80,176-182`; `runtime.rs:1060-1065`. Bound gap SQL by overlap, paginate, cap bytes/rows, chunk writes at `batch_rows` with per-chunk cursor progress, and parallelize only independent reads. |
 | **MDS-I04** | `bars_since` is correctly time-bounded and limited, but `repair_floor_seq` is still hardcoded to zero in every checkpoint. The SQL repair contract therefore rejects only `since=0`. | `runtime.rs:872-882`; `tdengine.rs:291-309`. Compute/persist the floor and test the `410` boundary. |
-| **MDS-I05** | False gap detection from trade-log adjacency remains. The implemented `bar_gaps` schema also omits the documented interval/reason/detail fields, so a 1s hole is reported identically to a 5m hole and cannot be repaired precisely. | `runtime.rs:473-481`; `tdengine.rs:127-131`; `docs/HISTORICAL_BARS.md:1050-1058`. Use a contiguous event/status watermark and interval-scoped gap keys. |
-| **MDS-I06** | Still unfenced at the SQL boundary: `INSERT` is last-write-wins and carries no Lease epoch. A stale writer can overwrite a newer aggregate after its ownership flag was checked. | `lease.rs:395-429`; `runtime.rs:299-317`; `tdengine.rs:196-211`. Persist/check a fencing epoch or enforce one fenced writer. |
-| **MDS-I07** | Unchanged: `backfill` returns only a row count after the 64-page cap, and `spawn` advances `last_end` to `to_us` whenever no error/throttle was reported. | `rest.rs:273-319,424-425`. Return `complete/reached_end` and resume at the first unprocessed boundary. |
-| **MDS-I08** | Unchanged: existing-row read and missing-row upsert are not atomic, and a failed closing `append_gap` is not retried when the next poll sees the bar as already present. | `rest.rs:285-297,322-344`. Serialize/fence REST and live writes and make gap closure independently idempotent. |
-| **MDS-I19** | The rendered ephemeral/unbounded spool portion is addressed in the current working tree: a 1 Gi RWX PVC is created and mounted at `/tmp`, with render tests. Remaining spool findings still apply: range replay reads whole day files with `read_to_string`, and a torn final line still fails the whole replay. | `render.rs:1455-1469,1574-1581,1647-1653,3980-4033`; `spool.rs:121-165`. Stream/index range reads and truncate a torn tail. |
+| **MDS-I05** | Partially remediated in the 2026-12-01 working tree. Trade-log adjacency no longer records gaps; only GAP frames, typed source loss/decode and dropped tap events mark inputs incomplete. Loss ranges are never exactly one window wide, so only exact sealed-window rewrites close repairable local gaps; startup and `/history/status` (including read-only) load durable open gaps and hold finality. The `bar_gaps` schema still omits interval/reason/detail, and `/klines`/`/bars` still do not return `409` for open ranges. | `runtime.rs:700-740,1120-1220`; `server.rs:369-467`; `tdengine.rs:127-131`; `docs/HISTORICAL_BARS.md:1050-1058`. Covered by `non_trade_log_entries_do_not_create_history_gaps`, `startup_single_window_gap_closes_after_exact_rewrite`, `unrelated_durable_gap_holds_finality_after_full_replay`, `read_only_status_reports_durable_open_gaps` and `benign_reconnect_does_not_hold_history_finality`. |
+| **MDS-I06** | Remediated in the 2026-12-01 working tree: `bar_state.fence` is a monotonic token allocated as `max+1`; `upsert_fenced` checks it before and after every INSERT, a stale writer clears pending work and holds finality, and writable history renders one replica with `Recreate`/HPA max 1. | `state.rs`; `tdengine.rs`; `render.rs`. Covered by `stale_writer_fence_is_rejected`, `stale_writer_fence_is_rejected_before_the_insert` and `fencing_clears_pending_and_holds_finality`. Live split-brain takeover remains a lab item. |
+| **MDS-I07** | Remediated in the 2026-12-01 working tree: `BackfillOutcome` reports `complete` and `resume_from_us`; Binance `endTime`/short-page semantics and per-`(symbol, interval)` cursors resume at the first unprocessed window. | `rest.rs`. Covered by `page_cap_reports_the_first_unprocessed_window`. |
+| **MDS-I08** | Remediated in the 2026-12-01 working tree: live writer and REST tail share a per-symbol merge lock across the existing-row read and upsert; the failed-close retry remains. | `rest.rs`; `runtime.rs`. Covered by `rest_waits_for_the_symbol_merge_lock_before_touching_the_store` and `failed_gap_close_is_retried_on_the_next_poll`. |
+| **MDS-I19** | Remediated and live-validated on btcusdt: spool replay streams day files with `BufReader`; `TradeSpool::open` terminates a complete un-terminated record or truncates a torn tail, and replay skips a torn final line. The 1 Gi `ReadWriteOnce` PVC is bound on the one-replica writer, and a post-fill pod deletion replayed the spooled trade. | `spool.rs`; `render.rs`. Covered by three spool-tail tests, the PVC render test and the live btcusdt replay. |
 | **MDS-I20** | Still present: `auto_create=false` skips only `CREATE DATABASE`; it still executes all STABLE/TABLE DDL and inserts `bar_meta`. No code reads `schema_version`, verifies precision/KEEP/replica, or performs a migration. Read-only startup skips `ensure_schema` entirely. | `tdengine.rs:87-168`; `server.rs:147-171`; `docs/HISTORICAL_BARS.md:453-460,1274-1280`. Add a read-only compatibility gate and reject null/wrong-type required row fields instead of defaulting them. |
 | **MDS-I21** | Still present: the CRD/renderer cannot supply Secret-backed TDengine credentials or TLS settings, and the HA manifest's documented `spec.history.credentials` field does not exist. | `model.rs:999-1014`; `render.rs:1546-1558`; `tdengine-ha.yaml:8-14`. Render Secret refs/env and enforce verified TLS outside the lab. |
 | **MDS-I22** | Still present in both directions: rendered market-data pods lack `matching.io/role: market-data`, so HA ingress does not select them; the market-data egress rule selects `app: tdengine`, while HA pods carry only `app.kubernetes.io/name: tdengine-ha`. | `render.rs:1314-1334,1947`; `tdengine-ha.yaml:86-90,192-223`. Add one shared label contract and a combined policy test; remove unnecessary native-port access. |
@@ -560,7 +576,7 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 ## What is already correct in the SQL/schema path
 
 - **Identifier and literal handling is conservative:** symbols/database names pass through one sanitizer, the binary rejects post-sanitization symbol collisions, table names are prefixed, dynamic string values are escaped, and no request parameter becomes a SQL identifier (`config.rs:20-47`; `main.rs:270-288`; `tdengine.rs:535-565`; `state.rs:32-49`).
-- **Exact-decimal storage/readback is sound for in-range values:** bars use `DECIMAL(38,18)`, writes emit canonical scale-18 text, reads cast every decimal/aggregate to `VARCHAR`, and parsing avoids `f64`/`rust_decimal` (`tdengine.rs:107-118,257-265,353-431`; `decimal.rs:16-73`). MDS-SQL09 concerns the missing pre-write range guard, not lossy decoding.
+- **Exact-decimal storage/readback is sound for in-range values:** bars use `DECIMAL(38,18)`, writes emit canonical scale-18 text, reads cast every decimal/aggregate to `VARCHAR`, and parsing avoids `f64`/`rust_decimal` (`tdengine.rs:107-118,257-265,353-431`; `decimal.rs:16-73`). The MDS-SQL09 pre-write range guard is now present; the read path itself was never lossy.
 - **Raw range queries use the right half-open convention and ordering:** `ts >= from AND ts < to`, explicit `ORDER BY ts`, and reverse `LIMIT 1` for previous/latest lookups (`tdengine.rs:214-227,270-288,311-337`). Each symbol has its own child table, so tag cardinality and time-range scans are bounded by the configured symbol catalogue.
 - **Writes are grouped per subtable:** one `INSERT` targets one `(symbol,interval)` table, pending rows are keyed by unique window timestamp, and TDengine 3.x duplicate-timestamp replacement makes identical retries value-idempotent (`tdengine.rs:196-211`; `runtime.rs:441-446`). MDS-SQL05 is an acknowledgement-validation gap, not a flaw in that retry shape.
 - **Sparse storage and dense serving are separated correctly:** empty windows are not stored, rollups fold only traded children, and previous-close carry-forward happens after the SQL read (`query.rs:38-86,88-137,193-221`). Known-gap and provenance defects above should be fixed without changing that storage model.
@@ -569,17 +585,69 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 
 ## Operational unknowns and required live acceptance
 
-- Real TDengine 3.3.6.13 must validate the exact DDL, BOOL/TIMESTAMP REST encoding, duplicate-`NOW` behavior, statement atomicity, DECIMAL overflow errors, `REPLICA 3`/VGROUP placement, and non-UTC `INTERVAL` behavior. The existing integration test silently skips without `TDENGINE_URL` (`tests/history.rs:90-95`).
+### Live deployment validation (2026-12-01)
+
+Deployed to the OrbStack lab (`match-eu-1`) as `matchengine-marketdata:history-arm64-v17`
+(manifest digest `sha256:2fc7b586…`), five services (four writers, one read-only global) against
+TDengine 3.3.6.13. Verified live:
+
+- event-time sealing: `sealed_through = event_watermark - 1500 ms`; `authoritative_finality` flips
+  immediately on durable gaps and lag;
+- `/klines` and `/bars` served exact 18-decimal values matching `bars_1s`, with
+  `X-Bar-Sealed-Through`, `X-Bar-Revision`, per-window `x`, and `seq`/`rev` repair cursors;
+- a gbpusd writer holding 104,464 legacy durable gaps stayed `input_incomplete=true` and non-final
+  while the read-only global reported the same set; `/bars` over that range returned
+  `X-Bar-Open-Gaps` plus synthetic windows; the persisted `last_ord` reached `i32::MAX` and
+  remained readable;
+- deleting the TDengine pod produced an immediate `503 {"error":"store unavailable"}` (no silent
+  empty fallback) and the same query returned the stored bar after recovery, with btcusdt finality
+  intact.
+
+Two deployment-only defects were found and fixed:
+
+1. **Reserved `keep` column:** `SELECT CAST(keep AS VARCHAR) FROM information_schema.ins_databases`
+   is a syntax error on TDengine 3.3.6.13; the column must be backtick-quoted. Fixed in
+   `tdengine.rs` with `retention_statement` and a unit regression; deployed as v16.
+2. **`bar_state.first_ts` ahead of stored bars:** legacy state rows could carry the first trade an
+   older writer observed, so `/klines` classified every earlier range as pre-listing and returned
+   `[]`. Startup now reconciles the checkpoint with the earliest stored 1s row (keeping an older
+   checkpoint across retention purges), logs the change, and persists the corrected value. Live:
+   `state_first_ts=2026-12-01T01:07:50Z` reconciled to `2026-11-26T15:25:00Z`; the 2026-11-28 range
+   served again. Deployed as v17.
+
+Still unverified live: `410 Gone` (the lab's `KEEP 3650d` with five days of data cannot produce a
+wholly expired post-listing range), multi-tier `KEEP`, `REPLICA 3`/VGROUP placement, and non-UTC
+`INTERVAL` windows. These remain covered by integration tests and the SQL remediation queue.
+
+**Fence/restart live check (2026-12-01, `history-arm64-v18`).** Deploying the new writer to
+`me-btcusdt-marketdata` upgraded `bar_state` in place with `fence BIGINT`. The writer allocated
+fence 1, reported `authoritative_finality=true`, and continued writing state. A manual
+`bar_state_btcusdt` row with fence 99 made the next upsert log
+`history writer fenced; restart required to rebuild from durable rows`; `/history/status`
+immediately reported `input_incomplete=true`, `lagging=true`, `authoritative_finality=false`, and
+the durable cursor stopped advancing. Deleting the pod let the replacement read fence 99, allocate
+100, and restore `authoritative_finality=true`. A subsequent fill advanced the durable cursor
+from 8814 to 8816 and served its kline, proving the writer resumed. That first pass ran on the older
+`operator-v105`, which still mounts `/tmp` as an emptyDir, so the intermediate fill at log 8815 was
+not replayable. The operator was then rolled to `operator-v106`, the `TradingTerminal` CRD was
+applied, and the checked-in RBAC was applied: all four writable services were rolled to
+`history-arm64-v18` and now run one `Recreate` replica with an HPA capped at one and a bound 1 Gi
+`ReadWriteOnce` history-spool PVC; the global service remains read-only with its rolling fan-out. On btcusdt the writer created `/tmp/market-data-spool/btcusdt/<writer>.trades` on the PVC;
+deleting the pod immediately after a fill replayed it from the spool, stored the bar, and advanced
+the durable cursor to 8818 with `authoritative_finality=true`. The synthetic fence row was deleted
+after the check; normal reads now select the writer's fence-100 state. The REST page-cap, merge-lock
+and torn-tail paths remain unit/integration-tested; a true two-writer split-brain drill is still
+pending.
 - The HA manifest does not include the lab's IPv4 bridge or adapter-port workaround. Whether the pinned image's adapter is reachable through the IPv4 ClusterIP in that profile is unverified; test it before treating the HA overlay as deployable (`tdengine.yaml:526-575` versus `tdengine-ha.yaml:116-158`).
 - Restore/import behavior cannot be audited beyond the unused `bar_imports` DDL. Add a real import/restore idempotency suite when that phase is implemented.
 - The working tree changed during this review. Evidence line numbers above refer to the files as read for this addendum; rerun the focused tests and `git diff --check` after concurrent remediation lands.
 
 ## SQL remediation priority
 
-1. **Before relying on durable history:** MDS-SQL09 (poison-row isolation). MDS-SQL05 and the MDS-B04 upgrade-reconciliation case are remediated in the working tree.
+1. **Before relying on durable history:** MDS-SQL09, MDS-SQL05 and the MDS-B04 upgrade-reconciliation case are remediated in the 2026-12-01 working tree and live-validated on TDengine 3.3.6.13; `410`, HA placement and timezone behavior remain integration-tested only.
 2. **Before production HA:** MDS-SQL02 (rendered/verified replica and storage policy), MDS-SQL07 (UTC window contract), and the MDS-I21/I22 credential/network fixes.
-3. **Before serving authoritative native history:** MDS-SQL01, MDS-SQL03, MDS-SQL08 and the MDS-I01/I04/I05/S06 query-contract refinements.
-4. **Before long-running deployment:** MDS-SQL06 and MDS-SQL10 (bounded state/audit lifecycle), then MDS-SQL04 and MDS-SQL11.
+3. **Before serving authoritative native history:** MDS-SQL01 and the MDS-I04/I05/S06 query-contract refinements. MDS-I01/I02, MDS-SQL03 and MDS-SQL08 are remediated in the working tree.
+4. **Before long-running deployment:** MDS-SQL06 and MDS-SQL10 (bounded state/audit lifecycle), then MDS-SQL11. MDS-SQL04 is remediated in the working tree.
 
 ---
 
@@ -600,16 +668,13 @@ New IDs in this section are **MDS-SQL01–MDS-SQL11**. Existing MDS IDs are cros
 
 ## P0 — before production traffic or history reliance
 
-1. **MDS-I01/I02:** parse TIMESTAMP values correctly and seal/finalize only from event-time watermarks.
-2. **MDS-SQL09:** isolate out-of-range DECIMAL rows before they can repeatedly block valid history batches.
-
-MDS-B01–B04 and MDS-SQL05 are remediated in the working tree and retained in history above.
+No P0 code defect remains open. MDS-I01/I02, MDS-SQL09, MDS-B01–B04 and MDS-SQL05 are remediated in the 2026-12-01 working tree and live-validated on TDengine 3.3.6.13; the remaining HA, timezone and `410` gaps still gate authoritative production history.
 
 ## P1 — before exposing the configured 4,096-connection tier
 
 1. **MDS-I09/I10/I11/I12/I14/I15:** atomic admission, Origin/Host policy, all-frame control handling, write deadlines, guaranteed `1013`, global subscription/request budgets, and snapshot debounce.
-2. **MDS-I06/I07/I08/I19/I20/I21/I22/I23:** fenced single-writer history, correct REST pagination/merge/gap closure, durable bounded spool, real schema verification, Secret/TLS wiring, and production policy compatibility.
-3. **MDS-I17/I18/I24:** semantic feed validation, decode/loss metrics, and critical-task supervision/probes.
+2. **MDS-I20/I21/I22/I23:** fenced single-writer schema verification, Secret/TLS wiring, and production policy compatibility. The writer fence, REST pagination/merge/gap closure and spool tail are remediated.
+3. **MDS-I17/I24:** semantic feed validation and critical-task supervision/probes. MDS-I18 is remediated in history.
 4. **MDS-I25:** authenticated/mTLS NATS configuration for any non-lab Profile N deployment.
 
 ## P2 — capacity, operability, and assurance

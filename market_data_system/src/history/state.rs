@@ -4,10 +4,20 @@
 //! cursor and watermark; gaps and revisions are append-only audit tables.
 
 use std::io;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
 use super::tdengine::HistoryStore;
+use super::tdengine::boolean;
+use super::tdengine::required_bigint_u64;
+use super::tdengine::required_int_u32;
+use super::tdengine::required_string;
+use super::tdengine::sql_literal;
+use super::tdengine::timestamp_us;
 use crate::config::history_table_name;
 
 #[derive(Clone, Debug, Default)]
@@ -19,6 +29,9 @@ pub struct BarState {
     pub last_log: u64,
     pub last_ord: u32,
     pub writer_epoch: String,
+    /// Monotonic fencing token. A writer may only publish if its fence is at
+    /// least the newest persisted fence.
+    pub fence: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,36 +58,98 @@ fn ident(symbol: &str) -> io::Result<String> {
 }
 
 fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+    sql_literal(value)
 }
 
-fn u64_at(row: &[Value], index: usize) -> u64 {
-    row.get(index).and_then(Value::as_u64).unwrap_or(0)
+/// Strictly increasing microsecond timestamp for append-only audit rows.
+///
+/// TDengine uses `ts` as the only primary key, so two audit writes that fall
+/// in the same microsecond would overwrite each other. A process-local
+/// monotonic allocator removes that collision for the live writer and REST
+/// tail, which share this module. Cross-process writers are excluded by the
+/// single-writer lease/replica gate.
+static LAST_AUDIT_US: AtomicU64 = AtomicU64::new(0);
+
+fn audit_ts_us() -> u64 {
+    let mut observed = LAST_AUDIT_US.load(Ordering::Relaxed);
+    loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        let next = now.max(observed.saturating_add(1));
+        match LAST_AUDIT_US.compare_exchange_weak(
+            observed,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(current) => observed = current,
+        }
+    }
 }
 
-fn i64_at(row: &[Value], index: usize) -> i64 {
-    row.get(index).and_then(Value::as_i64).unwrap_or(0)
+fn parse_state_row(row: &[Value]) -> io::Result<BarState> {
+    if row.len() < 8 {
+        return Err(io::Error::other(format!(
+            "short bar_state row: {} columns",
+            row.len()
+        )));
+    }
+    // `ts` is the state-row key. It is not exposed in BarState, but decoding it
+    // ensures a malformed TIMESTAMP never hides a corrupt newest row.
+    timestamp_us(&row[0], "bar_state.ts")?;
+    let fence = match row.get(8) {
+        None | Some(Value::Null) => 0,
+        Some(value) => required_bigint_u64(value, "bar_state.fence")?,
+    };
+    Ok(BarState {
+        sealed_through_us: timestamp_us(&row[1], "bar_state.sealed_through")?,
+        first_ts_us: timestamp_us(&row[2], "bar_state.first_ts")?,
+        revision: required_bigint_u64(&row[3], "bar_state.revision")?,
+        repair_floor_seq: required_bigint_u64(&row[4], "bar_state.repair_floor_seq")?,
+        last_log: required_bigint_u64(&row[5], "bar_state.last_log")?,
+        last_ord: required_int_u32(&row[6], "bar_state.last_ord")?,
+        writer_epoch: required_string(&row[7], "bar_state.writer_epoch")?.to_string(),
+        fence,
+    })
+}
+
+fn parse_gap_row(row: &[Value]) -> io::Result<BarGap> {
+    if row.len() < 4 {
+        return Err(io::Error::other(format!(
+            "short bar_gaps row: {} columns",
+            row.len()
+        )));
+    }
+    Ok(BarGap {
+        start_us: timestamp_us(&row[1], "bar_gaps.gap_start")?,
+        end_us: timestamp_us(&row[2], "bar_gaps.gap_end")?,
+        open: boolean(&row[3], "bar_gaps.open")?,
+        noticed_us: timestamp_us(&row[0], "bar_gaps.ts")?,
+    })
 }
 
 pub async fn read_state(store: &HistoryStore, symbol: &str) -> io::Result<Option<BarState>> {
     let name = ident(symbol)?;
-    let rows = store
-        .sql(&format!("SELECT ts, sealed_through, first_ts, revision, repair_floor_seq, last_log, last_ord, writer_epoch FROM bar_state_{name} ORDER BY ts DESC LIMIT 1"))
-        .await?;
+    let statement = format!(
+        "SELECT ts, sealed_through, first_ts, revision, repair_floor_seq, last_log, last_ord, writer_epoch, fence FROM bar_state_{name} ORDER BY fence DESC, ts DESC LIMIT 1"
+    );
+    // A reader may start before the writer has applied the `fence` migration.
+    // Fall back to the legacy eight-column shape; a missing column is the only
+    // error this fallback may mask.
+    let rows = match store.sql(&statement).await {
+        Ok(rows) => rows,
+        Err(error) if error.to_string().contains("Invalid column name") => {
+            store
+                .sql(&format!("SELECT ts, sealed_through, first_ts, revision, repair_floor_seq, last_log, last_ord, writer_epoch FROM bar_state_{name} ORDER BY ts DESC LIMIT 1"))
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     if let Some(row) = rows.first() {
-        return Ok(Some(BarState {
-            sealed_through_us: u64_at(row, 1),
-            first_ts_us: u64_at(row, 2),
-            revision: u64_at(row, 3),
-            repair_floor_seq: u64_at(row, 4),
-            last_log: u64_at(row, 5),
-            last_ord: u64_at(row, 6) as u32,
-            writer_epoch: row
-                .get(7)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        }));
+        return parse_state_row(row).map(Some);
     }
     // Old deployments (P0) have no bar_state row. Seed the cursor from the
     // newest materialized bar so a replacement writer never rewinds.
@@ -83,11 +158,20 @@ pub async fn read_state(store: &HistoryStore, symbol: &str) -> io::Result<Option
             "SELECT ts, last_log, last_ord, last_ts FROM bars_1s_{name} ORDER BY ts DESC LIMIT 1"
         ))
         .await?;
-    Ok(rows.first().map(|row| BarState {
-        sealed_through_us: u64_at(row, 3),
-        first_ts_us: u64_at(row, 0),
-        last_log: u64_at(row, 1),
-        last_ord: u64_at(row, 2) as u32,
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    if row.len() < 4 {
+        return Err(io::Error::other(format!(
+            "short fallback bar row: {} columns",
+            row.len()
+        )));
+    }
+    Ok(Some(BarState {
+        sealed_through_us: timestamp_us(&row[3], "bars.last_ts")?,
+        first_ts_us: timestamp_us(&row[0], "bars.ts")?,
+        last_log: required_bigint_u64(&row[1], "bars.last_log")?,
+        last_ord: required_int_u32(&row[2], "bars.last_ord")?,
         ..BarState::default()
     }))
 }
@@ -103,12 +187,14 @@ pub async fn write_state(
     last_log: u64,
     last_ord: u32,
     writer_epoch: &str,
+    fence: u64,
 ) -> io::Result<()> {
     let table = format!("bar_state_{}", ident(symbol)?);
     store
         .sql(&format!(
-            "INSERT INTO {table} VALUES (NOW, {sealed_through_us}, {first_ts_us}, {revision}, \
-             {repair_floor_seq}, {last_log}, {last_ord}, {})",
+            "INSERT INTO {table} VALUES ({}, {sealed_through_us}, {first_ts_us}, {revision}, \
+             {repair_floor_seq}, {last_log}, {last_ord}, {}, {fence})",
+            audit_ts_us(),
             quote(writer_epoch)
         ))
         .await
@@ -134,18 +220,23 @@ pub async fn append_revision(
             quote(interval)
         ))
         .await?;
-    if existing
-        .first()
-        .and_then(|row| row.first())
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        > 0
-    {
+    let count = match existing.first() {
+        None => 0,
+        Some(row) if row.len() == 1 => required_bigint_u64(&row[0], "bar_revisions.count")?,
+        Some(row) => {
+            return Err(io::Error::other(format!(
+                "invalid revision-count row: {} columns",
+                row.len()
+            )));
+        }
+    };
+    if count > 0 {
         return Ok(());
     }
     store
         .sql(&format!(
-            "INSERT INTO {table} VALUES (NOW, {}, {open_ts_us}, {rev}, {}, {}, {})",
+            "INSERT INTO {table} VALUES ({}, {}, {open_ts_us}, {rev}, {}, {}, {})",
+            audit_ts_us(),
             quote(interval),
             quote(old_json),
             quote(new_json),
@@ -163,10 +254,11 @@ pub async fn append_gap(
     open: bool,
 ) -> io::Result<()> {
     let table = format!("bar_gaps_{}", ident(symbol)?);
-    let open = i32::from(open);
     store
         .sql(&format!(
-            "INSERT INTO {table} VALUES (NOW, {start_us}, {end_us}, {open})"
+            "INSERT INTO {table} VALUES ({}, {start_us}, {end_us}, {})",
+            audit_ts_us(),
+            if open { "true" } else { "false" }
         ))
         .await
         .map(|_| ())
@@ -182,18 +274,137 @@ pub async fn load_gaps(store: &HistoryStore, symbol: &str) -> io::Result<Vec<Bar
         .await?;
     let mut seen = std::collections::HashSet::new();
     let mut gaps = Vec::new();
-    for row in rows {
-        let start_us = u64_at(&row, 1);
-        let end_us = u64_at(&row, 2);
-        if !seen.insert((start_us, end_us)) {
+    for (index, row) in rows.into_iter().enumerate() {
+        let gap = parse_gap_row(&row).map_err(|error| {
+            io::Error::other(format!("invalid TDengine bar_gaps row {index}: {error}"))
+        })?;
+        if !seen.insert((gap.start_us, gap.end_us)) {
             continue;
         }
-        gaps.push(BarGap {
-            start_us,
-            end_us,
-            open: i64_at(&row, 3) != 0,
-            noticed_us: u64_at(&row, 0),
-        });
+        gaps.push(gap);
     }
     Ok(gaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::HistoryConfig;
+    use serde_json::json;
+
+    fn state_row() -> Vec<Value> {
+        vec![
+            json!("2025-01-02T00:00:00.000001Z"),
+            json!("2025-01-02T00:00:00.123456Z"),
+            json!(1_735_776_000_000_000u64),
+            json!(7),
+            json!(99),
+            json!(123),
+            json!(4),
+            json!("writer-a"),
+            json!(3),
+        ]
+    }
+
+    #[test]
+    fn audit_timestamps_are_strictly_increasing() {
+        let mut last = audit_ts_us();
+        for _ in 0..1_000 {
+            let next = audit_ts_us();
+            assert!(next > last, "audit timestamp did not advance");
+            last = next;
+        }
+    }
+
+    #[test]
+    fn state_timestamps_accept_iso_and_exact_numeric_microseconds() {
+        let state = parse_state_row(&state_row()).unwrap();
+        assert_eq!(state.sealed_through_us, 1_735_776_000_123_456);
+        assert_eq!(state.first_ts_us, 1_735_776_000_000_000);
+        assert_eq!(state.revision, 7);
+        assert_eq!(state.writer_epoch, "writer-a");
+        assert_eq!(state.fence, 3);
+
+        // A legacy 8-column row has no fence and must still decode.
+        let legacy = parse_state_row(&state_row()[..8]).unwrap();
+        assert_eq!(0, legacy.fence);
+
+        let mut numeric = state_row();
+        numeric[1] = json!("1735776000123456");
+        assert_eq!(
+            parse_state_row(&numeric).unwrap().sealed_through_us,
+            1_735_776_000_123_456
+        );
+    }
+
+    #[test]
+    fn state_required_timestamps_reject_null_wrong_types_and_missing_values() {
+        for value in [
+            Value::Null,
+            json!(true),
+            json!(1.5),
+            json!("2025-01-02T00:00:00"),
+        ] {
+            let mut row = state_row();
+            row[1] = value;
+            assert!(parse_state_row(&row).is_err());
+        }
+        let mut row = state_row();
+        row[0] = Value::Null;
+        assert!(parse_state_row(&row).is_err());
+        assert!(parse_state_row(&state_row()[..7]).is_err());
+    }
+
+    #[test]
+    fn gap_decoder_uses_json_booleans_not_integer_accessors() {
+        for (open, expected) in [(true, true), (false, false)] {
+            let row = vec![
+                json!("2025-01-02T00:00:00Z"),
+                json!("2025-01-02T00:00:00.100000Z"),
+                json!(1_735_776_000_200_000u64),
+                json!(open),
+            ];
+            let gap = parse_gap_row(&row).unwrap();
+            assert_eq!(gap.start_us, 1_735_776_000_100_000);
+            assert_eq!(gap.end_us, 1_735_776_000_200_000);
+            assert_eq!(gap.open, expected);
+        }
+        for value in [json!(1), json!(0), json!("true"), Value::Null] {
+            let mut row = vec![json!("2025-01-02T00:00:00Z"), json!(1), json!(2), value];
+            assert!(parse_gap_row(&row).is_err());
+            row[1] = Value::Null;
+            assert!(parse_gap_row(&row).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_rest_state_and_gap_rows_keep_iso_timestamps_and_bools() {
+        let url = super::super::tdengine::respond_once(
+            "200 OK",
+            r#"{"code":0,"desc":"Success","data":[["2025-01-02T00:00:00.000001Z","2025-01-02T00:00:00.123456Z",1735776000000000,7,99,123,4,"writer-a",3]]}"#,
+        )
+        .await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let state = read_state(&store, "btc-usdt").await.unwrap().unwrap();
+        assert_eq!(state.sealed_through_us, 1_735_776_000_123_456);
+
+        let url = super::super::tdengine::respond_once(
+            "200 OK",
+            r#"{"code":0,"desc":"Success","data":[["2025-01-02T00:00:00.000002Z","2025-01-02T00:00:00.100000Z","2025-01-02T00:00:00.200000Z",false],["2025-01-02T00:00:00.000001Z","2025-01-02T00:00:00.100000Z","2025-01-02T00:00:00.200000Z",true]]}"#,
+        )
+        .await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let gaps = load_gaps(&store, "btc-usdt").await.unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert!(!gaps[0].open);
+        assert_eq!(gaps[0].noticed_us, 1_735_776_000_000_002);
+    }
 }

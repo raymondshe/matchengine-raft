@@ -299,15 +299,14 @@ and only lightly extended here.
   under the normal state-machine lock (clamped to its configured snapshot depth) and queues a
   reset snapshot; the next periodic snapshot remains a fallback. The request is diagnostic input,
   never replicated state.
-- **Contiguity (P0, the one processor change):** Binance's rule 5 (`U == previous u + 1`) requires
-  the update id to advance by exactly one per emitted diff. `market_seq` advances by one per
-  mutating entry, but the processor today emits a `DEPTH_DELTA` only for entries with touched
-  levels (rejections, parked stops, a `Day` purge of stops, a parked stop order: no visible depth
-  change → no message). The processor must emit **one depth delta per mutating entry, with an
-  empty level list when nothing changed**, so every consumer can use Binance's contiguity rule
-  verbatim. Cost: a ~64-byte empty message per no-change entry, on the market-data path only.
-  `MARKET_DATA_PLAN.md` §15's "one message per entry with touched levels" becomes "one message
-  per entry, possibly empty".
+- **Contiguity (P0, the one processor change) — implemented 2026-12-01:** Binance's rule 5
+  (`U == previous u + 1`) requires the update id to advance by exactly one per emitted diff.
+  `market_seq` advances by one per mutating entry. The processor now emits **one depth delta per
+  mutating entry, with an empty level list when nothing changed** (rejections, parked stops, a
+  `Day` purge of stops), so every consumer can use Binance's contiguity rule verbatim. The
+  service advances its window range on the empty delta and emits nothing for it. Cost: a ~64-byte
+  empty message per no-change entry, on the market-data path only. `MARKET_DATA_PLAN.md` §15's
+  "one message per entry with touched levels" became "one message per entry, possibly empty".
 
 ### 4.3 Market-data system — ingestion from Aeron
 
