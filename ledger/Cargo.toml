@@ -1,0 +1,41 @@
+[package]
+name = "matchengine-ledger"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+blake3 = "1"
+crc32fast = "1.5.3"
+futures = "0.3.34"
+matchengine-raft = { path = "../match_engine" }
+openraft = { version = "=0.10.0", features = ["serde", "type-alias"] }
+# Pin the runtime crates to the same release as openraft 0.10.0; a caret
+# resolution otherwise picks 0.10.2 and fails against the 0.10.0 APIs.
+openraft-rt = "=0.10.0"
+openraft-rt-tokio = "=0.10.0"
+postcard = { version = "1.1.3", features = ["use-std"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+prost = "0.14.4"
+tracing = "0.1"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14.9"
+
+[dev-dependencies]
+serde_json = "1"
+
+[[bench]]
+name = "wire"
+harness = false

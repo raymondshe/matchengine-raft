@@ -153,6 +153,26 @@ the backend's order sequence, so they survive a page reload but not a demo resta
 still-resting perp orders display as Perpetual with unknown leverage and no estimate. See
 [`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy.
 
+## 🧾 Ledger service
+
+The production authority for balances is the separate [`ledger/`](../ledger/README.md) service, not
+this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
+
+- `available` and `held` buckets per user/asset, with deposits, withdrawals, reserves, releases and
+  transfers;
+- a `PlaceIntent`/cancel/amend/outbox design so reserve + intent + submit record commit in one Raft
+  entry, while the engine submission remains an idempotent saga step;
+- a binary gRPC `Submit`/`GetAccount` API with versioned postcard payloads;
+- persistent state-machine snapshots and a node binary.
+
+The current demo does **not** call the ledger yet: `order_system/src/freeze.rs` still computes
+labelled estimates and the engine remains balance-agnostic. Wiring the desk to
+`PlaceIntent`/cancel/amend, engine fill ingestion, the dispatcher and the PostgreSQL projection is
+the next integration milestone. The design and current implementation are in
+[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md),
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md) and
+[`ledger/README.md`](../ledger/README.md).
+
 ## 🛡️ Safety
 
 - The engine and demo listeners are plaintext and unauthenticated; run them on loopback or a

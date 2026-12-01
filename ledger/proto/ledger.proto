@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package matchengine.ledger.v1;
+
+// Internal ledger command/query API.
+//
+// Bodies are versioned postcard payloads carried in `bytes` fields. Protobuf
+// stays only as the gRPC envelope so the service keeps HTTP/2 multiplexing,
+// deadlines and mTLS without paying for a second field-by-field codec on the
+// command path.
+service LedgerApi {
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  rpc GetAccount(AccountRequest) returns (AccountResponse);
+}
+
+message SubmitRequest {
+  bytes command = 1;
+}
+
+message SubmitResponse {
+  bytes response = 1;
+}
+
+message AccountRequest {
+  uint64 user = 1;
+  uint32 asset = 2;
+}
+
+message AccountResponse {
+  bytes payload = 1;
+}

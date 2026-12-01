@@ -31,7 +31,9 @@ Around that core sits the rest of the exchange. A deterministic market-data path
 Aeron multicast or NATS into a Binance-style WebSocket service, backed by exact historical bars in
 TDengine, per-symbol writer leases, and REST tail repair that closes real gaps instead of hiding
 them. A stateless order-system BFF powers a React trading terminal while the book stays
-market-data-fed and clients never poll the engine.
+market-data-fed and clients never poll the engine. A separate in-memory asset ledger, replicated by
+its own Raft group, owns balances, freezes and settlement postings without putting a database
+transaction on the order path.
 
 Operations are part of the design, not an afterthought. A CRD-driven Kubernetes control plane elects
 an operator, bootstraps Raft, rolls pods one at a time with wire and snapshot compatibility gates,
@@ -39,7 +41,7 @@ verifies backups by restoring and hashing them, and exposes metrics, logs, alert
 The result is a system that runs in a single-node lab and scales into a sharded fleet — with no
 black boxes, no hidden state and no guessing about what the engine did.
 
-**On this page:** [why this stack](#-why-teams-pick-it) · [repository map](#-five-projects-one-stack) ·
+**On this page:** [why this stack](#-why-teams-pick-it) · [repository map](#-six-projects-one-stack) ·
 [architecture](#-architecture) · [quick start](#-quick-start) · [capabilities](#-features) ·
 [market data and bars](#-historical-bars-with-tdengine) · [terminal](#-trading-terminal) ·
 [Kubernetes](#-kubernetes-control-plane) · [security](#-security-and-deployment-boundary) ·
@@ -54,9 +56,10 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 📡 **Market data** | A bounded, leader-gated trade feed over Aeron or NATS, Binance-style WebSocket streams with conflation, and exact TDengine historical bars with Lease-guarded writers and REST gap repair. | [Historical bars](#-historical-bars-with-tdengine) · [Market-data system](./market_data_system/README.md) |
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
 | 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
+| 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, exact postcard wire format, binary gRPC API and snapshot install — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
-## 🧩 Five projects, one stack
+## 🧩 Six projects, one stack
 
 | Project | What it is | Start here |
 |---|---|---|
@@ -64,6 +67,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 | ☸️ **k8s_control_plane** | CRD-backed manager, Lease-elected operator, renderer and GUI for single-symbol engine fleets | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | Standalone Aeron/NATS/JSONL consumer serving Binance-style WebSocket market data and TDengine-backed historical bars | [`market_data_system/README.md`](./market_data_system/README.md) |
 | 🧾 **order_system** | Standalone order-entry WebUI and demo freeze/settlement estimates | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, gRPC `Submit`/`GetAccount`, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | Pure React/TS Binance-style spot terminal: book, tape, chart and order ticket behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
@@ -72,6 +76,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 ├── k8s_control_plane/     # manager API/GUI, operator and CRDs
 ├── market_data_system/    # WebSocket market-data service + historical bar writer/query
 ├── order_system/          # demo order desk and BFF
+├── ledger/                # Raft-replicated in-memory asset ledger (OpenRaft 0.10)
 ├── trading_terminal/      # React/TS terminal + nginx proxy (no Rust, own build)
 ├── docs/                  # cross-project design, API, runbook, diagrams and performance notes
 ├── scripts/               # cluster, lab and demo orchestration
@@ -142,6 +147,13 @@ subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
 - **Batch writes** at `POST /write_batch`: multiple requests in one Raft entry and one WAL append, with per-request sequences and continuous event ordinals.
 - **P99-aware write admission**: each node caps concurrent `/write` and `/write_batch` requests at 1,024 by default, returns `429` on overflow, and exposes current/peak/admitted/rejected counters at `/admission/status`.
 
+**🧾 Asset ledger (early implementation)**
+- **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases and transfers; user available/held buckets can never go negative and each asset sums to zero.
+- **OpenRaft 0.10 replication** with direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and a three-voter leader-kill test.
+- **Binary internal API**: gRPC `Submit`/`GetAccount` with versioned postcard payloads, fixed-width IDs and compact error codes; no JSON on the internal command path.
+- **Performance evidence**: a `Reserve` command encodes to 33 B and decodes in ~16.5 ns locally, versus 98 B / ~243 ns for JSON; `cargo bench --bench wire` records the comparison.
+- **Runnable node**: `cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`.
+
 **📊 Operational visibility**
 - **Embedded WebUI console** at `/console/`: cluster health, Raft leadership and replication, storage/event/feed state, a leader-only event viewer and diagnostics — no build step or external assets. The applied `BASE/QUOTE` trading symbol is the page hero.
 - **Guarded Raft actions**: graceful leadership transfer over the gRPC `TransferLeader` RPC, a best-effort Pre-Vote election request, and snapshot triggering, with confirmation, action locking and audit logs.
@@ -176,6 +188,7 @@ contract.
 | Inspect a single engine and its HTTP API | [Run the engine](#run-the-engine) below |
 | Exercise replication, membership and recovery | [Start a local cluster](#start-a-local-cluster) below |
 | See order entry and market data together | [Run the demos](#run-the-demos) below |
+| Run the asset ledger and its Raft tests | [Asset ledger](#-asset-ledger) below |
 | Operate a multi-symbol fleet | [Kubernetes control plane](#-kubernetes-control-plane) |
 | Understand the design before running anything | [Architecture](#-architecture) and [Documentation](#-documentation-and-testing) |
 
@@ -212,6 +225,38 @@ membership changes, failure drills and recovery.
 The standalone [order desk](./order_system/README.md) and
 [market-data service](./market_data_system/README.md) have their own run instructions,
 screenshots and design links. Start both with the scripts above.
+
+## 🧾 Asset ledger
+
+The matching engine is deliberately balance-agnostic. `ledger/` is the separate service that owns
+balances and holds:
+
+- **In-memory first.** A single Raft leader applies `LedgerCommand`s in order; user `available` and
+  `held` buckets, deposits, withdrawals and transfers are updated without a database transaction
+  on the order path.
+- **Raft replicated.** OpenRaft 0.10 with a 3-voter production group (1 voter in development),
+  direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and
+  snapshot install for a late learner.
+- **Binary internal API.** gRPC `Submit`/`GetAccount` carry versioned postcard payloads; IDs are
+  fixed-width, success responses have no `String`, and JSON stays at the external BFF/UI edge.
+- **Database is designed as a projection.** The journal/snapshot is the financial system of record; an async
+  PostgreSQL projector is the next slice, not a prerequisite for the order path.
+- **Runnable now.** The node binary serves the Raft and API listeners and initializes a one-node or
+  multi-voter cluster.
+
+The asset-ledger design, the full solution/alternative survey and the code-level Raft plan are in
+[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) and
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md). The current slice does
+not yet wire `PlaceIntent`/cancel/amend, engine event ingestion, the dispatcher or the PostgreSQL
+projector into the order system; those are the next milestones.
+
+```shell
+cargo test --manifest-path ledger/Cargo.toml
+cargo bench --manifest-path ledger/Cargo.toml --bench wire
+cargo run --manifest-path ledger/Cargo.toml --bin ledger -- \
+  --id 1 --init --api-addr 127.0.0.1:27000 --raft-addr 127.0.0.1:27001 \
+  --data-dir /tmp/matchengine-ledger
+```
 
 ## 🗄️ Historical bars with TDengine
 
@@ -413,6 +458,9 @@ reconcile/rollout counters. Installation, verification and the other views are i
 - [Performance](./docs/PERFORMANCE.md) — measured baselines and methodology.
 - [Market-data on Kubernetes](./docs/AERON_K8S_MESSAGE_BUS.md) — market-data message bus, multicast constraints and scale-out profiles.
 - [Lab observability](./docs/OBSERVABILITY.md) — metrics-server for HPA CPU, Prometheus bridge, operator metrics, alerts, Grafana dashboard and Loki log shipping.
+- [Ledger service](./ledger/README.md) — Raft-replicated in-memory asset ledger, gRPC API, snapshots and tests.
+- [In-memory asset design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
+- [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
 - [Trading terminal](./trading_terminal/README.md) — the React/TS client, deployment proxy and TDengine-seeded chart.
 - [Historical bars](./docs/HISTORICAL_BARS.md) — TDengine schema, exact-decimal contract, HA contract and measurements; the [interactive Archify export](./docs/historical-bars-tdengine.html) is checked in beside its PNG preview.
 - [Runbook](./docs/RUNBOOK.md) — cluster, upgrade, migration and recovery procedures.
@@ -424,6 +472,7 @@ cargo test --manifest-path match_engine/Cargo.toml --locked
 cargo test --manifest-path k8s_control_plane/Cargo.toml --locked
 cargo test --manifest-path market_data_system/Cargo.toml --locked
 cargo test --manifest-path order_system/Cargo.toml --locked
+cargo test --manifest-path ledger/Cargo.toml
 ```
 
 ## 📬 Contact and credits

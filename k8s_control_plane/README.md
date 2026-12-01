@@ -54,6 +54,17 @@ k8s_control_plane/
 └── examples/          demo ShardBundle JSON files
 ```
 
+
+## 🧾 Ledger service
+
+The asset ledger in [`ledger/`](../ledger/README.md) is a separate stateful Raft workload: a fixed
+3/5-voter StatefulSet with per-voter PVCs, a PDB and anti-affinity, plus stateless ledger API/BFF/
+clearing tiers that can use HPA. It is intentionally **not** part of the current engine-shard
+renderer or CRD set; a `Ledger` workload/CRD and its bootstrap/membership reconciliation are the
+next control-plane integration. The HPA/PDB contract and manifest sketch are in
+[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §11.5 and
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md).
+
 ## 🚀 Quick start
 
 From the repository root:
@@ -882,6 +893,7 @@ crate on Rust 1.89.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are implemented and tested.
+- The ledger service is not rendered yet; it needs its own StatefulSet/Service/PVC/PDB and bootstrap path. See §11.5 of the asset-ledger design.
 - No authentication or authorization. The real manager and operator sit behind the platform's
   SSO and RBAC; the public engine edge remains plaintext behind the gateway.
 - The demo audit log is in-memory. Production audit belongs in an append-only store, not etcd.

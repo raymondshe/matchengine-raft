@@ -29,15 +29,16 @@
 核心之外是交易所的其他部分。确定性行情链路通过 Aeron 多播或 NATS 将成交分发到 Binance 风格的
 WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分配的写者 Lease，以及真正修复缺口
 而非掩盖缺口的 REST 尾部回填。无状态下单 BFF 驱动 React 交易终端，订单簿始终由行情 feed 提供，
-客户端绝不轮询引擎。
+客户端绝不轮询引擎。独立的 Raft 复制内存资产账本负责余额、冻结与结算记账，让数据库事务不进入
+下单关键路径。
 
 运维从一开始就是设计的一部分，而不是事后补丁。CRD 驱动的 Kubernetes 控制平面负责选出 operator、
 引导 Raft、逐 Pod 滚动升级并执行 wire/快照版本兼容门禁、通过恢复并校验哈希来验证备份，同时输出
 指标、日志、告警和仪表盘。结果是一套能在单机实验室运行、又能扩展到分片集群的系统——没有黑盒，
 没有隐藏状态，也不需要猜测引擎到底做了什么。
 
-**本页导航：** [为什么选择它](#-为什么选择它) · [项目地图](#-五个项目一套系统) ·
-[架构](#-架构) · [快速开始](#-快速开始) · [核心能力](#-核心能力) ·
+**本页导航：** [为什么选择它](#-为什么选择它) · [项目地图](#-六个项目一套系统) ·
+[架构](#-架构) · [快速开始](#-快速开始) · [核心能力](#-核心能力) · [资产账本](#-资产账本) ·
 [历史 K 线](#-基于-tdengine-的历史-k-线) · [交易终端](#-交易终端) ·
 [Kubernetes](#-kubernetes-控制平面) · [安全边界](#-安全与部署边界) ·
 [性能](#-性能) · [可观测性](#-可观测性界面) · [文档](#-文档与测试)。
@@ -51,9 +52,10 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 📡 **行情** | 有界且 leader-gated 的成交 feed，经 Aeron/NATS 分发为 Binance 风格 WebSocket；TDengine 历史 K 线精确到 18 位，按 symbol 的 Lease 保证单 writer，REST 尾部回填真实缺口。 | [历史 K 线](#-基于-tdengine-的历史-k-线) · [行情服务](./market_data_system/README.md) |
 | 🧾 **客户端与 API** | leader 感知客户端、`/events` 游标、批量写入、local-lease 读与 `ReadIndex` 回退、按节点写入准入。 | [API](./docs/API.md) · [撮合结果](./docs/MATCH_RESULTS.md) |
 | 🖥️ **交易界面** | 无状态下单 BFF + 纯 React/TS 终端；订单簿来自行情 feed，浏览器绝不调用引擎 `/write`。 | [终端](#-交易终端) · [下单系统](./order_system/README.md) |
+| 🧾 **资产** | Raft 复制的内存复式账本，支持冻结、精确 postcard 线格式、二进制 gRPC API 与快照安装；数据库设计为异步投影，不是下单路径的权威。 | [资产账本](#-资产账本) · [设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
 | ☸️ **运维** | 内置控制台、探针、指标、重放工具、CRD 集群控制、逐 Pod 滚动、可校验备份和现成可观测栈。 | [Kubernetes](#-kubernetes-控制平面) · [可观测性](#-可观测性界面) |
 
-## 🧩 五个项目，一套系统
+## 🧩 六个项目，一套系统
 
 | 项目 | 说明 | 入口 |
 |---|---|---|
@@ -61,6 +63,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | ☸️ **k8s_control_plane** | 面向单 symbol 引擎集群的 CRD 管理器、Lease 选举 operator、渲染器和 GUI | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | 独立的 Aeron/NATS/JSONL 消费端，提供 Binance 风格 WebSocket 行情和 TDengine 历史 K 线 | [`market_data_system/README.md`](./market_data_system/README.md) |
 | 🧾 **order_system** | 独立下单 WebUI，以及演示用冻结/结算估算 | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **ledger** | Raft 复制的内存资产账本：复式账户、冻结、gRPC `Submit`/`GetAccount`、快照与节点二进制 | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | 纯 React/TS 的 Binance 风格现货终端：订单簿、成交、K 线和下单票据，经 nginx 部署 | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
@@ -69,6 +72,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 ├── k8s_control_plane/     # 管理 API/GUI、operator 和 CRD
 ├── market_data_system/    # WebSocket 行情服务 + 历史 K 线写入/查询
 ├── order_system/          # 演示下单系统
+├── ledger/                # Raft 复制的内存资产账本（OpenRaft 0.10）
 ├── trading_terminal/      # React/TS 交易终端 + nginx 代理（无 Rust，独立构建）
 ├── docs/                  # 跨项目设计、API、runbook、架构图和性能文档
 ├── scripts/               # 集群、实验环境和 demo 编排
@@ -142,6 +146,13 @@ publication；JSONL sink 仍可用于调试。
 - **批量写入** `POST /write_batch`：多个请求合并为一个 Raft entry 和一次 WAL append，每个请求独立 sequence，事件 ordinal 连续。
 - **关注 P99 的写入准入**：每节点默认限制 1,024 个并发 `/write` 与 `/write_batch`，超出返回 `429`，并在 `/admission/status` 暴露当前/峰值/准入/拒绝计数。
 
+**🧾 资产账本（早期实现）**
+- **内存复式状态**：存款、取款、冻结、释放与转账；用户 available/held 不允许为负，每种资产合计为零。
+- **OpenRaft 0.10 复制**：直接复用引擎的分段 `LogStore`、持久状态机快照，并有三个投票成员与 leader kill 测试。
+- **二进制内部 API**：gRPC `Submit`/`GetAccount` 使用带版本的 postcard payload、定宽 ID 与紧凑错误码；内部命令路径不使用 JSON。
+- **性能证据**：`Reserve` 命令编码 33 B、解码约 16.5 ns；JSON 为 98 B、解码约 243 ns；`cargo bench --bench wire` 记录对比。
+- **可运行节点**：`cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`。
+
 **📊 运维可见性**
 - **内置 WebUI 控制台** `/console/`：集群健康、Raft 领导与复制、存储/事件/feed 状态、仅 leader 可用的事件查看器和诊断——无需构建步骤或外部资源。页面主标题显示已应用的 `BASE/QUOTE` 交易 symbol。
 - **受保护的 Raft 操作**：通过 gRPC `TransferLeader` 优雅转移领导权、尽力发起 Pre-Vote 选举、触发快照，均需确认、操作锁和审计日志。
@@ -153,7 +164,7 @@ publication；JSONL sink 仍可用于调试。
 - **零影响 supervisor 模式**——每 Pod 一个 supervisor 容器读取 `processes.json` 并启停单个子进程；添加/停止/启动 symbol 不影响其他引擎的 PID、监听与数据目录。OrbStack 验证中，添加和轮转子进程时所有 Pod UID 与重启计数保持不变。
 - **显式 containers 爆炸半径保护**——非空 containers shard 返回 `409 restart_required`；`allowRestart` 才允许一票一 Pod 的滚动，常规添加不会静默重启整个集群。
 - **完整生命周期与存储决策**——优雅停启复用同一 deployment、slot/端口和 PVC，无需重新 `/init` 即可恢复 WAL/snapshot；空闲 shard 可删除，并显式选择保留 PVC 以便恢复或不可逆删除。
-- **CRD 期望状态**——七个 `matching.io` CRD（`TradingSymbol`、`SymbolShard`、`SymbolDeployment`、`SymbolRoute`、`Cell`、`MarketDataService`、`OrderSystem`）带 status subresource；manager 通过 Kubernetes API server 写入，用 informer 重建缓存，使用 `resourceVersion` 并发控制并对 status 写入限流。etcd 保存 CR；manager 从不直接连接 etcd，引擎 WAL/事件也不写入 etcd。
+- **CRD 期望状态**——八个 `matching.io` CRD（`TradingSymbol`、`SymbolShard`、`SymbolDeployment`、`SymbolRoute`、`Cell`、`MarketDataService`、`OrderSystem`、`TradingTerminal`）带 status subresource；manager 通过 Kubernetes API server 写入，用 informer 重建缓存，使用 `resourceVersion` 并发控制并对 status 写入限流。etcd 保存 CR；manager 从不直接连接 etcd，引擎 WAL/事件也不写入 etcd。
 - **Lease 选举 cell operator**——监听 CRD，server-side apply/prune StatefulSet/Services/PDB/NetworkPolicy/ConfigMap，为 dedicated-shard leader 打标签供 leader Service 使用，写入 shard/deployment/route/symbol 状态与 conditions。watch 触发即时 reconcile；Kubernetes Lease 保证副本间互斥。
 - **期望状态 manager，而非手工 YAML 堆**——目录校验、最低空闲 slot 与 `httpBasePort + slot` 分配、渲染 StatefulSet/Services/PDB/NetworkPolicy/ConfigMap、reconcile bootstrap/upgrade 计划、审计，以及跨 shard/cell 的引擎控制台代理。
 - **生产 Kubernetes 原语**——四投票 shard、每 Pod 一个 PVC、PDB、NetworkPolicy、headless gRPC service、健康/就绪探针、非 root 镜像和 leader 感知路由元数据。参考 manager、supervisor 与 Lease 选举 operator 均已在本仓库实现；operator 还执行 bootstrap/config/membership、quorum 安全的 containers 增删启停滚动、PVC 保留和跨 shard cutover/rollback。
@@ -174,6 +185,7 @@ publication；JSONL sink 仍可用于调试。
 | 检查单节点引擎及其 HTTP API | 下方[运行引擎](#运行引擎) |
 | 验证复制、成员变更与恢复 | 下方[启动本地集群](#启动本地集群) |
 | 一起查看下单与行情 | 下方[运行演示](#运行演示) |
+| 运行资产账本及其 Raft 测试 | 下方[资产账本](#-资产账本) |
 | 运维多 symbol 集群 | [Kubernetes 控制平面](#-kubernetes-控制平面) |
 | 先理解设计再动手 | [架构](#-架构)与[文档](#-文档与测试) |
 
@@ -209,6 +221,29 @@ Rust 1.89+（edition 2024）。构建脚本自带 `protoc`，无需系统安装�
 独立下单系统见 [`order_system/README.md`](./order_system/README.md)，行情服务见
 [`market_data_system/README.md`](./market_data_system/README.md)；运行方式、截图和设计文档都在各自的
 README 中。
+
+## 🧾 资产账本
+
+撮合引擎刻意不持有余额。`ledger/` 是独立服务，负责资产与冻结：
+
+- **内存优先**：单个 Raft leader 按序 apply `LedgerCommand`；用户 `available`/`held`、存款、取款和转账都在内存更新，下单路径不需要数据库事务。
+- **Raft 复制**：OpenRaft 0.10，生产 3 投票成员（开发 1 个），直接复用引擎的分段 `LogStore`、持久状态机快照和迟到 learner 的快照安装。
+- **二进制内部 API**：gRPC `Submit`/`GetAccount` 携带带版本的 postcard payload；ID 定宽、成功响应无 `String`，JSON 只保留在外部 BFF/UI 边界。
+- **数据库设计为投影**：journal/snapshot 是财务事实来源；异步 PostgreSQL projector 是下一阶段，不是下单路径的前置条件。
+- **现在可运行**：节点二进制同时提供 Raft 与 API 监听，并支持单节点/多投票成员初始化。
+
+完整设计、方案调研与 Raft 代码计划见
+[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) 与
+[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md)。当前尚未把
+`PlaceIntent`/撤单/改单、引擎事件消费、dispatcher 与 PostgreSQL projector 接入下单系统；这些是后续里程碑。
+
+```shell
+cargo test --manifest-path ledger/Cargo.toml
+cargo bench --manifest-path ledger/Cargo.toml --bench wire
+cargo run --manifest-path ledger/Cargo.toml --bin ledger -- \
+  --id 1 --init --api-addr 127.0.0.1:27000 --raft-addr 127.0.0.1:27001 \
+  --data-dir /tmp/matchengine-ledger
+```
 
 ## 🗄️ 基于 TDengine 的历史 K 线
 
@@ -263,7 +298,7 @@ containers 模式需要显式允许重启。
 
 同一个控制平面支持单个 symbol 的优雅停启，保留 slot、端口和 PVC，并在不重新 `/init` 的情况下恢复
 WAL/snapshot；空闲 shard 可删除，并显式选择保留 PVC 或不可逆删除。期望状态可以使用 JSON demo store
-或 CRD 后端；后者通过 Kubernetes API server 写入七个 `matching.io` CRD（含 `MarketDataService`）（底层 etcd），并从 informer
+或 CRD 后端；后者通过 Kubernetes API server 写入八个 `matching.io` CRD（含 `MarketDataService`、`TradingTerminal`）（底层 etcd），并从 informer
 重建缓存。Lease 选举的 operator 监听 CRD、apply/prune 渲染出的工作负载、给 dedicated leader Pod 打标签、
 写入 shard/deployment/route 状态、bootstrap/config 每个 Raft 组、在 quorum 门禁下逐 Pod 滚动、执行 PVC
 保留窗口，并用不重叠的 Raft ID 范围完成跨 shard cutover/rollback。
@@ -372,6 +407,9 @@ payload/purge、async WAL 或 thin LTO，它们都没有超过默认配置。详
 - [性能](./docs/PERFORMANCE.md) — 实测基线和测量方法。
 - [Kubernetes 行情消息总线](./docs/AERON_K8S_MESSAGE_BUS.md) — 行情消息总线、multicast 限制和扩展方案。
 - [实验室可观测性](./docs/OBSERVABILITY.md) — HPA CPU 的 metrics-server、Prometheus 桥接、operator 指标、告警、Grafana 面板和 Loki 日志收集。
+- [资产账本](./ledger/README.md) — Raft 复制的内存资产账本、gRPC API、快照和测试。
+- [内存资产设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
+- [账本 Raft 实现](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、阶段和性能。
 - [交易终端](./trading_terminal/README.md) — React/TS 客户端、部署代理和由 TDengine 种子的图表。
 - [历史 K 线](./docs/HISTORICAL_BARS.md) — TDengine schema、精确小数契约、HA 契约和实测数据；[可交互 Archify 导出](./docs/historical-bars-tdengine.html)与 PNG 预览已一并检入。
 - [Runbook](./docs/zh-CN/RUNBOOK.md) — 集群、升级、迁移和恢复流程。
@@ -383,6 +421,7 @@ cargo test --manifest-path match_engine/Cargo.toml --locked
 cargo test --manifest-path k8s_control_plane/Cargo.toml --locked
 cargo test --manifest-path market_data_system/Cargo.toml --locked
 cargo test --manifest-path order_system/Cargo.toml --locked
+cargo test --manifest-path ledger/Cargo.toml
 ```
 
 ## 📬 联系方式与致谢

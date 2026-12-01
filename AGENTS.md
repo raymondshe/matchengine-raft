@@ -5,10 +5,15 @@ Single-crate Rust project (edition 2024): a Raft-replicated order-book matching 
 ## Commands
 
 The engine project lives in `match_engine/`; standalone projects live in `k8s_control_plane/`,
-`market_data_system/` and `order_system/`, each with its own `Cargo.toml`. Run engine cargo
-commands from `match_engine/` or pass `--manifest-path match_engine/Cargo.toml` from the repository
-root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto/`, `web/` and `fuzz/` below
-are relative to `match_engine/`; repository-level scripts stay under `scripts/`.
+`market_data_system/`, `order_system/` and `ledger/`, each with its own `Cargo.toml`. Run engine
+cargo commands from `match_engine/` or pass `--manifest-path match_engine/Cargo.toml` from the
+repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto/`, `web/` and
+`fuzz/` below are relative to `match_engine/`; repository-level scripts stay under `scripts/`.
+
+- The ledger service is `ledger/` (OpenRaft 0.10, one-node slice): `cargo test`, `cargo clippy
+  --all-targets -- -D warnings`, `cargo fmt --all -- --check` and `cargo bench --bench wire` run
+  from that directory. It pins `openraft`/`openraft-rt`/`openraft-rt-tokio` to `=0.10.0`. See
+  `ledger/README.md` and `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
 - Build and run one node: `cargo run --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001`
   - The HTTP API stays on `--http-addr`; Raft peer RPCs are gRPC on the same host at `port + 1000`. There is no `--transport` switch. The binary installs SIGTERM/SIGINT handlers and drains through `MatchEngineNode::run_until`; this matters in containers-mode pods, where the engine is PID 1 and would otherwise ignore SIGTERM until the grace period expires.

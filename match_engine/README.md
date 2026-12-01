@@ -1,8 +1,9 @@
 # ⚡ match_engine
 
 The Rust engine crate of the [Matchengine Raft](../README.md) project. It owns the replicated order
-book, WAL/snapshots, gRPC Raft transport, event log and market-data feed. See the
-[root README](../README.md) for the five-project overview, demos, Kubernetes control plane,
+book, WAL/snapshots, gRPC Raft transport, event log and market-data feed. The engine is deliberately
+balance-agnostic: the separate [`ledger/`](../ledger/README.md) service owns balances and holds.
+See the [root README](../README.md) for the six-project overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
 ## 🚀 Build and run
