@@ -653,10 +653,10 @@ where
     /// Try the best to send a request to the leader.
     ///
     /// A `ForwardToLeader` response updates the target and, when `forward` is
-    /// true, retries up to `max_forward_retries`. Transient transport errors are
-    /// retried up to `max_retries` with exponential backoff. A
-    /// `ForwardToLeader` without a known leader becomes
-    /// [`ClientError::NoLeader`].
+    /// true, retries up to `max_forward_retries`. A null leader in that
+    /// response triggers discovery across the configured members before the
+    /// client returns [`ClientError::NoLeader`]. Transient transport errors are
+    /// retried up to `max_retries` with exponential backoff.
     async fn send_with_forwarding<Req, Resp, Err>(
         &self,
         uri: &str,
@@ -686,17 +686,40 @@ where
                     if redirect.error != "not_leader" {
                         return Err(ClientError::Api { status: 503, body });
                     }
-                    let (Some(_leader_id), Some(leader_addr)) =
-                        (redirect.leader_id, redirect.leader_addr.clone())
-                    else {
-                        return Err(ClientError::NoLeader);
+                    // The reporting follower can legitimately have no leader
+                    // while an election is settling. Resolve the hint from the
+                    // redirect when present, otherwise query the configured
+                    // members before treating the write as leaderless.
+                    let hinted = match (redirect.leader_id, redirect.leader_addr.clone()) {
+                        (Some(_), Some(leader_addr)) => {
+                            self.discover_from(&leader_addr).await.ok().flatten()
+                        }
+                        _ => None,
                     };
-                    // Resolve the typed generic node id from the leader's own
-                    // `/metrics` rather than assuming u64 in this client.
-                    let Some((leader_id, leader_addr)) =
-                        self.discover_from(&leader_addr).await.ok().flatten()
-                    else {
-                        return Err(ClientError::Api { status: 503, body });
+                    let target = match hinted {
+                        Some(target) => Some(target),
+                        None => {
+                            if self.discover_leader(Some(&addr)).await.is_ok() {
+                                Some(self.leader.lock().unwrap().clone())
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let Some((leader_id, leader_addr)) = target else {
+                        if forward && forward_attempts < self.config.max_forward_retries {
+                            forward_attempts += 1;
+                            let delay = self.backoff(forward_attempts);
+                            tracing::warn!(
+                                uri,
+                                attempt = forward_attempts,
+                                timeout = ?delay,
+                                "not-leader redirect had no leader; retrying discovery"
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(ClientError::NoLeader);
                     };
                     {
                         let mut t = self.leader.lock().unwrap();
