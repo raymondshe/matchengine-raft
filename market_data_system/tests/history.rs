@@ -245,6 +245,18 @@ async fn stores_and_serves_exact_klines_from_tdengine() {
     // The current 30m window cannot be final even when its 5m children are.
     assert_eq!(thirties[0][11], "0");
 
+    // Native provenance comes from one child row per extreme, not from
+    // independently aggregating the log index and ordinal.
+    let bars_path = format!(
+        "/bars?symbol=eurusd&interval=30m&startTimeUs={}&limit=1",
+        base_ms * 1_000
+    );
+    let native = get_json(&addr, &bars_path).await.unwrap();
+    let native = native.as_array().unwrap();
+    assert_eq!(1, native.len());
+    assert_eq!(native[0]["f"], serde_json::json!([2, 0]));
+    assert_eq!(native[0]["L"], serde_json::json!([4, 0]));
+
     service.shutdown().await;
     store.drop_database().await.expect("drop test database");
 }
@@ -578,6 +590,26 @@ fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Val
                 .into_iter()
                 .collect::<Vec<_>>()
         )
+    } else if sql.starts_with("SELECT MAX(seq) FROM bars_") {
+        let (interval, symbol) = selected_bar_table(sql);
+        let before = sql
+            .split_once("ts <= ")
+            .or_else(|| sql.split_once("ts < "))
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        let floor = state
+            .bars
+            .iter()
+            .filter(|((candidate_interval, name, ts), _)| {
+                *candidate_interval == interval && name.as_str() == symbol && *ts <= before
+            })
+            .map(|(_, row)| row.seq)
+            .max();
+        floor.map_or_else(
+            || serde_json::json!([[serde_json::Value::Null]]),
+            |floor| serde_json::json!([[floor]]),
+        )
     } else if sql.starts_with("SELECT ts FROM bars_") {
         let (interval, symbol) = selected_bar_table(sql);
         let rows = state
@@ -696,7 +728,14 @@ fn selected_range(sql: &str) -> (u64, u64) {
     } else {
         u64::MAX
     };
-    (number("ts >= "), to)
+    let from = if sql.contains("ts >= ") {
+        number("ts >= ")
+    } else if sql.contains("ts > ") {
+        number("ts > ")
+    } else {
+        0
+    };
+    (from, to)
 }
 
 fn tuples(values: &str) -> Vec<String> {
@@ -1536,6 +1575,249 @@ async fn verified_retention_separates_expired_and_pre_listing_ranges() {
         get_response(&addr, "/history/status").await.unwrap().status,
         503
     );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn repair_cursor_at_or_below_the_published_floor_fails_closed() {
+    let base = 1_735_689_600_000;
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(9, base, "1", "1"));
+    row.seq = 9;
+    row.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, row)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_000) * 1_000,
+        first_ts_us: base * 1_000,
+        repair_floor_seq: 7,
+        last_log: 1,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    for since in [0, 7] {
+        let path = format!("/bars?symbol=eurusd&interval=1s&since={since}");
+        let response = get_response(&addr, &path).await.unwrap();
+        assert_eq!(410, response.status, "since={since}");
+        assert_eq!(
+            "8",
+            response.headers.get("x-bar-oldest-seq").unwrap(),
+            "since={since}"
+        );
+    }
+
+    let path = "/bars?symbol=eurusd&interval=1s&since=8";
+    let response = get_response(&addr, path).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(1, response.body.as_array().unwrap().len());
+    assert_eq!(9, response.body[0]["seq"]);
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn writer_publishes_a_repair_floor_for_windows_outside_the_slice() {
+    let base = 1_735_689_600_000;
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.repair_window_secs = 60;
+    let (source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    source_tx.send(Ok(trade(1, base, "1", "1"))).await.unwrap();
+    // A trade two minutes later advances the repair slice past the first
+    // window, so MAX(seq) over older windows is the first trade's sequence.
+    source_tx
+        .send(Ok(trade(2, base + 120_000, "1", "1")))
+        .await
+        .unwrap();
+    mock.wait_for(|state| {
+        state
+            .state
+            .as_ref()
+            .is_some_and(|state| state.repair_floor_seq >= 1)
+    })
+    .await;
+    let published = mock.snapshot().state.unwrap().repair_floor_seq;
+    assert_eq!(1, published);
+
+    let path = "/bars?symbol=eurusd&interval=1s&since=1";
+    let addr = service.addr.clone();
+    let response = get_response(&addr, path).await.unwrap();
+    assert_eq!(410, response.status);
+    assert_eq!("2", response.headers.get("x-bar-oldest-seq").unwrap());
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn reads_over_an_open_gap_fail_closed_on_both_apis() {
+    let base = 1_735_689_600_000;
+    let mut first = BarRow::new(base * 1_000);
+    first.apply_trade(&history_trade(1, base, "1", "1"));
+    first.seq = 1;
+    first.sealed = true;
+    let mut third = BarRow::new((base + 3_000) * 1_000);
+    third.apply_trade(&history_trade(3, base + 3_000, "1", "1"));
+    third.seq = 3;
+    third.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, first), (SEC_MS, third)]).await;
+    let gap_start_us = (base + 1_000) * 1_000;
+    let gap_end_us = (base + 3_000) * 1_000;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 4_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 3,
+        ..BarState::default()
+    });
+    mock.state
+        .lock()
+        .unwrap()
+        .gaps
+        .push((gap_start_us, gap_end_us, true));
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+    let expected_gap = format!("{gap_start_us}:{gap_end_us}");
+
+    let klines = format!(
+        "/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={}&limit=10",
+        base + 4_000
+    );
+    let response = get_response(&addr, &klines).await.unwrap();
+    assert_eq!(409, response.status);
+    assert_eq!(
+        &expected_gap,
+        response.headers.get("x-bar-open-gaps").unwrap()
+    );
+
+    let bars = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}&limit=10",
+        base * 1_000,
+        (base + 4_000) * 1_000
+    );
+    let response = get_response(&addr, &bars).await.unwrap();
+    assert_eq!(409, response.status);
+    assert_eq!(
+        &expected_gap,
+        response.headers.get("x-bar-open-gaps").unwrap()
+    );
+
+    // The same gap does not poison a read that ends before it.
+    let before =
+        format!("/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={base}&limit=1");
+    let response = get_response(&addr, &before).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(1, response.body.as_array().unwrap().len());
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn native_ranges_align_to_windows_and_honour_include_open() {
+    let base = 1_735_689_600_000;
+    let mut rows = Vec::new();
+    for offset in [0u64, 1_000, 2_000, 3_000, 4_000] {
+        let mut row = BarRow::new((base + offset) * 1_000);
+        row.apply_trade(&history_trade(offset / 1_000 + 1, base + offset, "1", "1"));
+        row.seq = offset / 1_000 + 1;
+        row.sealed = offset != 4_000;
+        rows.push((SEC_MS, row));
+    }
+    let mock = MockHistory::start(&rows).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 4_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 5,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    // Explicit microsecond bounds are aligned down to the interval and the end
+    // open time is inclusive.
+    let unaligned = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&endTimeUs={}&limit=10",
+        base * 1_000 + 500,
+        (base + 1_000) * 1_000 + 600
+    );
+    let response = get_response(&addr, &unaligned).await.unwrap();
+    assert_eq!(200, response.status);
+    let body = response.body.as_array().unwrap();
+    assert_eq!(2, body.len());
+    assert_eq!(base * 1_000, body[0]["t_us"]);
+    assert_eq!((base + 1_000) * 1_000, body[1]["t_us"]);
+
+    // End-only ranges keep the last `limit` windows, ending at the aligned end.
+    let end_only = format!(
+        "/bars?symbol=eurusd&interval=1s&endTimeUs={}&limit=2",
+        (base + 3_000) * 1_000 + 500
+    );
+    let response = get_response(&addr, &end_only).await.unwrap();
+    assert_eq!(200, response.status);
+    let body = response.body.as_array().unwrap();
+    assert_eq!(2, body.len());
+    assert_eq!((base + 2_000) * 1_000, body[0]["t_us"]);
+    assert_eq!((base + 3_000) * 1_000, body[1]["t_us"]);
+
+    let open_window = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}",
+        (base + 4_000) * 1_000
+    );
+    let response = get_response(&addr, &open_window).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(false, response.body[0]["x"]);
+
+    let sealed_only = format!(
+        "/bars?symbol=eurusd&interval=1s&startTimeUs={}&includeOpen=false",
+        (base + 4_000) * 1_000
+    );
+    let response = get_response(&addr, &sealed_only).await.unwrap();
+    assert_eq!(200, response.status);
+    assert!(response.body.as_array().unwrap().is_empty());
+
+    // A "last N" request still returns N sealed bars when the newest stored
+    // window is the open one.
+    let last_sealed = "/bars?symbol=eurusd&interval=1s&includeOpen=false&limit=2";
+    let response = get_response(&addr, last_sealed).await.unwrap();
+    assert_eq!(200, response.status);
+    let body = response.body.as_array().unwrap();
+    assert_eq!(2, body.len());
+    assert_eq!((base + 2_000) * 1_000, body[0]["t_us"]);
+    assert_eq!((base + 3_000) * 1_000, body[1]["t_us"]);
+    assert!(body.iter().all(|row| row["x"] == true));
+
+    // A range truncated by `limit` reports where to continue and carries a
+    // cache validator.
+    let truncated = format!(
+        "/klines?symbol=eurusd&interval=1s&startTime={base}&endTime={}&limit=1",
+        base + 3_000
+    );
+    let response = get_response(&addr, &truncated).await.unwrap();
+    assert_eq!(200, response.status);
+    assert_eq!(1, response.body.as_array().unwrap().len());
+    assert_eq!(
+        &(base + 1_000).to_string(),
+        response.headers.get("x-bar-next").unwrap()
+    );
+    assert!(response.headers.contains_key("etag"));
 
     service.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);

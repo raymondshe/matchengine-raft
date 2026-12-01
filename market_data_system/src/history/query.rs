@@ -112,14 +112,29 @@ pub fn rollup_bars(rows: &[BarRow], target_ms: u64) -> Vec<BarRow> {
             bar.high = row.high;
             bar.low = row.low;
             bar.close = row.close;
-            bar.first_log = row.first_log;
-            bar.first_ord = row.first_ord;
         } else {
             bar.high = bar.high.max(row.high);
             bar.low = bar.low.min(row.low);
             bar.close = row.close;
-            bar.first_log = bar.first_log.or(row.first_log);
-            bar.first_ord = bar.first_ord.or(row.first_ord);
+        }
+        // Match the SQL rollup's row coherence but choose the lexicographic
+        // extreme pair. A late trade can make the latest child by time carry a
+        // lower log position, so time order alone is not provenance.
+        if let (Some(log), Some(ord)) = (row.first_log, row.first_ord) {
+            let replace =
+                bar.first_log.is_none() || (Some(log), Some(ord)) < (bar.first_log, bar.first_ord);
+            if replace {
+                bar.first_log = Some(log);
+                bar.first_ord = Some(ord);
+            }
+        }
+        if let (Some(log), Some(ord)) = (row.last_log, row.last_ord) {
+            let replace =
+                bar.last_log.is_none() || (Some(log), Some(ord)) > (bar.last_log, bar.last_ord);
+            if replace {
+                bar.last_log = Some(log);
+                bar.last_ord = Some(ord);
+            }
         }
         bar.volume = bar.volume.saturating_add(row.volume);
         bar.quote_volume = bar.quote_volume.saturating_add(row.quote_volume);
@@ -127,17 +142,6 @@ pub fn rollup_bars(rows: &[BarRow], target_ms: u64) -> Vec<BarRow> {
         bar.taker_quote = bar.taker_quote.saturating_add(row.taker_quote);
         bar.trades += row.trades;
         bar.last_ts_us = bar.last_ts_us.max(row.last_ts_us);
-        // Match the SQL rollup, which uses MAX(last_log)/MAX(last_ord). Rows are
-        // normally time-ordered, but `or` would also keep a stale larger key if
-        // the feed ever delivers a child out of order.
-        bar.last_log = match (bar.last_log, row.last_log) {
-            (Some(current), Some(next)) => Some(current.max(next)),
-            (current, next) => current.or(next),
-        };
-        bar.last_ord = match (bar.last_ord, row.last_ord) {
-            (Some(current), Some(next)) => Some(current.max(next)),
-            (current, next) => current.or(next),
-        };
         bar.seq = bar.seq.max(row.seq);
         bar.sealed &= row.sealed;
     }
@@ -475,18 +479,28 @@ mod tests {
     }
 
     #[test]
-    fn rollup_uses_max_last_log_and_last_ord_like_sql() {
+    fn rollup_keeps_trade_pairs_row_coherent() {
         let base = 1_735_689_600_000u64;
         let mut first = row(base, "1.1");
+        first.first_log = Some(8);
+        first.first_ord = Some(9);
         first.last_log = Some(9);
-        first.last_ord = Some(2);
+        first.last_ord = Some(7);
         let mut second = row(base + MIN_MS, "1.2");
+        second.first_log = Some(7);
+        second.first_ord = Some(1);
         second.last_log = Some(10);
-        second.last_ord = Some(7);
+        second.last_ord = Some(1);
 
         let rolled = rollup_bars(&[first, second], FIVE_MIN_MS);
         assert_eq!(1, rolled.len());
-        assert_eq!(Some(10), rolled[0].last_log);
-        assert_eq!(Some(7), rolled[0].last_ord);
+        assert_eq!(
+            (Some(7), Some(1)),
+            (rolled[0].first_log, rolled[0].first_ord)
+        );
+        assert_eq!(
+            (Some(10), Some(1)),
+            (rolled[0].last_log, rolled[0].last_ord)
+        );
     }
 }

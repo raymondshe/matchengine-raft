@@ -33,10 +33,12 @@ tables and accessors, late-sealed-window revision auditing, and the native `GET 
 tail / gap recovery** path (`--history-rest-tail`) are implemented on top of that foundation: each
 writer acquires one Lease per symbol it serves, pauses flushes and cursor writes per symbol when a
 Lease is lost, records feed-position discontinuities in `bar_gaps`, and backfills closed windows
-with no stored row from a Binance-compatible REST endpoint (source=rest, rate-budgeted). Still
-deferred: the archive importer and reconciler, gap-gated query rejections, time-zone and `1w`/`1M`
-windows, reader HPAs, backup and the three-dnode deployment. The sections below describe the
-complete target; §17 marks which phase each piece belongs to.
+with no stored row from a Binance-compatible REST endpoint (source=rest, rate-budgeted). `/klines`
+and `/bars` fail closed with `409` and `X-Bar-Open-Gaps` when a requested range overlaps an open
+gap, and `/bars?since=` rejects cursors at or below the published repair floor with `410`. Still
+deferred: the archive importer and reconciler, time-zone and `1w`/`1M` windows, reader HPAs,
+backup and the three-dnode deployment. The sections below describe the complete target; §17 marks
+which phase each piece belongs to.
 
 The store is **TDengine**. Bars are written as exact `DECIMAL(38,18)` rows and read back as exact
 decimal text; no value in the bar path passes through a binary float or a 96-bit client decimal
@@ -1393,20 +1395,24 @@ Returns objects with the full record: `t`, `T`, `t_us`, `T_us`, `o`, `h`, `l`, `
 10 000 here because internal clients are not bound by the reference cap.
 
 `since=<seq>` is the repair primitive. It returns the **current state** of every bar whose
-`seq >= since` and whose window lies within the repair slice, deduplicated by `open_time` and
+`seq >= since` and whose window intersects the repair slice, deduplicated by `open_time` and
 ordered by `seq` — a client that missed frames gets the authoritative end state of exactly the
 windows it missed, not a replay of superseded refreshes (a bar is a value; the intermediate values
 were never true for longer than one cadence). Because `seq` is the engine `market_seq`, a reader and
-a writer agree on it without coordination.
+a writer agree on it without coordination. A coarser bar that opens before the slice but is still
+open inside it is included: its `seq` can advance on a trade inside the slice.
 
 The repair slice is `[sealed_through - --repair-window-secs, sealed_through]` (default one hour),
 because TDengine has no secondary index on `seq` and an unbounded `seq` scan would read the whole
-retention window. Correctness across the slice boundary is the writer's job: it periodically
-publishes `bar_state.repair_floor_seq` = `MAX(seq)` over every bar whose window is **older** than
-the slice. A cursor above that floor therefore proves that every bar changed since the cursor lives
-inside the slice; a cursor at or below it returns `410` with `X-Bar-Oldest-Seq: repair_floor_seq+1`,
-and the client takes a `klineSnapshot` instead. One aggregate over the slice boundary per minute is
-the only extra writer work, and it is measured in milliseconds.
+retention window. Correctness across the slice boundary is the writer's job: at most once a minute
+it publishes `bar_state.repair_floor_seq` = `MAX(seq)` over every bar whose window **ends at or
+before** the slice start (`ts + width <= sealed_through - --repair-window-secs`), monotonic across
+refreshes. A coarse window that starts before the boundary but overlaps the slice is not part of
+the floor; `since` returns it because it can still change inside the slice. A cursor above the
+floor therefore proves that every bar changed since the cursor can be repaired; a cursor at or
+below it returns `410` with `X-Bar-Oldest-Seq: repair_floor_seq+1`, and the client takes a
+`klineSnapshot` instead. The floor is computed per materialized interval (1s/1m/5m) and the
+maximum is persisted with the writer checkpoint, so a read-only service sees the writer's value.
 
 Imported bars never change after import, so they carry `seq=0` and are not returned by `since`. A
 client that needs them asks for a time range.
@@ -1539,9 +1545,10 @@ late-window or poison repair, including one loaded after restart), so a loss ran
 until an exact repair closes it. Startup loads every open gap and `/history/status` re-reads the
 durable gap table (including on a read-only replica) and reports `input_incomplete`,
 `open_gap_count` and `open_gaps`; any open gap holds `authoritative_finality`. `429` honours
-`Retry-After` and `418` disables the source for a minute. `/bars` surfaces open gaps overlapping a
-read as `X-Bar-Open-Gaps` (it does not yet refuse them). The archive importer and reconciler that
-would confirm `source=rest` rows remain deferred.
+`Retry-After` and `418` disables the source for a minute. `/klines` and `/bars` refuse a range that
+overlaps an open gap with `409` and return the overlapping ranges in `X-Bar-Open-Gaps`; a hole is
+never smoothed over with synthetic windows. The archive importer and reconciler that would confirm
+`source=rest` rows remain deferred.
 
 REST is used only for the window between the last archive file and the live feed — typically one
 day, and only when the archive is unavailable or the live feed missed a window.

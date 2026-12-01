@@ -16,6 +16,9 @@ use crate::config::history_table_name;
 
 use super::BarRow;
 use super::BarRowValidationError;
+use super::FIVE_MIN_MS;
+use super::MIN_MS;
+use super::SEC_MS;
 use super::decimal;
 use super::state;
 
@@ -487,12 +490,13 @@ impl HistoryStore {
              CAST(MIN(low) AS VARCHAR), CAST(LAST(close) AS VARCHAR), \
              CAST(SUM(volume) AS VARCHAR), CAST(SUM(quote_volume) AS VARCHAR), \
              CAST(SUM(taker_base) AS VARCHAR), CAST(SUM(taker_quote) AS VARCHAR), \
-             SUM(trades), LAST(last_ts), MIN(first_log), MIN(first_ord), \
-             MAX(last_log), MAX(last_ord), MAX(rev), MAX(source), \
-             MAX(CAST(sealed AS INT)), MAX(seq) \
+             SUM(trades), LAST(last_ts), \
+             CAST(MIN(CAST(first_log AS DECIMAL(38,0)) * 4294967296 + first_ord) AS VARCHAR), \
+             CAST(MAX(CAST(last_log AS DECIMAL(38,0)) * 4294967296 + last_ord) AS VARCHAR), \
+             MAX(rev), MAX(source), MAX(CAST(sealed AS INT)), MAX(seq) \
              FROM {table} WHERE ts >= {from_us} AND ts < {to_us} INTERVAL({window})"
         );
-        self.query_bars(&statement).await
+        self.query_rollup_bars(&statement).await
     }
 
     /// Close of the last stored bar before `ts_us`, used to synthesize flat
@@ -539,11 +543,48 @@ impl HistoryStore {
             return Ok(Vec::new());
         }
         let table = self.bar_table(interval_ms, symbol)?;
+        // A coarser bar that opens before the slice can still be changed by a
+        // trade inside it; select windows that overlap the slice, not only
+        // windows whose open time is inside it.
+        let first_open_us = from_us.saturating_sub(interval_ms.saturating_mul(1_000));
         self.query_bars(&format!(
-            "SELECT {COLUMNS} FROM {table} WHERE ts >= {from_us} AND ts < {to_us} \
+            "SELECT {COLUMNS} FROM {table} WHERE ts > {first_open_us} AND ts < {to_us} \
              AND seq >= {since} ORDER BY seq DESC, ts DESC LIMIT {limit}"
         ))
         .await
+    }
+
+    /// Highest `market_seq` among bars whose window ends at or before
+    /// `cutoff_us`. This is the repair floor: a cursor at or below it cannot
+    /// prove that every later change is still inside the repair slice.
+    pub async fn repair_floor_seq(&self, symbol: &str, cutoff_us: u64) -> io::Result<u64> {
+        if cutoff_us == 0 {
+            return Ok(0);
+        }
+        let mut floor = 0u64;
+        for interval in [SEC_MS, MIN_MS, FIVE_MIN_MS] {
+            let table = self.bar_table(interval, symbol)?;
+            let width_us = interval.saturating_mul(1_000);
+            // Only windows that end at or before the slice are outside it.
+            // A coarser window that starts before the cutoff but overlaps the
+            // slice can still change inside it, so it belongs to repair.
+            let Some(older_than_us) = cutoff_us.checked_sub(width_us) else {
+                continue;
+            };
+            let rows = self
+                .sql(&format!(
+                    "SELECT MAX(seq) FROM {table} WHERE ts <= {older_than_us}"
+                ))
+                .await?;
+            let Some(value) = rows.first().and_then(|row| row.first()) else {
+                continue;
+            };
+            if value.is_null() {
+                continue;
+            }
+            floor = floor.max(required_bigint_u64(value, "bars.repair_floor_seq")?);
+        }
+        Ok(floor)
     }
 
     /// Newest stored row, used to reconcile the first live/replayed trade after
@@ -610,6 +651,17 @@ impl HistoryStore {
         for (index, values) in data.into_iter().enumerate() {
             rows.push(parse_row(&values).map_err(|error| {
                 io::Error::other(format!("invalid TDengine bar row {index}: {error}"))
+            })?);
+        }
+        Ok(rows)
+    }
+
+    async fn query_rollup_bars(&self, statement: &str) -> io::Result<Vec<BarRow>> {
+        let data = self.sql(statement).await?;
+        let mut rows = Vec::with_capacity(data.len());
+        for (index, values) in data.into_iter().enumerate() {
+            rows.push(parse_rollup_row(&values).map_err(|error| {
+                io::Error::other(format!("invalid TDengine rollup row {index}: {error}"))
             })?);
         }
         Ok(rows)
@@ -690,6 +742,54 @@ fn parse_row(values: &[Value]) -> io::Result<BarRow> {
     row.sealed = bar_sealed(&values[17])?;
     row.seq = required_bigint_u64(&values[18], "seq")?;
     Ok(row)
+}
+
+fn parse_rollup_row(values: &[Value]) -> io::Result<BarRow> {
+    if values.len() < 17 {
+        return Err(io::Error::other(format!(
+            "short rollup bar row: {} columns",
+            values.len()
+        )));
+    }
+    let mut row = BarRow::new(timestamp_us(&values[0], "ts")?);
+    row.open = decimal_at(values, 1)?;
+    row.high = decimal_at(values, 2)?;
+    row.low = decimal_at(values, 3)?;
+    row.close = decimal_at(values, 4)?;
+    row.volume = decimal_at(values, 5)?;
+    row.quote_volume = decimal_at(values, 6)?;
+    row.taker_base = decimal_at(values, 7)?;
+    row.taker_quote = decimal_at(values, 8)?;
+    row.trades = required_u64(&values[9], "trades")?;
+    row.last_ts_us = optional_timestamp_us(&values[10], "last_ts")?;
+    (row.first_log, row.first_ord) = pair_at(&values[11], "first_pair")?;
+    (row.last_log, row.last_ord) = pair_at(&values[12], "last_pair")?;
+    row.rev = required_i32(&values[13], "rev")?;
+    row.source = required_i8(&values[14], "source")?;
+    row.sealed = bar_sealed(&values[15])?;
+    row.seq = required_bigint_u64(&values[16], "seq")?;
+    Ok(row)
+}
+
+/// Decodes a `(log_index << 32) | ordinal` composite selected by `MIN`/`MAX`
+/// in a SQL rollup. The pair always comes from one child row.
+fn pair_at(value: &Value, column: &str) -> io::Result<(Option<u64>, Option<u32>)> {
+    if value.is_null() {
+        return Ok((None, None));
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| io::Error::other(format!("invalid {column}: {value:?}")))?;
+    let pair: u128 = text
+        .split('.')
+        .next()
+        .unwrap_or(text)
+        .parse()
+        .map_err(|_| io::Error::other(format!("invalid {column}: {value:?}")))?;
+    let log = u64::try_from(pair >> 32)
+        .map_err(|_| io::Error::other(format!("{column} log overflow: {value:?}")))?;
+    let ord = (pair & 0xFFFF_FFFF) as u32;
+    Ok((Some(log), Some(ord)))
 }
 
 fn value_at<'a>(values: &'a [Value], index: usize, column: &str) -> io::Result<&'a Value> {
@@ -1148,6 +1248,119 @@ mod tests {
                 .await;
         });
         url
+    }
+
+    pub(crate) async fn respond_each(bodies: Vec<&'static str>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            use tokio::io::AsyncWriteExt;
+
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let header_end = loop {
+                    let size = stream.read(&mut chunk).await.unwrap();
+                    if size == 0 {
+                        break 0;
+                    }
+                    buffer.extend_from_slice(&chunk[..size]);
+                    if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break position + 4;
+                    }
+                };
+                if header_end == 0 {
+                    continue;
+                }
+                let header = String::from_utf8_lossy(&buffer[..header_end]);
+                let length = header.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                });
+                if let Some(length) = length {
+                    while buffer.len() < header_end + length {
+                        let size = stream.read(&mut chunk).await.unwrap();
+                        if size == 0 {
+                            break;
+                        }
+                        buffer.extend_from_slice(&chunk[..size]);
+                    }
+                }
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn repair_floor_uses_the_highest_sequence_older_than_the_slice() {
+        let url = respond_each(vec![
+            r#"{"code":0,"desc":"Success","data":[[null]]}"#,
+            r#"{"code":0,"desc":"Success","data":[[7]]}"#,
+            r#"{"code":0,"desc":"Success","data":[[9]]}"#,
+        ])
+        .await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            9,
+            store
+                .repair_floor_seq("btc-usdt", 1_000_000_000)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn rollup_pair_columns_split_into_one_row() {
+        assert_eq!(
+            (Some(14), Some(4)),
+            pair_at(&json!("60129542148"), "last_pair").unwrap()
+        );
+        assert_eq!(
+            (None, None),
+            pair_at(&serde_json::Value::Null, "first_pair").unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn rollup_query_decodes_one_pair_from_each_extreme_child() {
+        let body = concat!(
+            r#"{"code":0,"desc":"Success","data":[["#,
+            r#"1735689600000000,"1.000000000000000001","2.000000000000000002","#,
+            r#""0.500000000000000001","1.500000000000000001","3.000000000000000003","#,
+            r#""3.000000000000000003","1.000000000000000001","1.000000000000000001","#,
+            r#"2,1735689601000000,"38654705672","60129542148",1,0,1,9]]}"#
+        );
+        let url = respond_each(vec![body]).await;
+        let store = HistoryStore::new(&HistoryConfig {
+            url,
+            ..HistoryConfig::default()
+        })
+        .unwrap();
+        let rows = store
+            .rollup(30 * MIN_MS, MIN_MS, "btc-usdt", 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(1, rows.len());
+        assert_eq!((Some(9), Some(8)), (rows[0].first_log, rows[0].first_ord));
+        assert_eq!((Some(14), Some(4)), (rows[0].last_log, rows[0].last_ord));
+        assert_eq!(9, rows[0].seq);
     }
 
     #[tokio::test]

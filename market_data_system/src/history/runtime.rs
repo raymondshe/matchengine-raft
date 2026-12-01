@@ -55,6 +55,9 @@ const MAX_PENDING_ROWS: usize = 10_000;
 /// An external repair (for example the REST tail) closes its own row, and this
 /// probe is how the writer notices without restarting.
 const GAP_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// Refresh the repair floor at most once a minute; each refresh is one
+/// MAX(seq) scan per materialized interval.
+const REPAIR_FLOOR_REFRESH_US: u64 = 60_000_000;
 
 type Cursor = (u64, u32);
 type PendingKey = (String, u64);
@@ -211,6 +214,7 @@ pub async fn start(
 
     let mut writer = WriterState {
         status: history_status.clone(),
+        repair_window_us: config.repair_window_secs.saturating_mul(1_000_000),
         ..WriterState::default()
     };
     let merge_locks = super::MergeLocks::default();
@@ -223,6 +227,10 @@ pub async fn start(
     for spec in symbols {
         let state = state::read_state(&store, &spec.symbol).await?;
         max_fence = max_fence.max(state.as_ref().map_or(0, |value| value.fence));
+        writer.repair_floor_seq.insert(
+            spec.symbol.clone(),
+            state.as_ref().map_or(0, |value| value.repair_floor_seq),
+        );
         let open_gaps: BTreeSet<(u64, u64)> = state::load_gaps(&store, &spec.symbol)
             .await?
             .into_iter()
@@ -671,6 +679,13 @@ struct WriterState {
     /// Monotonic storage fence allocated at startup. It is written into every
     /// `bar_state` row and checked before/after every bar upsert.
     fence: u64,
+    /// How far back `GET /bars?since=` can repair.
+    repair_window_us: u64,
+    /// Last computed repair floor and the cutoff it was computed for. The
+    /// floor is one MAX(seq) per materialized interval, refreshed at most once
+    /// per minute.
+    repair_floor_seq: HashMap<String, u64>,
+    repair_floor_at_us: HashMap<String, u64>,
     /// Symbols that lost the writer lease (or observed a higher durable fence).
     /// They stay fenced until a process restart rebuilds state from TDengine.
     fenced: HashSet<String>,
@@ -1364,6 +1379,28 @@ impl WriterState {
                 self.lagging_notified.remove(&symbol);
             }
 
+            let repair_cutoff = sealed_through_us.saturating_sub(self.repair_window_us);
+            let floor_at = self.repair_floor_at_us.get(&symbol).copied().unwrap_or(0);
+            if repair_cutoff.saturating_sub(floor_at) >= REPAIR_FLOOR_REFRESH_US {
+                match store.repair_floor_seq(&symbol, repair_cutoff).await {
+                    Ok(computed) => {
+                        let floor = self
+                            .repair_floor_seq
+                            .get(&symbol)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(computed);
+                        self.repair_floor_seq.insert(symbol.clone(), floor);
+                        self.repair_floor_at_us
+                            .insert(symbol.clone(), repair_cutoff);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, %symbol, "repair floor query failed; keeping prior floor");
+                    }
+                }
+            }
+            let repair_floor_seq = self.repair_floor_seq.get(&symbol).copied().unwrap_or(0);
+
             let mut progress = HistorySymbolStatus {
                 observed_watermark_us,
                 durable_sealed_through_us: current_watermark,
@@ -1382,7 +1419,7 @@ impl WriterState {
                 sealed_through_us,
                 self.first_ts.get(&symbol).copied().unwrap_or(0),
                 self.revisions.get(&symbol).copied().unwrap_or(0),
-                0,
+                repair_floor_seq,
                 durable.0,
                 durable.1,
                 epoch,

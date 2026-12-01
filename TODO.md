@@ -60,7 +60,7 @@ maintaining a second roadmap.
 | Rank | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---:|---:|---|---|---|---|---|---|
 | 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
-| 2 | 16 | P1 | Functional | Historical provenance, repair and query contract | open | yes | MDS-SQL01/I04/I05/S06. Row-coherent first/last trade pairs, live `seq`/`rev`, real repair floor, fail-closed reads over open gaps (`409`), interval-scoped gap identity, inclusive/exclusive and alignment rules, documented headers. Trade-log adjacency no longer fabricates gaps and `/history/status` now holds finality over durable open gaps. |
+| 2 | 16 | P1 | Functional | Historical provenance, repair and query contract | partial | yes | MDS-SQL01/I04/I05/S06. Row-coherent rollup first/last trade pairs (`MIN`/`MAX` over a composite pair in SQL plus the matching Rust rollup), a persisted monotonic repair floor over windows outside the slice, `409` gap fail-closed reads on `/klines` and `/bars`, `/bars` boundary alignment/`includeOpen` semantics, `X-Bar-Oldest-Seq`/`X-Bar-Next`/ETag headers, and regression tests are implemented. Trade-log adjacency no longer fabricates gaps and `/history/status` holds finality over durable open gaps. Remaining: live kline `k.seq`/`k.rev`, interval-scoped `bar_gaps` identity and live-lab acceptance. |
 | 3 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v17`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
 | 4 | 6 | P1 | Func/Sec | Production history schema, HA and network contract | open | partial | MDS-I20/I22/I23/SQL02/SQL07/SQL10/SQL11. Read-only schema verification, rendered/verified replica/vgroup/KEEP policy, UTC windows, policy-selector compatibility, narrow writer egress, independent gap retention and strict identifiers. |
 | 5 | 5 | P1 | Functional | Feed semantic identity and critical-task supervision | open | yes | MDS-I17/I24/S05. Validate `symbol_id`, stream/body/subject consistency, reject duplicate IDs, quarantine mismatches, supervise feed/history/server tasks, and make liveness/readiness reflect critical task state. |
@@ -100,7 +100,7 @@ Done since the last review: **#3** fence/recovery and **#22** engine feed comple
 lab. The first concrete passes therefore start with data integrity. **Completed:** #3
 fence/recovery (live-validated 2026-12-01 on btcusdt).
 
-1. **#16 provenance/query** — replay a late trade, inject an open durable gap, and check `/bars`/`/klines` ranges, `seq`/`rev`, the repair floor and `409` fail-closed behavior.
+1. **#16 provenance/query** — row-coherent rollup provenance, the repair floor, `/bars` range/`includeOpen` alignment and `409` gap refusal are implemented and tested. Remaining for full closure: live kline `k.seq`/`k.rev`, interval-scoped gap identity and a deployed late-trade/open-gap exercise.
 2. **#2/#6 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
 3. **#5 feed identity/supervision** — inject mismatched `symbol_id`/stream/body frames, kill the feed/history task, and watch `/health`/`/ready`.
 4. **#4/#19/#18 WS performance/security** — restore the #15 metrics stack, then run 4,096 connections × 1,024 streams, slow/non-reading clients, large/combined frames, final-update timing, queued-byte budgets and the Linux pinned `ws_fanout` run.
@@ -136,6 +136,23 @@ P0 defect priority; the historical-bar work (#2/#16/#17 active; #3 done) is P1/P
   split-brain drill.
 
 ## History
+
+- **2026-12-01 — Historical provenance, repair floor and query contract (#16, partial).**
+  Rollup `first_log`/`first_ord` and `last_log`/`last_ord` now come from one child row each: the SQL
+  rollup selects the exact `MIN`/`MAX` of a `(log << 32) | ordinal` composite over 1s/1m/5m
+  children and the Rust late-window reference applies the same lexicographic rule. The writer
+  computes and persists a monotonic `bar_state.repair_floor_seq` = `MAX(seq)` across materialized
+  intervals for windows ending at or before `sealed_through - --repair-window-secs`; coarse windows
+  that overlap the slice are excluded from the floor and included by `bars_since`, so
+  `/bars?since=` returns `410` with `X-Bar-Oldest-Seq` only when the repair cannot be proven
+  complete. `/klines`, `/bars` and `/bars?since=` fail closed with `409` and `X-Bar-Open-Gaps` on an
+  open durable gap instead of densifying synthetic windows. `/bars` aligns start/end to interval
+  boundaries, treats an explicit end open time as inclusive, keeps `limit-1` for end-only ranges and
+  shifts a default "last N" request to the last sealed window for `includeOpen=false`; `/klines`
+  adds `ETag` and `X-Bar-Next`. Regression tests cover crossed child provenance, the live TDengine
+  composite decode, the floor/410 boundary, both 409 APIs, range alignment, end inclusivity and
+  `includeOpen`. Remaining for full closure: live kline `k.seq`/`k.rev` and interval-scoped
+  `bar_gaps` identity. Working tree only; not committed.
 
 - **2026-12-01 — History writer fence and exact recovery (#3) implemented.** `bar_state` gained a
   monotonic `fence BIGINT` (existing stables are upgraded with `ALTER STABLE`), startup allocates

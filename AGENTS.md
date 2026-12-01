@@ -257,10 +257,11 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
   `--history-lease-prefix` (`<prefix>-<symbol>`): a multi-symbol writer gates flushes, cursor writes
   and REST backfill per symbol, and the renderer mounts a service-account token only on Lease-guarded
   writers. The REST tail (`--history-rest-tail`) backfills missing closed windows from a
-  Binance-compatible endpoint with a request-weight budget and `bar_gaps` brackets; `/bars` reports
-  open gaps in `X-Bar-Open-Gaps` but does not yet refuse them. Leases and REST tail are opt-in. The
-  archive importer, reconciler, reader HPAs, time-zone anchors and three-dnode HA remain design/work
-  items.
+  Binance-compatible endpoint with a request-weight budget and `bar_gaps` brackets; `/klines` and
+  `/bars` return `409` with `X-Bar-Open-Gaps` for a range that overlaps an open gap, and
+  `/bars?since=` returns `410` with `X-Bar-Oldest-Seq` at or below the persisted repair floor.
+  Leases and REST tail are opt-in. The archive importer, reconciler, reader HPAs, time-zone anchors
+  and three-dnode HA remain design/work items.
   The OrbStack lab wires it up with `k8s_control_plane/deploy/tdengine.yaml` (single dnode plus an
   IPv4 bridge for `taosadapter`, data on an 8 Gi `local-path` PVC so an eviction does not wipe the
   bar history), `MarketDataService.spec.history`, market-data image

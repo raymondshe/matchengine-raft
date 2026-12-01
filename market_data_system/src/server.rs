@@ -673,23 +673,28 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
         }
     };
     let align = |value: u64| value / interval_ms * interval_ms;
+    let mut next_open_ms: Option<u64> = None;
 
     let (start_ms, end_ms) = match (params.start_time, params.end_time) {
         (Some(start), Some(end)) => {
             let start = align(start);
+            let requested_end = align(end.max(start));
             // Bound the scan to the requested page. Without this, a wide
             // startTime/endTime range materializes the whole retained table
             // before `klines` slices it down to `limit` rows.
-            let end = end.max(start);
-            (
-                start,
-                end.min(start.saturating_add(interval_ms.saturating_mul(limit as u64 - 1))),
-            )
+            let end = requested_end
+                .min(start.saturating_add(interval_ms.saturating_mul(limit as u64 - 1)));
+            if end < requested_end {
+                next_open_ms = Some(end.saturating_add(interval_ms));
+            }
+            (start, end)
         }
-        (Some(start), None) => (
-            align(start),
-            align(start).saturating_add(interval_ms * (limit as u64 - 1)),
-        ),
+        (Some(start), None) => {
+            let start = align(start);
+            let end = start.saturating_add(interval_ms.saturating_mul(limit as u64 - 1));
+            next_open_ms = Some(end.saturating_add(interval_ms));
+            (start, end)
+        }
         (None, Some(end)) => {
             let end = align(end);
             (end.saturating_sub(interval_ms * (limit as u64 - 1)), end)
@@ -720,6 +725,16 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     }
     let from_us = start_ms.saturating_mul(1_000);
     let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
+    let gaps = match open_gaps(store, &spec.symbol, from_us, to_us).await {
+        Ok(gaps) => gaps,
+        Err(error) => {
+            tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
+    if !gaps.is_empty() {
+        return gap_conflict(&gaps);
+    }
     let source_interval = if params.start_time.is_some() || params.end_time.is_some() {
         match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
             Ok(source) => source,
@@ -786,11 +801,16 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
         initial_close,
     };
     let kline_rows = query::klines(rows, interval_ms, &window);
-    HttpResponse::Ok()
-        .insert_header(("X-Bar-Schema", "1"))
-        .insert_header(("X-Bar-Sealed-Through", sealed_through_ms.to_string()))
-        .insert_header(("X-Bar-Revision", revision.to_string()))
-        .json(kline_rows)
+    let etag = format!("\"{revision}-{sealed_through_ms}\"");
+    let mut response = HttpResponse::Ok();
+    response.insert_header(("X-Bar-Schema", "1"));
+    response.insert_header(("X-Bar-Sealed-Through", sealed_through_ms.to_string()));
+    response.insert_header(("X-Bar-Revision", revision.to_string()));
+    response.insert_header(("ETag", etag));
+    if let Some(next) = next_open_ms {
+        response.insert_header(("X-Bar-Next", next.to_string()));
+    }
+    response.json(kline_rows)
 }
 
 #[derive(Debug, Deserialize)]
@@ -815,23 +835,39 @@ fn default_true() -> bool {
     true
 }
 
-/// Open gap ranges overlapping a read, surfaced as a header so clients can
-/// tell "no trade in this window" from "a frame was dropped". Queries are not
-/// refused yet: reconciling a gap is the next phase.
-async fn open_gap_header(
+/// Open gap ranges overlapping a read. A query that overlaps one fails closed
+/// with `409`; the ranges are also exposed in `X-Bar-Open-Gaps`.
+async fn open_gaps(
     store: &HistoryStore,
     symbol: &str,
     start_us: u64,
     end_us: u64,
-) -> io::Result<String> {
-    Ok(state::load_gaps(store, symbol)
+) -> io::Result<Vec<(u64, u64)>> {
+    let mut gaps: Vec<(u64, u64)> = state::load_gaps(store, symbol)
         .await?
         .into_iter()
         .filter(|gap| gap.open && gap.end_us > start_us && gap.start_us < end_us)
+        .map(|gap| (gap.start_us, gap.end_us))
         .take(16)
-        .map(|gap| format!("{}:{}", gap.start_us, gap.end_us))
+        .collect();
+    gaps.sort_unstable();
+    Ok(gaps)
+}
+
+fn gap_header(gaps: &[(u64, u64)]) -> String {
+    gaps.iter()
+        .map(|(start, end)| format!("{start}:{end}"))
         .collect::<Vec<_>>()
-        .join(","))
+        .join(",")
+}
+
+fn gap_conflict(gaps: &[(u64, u64)]) -> HttpResponse {
+    HttpResponse::Conflict()
+        .insert_header(("X-Bar-Open-Gaps", gap_header(gaps)))
+        .json(json!({
+            "error": "historical gap",
+            "gaps": gaps.iter().map(|(start, end)| json!([start, end])).collect::<Vec<_>>(),
+        }))
 }
 
 /// Native bar API: exact microseconds, trade ids, `rev`, `seq` and `since`
@@ -891,6 +927,18 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
                 .saturating_mul(1_000_000),
         );
         let to_us = sealed_through_us.saturating_add(interval_ms.saturating_mul(1_000));
+        let overlap_us = from_us.saturating_sub(interval_ms.saturating_mul(1_000));
+        let gaps = match open_gaps(store, &spec.symbol, overlap_us, to_us).await {
+            Ok(gaps) => gaps,
+            Err(error) => {
+                tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
+        };
+        if !gaps.is_empty() {
+            return gap_conflict(&gaps);
+        }
         match retention_gone(
             store,
             &durable,
@@ -935,17 +983,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         response.insert_header(("X-Bar-Schema", "2"));
         response.insert_header(("X-Bar-Sealed-Through", sealed_header));
         response.insert_header(("X-Bar-Revision", revision_header));
-        let gaps = match open_gap_header(store, &spec.symbol, from_us, to_us).await {
-            Ok(gaps) => gaps,
-            Err(error) => {
-                tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
-                return HttpResponse::ServiceUnavailable()
-                    .json(json!({"error": "store unavailable"}));
-            }
-        };
-        if !gaps.is_empty() {
-            response.insert_header(("X-Bar-Open-Gaps", gaps));
-        }
+        response.insert_header(("ETag", format!("\"{revision}-{sealed_through_us}\"")));
         return response.json(result_bars);
     }
 
@@ -957,37 +995,61 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         }
     };
     let width_us = interval_ms.saturating_mul(1_000).max(1);
-    let (start_us, end_us) = match (
+    let align = |value: u64| value / width_us * width_us;
+    let default_range = params.start_time_us.is_none()
+        && params.end_time_us.is_none()
+        && params.start_time.is_none()
+        && params.end_time.is_none();
+    let (mut start_us, end_us) = match (
         params.start_time_us,
         params.end_time_us,
         params.start_time,
         params.end_time,
     ) {
-        (Some(start), Some(end), _, _) => (start, end.max(start)),
-        (Some(start), None, _, _) => (start, start.saturating_add(width_us * limit as u64)),
-        (None, Some(end), _, _) => (
-            end.saturating_sub(width_us * (limit as u64).saturating_sub(1)),
-            end,
-        ),
-        (None, None, Some(start), Some(end)) => (
-            start.saturating_mul(1_000),
-            end.saturating_mul(1_000).max(start * 1_000),
-        ),
+        (Some(start), Some(end), _, _) => {
+            let start = align(start);
+            (start, align(end.max(start)))
+        }
+        (Some(start), None, _, _) => {
+            let start = align(start);
+            (
+                start,
+                start.saturating_add(width_us.saturating_mul(limit as u64 - 1)),
+            )
+        }
+        (None, Some(end), _, _) => {
+            let end = align(end);
+            (
+                end.saturating_sub(width_us.saturating_mul(limit as u64 - 1)),
+                end,
+            )
+        }
+        (None, None, Some(start), Some(end)) => {
+            let start = align(start.saturating_mul(1_000));
+            let end = align(end.saturating_mul(1_000).max(start));
+            (start, end)
+        }
         (None, None, Some(start), None) => {
-            let start = start.saturating_mul(1_000);
-            (start, start.saturating_add(width_us * limit as u64))
+            let start = align(start.saturating_mul(1_000));
+            (
+                start,
+                start.saturating_add(width_us.saturating_mul(limit as u64 - 1)),
+            )
         }
         (None, None, None, Some(end)) => {
-            let end = end.saturating_mul(1_000);
+            let end = align(end.saturating_mul(1_000));
             (
-                end.saturating_sub(width_us * (limit as u64).saturating_sub(1)),
+                end.saturating_sub(width_us.saturating_mul(limit as u64 - 1)),
                 end,
             )
         }
         (None, None, None, None) => match store.last_ts(default_source, &spec.symbol).await {
             Ok(Some(last_us)) => {
-                let end = last_us / 1_000 * 1_000 + width_us;
-                (end.saturating_sub(width_us * limit as u64), end)
+                let end = align(last_us);
+                (
+                    end.saturating_sub(width_us.saturating_mul(limit as u64 - 1)),
+                    end,
+                )
             }
             Ok(None) => (0, 0),
             Err(error) => {
@@ -1000,7 +1062,15 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     let end_us = if params.include_open {
         end_us
     } else {
-        end_us.min(sealed_through_us.saturating_add(1))
+        // The last window whose close is at or before the seal watermark. A
+        // "most recent N" request shifts back so it still returns N sealed
+        // bars instead of silently returning fewer.
+        let last_sealed_open = align(sealed_through_us.saturating_sub(width_us - 1));
+        let capped = end_us.min(last_sealed_open);
+        if default_range {
+            start_us = capped.saturating_sub(width_us.saturating_mul(limit as u64 - 1));
+        }
+        capped
     };
     if start_us == 0 && end_us == 0
         || (durable.first_ts_us > 0 && end_us.saturating_add(width_us) <= durable.first_ts_us)
@@ -1013,6 +1083,16 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     }
     let from_us = start_us;
     let to_us = end_us.saturating_add(width_us);
+    let gaps = match open_gaps(store, &spec.symbol, from_us, to_us).await {
+        Ok(gaps) => gaps,
+        Err(error) => {
+            tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
+    if !gaps.is_empty() {
+        return gap_conflict(&gaps);
+    }
     let explicit_range = params.start_time_us.is_some()
         || params.end_time_us.is_some()
         || params.start_time.is_some()
@@ -1089,16 +1169,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     response.insert_header(("X-Bar-Schema", "2"));
     response.insert_header(("X-Bar-Sealed-Through", sealed_header));
     response.insert_header(("X-Bar-Revision", revision_header));
-    let gaps = match open_gap_header(store, &spec.symbol, from_us, to_us).await {
-        Ok(gaps) => gaps,
-        Err(error) => {
-            tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
-            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
-        }
-    };
-    if !gaps.is_empty() {
-        response.insert_header(("X-Bar-Open-Gaps", gaps));
-    }
+    response.insert_header(("ETag", format!("\"{revision}-{sealed_through_us}\"")));
     response.json(native)
 }
 
