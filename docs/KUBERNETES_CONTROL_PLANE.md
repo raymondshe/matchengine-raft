@@ -990,11 +990,17 @@ management cluster. The reference implementation currently installs nine kinds
 `Backup` and `Operation` remain design-level contracts.
 
 `LedgerService` is the ledger cell contract. The operator renders a StatefulSet with one PVC per
-voter, API/headless Services, a PDB and a NetworkPolicy, plus one ingestor per `spec.targets` entry
-and one dispatcher. Only ordinal 0 passes `--init`; a voter that already has durable membership
-keeps it. `spec.replicas` is odd (1/3/5), `spec.image` is rolled one stale voter at a time
-(followers first), and `instancePrefix` preserves the existing `/data/ledger-<n>` layout when an
-operator-managed cell adopts the former static `ledger-ha` manifest. See [`ETCD_STORAGE.md`](./ETCD_STORAGE.md)
+voter, API/headless Services (API, Raft and status/console ports), a PDB and a NetworkPolicy, plus
+one ingestor per `spec.targets` entry and one dispatcher. Only ordinal 0 passes `--init`; a voter
+that already has durable membership keeps it. `spec.replicas` is odd (1/3/5), `spec.image` is rolled
+one stale voter at a time (followers first), and `instancePrefix` preserves the existing
+`/data/ledger-<n>` layout when an operator-managed cell adopts the former static `ledger-ha`
+manifest. `spec.consoleHost` is optional; when set, the renderer adds an Ingress to a pinned
+`<name>-console` Service (pod 0, status port) for the embedded `/console/` UI, so consecutive
+browser requests describe the same node. The console is read-only except for guarded
+transfer-leader, snapshot, purge-log, sequence-rebind and hold-release actions; it forwards
+leader-only actions to the current Raft leader and admits the `ingress-nginx` namespace on the
+status port. See [`ETCD_STORAGE.md`](./ETCD_STORAGE.md)
 for the actual etcd key map and live object inventory.
 
 There are two placement facts, and each has exactly one owner:
@@ -2089,10 +2095,19 @@ A target may also carry `ledgerAddr`/`ledgerTarget` to enable spot ledger enforc
 set together; the renderer rejects a half-set pair, a duplicate `(ledgerAddr, ledgerTarget)` and a
 non-spot product. The BFF reserves the worst-case freeze through the ledger gRPC API before it
 places the engine order, and the ledger ingestor settles the engine's fill/cancel events by
-sequence. A target without `ledgerAddr` keeps the engine-only path, so enforcement rolls out one
-symbol at a time. The enforced symbol must live on a **dedicated** shard: only those render a
-`<shard>-leader` Service, and that Service exposes the gRPC listener the ingestor and dispatcher
-use.
+sequence. Set `spec.requireLedger: true` on a production cell so every target must carry the pair;
+a new symbol cannot silently bypass the ledger. The renderer also rejects a target whose
+`SymbolDeployment` is disabled, so a paused engine cannot remain in the target list.
+
+Enforcement no longer requires a dedicated shard. A `LedgerService` target takes one engine member
+address (the service can use a packed or supervisor shard); the ingestor's `StreamEvents` call
+follows the current leader, and the dispatcher follows `ForwardToLeader` on writes. Give every
+target a distinct `ledgerTarget`, because the ledger cursor and sequence index are namespaced by
+`(target, engineId)`, while balances stay global per user/asset. Enabling enforcement on a book
+that predates intents requires clearing the legacy book first: a fill or cancel for an unmapped
+sequence blocks the ingestor. `scripts/cancel-engine-orders.py` does that cleanup through `/read`
+and `/write_batch`; its `--kube-exec POD:CONTAINER:POD_IP:PORT` mode is for engine pods that bind
+HTTP to the pod IP (direct pod port-forwards reach loopback and fail).
 
 The operator renders an `OrderSystem` as a shared targets ConfigMap plus one
 Deployment/Service/PDB/HPA and a base-host Ingress (with per-shard alias Ingresses). Deployments use

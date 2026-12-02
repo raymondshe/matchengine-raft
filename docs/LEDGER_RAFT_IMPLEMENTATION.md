@@ -262,6 +262,13 @@ struct LedgerState {
 }
 ```
 
+Accounts are double-entry: every asset's rows sum to zero. `AccountOwner::User(id)` is a trading
+user's available/held bucket; `External` is the outside-world boundary for deposits and withdrawals,
+so a negative external balance is the normal offset to user deposits; `Fee` accumulates maker/taker
+fees; `Suspense` is reserved for manual reconciliation and is currently unused. The external row is
+not a user or counterparty and is never touched by orders, fills, holds or transfers. The console
+hides internal rows by default.
+
 ### 6.2 `RaftStateMachine` implementation
 
 Implement `openraft::storage::RaftStateMachine<LedgerTypeConfig>`:
@@ -641,12 +648,23 @@ projector), and the Raft `read_index`/lease throughput policy. Rolling restart i
 roll. The correctness read barrier remains the `min_seq` leader redirect above.
 
 The engine side is rendered: an `OrderSystem` target carries `ledgerAddr`/`ledgerTarget`, the
-renderer emits both into `targets.json` and rejects a half-set pair, a duplicate target id or a
-non-spot product; `<shard>-leader` Services expose the gRPC listener (`httpPort + 1000`) so the
-ingestor and dispatcher reach the current leader without leader discovery; and the shard
-NetworkPolicy admits `app.kubernetes.io/name: match-ledger` and `match-order-system` to that
-listener. `ledgerTarget` must be identical in the CR target, the ingestor's `--target` and the
-dispatcher's `--engine` mapping.
+renderer emits both into `targets.json` and rejects a half-set pair, a duplicate target id, a
+non-spot product or a disabled `SymbolDeployment`. `spec.requireLedger: true` makes the pair
+mandatory on every target, so a newly added symbol cannot bypass enforcement. The ingestor writes
+one `EngineTarget` per `LedgerService` target; its `StreamEvents` call follows the current leader
+(including on packed and supervisor shards), and the dispatcher follows `ForwardToLeader`, so a
+dedicated `<shard>-leader` Service is no longer required. The shard NetworkPolicy admits
+`app.kubernetes.io/name: match-ledger` and `match-order-system` to the gRPC listener
+(`httpPort + 1000`). `ledgerTarget` must be identical in the CR target, the ingestor's `--target`
+and the dispatcher's `--engine` mapping.
+
+The ledger has an optional embedded operational console on `--status-addr` at `/console/`. It shows
+node and peer Raft state, accounts, order intents, holds, outbox and ingestion cursors, and exposes
+guarded transfer-leader, snapshot, purge-log, rebind and hold-release actions. `consoleHost` renders
+an Ingress to a pinned `<name>-console` Service so browser reads stay on one voter; leader-only
+actions are forwarded to the current leader. The console is a recovery aid, not a settlement API:
+rebind only repairs a lost/moved engine sequence, and release only clears a hold whose engine order
+is already gone.
 
 ---
 

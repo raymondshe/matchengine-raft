@@ -197,7 +197,9 @@ synthetic demo overlay and is not enforced by the spot ledger; enforcement curre
 base-volume spot orders and a Received/Quote fee policy (a Base-policy sell holds quote collateral,
 which the current spot intent model does not represent). Deposits are an admin/custody
 operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
-must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor.
+must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor;
+`scripts/cancel-engine-orders.py` clears a pre-intent book before a target starts at the engine
+tail.
 Engine and ledger clients are gRPC only; setting `MATCHENGINE_HTTP_WRITES=0` disables the engine's
 JSON order-write routes.
 

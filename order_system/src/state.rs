@@ -14,8 +14,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use matchengine_ledger::types::engine_amend_key;
+use matchengine_ledger::types::engine_cancel_key;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
+use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::order_book::DepthLevel;
 use matchengine_raft::order_book::Fixed;
@@ -600,10 +603,15 @@ impl EngineBackend {
             .await;
         match result {
             Ok(result) => {
-                if result.error.is_some() {
-                    if let Some(sequence) = result.sequence {
-                        let _ = ledger.bind(intent.order_id, sequence).await;
-                    }
+                let rejected = result.sequence.is_some_and(|sequence| {
+                    result.events.iter().any(|event| {
+                        event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                    })
+                });
+                if result.error.is_some() || rejected {
+                    // A rejected placement never rests: release the hold and
+                    // do not bind the sequence. The ingestor would otherwise
+                    // see a rejection for a bound (open) order.
                     let _ = ledger.reject(intent.order_id).await;
                     return Ok(PlaceOutcome::Accepted(result));
                 }
@@ -750,10 +758,18 @@ impl EngineBackend {
         let mut ledger_intent = None;
         if let Some(ledger) = &self.ledger {
             let intent = ledger.order_by_sequence(sequence).await?;
+            // The ledger holds the authoritative current terms. A stale price
+            // from an old UI row must not select a different engine key or
+            // turn a valid cancel into `order_not_found`.
+            order.side = engine_order_side(intent.side);
+            order.price = intent.price;
             ledger.cancel_intent(intent.id).await?;
             ledger_intent = Some(intent.id);
         }
-        let client_request_id = cancel_request_id(&order, ledger_intent);
+        let client_request_id = match ledger_intent {
+            Some(intent_id) => engine_cancel_key(&order, intent_id),
+            None => cancel_request_id(&order, None),
+        };
         let result = self
             .write(MatchEngineRequest::Cancel {
                 order,
@@ -763,6 +779,10 @@ impl EngineBackend {
         if result.error.is_none() {
             self.take_leverage(sequence);
         }
+        // The ingestor, not the BFF, applies the terminal event and releases
+        // the hold, so fills that precede the cancel keep their engine order.
+        // The inline path and the recovery dispatcher share one engine dedupe
+        // key, so a duplicate attempt cannot produce a second cancel.
         Ok(result)
     }
 
@@ -773,8 +793,10 @@ impl EngineBackend {
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, old_sequence);
         order.symbol_id = self.symbol_id().await?;
 
-        let ledger_amend = if let Some(ledger) = &self.ledger {
+        let (ledger_amend, ledger_amend_terms) = if let Some(ledger) = &self.ledger {
             let intent = ledger.order_by_sequence(old_sequence).await?;
+            order.side = engine_order_side(intent.side);
+            order.price = intent.price;
             let new_price = request.new_price.unwrap_or(intent.price);
             let new_open = request.new_volume.unwrap_or_else(|| intent.open_volume());
             let current_open = intent.open_volume();
@@ -807,16 +829,20 @@ impl EngineBackend {
             ledger
                 .amend_intent(intent.id, new_price, new_open, new_hold)
                 .await?;
-            Some(intent.id)
+            (Some(intent.id), Some((new_price, new_open)))
         } else {
-            None
+            (None, None)
         };
 
         // Do not touch the leverage tag until the engine has answered. A
         // transport/timeout failure must leave the tag on the still-resting
         // order; only a completed write can move it.
-        let engine_request_id =
-            amend_request_id(&order, ledger_amend, request.new_price, request.new_volume);
+        let engine_request_id = match (ledger_amend, ledger_amend_terms) {
+            (Some(intent_id), Some((new_price, new_open))) => {
+                engine_amend_key(&order, intent_id, Some(new_price), Some(new_open))
+            }
+            _ => amend_request_id(&order, None, request.new_price, request.new_volume),
+        };
         let result = self
             .write(MatchEngineRequest::Amend {
                 order,
@@ -825,12 +851,18 @@ impl EngineBackend {
                 client_request_id: Some(engine_request_id),
             })
             .await;
+        let rejected = result.as_ref().is_ok_and(|result| {
+            result
+                .events
+                .iter()
+                .any(|event| event.kind == MatchEventKind::Rejected)
+        });
         if let (Some(ledger), Some(intent_id)) = (&self.ledger, ledger_amend) {
             match &result {
                 Err(error) if is_definite_rejection(error) => {
                     let _ = ledger.reject_amend(intent_id).await;
                 }
-                Ok(result) if result.error.is_some() => {
+                Ok(result) if result.error.is_some() || rejected => {
                     let _ = ledger.reject_amend(intent_id).await;
                 }
                 _ => {}
@@ -838,6 +870,7 @@ impl EngineBackend {
         }
         let result = self.finish_amend(old_sequence, result);
         if let (Some(ledger), Some(intent_id), Ok(result)) = (&self.ledger, ledger_amend, &result)
+            && !rejected
             && result.error.is_none()
         {
             if let Err(error) = ledger.confirm_amend(intent_id).await {
@@ -861,9 +894,14 @@ impl EngineBackend {
         result: Result<OrderResult, ApiError>,
     ) -> Result<OrderResult, ApiError> {
         let result = result?;
+        let accepted = result.error.is_none()
+            && !result
+                .events
+                .iter()
+                .any(|event| event.kind == MatchEventKind::Rejected);
         if let Some(leverage) = self.take_leverage(old_sequence) {
-            match (result.error.as_ref(), result.sequence) {
-                (None, Some(new_sequence)) => self.restore_leverage(new_sequence, leverage),
+            match (accepted, result.sequence) {
+                (true, Some(new_sequence)) => self.restore_leverage(new_sequence, leverage),
                 _ => self.restore_leverage(old_sequence, leverage),
             }
         }
@@ -1115,6 +1153,13 @@ impl DemoApp {
 /// cancelling. A stale price/side (for example after an amend) must not poison
 /// every later retry through `cancel:<sequence>`: the engine would replay the
 /// first rejection forever.
+fn engine_order_side(side: matchengine_ledger::types::OrderSide) -> OrderSide {
+    match side {
+        matchengine_ledger::types::OrderSide::Buy => OrderSide::Buy,
+        matchengine_ledger::types::OrderSide::Sell => OrderSide::Sell,
+    }
+}
+
 fn cancel_request_id(order: &Order, ledger_intent: Option<u128>) -> String {
     let side = match order.side {
         OrderSide::Buy => "buy",

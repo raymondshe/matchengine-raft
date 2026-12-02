@@ -314,8 +314,10 @@ each shard with the same deterministic renderer as the manager, and reconciles t
   and only reconciles after acquiring the Lease.
 - **Apply** — server-side apply of the desired ConfigMap, Services, PodDisruptionBudget,
   NetworkPolicy and StatefulSet, with field manager `match-engine-operator`. A `LedgerService`
-  renders its voter StatefulSet, Services, PDB, NetworkPolicy and optional ingestor/dispatcher
-  Deployments; the operator rolls stale voters one at a time, followers first.
+  renders its voter StatefulSet, API/Raft/status Services, a pinned `<name>-console` status
+  Service, PDB, NetworkPolicy and optional ingestor/dispatcher Deployments; `spec.consoleHost`
+  adds an Ingress to the embedded ledger console, and the operator rolls stale voters one at a
+  time, followers first.
 - **Prune** — managed objects labeled `app.kubernetes.io/managed-by=match-engine-operator` that are
   no longer desired are deleted. Shard render failures are treated as unsafe and their objects are
   not pruned. PVCs are never deleted by the operator.

@@ -1367,7 +1367,7 @@ Build the image from the repository root (the crate path-depends on `match_engin
 on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v10 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v20 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
 kubectl -n match-eu-1 get ledgerservice ledger-ha
@@ -1399,12 +1399,46 @@ and the CLI, so `--asset BTC` and the BFF's `asset_ids` agree:
 ```sh
 kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
-  seed --users 0-2 --fund BTC=10 --fund USDT=1000000
+  seed --users 0-2 --fund BTC=10 --fund USDT=1000000 \
+  --fund GBP=1000000 --fund USD=1000000 --fund EUR=1000000 \
+  --fund NZD=1000000 --fund CHF=1000000
 kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 account --user 0 --asset USDT
 kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
-  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 cursor --target 11 --engine-id 0
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 cursor --target 13 --engine-id 0
 ```
+
+The lab assigns one target per desk symbol: 11 btcusdt, 12 eurusd, 13 gbpusd, 14 eurgbp,
+15 nzdusd and 16 eurchf. All six are ledger-enforced (`OrderSystem.spec.requireLedger: true`) and
+share user/asset balances. Enabling a target on a pre-intent book first requires clearing the
+legacy orders:
+
+```sh
+python3 scripts/cancel-engine-orders.py \
+  --kube-exec fx-eu-01-1:eurusd:192.168.194.16:21001 \
+  --kube-exec fx-eu-01-1:gbpusd:192.168.194.16:21002 \
+  --kube-exec fx-sup-01-1:supervisor:192.168.194.22:21101
+```
+
+Use `--kube-exec` (or point the ingestor at a leader Service) because engine containers bind HTTP
+to the pod IP, so a direct `kubectl port-forward pod/...` reaches loopback and is refused.
+
+### Ledger console
+
+The ledger's optional status listener serves `http://ledger.match-eu-1.example/console/` in the
+OrbStack lab (Ingress -> the pinned `ledger-ha-console` Service -> pod 0, status port 7102). Without
+Ingress, pin a local port to the same Service:
+
+```sh
+kubectl -n match-eu-1 port-forward svc/ledger-ha-console 7102:7102
+# open http://127.0.0.1:7102/console/
+```
+
+The console is read-only except for deliberate actions: transfer leadership (forwarded to the
+current leader), local snapshot, local log purge, order-sequence rebind and ledger-hold release.
+Use rebind only to repair a lost/moved engine sequence and release only when the engine order is
+already gone; both are audit-logged in process memory and are not replicated. The ledger CRD renders
+the Ingress from `spec.consoleHost`; point it at any host that resolves to the ingress controller.
 
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
 must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
@@ -1439,7 +1473,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v10 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v20 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

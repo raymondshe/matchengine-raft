@@ -744,6 +744,19 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
         if system.spec.image.trim().is_empty() {
             report.error("order_system_image", object, "spec.image is required");
         }
+        if system.spec.require_ledger
+            && system
+                .spec
+                .targets
+                .iter()
+                .any(|target| target.ledger_addr.is_none() || target.ledger_target.is_none())
+        {
+            report.error(
+                "order_system_ledger_required",
+                object,
+                "requireLedger is true; every target needs ledgerAddr and ledgerTarget",
+            );
+        }
         if system.spec.replicas == 0 {
             report.error(
                 "order_system_replicas",
@@ -1743,6 +1756,50 @@ mod tests {
     }
 
     #[test]
+    fn order_system_require_ledger_is_validated() {
+        use crate::model::{
+            OrderSystem, OrderSystemAutoscaling, OrderSystemSpec, OrderSystemTarget,
+        };
+
+        let mut catalog = crate::store::demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:test".to_string(),
+                replicas: 1,
+                autoscaling: OrderSystemAutoscaling::default(),
+                port: 24300,
+                require_ledger: true,
+                targets: vec![OrderSystemTarget {
+                    symbol: "eurusd".to_string(),
+                    label: "EUR/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                }],
+                shards: Vec::new(),
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.code == "order_system_ledger_required"),
+            "{}",
+            report.to_text()
+        );
+    }
+
+    #[test]
     fn order_system_autoscaling_is_validated() {
         use crate::model::{
             OrderSystem, OrderSystemAutoscaling, OrderSystemShard, OrderSystemSpec,
@@ -1762,6 +1819,7 @@ mod tests {
                     target_cpu_utilization: 0,
                 },
                 port: 24300,
+                require_ledger: false,
                 targets: vec![crate::model::OrderSystemTarget {
                     symbol: "eurusd".to_string(),
                     label: "EUR/USD".to_string(),

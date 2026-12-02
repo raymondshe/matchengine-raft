@@ -35,6 +35,8 @@ use crate::types::LedgerCommand;
 use crate::types::OrderIntent;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
+use crate::types::engine_amend_key;
+use crate::types::engine_cancel_key;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -357,8 +359,8 @@ impl Dispatcher {
         order.sequence = intent.engine_sequence.unwrap_or(0);
         order.price = intent.price;
         let request = MatchEngineRequest::Cancel {
+            client_request_id: Some(engine_cancel_key(&order, intent.id)),
             order,
-            client_request_id: Some(format!("cancel:{}", intent.id)),
         };
         match target.write(&request).await {
             Ok(result) if result.response.error.is_none() => {
@@ -386,7 +388,12 @@ impl Dispatcher {
             order,
             price: Some(pending.new_price),
             volume: Some(pending.new_volume),
-            client_request_id: Some(format!("amend:{}", intent.id)),
+            client_request_id: Some(engine_amend_key(
+                &order,
+                intent.id,
+                Some(pending.new_price),
+                Some(pending.new_volume),
+            )),
         };
         match target.write(&request).await {
             Ok(result) => {

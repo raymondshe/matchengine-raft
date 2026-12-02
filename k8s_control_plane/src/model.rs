@@ -1402,6 +1402,11 @@ pub struct OrderSystemSpec {
     /// Engine/symbol targets available to every shard.
     #[serde(default)]
     pub targets: Vec<OrderSystemTarget>,
+    /// When true, every target must carry `ledgerAddr` and `ledgerTarget`.
+    /// Production cells set this so a newly added symbol cannot bypass spot
+    /// enforcement by omitting the ledger pair.
+    #[serde(default)]
+    pub require_ledger: bool,
     /// User-ID partitions. Every shard can place orders on every target.
     #[serde(default)]
     pub shards: Vec<OrderSystemShard>,
@@ -1572,6 +1577,10 @@ pub struct LedgerServiceSpec {
     pub targets: Vec<LedgerTarget>,
     #[serde(default)]
     pub workers: LedgerWorkers,
+    /// Optional external host for the embedded operational console. The
+    /// renderer creates one Ingress when this is set.
+    #[serde(default)]
+    pub console_host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
     #[serde(default)]

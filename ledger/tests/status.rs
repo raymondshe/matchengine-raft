@@ -124,6 +124,28 @@ async fn health_ready_and_metrics_report_the_raft_state() {
     assert!(metrics.contains("ledger_holds 0"), "{metrics}");
     assert!(metrics.contains("ledger_outbox 0"), "{metrics}");
 
+    let console = fetch(status.addr, "/console/").await;
+    assert!(console.contains("200 OK"), "{console}");
+    assert!(console.contains("Ledger Raft"), "{console}");
+    let node = fetch(status.addr, "/console/api/node").await;
+    assert!(node.contains("200 OK"), "{node}");
+    assert!(node.contains("\"nodeId\":1"), "{node}");
+    assert!(node.contains("\"ledger\""), "{node}");
+    let ledger = fetch(status.addr, "/console/api/ledger").await;
+    assert!(ledger.contains("200 OK"), "{ledger}");
+    assert!(ledger.contains("\"accounts\""), "{ledger}");
+    assert!(ledger.contains("\"internalAccounts\""), "{ledger}");
+    assert!(ledger.contains("\"owner\":\"external\""), "{ledger}");
+    assert!(ledger.contains("\"cursors\""), "{ledger}");
+    let actions = fetch(status.addr, "/console/api/actions").await;
+    assert!(actions.contains("200 OK"), "{actions}");
+    assert!(actions.contains("[]"), "{actions}");
+    let redirect = fetch(status.addr, "/console").await;
+    assert!(
+        redirect.contains("308 Permanent Redirect") || redirect.contains("301 Moved Permanently"),
+        "{redirect}"
+    );
+
     let missing = fetch(status.addr, "/missing").await;
     assert!(missing.contains("404 Not Found"), "{missing}");
 

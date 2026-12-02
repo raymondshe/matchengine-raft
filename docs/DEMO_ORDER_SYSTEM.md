@@ -55,7 +55,14 @@ leaves ordered event application to the ledger ingestor; a definite amend reject
 delta, while a cancel stays pending until a terminal event. If the engine outcome is unknown, the BFF
 returns `202 Accepted` with a durable `intent_id` and `status_url` instead of a plain failure; poll
 `GET /demo/api/orders/{intent_id}?target=<target>` and retry only with the same `client_order_id`.
-Perpetual remains a synthetic demo overlay and is not enforced by the spot ledger.
+The BFF and the standalone dispatcher use the same engine dedupe key for cancels and amends, so a
+recovery worker cannot apply the same operation twice. The ledger ingestor ignores a stale rejection
+for an already-terminal order and keeps an order open when the engine rejects a cancel/amend, so a
+duplicate or stale request cannot close a live order. A pre-intent book must still be cleared before
+a target starts at the engine tail (`scripts/cancel-engine-orders.py`). The
+`OrderSystem` CR sets `spec.requireLedger: true` so every target must carry
+`ledgerAddr`/`ledgerTarget`. Perpetual remains a synthetic demo overlay and is not enforced by the
+spot ledger.
 
 The design reuses the operational console's architecture:
 

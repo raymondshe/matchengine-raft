@@ -47,6 +47,14 @@ use crate::types::TargetId;
 use crate::types::UserId;
 
 /// Who owns an account.
+///
+/// The ledger is double-entry: every asset's rows sum to zero. `External` is
+/// the contra boundary for money entering or leaving the ledger. A deposit
+/// posts `-amount` here and `+amount` to the user, so a negative external
+/// balance is the normal offset to user deposits; a withdrawal reverses it.
+/// `Fee` accumulates maker/taker fees, and `Suspense` is reserved for manual
+/// reconciliation (currently unused). None of the internal owners is a
+/// tradable user account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum AccountOwner {
     User(UserId),
@@ -78,6 +86,9 @@ impl AccountKey {
         }
     }
 
+    /// The per-asset outside-world boundary used by deposits and withdrawals.
+    /// Its balance is normally negative by the total of outstanding user
+    /// deposits; every asset still sums to zero across all owners.
     pub const fn external(asset: AssetId) -> Self {
         Self {
             owner: AccountOwner::External,
@@ -215,6 +226,11 @@ impl LedgerState {
 
     pub fn engine_cursor(&self, target: TargetId, engine_id: u64) -> Option<EventId> {
         self.engine_cursors.get(&(target, engine_id)).copied()
+    }
+
+    /// All replicated ingestion cursors, for the operational console.
+    pub fn engine_cursors(&self) -> &FxHashMap<(TargetId, u64), EventId> {
+        &self.engine_cursors
     }
 
     pub fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
@@ -1248,16 +1264,29 @@ impl LedgerState {
                 }
             }
             EngineEventKind::Cancelled => {
-                let order_id = self.sequence_order(target, event.order_sequence)?;
-                self.finish_order(order_id, OrderState::Cancelled, seq)?;
+                // A legacy/never-bound order has no hold or intent to release.
+                // Ignore its terminal event so clearing a pre-intent book does
+                // not stall the target.
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, event.order_sequence))
+                    .copied()
+                {
+                    self.finish_order(order_id, OrderState::Cancelled, seq)?;
+                }
             }
             EngineEventKind::Triggered => {
                 // A stop election has no balance change. An unbound stop is
                 // harmless until the dispatcher binds it.
             }
             EngineEventKind::Expired => {
-                let order_id = self.sequence_order(target, event.order_sequence)?;
-                self.finish_order(order_id, OrderState::Expired, seq)?;
+                if let Some(order_id) = self
+                    .sequence_orders
+                    .get(&(target, event.order_sequence))
+                    .copied()
+                {
+                    self.finish_order(order_id, OrderState::Expired, seq)?;
+                }
             }
             EngineEventKind::Rejected => {
                 if let Some(order_id) = self
@@ -1265,12 +1294,51 @@ impl LedgerState {
                     .get(&(target, event.order_sequence))
                     .copied()
                 {
-                    self.finish_order(order_id, OrderState::Rejected, seq)?;
+                    let order = *self
+                        .orders
+                        .get(&order_id)
+                        .ok_or(LedgerErrorCode::OrderNotFound)?;
+                    if order.state.is_terminal() {
+                        // A stale cancel/amend rejection after the order
+                        // already reached a terminal state has no postings.
+                        // The engine can emit it when the inline BFF and the
+                        // recovery dispatcher race; retrying the same page
+                        // forever would stall the whole target.
+                        return Ok(());
+                    }
+                    if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown) {
+                        self.finish_order(order_id, OrderState::Rejected, seq)?;
+                        return Ok(());
+                    }
+                    // The order was already live, so this rejection belongs
+                    // to a refused cancel or amend: the order stays open.
+                    if order.cancel_pending {
+                        if let Some(current) = self.orders.get_mut(&order_id) {
+                            current.cancel_pending = false;
+                            current.updated_seq = seq;
+                        }
+                        self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                    }
+                    if order.pending_amend.is_some() {
+                        self.reject_amend(order_id, seq)?;
+                    }
                 }
             }
             EngineEventKind::Amended => {
                 let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
-                let order_id = self.sequence_order(target, previous_sequence)?;
+                // The inline BFF path confirms and binds the new sequence before
+                // the ingestor consumes the replicated event. In that case the
+                // previous mapping is already gone; resolve the same intent by
+                // its new sequence and apply the event idempotently.
+                let order_id = match self.sequence_order(target, previous_sequence) {
+                    Ok(order_id) => order_id,
+                    Err(LedgerErrorCode::UnknownSequence)
+                        if event.order_sequence != previous_sequence =>
+                    {
+                        self.sequence_order(target, event.order_sequence)?
+                    }
+                    Err(error) => return Err(error),
+                };
                 let order = *self
                     .orders
                     .get(&order_id)
@@ -2653,6 +2721,198 @@ mod tests {
     }
 
     #[test]
+    fn amended_event_resolves_by_the_new_sequence_after_inline_bind() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        let reserved = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(10),
+            new_hold_amount: Fixed::from_units(1_010),
+        });
+        assert!(reserved.is_ok(), "{reserved:?}");
+        // The inline BFF path confirms and moves the sequence before the
+        // ingestor sees the event.
+        let confirmed = state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+        assert!(confirmed.is_ok(), "{confirmed:?}");
+        let rebound = state.apply(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 7,
+            engine_sequence: 11,
+        });
+        assert!(rebound.is_ok(), "{rebound:?}");
+        assert!(state.order_by_sequence(1, 10).is_none());
+
+        let amended = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Amended,
+            order_sequence: 11,
+            counterparty_sequence: None,
+            previous_sequence: Some(10),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(101),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![amended]);
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.engine_sequence, Some(11));
+        assert_eq!(order.hold_amount, Fixed::from_units(1_010));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn rejected_cancel_keeps_the_order_open_and_clears_the_outbox() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        let pending = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert!(pending.is_ok());
+        assert!(state.order(100).unwrap().cancel_pending);
+
+        // The engine refused the cancel (for example a stale key); the live
+        // order and its hold must survive, and the cancel outbox must not be
+        // retried forever.
+        let rejected = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Rejected,
+            order_sequence: 10,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![rejected]);
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.state, OrderState::Open);
+        assert!(!order.cancel_pending);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        assert_eq!(
+            state.order_view(100).unwrap().cancel,
+            Some(OutboxState::Dead)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn stale_rejection_after_terminal_advances_the_cursor() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+
+        let cancelled = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Cancelled,
+            order_sequence: 10,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let terminal = apply_events(&mut state, vec![cancelled]);
+        assert!(matches!(
+            terminal.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+
+        // A duplicate cancel produced this rejection. It must not poison the
+        // target: the cursor advances and the terminal state/hold stay put.
+        let rejected = EngineEvent {
+            event_id: EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Rejected,
+            order_sequence: 10,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let stale = apply_events(&mut state, vec![rejected]);
+        assert!(
+            matches!(
+                stale.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{stale:?}"
+        );
+        assert_eq!(
+            state.engine_cursor(1, 7),
+            Some(EventId {
+                log_index: 2,
+                ordinal: 0
+            })
+        );
+        assert_eq!(state.order(100).unwrap().state, OrderState::Cancelled);
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn unbound_lifecycle_events_are_ignored_but_fills_still_block() {
         let mut state = LedgerState::default();
         deposit(&mut state, 7, QUOTE, 10_000, 1);
@@ -2696,8 +2956,39 @@ mod tests {
         );
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
 
+        // A cancellation for a legacy sequence the ledger never bound is also
+        // a no-op and must advance the cursor.
+        let cancelled = EngineEvent {
+            event_id: EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Cancelled,
+            order_sequence: 999,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![cancelled]);
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested {
+                applied: 1,
+                skipped: 0,
+                ..
+            }
+        ));
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+
         // A fill still needs both bound sequences; otherwise the page blocks.
-        let fill = engine_fill(2, 0, 999, 10, 100, 1, 0, 0);
+        let fill = engine_fill(3, 0, 999, 10, 100, 1, 0, 0);
         let response = apply_events(&mut state, vec![fill]);
         assert_eq!(
             response.outcome,
@@ -2708,7 +2999,7 @@ mod tests {
         assert_eq!(
             state.engine_cursor(1, 7),
             Some(EventId {
-                log_index: 1,
+                log_index: 2,
                 ordinal: 0
             })
         );

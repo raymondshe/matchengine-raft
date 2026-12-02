@@ -1578,6 +1578,7 @@ function renderLedgerServices() {
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
         <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
         <div style="margin-top:6px">
           <button type="button" data-ledger-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
         </div></td>

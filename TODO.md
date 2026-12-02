@@ -48,12 +48,13 @@ slice adds the `dispatcher` outbox recovery worker, `ledger-cli` (`deposit`/`see
 `MatchEngineApi.EventsStatus` by default), DNS-capable `host:port`/`http://` addresses, the
 `ledger/docker/k8s.Dockerfile`, and the three-voter `k8s_control_plane/deploy/ledger-ha.yaml`
 lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane renders per-target `ledgerAddr`/`ledgerTarget` into `targets.json`,
-validates the pair, exposes the gRPC listener on dedicated `<shard>-leader` Services and admits
+validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab now runs engine `k8s-nats-arm64-v9`, ledger `arm64-v10` and BFF `arm64-v15`,
-with the dispatcher claim/lease, ledger follower reads and engine follower reads/event streams
-implemented. Not yet implemented: a separate clearing policy service, PostgreSQL
+ledger restart. The lab runs engine `k8s-nats-arm64-v9`, ledger `arm64-v20`, BFF `arm64-v23` and
+control plane `operator-v119`; all six desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
+nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
+claim/lease, ledger follower reads and engine follower reads/event streams implemented. Not yet implemented: a separate clearing policy service, PostgreSQL
 projection/reconciliation, asset registry, scoped authorization, generic batched/streaming RPC,
 per-target clearing leases/HPA and the database-failover drill.
 Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
@@ -169,6 +170,55 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   remaining hardening.
 
 ## History
+
+- **2026-12-02 — Ledger operational console and amend-rejection repair.**
+  The ledger status listener now serves an embedded `/console/` WebUI and JSON
+  API alongside `/health`, `/ready` and `/metrics`: node and cluster snapshots
+  with peer status, Raft term/log/applied/snapshot/replication, account rows,
+  order intents, holds, outbox records and per-target ingestion cursors.
+  Guarded actions cover leadership transfer (forwarded to the current leader),
+  local snapshot, local log purge, order-sequence rebind and ledger-hold
+  release. `LedgerService.spec.consoleHost` renders an Ingress to a pinned
+  `ledger-ha-console` Service (pod 0) so consecutive browser requests describe
+  the same node; the service also exposes the status port, and the
+  NetworkPolicy admits `ingress-nginx`. The live lab console is
+  `http://ledger.match-eu-1.example/console/`. The Ledger and Orders tabs had
+  been missing their checked-tab panel rules, so they rendered nothing; the
+  selectors and asset no-store headers were added in v17. The Accounts panel
+  now hides `external`/`fee`/`suspense` rows by default behind an **Internal
+  accounts** toggle and documents that `external` is the deposit/withdrawal
+  boundary, not a user. The console's rebind action
+  repaired the order intent corrupted by the earlier rejected-amend path
+  (target 13, sequence 2711963 -> 2711962), after which a direct engine cancel
+  released its 1 GBP hold. The BFF now detects a rejected amend event instead
+  of confirming the amended terms, so a rejected amend leaves the live order
+  and hold untouched. The ingestor now ignores unbound cancelled/expired
+  lifecycle events, which let the last BTC/USDT legacy book (20 pre-intent
+  orders) be cleared without stalling target 11, and the console released the
+  final dangling 0.5006 USDT hold. Live ledger `arm64-v20`, BFF `arm64-v23`,
+  control plane `operator-v119`; ledger suite 55 tests, order-system suite 58
+  tests, control-plane suite 269 tests.
+
+- **2026-12-02 — All desk symbols ledger-enforced and cancel dispatch deduped.**
+  The live OrbStack `OrderSystem/orders` now sets `requireLedger: true` and
+  carries `ledgerAddr`/`ledgerTarget` on every target: btcusdt 11, eurusd 12,
+  gbpusd 13, eurgbp 14, nzdusd 15 and eurchf 16. The disabled audusd/usdjpy
+  deployments were removed from the target list until their engines exist.
+  `scripts/cancel-engine-orders.py` cleared the pre-intent books (11,031
+  eurusd, 3,862 gbpusd and the smaller books) before each ingestor started at
+  the engine tail; user 1 was seeded with every desk asset and all six targets
+  now reject insufficient funds before the engine write. Cancel and amend
+  dedupe keys are shared by the inline BFF and the standalone outbox
+  dispatcher, so the recovery worker's duplicate attempt is deduped by the
+  engine instead of emitting a second cancel. The ledger ingestor
+  treats a rejection for an already-terminal order as a no-op instead of
+  stalling the target forever, keeps a live order open when the engine rejects
+  a cancel/amend, and resolves an amended event by its new sequence when the
+  inline BFF has already moved the mapping. The BFF uses the ledger intent's
+  current terms for cancels and amends, so a stale UI price cannot poison the
+  engine key, and a rejected placement releases its hold without binding the
+  sequence. Live BFF `arm64-v21`/ledger `arm64-v13`; order-system suite 58
+  tests, ledger suite 54 tests, control-plane suite 269 tests.
 
 - **2026-12-02 — Trading-terminal cancel/amend correctness.**
   Cancel and amend dedupe keys now include the order identity the caller is

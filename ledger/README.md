@@ -207,18 +207,48 @@ cargo run --bin ledger-cli -- --addr 127.0.0.1:27000 \
 partial seed converges instead of double-crediting. The external reference is derived from
 `(user, asset, target, current)`, which also makes a retried deposit idempotent.
 
+## Account owners and the external boundary
+
+The ledger is double-entry: for every asset, the sum of all account rows is zero. An
+`AccountOwner` is one side of that chart:
+
+| Owner | Meaning |
+|---|---|
+| `user:<id>` | A trading user's available or held bucket |
+| `external` | The outside-world boundary for deposits and withdrawals (not a user) |
+| `fee` | Accumulated maker/taker fees |
+| `suspense` | Reserved for manual reconciliation; currently unused |
+
+A deposit posts the amount to the user and the negative to `external`; a withdrawal reverses it.
+A negative external balance is therefore the normal offset to user deposits, not missing money.
+Orders, fills, transfers and holds never touch `external`; they move value between users, held
+buckets and the fee account. The state machine validates that each asset sums to zero and that no
+user available/held bucket is negative. The console hides `external`/`fee`/`suspense` rows by
+default and exposes them through the **Internal accounts** toggle.
+
 ## Kubernetes lab deployment
 
 `k8s_control_plane/deploy/ledger-service.yaml` is the OrbStack lab `LedgerService`:
 three `ledger-ha` voters (API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one
-`ledger-ha-ingestor-11` pointed at the engine's leader Service with `--start-at-tail`, and one
-`ledger-ha-dispatcher`. The base policy has no broad node CIDR; the OrbStack lab also applies
+ingestor per target (`ledger-ha-ingestor-11` btcusdt, `-12` eurusd, `-13` gbpusd, `-14` eurgbp,
+`-15` nzdusd, `-16` eurchf) with `--start-at-tail`, and one `ledger-ha-dispatcher`. A target may
+address a packed or supervisor shard; the ingestor follows the current leader for `StreamEvents`
+and the dispatcher follows `ForwardToLeader` on writes. The base policy has no broad node CIDR; the OrbStack lab also applies
 `ledger-ha-lab.yaml`. The manager exposes `/api/v1/ledger-services` (list/create, detail,
 manifests, scale, upgrade, image inventory) and the GUI **ledger** view. The static
 `ledger-ha.yaml` is a bootstrap/fallback only and must not be applied to a CR-managed cell. The
 former single-voter `ledger.yaml` cell has been removed. The image is
 `ledger/docker/k8s.Dockerfile` (build from the repository root because the crate has a path
 dependency on `match_engine`).
+
+The optional `--status-addr` listener serves `/health`, `/ready`, `/metrics` and the embedded
+operational console at `/console/`. The console shows node/cluster state, Raft replication, accounts,
+order intents, holds, outbox records and per-target cursors; it can transfer leadership, request a
+snapshot, purge a local log and repair an order intent's engine sequence or release its ledger hold.
+Set `spec.consoleHost` on a `LedgerService` to render one Ingress to the `status` Service port (7102
+in the lab). Console actions are leader-forwarded, so a load-balanced Service may land on any voter;
+the Ingress and NetworkPolicy admit the `ingress-nginx` namespace. The lab URL is
+`http://ledger.match-eu-1.example/console/`.
 
 The order system enables enforcement per target: the `OrderSystem` CR target carries `ledgerAddr`
 (`ledger-ha.<namespace>.svc.cluster.local:7100`) and a stable `ledgerTarget`, and the renderer

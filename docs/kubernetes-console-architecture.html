@@ -7152,7 +7152,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </div>
         <ul>
           <li>One OrderSystem CRD defines four user ranges (0–249, 250–499, 500–749, 750–999); the lab runs one stateless orders Deployment that filters by user_id.</li>
-          <li>Every target addresses the three active engine shards. Spot targets reserve funds through the three-voter ledger-ha at 7100; btcusdt uses ledgerTarget 11.</li>
+          <li>Every target addresses an active engine shard. All six desk symbols reserve funds through the three-voter ledger-ha at 7100: btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14, nzdusd 15 and eurchf 16.</li>
           <li>The HPA floor is one replica and image upgrades roll with maxUnavailable:0. The control-plane order systems tab links the desk to /demo/.</li>
         </ul>
       </div>
@@ -7181,6 +7181,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <li>The order desk calls PlaceIntent; the ingestor applies engine fills and cancels to the replicated ledger, and the dispatcher drains the outbox.</li>
           <li>The ledger is the balance authority, not the engine: holds, settlement and the engine cursor are replicated through Raft.</li>
           <li>The cell and its ingestor/dispatcher workers are in k8s_control_plane/deploy/ledger-ha.yaml; the API Service selects every voter and the client follows ForwardToLeader.</li>
+          <li>The ledger has its own embedded console at <span class="mono">http://ledger.match-eu-1.example/console/</span>: node/cluster Raft state, accounts, order intents, holds, outbox and target cursors, plus guarded leader transfer, snapshot, purge, rebind and hold-release actions.</li>
         </ul>
       </div>
     </div>

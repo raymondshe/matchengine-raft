@@ -6038,6 +6038,7 @@ mod tests {
                     size: "1Gi".to_string(),
                 },
                 api_port: 7100,
+                console_host: String::new(),
                 instance_prefix: "ledger".to_string(),
                 targets: Vec::new(),
                 workers: LedgerWorkers::default(),

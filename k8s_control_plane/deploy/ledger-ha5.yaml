@@ -68,6 +68,25 @@ spec:
     - name: api
       port: 7200
       targetPort: api
+    - name: status
+      port: 7202
+      targetPort: status
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-ha5-console
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+spec:
+  selector:
+    statefulset.kubernetes.io/pod-name: ledger-ha5-0
+  ports:
+    - name: status
+      port: 7202
+      targetPort: status
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -111,6 +130,8 @@ spec:
           protocol: TCP
         - port: 7201
           protocol: TCP
+        - port: 7202
+          protocol: TCP
     # Ingestor, dispatcher and CLI pods in the ledger family.
     - from:
         - podSelector:
@@ -132,6 +153,13 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: match-observability
+      ports:
+        - port: 7202
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
       ports:
         - port: 7202
           protocol: TCP
@@ -196,7 +224,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha5
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v10
+          image: matchengine-ledger:arm64-v20
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

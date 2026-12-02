@@ -2747,6 +2747,16 @@ pub fn render_order_system(
                     format!("symbol {} has no engine deployment", target.symbol),
                 )
             })?;
+        if deployment.spec.desired_state == DeploymentState::Disabled {
+            return Err(market_data_error(
+                "order_system_deployment_disabled",
+                name,
+                format!(
+                    "target {} references disabled deployment {}; enable the symbol or remove the target",
+                    target.symbol, deployment.name
+                ),
+            ));
+        }
         let shard = catalog
             .shards
             .get(&deployment.spec.shard_ref)
@@ -2804,6 +2814,19 @@ pub fn render_order_system(
             "order_system_targets",
             name,
             "declare at least one engine/symbol target",
+        ));
+    }
+    if system.spec.require_ledger
+        && system
+            .spec
+            .targets
+            .iter()
+            .any(|target| target.ledger_addr.is_none() || target.ledger_target.is_none())
+    {
+        return Err(market_data_error(
+            "order_system_ledger_required",
+            name,
+            "spec.requireLedger is true; every target needs ledgerAddr and ledgerTarget",
         ));
     }
     let namespace = namespace
@@ -2947,6 +2970,7 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                 "ports": [
                     { "name": "api", "port": api, "targetPort": "api" },
                     { "name": "raft", "port": raft, "targetPort": "raft" },
+                    { "name": "status", "port": status, "targetPort": "status" },
                 ],
             },
         }),
@@ -2962,6 +2986,25 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                 "selector": selector,
                 "ports": [
                     { "name": "api", "port": api, "targetPort": "api" },
+                    { "name": "status", "port": status, "targetPort": "status" },
+                ],
+            },
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": format!("{name}-console"),
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                // Pin the browser UI (and its peer queries) to one voter so
+                // consecutive API calls describe the same node. Leader-only
+                // actions are forwarded by the console itself.
+                "selector": { "statefulset.kubernetes.io/pod-name": format!("{name}-0") },
+                "ports": [
+                    { "name": "status", "port": status, "targetPort": "status" },
                 ],
             },
         }),
@@ -2995,6 +3038,7 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                         "ports": [
                             { "port": api, "protocol": "TCP" },
                             { "port": raft, "protocol": "TCP" },
+                            { "port": status, "protocol": "TCP" },
                         ],
                     },
                     {
@@ -3007,6 +3051,10 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                     },
                     {
                         "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                        "ports": [{ "port": status, "protocol": "TCP" }],
+                    },
+                    {
+                        "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ingress-nginx" } } }],
                         "ports": [{ "port": status, "protocol": "TCP" }],
                     },
                 ],
@@ -3384,7 +3432,44 @@ pub fn render_ledger_service(
         cell,
         namespace,
     };
+    if !service.spec.console_host.trim().is_empty()
+        && (service.spec.console_host.contains("://") || service.spec.console_host.contains('/'))
+    {
+        return Err(market_data_error(
+            "ledger_service_console_host",
+            name,
+            "spec.consoleHost must be a host name without a scheme or path",
+        ));
+    }
     let mut objects = ledger_service_objects(&ctx);
+    if !service.spec.console_host.trim().is_empty() {
+        objects.push(json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "Ingress",
+            "metadata": {
+                "name": format!("{}-console", ctx.name()),
+                "namespace": ctx.namespace,
+                "labels": labels_value(&ledger_meta_labels(&ctx)),
+            },
+            "spec": {
+                "rules": [{
+                    "host": service.spec.console_host.trim(),
+                    "http": {
+                        "paths": [{
+                            "path": "/",
+                            "pathType": "Prefix",
+                            "backend": {
+                                "service": {
+                                    "name": format!("{}-console", ctx.name()),
+                                    "port": { "name": "status" },
+                                },
+                            },
+                        }],
+                    },
+                }],
+            },
+        }));
+    }
     objects.push(ledger_stateful_set(&ctx));
     objects.extend(ledger_worker_objects(&ctx));
     Ok(objects)
@@ -5093,6 +5178,102 @@ mod tests {
     }
 
     #[test]
+    fn order_system_requires_ledger_on_every_target() {
+        use crate::model::{OrderSystem, OrderSystemSpec, OrderSystemTarget};
+        let mut catalog = demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:test".to_string(),
+                replicas: 1,
+                autoscaling: Default::default(),
+                port: 24300,
+                require_ledger: true,
+                targets: vec![OrderSystemTarget {
+                    symbol: "gbpusd".to_string(),
+                    label: "GBP/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                }],
+                shards: vec![crate::model::OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 9,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let error = render_order_system(&catalog, "orders", None).unwrap_err();
+        assert!(
+            error.code == "order_system_ledger_required"
+                || error
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "order_system_ledger_required"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn order_system_rejects_a_disabled_engine_target() {
+        use crate::model::{DeploymentState, OrderSystem, OrderSystemSpec, OrderSystemTarget};
+        let mut catalog = demo_catalog();
+        catalog
+            .deployments
+            .get_mut("eurusd-g1")
+            .expect("eurusd deployment")
+            .spec
+            .desired_state = DeploymentState::Disabled;
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:test".to_string(),
+                replicas: 1,
+                autoscaling: Default::default(),
+                port: 24300,
+                require_ledger: false,
+                targets: vec![OrderSystemTarget {
+                    symbol: "eurusd".to_string(),
+                    label: "EUR/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                }],
+                shards: vec![crate::model::OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 9,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let error = render_order_system(&catalog, "orders", None).unwrap_err();
+        assert!(
+            error.code == "order_system_deployment_disabled"
+                || error
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "order_system_deployment_disabled"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn order_system_renders_hpa_and_rolling_shards() {
         use crate::model::{
             OrderSystem, OrderSystemAutoscaling, OrderSystemShard, OrderSystemSpec,
@@ -5112,6 +5293,7 @@ mod tests {
                     target_cpu_utilization: 70,
                 },
                 port: 24300,
+                require_ledger: false,
                 targets: vec![
                     OrderSystemTarget {
                         symbol: "gbpusd".to_string(),
@@ -5780,7 +5962,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: LedgerServiceSpec {
                 cell: "eu-1".to_string(),
-                image: "matchengine-ledger:arm64-v10".to_string(),
+                image: "matchengine-ledger:arm64-v14".to_string(),
                 release: LedgerRelease::default(),
                 replicas: 3,
                 storage: StorageSpec {
@@ -5788,6 +5970,7 @@ mod tests {
                     size: "1Gi".to_string(),
                 },
                 api_port: 7100,
+                console_host: "ledger.match-eu-1.example".to_string(),
                 instance_prefix: "ledger".to_string(),
                 targets: vec![LedgerTarget {
                     target: 11,
@@ -5812,7 +5995,7 @@ mod tests {
         assert_eq!(stateful_set["spec"]["updateStrategy"]["type"], "OnDelete");
         assert_eq!(
             stateful_set["spec"]["template"]["spec"]["containers"][0]["image"],
-            "matchengine-ledger:arm64-v10"
+            "matchengine-ledger:arm64-v14"
         );
         let script = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"][0]
             .as_str()
@@ -5842,8 +6025,46 @@ mod tests {
         }));
         let pdb = object(&objects, "PodDisruptionBudget");
         assert_eq!(pdb["spec"]["minAvailable"], 2);
+        let service = services
+            .iter()
+            .find(|service| service["metadata"]["name"] == "ledger-ha")
+            .expect("ledger API Service");
+        assert!(
+            service["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|port| port["name"] == "status" && port["port"] == 7102),
+            "{service}"
+        );
+        let console = object(&objects, "Ingress");
+        assert_eq!(console["metadata"]["name"], "ledger-ha-console");
+        assert_eq!(
+            console["spec"]["rules"][0]["host"],
+            "ledger.match-eu-1.example"
+        );
+        assert_eq!(
+            console["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"],
+            "ledger-ha-console"
+        );
+        assert_eq!(
+            console["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["port"]["name"],
+            "status"
+        );
+        assert!(
+            services.iter().any(|service| {
+                service["metadata"]["name"] == "ledger-ha-console"
+                    && service["spec"]["selector"]["statefulset.kubernetes.io/pod-name"]
+                        == "ledger-ha-0"
+            }),
+            "pinned console Service"
+        );
         let policy = object(&objects, "NetworkPolicy");
         assert!(!policy.to_string().contains("ipBlock"), "{policy}");
+        assert!(
+            policy.to_string().contains("ingress-nginx"),
+            "console ingress namespace is admitted: {policy}"
+        );
 
         let deployments: Vec<&Value> = objects
             .iter()

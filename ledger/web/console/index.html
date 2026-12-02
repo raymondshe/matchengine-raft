@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ledger Raft — Operational Console</title>
+<link rel="stylesheet" href="/console/app.css">
+<script src="/console/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">LD</div>
+    <div class="brand-text">
+      <strong>Ledger Raft</strong>
+      <span>Operational console</span>
+    </div>
+  </div>
+  <div class="topbar-status">
+    <span class="chip" id="cluster-chip"><span class="dot"></span> Connecting</span>
+    <span class="chip" id="leader-chip">Leader <strong>—</strong></span>
+    <span class="chip" id="term-chip">Term <strong>—</strong></span>
+    <span class="muted mono" id="updated">not loaded</span>
+    <button class="btn ghost" id="refresh-button" type="button">Refresh</button>
+    <label class="toggle"><input type="checkbox" id="auto-refresh" checked> Auto 2s</label>
+  </div>
+</header>
+
+<main class="page">
+  <div class="page-head">
+    <div class="page-head-copy">
+      <div class="eyebrow">Replicated asset ledger</div>
+      <div class="symbol-head">
+        <h1 class="symbol-title">Ledger</h1>
+        <span class="chip symbol-chip" id="node-chip">node —</span>
+      </div>
+      <p class="symbol-meta" id="node-meta">waiting for the node snapshot</p>
+      <p class="node-meta"><span class="mono" id="node-title">node-—</span> · one ledger, one Raft group. Inspect Raft, accounts, order intents, holds, outbox and targets; switch tabs for actions and diagnostics.</p>
+    </div>
+  </div>
+
+  <input class="tab-input" type="radio" name="console-tab" id="tab-overview" checked aria-label="Overview">
+  <input class="tab-input" type="radio" name="console-tab" id="tab-raft" aria-label="Raft">
+  <input class="tab-input" type="radio" name="console-tab" id="tab-ledger" aria-label="Ledger">
+  <input class="tab-input" type="radio" name="console-tab" id="tab-orders" aria-label="Orders">
+  <input class="tab-input" type="radio" name="console-tab" id="tab-actions" aria-label="Actions">
+  <input class="tab-input" type="radio" name="console-tab" id="tab-diagnostics" aria-label="Diagnostics">
+
+  <nav class="tab-list" aria-label="Console sections">
+    <label class="tab" for="tab-overview"><span class="tab-icon">◈</span> Overview</label>
+    <label class="tab" for="tab-raft"><span class="tab-icon">⌁</span> Raft</label>
+    <label class="tab" for="tab-ledger"><span class="tab-icon">▤</span> Ledger</label>
+    <label class="tab" for="tab-orders"><span class="tab-icon">⌕</span> Orders</label>
+    <label class="tab" for="tab-actions"><span class="tab-icon">⇄</span> Actions</label>
+    <label class="tab" for="tab-diagnostics"><span class="tab-icon">▦</span> Diagnostics</label>
+  </nav>
+
+  <div class="tab-panels">
+    <section class="tab-panel" id="panel-overview" aria-label="Overview">
+      <div class="banner" id="warning-banner" hidden>
+        <strong>Cluster warning</strong>
+        <span id="warning-text"></span>
+      </div>
+
+      <section class="stat-grid" aria-label="Ledger summary">
+        <article class="stat">
+          <span class="stat-label">Leader</span>
+          <strong id="stat-leader">—</strong>
+          <span class="stat-foot" id="stat-leader-foot">waiting</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Reachable</span>
+          <strong id="stat-reachable">—</strong>
+          <span class="stat-foot" id="stat-reachable-foot">waiting</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Ledger sequence</span>
+          <strong id="stat-seq">—</strong>
+          <span class="stat-foot" id="stat-seq-foot">applied commands</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Order intents</span>
+          <strong id="stat-orders">—</strong>
+          <span class="stat-foot" id="stat-orders-foot">all states</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Pending outbox</span>
+          <strong id="stat-outbox">—</strong>
+          <span class="stat-foot" id="stat-outbox-foot">durable dispatch</span>
+        </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Nodes</h2>
+            <p>Membership and local health, as seen from this node.</p>
+          </div>
+          <span class="muted mono" id="member-count">— members</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Node</th>
+                <th>Role</th>
+                <th>Raft state</th>
+                <th>Health</th>
+                <th>Leader</th>
+                <th>Last log</th>
+                <th>Applied</th>
+                <th>Lag</th>
+              </tr>
+            </thead>
+            <tbody id="nodes-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="tab-panel" id="panel-raft" aria-label="Raft">
+      <div class="grid-2">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Raft state</h2>
+              <p>Local role, term and log frontier.</p>
+            </div>
+            <span class="badge" id="raft-health">—</span>
+          </div>
+          <div class="kv-grid">
+            <div class="kv"><span>Role</span><span id="raft-role">—</span></div>
+            <div class="kv"><span>Term</span><span id="raft-term">—</span></div>
+            <div class="kv"><span>Last log</span><span id="raft-last-log">—</span></div>
+            <div class="kv"><span>Local committed</span><span id="raft-local-committed">—</span></div>
+            <div class="kv"><span>Cluster committed</span><span id="raft-cluster-committed">—</span></div>
+            <div class="kv"><span>Last applied</span><span id="raft-applied">—</span></div>
+            <div class="kv"><span>Snapshot</span><span id="raft-snapshot">—</span></div>
+            <div class="kv"><span>Purged</span><span id="raft-purged">—</span></div>
+          </div>
+          <div class="panel-body">
+            <span class="badge" id="raft-voters">voters —</span>
+            <span class="badge" id="raft-learners">learners —</span>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Replication</h2>
+              <p>Leader view; followers show no replication map.</p>
+            </div>
+            <span class="badge" id="replication-scope">—</span>
+          </div>
+          <table class="compact">
+            <thead>
+              <tr><th>Node</th><th>Matched</th><th>Lag</th></tr>
+            </thead>
+            <tbody id="replication-body"></tbody>
+          </table>
+        </section>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="panel-ledger" aria-label="Ledger">
+      <section class="stat-grid" aria-label="Ledger state">
+        <article class="stat">
+          <span class="stat-label">Account rows</span>
+          <strong id="stat-accounts">—</strong>
+          <span class="stat-foot">available + held</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Holds</span>
+          <strong id="stat-holds">—</strong>
+          <span class="stat-foot">reserved funds</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Ingestion targets</span>
+          <strong id="stat-cursors">—</strong>
+          <span class="stat-foot">engine cursors</span>
+        </article>
+        <article class="stat">
+          <span class="stat-label">Leases</span>
+          <strong id="stat-leases">—</strong>
+          <span class="stat-foot">process-local dispatcher claims</span>
+        </article>
+      </section>
+
+      <div class="ledger-grid">
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Accounts</h2>
+              <p>Canonical double-entry balance rows, capped at 200.</p>
+            </div>
+            <div class="panel-actions">
+              <label class="toggle"><input type="checkbox" id="show-internal-accounts"> Internal accounts</label>
+              <span class="muted mono" id="accounts-count">—</span>
+            </div>
+          </div>
+          <p class="inline-note" id="accounts-note"><strong>external</strong> is the outside-world boundary for deposits and withdrawals, not a user; its negative balance is the normal offset to user deposits. <strong>fee</strong> accumulates trading fees and <strong>suspense</strong> is reserved for reconciliation. Use <strong>Internal accounts</strong> to show or hide these rows.</p>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Owner</th><th>Asset</th><th>Bucket</th><th class="num">Amount</th></tr></thead>
+              <tbody id="accounts-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Holds</h2>
+              <p>Outstanding reserves by order intent, capped at 200.</p>
+            </div>
+            <span class="muted mono" id="holds-count">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Hold</th><th>User</th><th>Asset</th><th>Order</th><th class="num">Remaining</th></tr></thead>
+              <tbody id="holds-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Order intents</h2>
+              <p>Newest 200 by ledger sequence.</p>
+            </div>
+            <span class="muted mono" id="orders-count">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Order</th><th>User</th><th>Target</th><th>Side</th><th>Price</th><th class="num">Open</th><th>State</th><th>Engine seq</th><th class="num">Hold</th></tr></thead>
+              <tbody id="orders-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Outbox &amp; cursors</h2>
+              <p>Durable dispatch records and per-target ingestion cursors.</p>
+            </div>
+            <span class="muted mono" id="outbox-count">—</span>
+          </div>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Order</th><th>Kind</th><th>State</th><th class="num">Attempts</th><th class="num">Seq</th></tr></thead>
+              <tbody id="outbox-body"></tbody>
+            </table>
+          </div>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Target</th><th>Engine</th><th>Log index</th><th>Ordinal</th></tr></thead>
+              <tbody id="cursors-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="panel-orders" aria-label="Orders">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Find an order intent</h2>
+            <p>Resolve a target plus engine sequence, or an opaque order id.</p>
+          </div>
+        </div>
+        <div class="panel-body stack">
+          <form class="search-form" id="order-search-form">
+            <label>Target <input id="search-target" type="number" min="0" placeholder="13"></label>
+            <label>Engine sequence <input id="search-sequence" type="number" min="1" placeholder="2711963"></label>
+            <label>Order id <input id="search-order-id" type="text" placeholder="optional 128-bit id"></label>
+            <button class="btn primary" type="submit">Search</button>
+            <button class="btn ghost" type="button" id="search-clear">Clear</button>
+          </form>
+          <div id="search-result" class="result-card" hidden></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Recent order intents</h2>
+            <p>Newest 200 by ledger sequence; recovery actions are on the search result.</p>
+          </div>
+          <span class="muted mono" id="recent-orders-count">—</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Order</th><th>User</th><th>Target</th><th>Side</th><th>Price</th><th>Open</th><th>State</th><th>Engine seq</th><th>Hold</th><th>Updated</th></tr></thead>
+            <tbody id="recent-orders-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="tab-panel" id="panel-actions" aria-label="Actions">
+      <div class="action-grid">
+        <section class="action-card">
+          <h3>Transfer leadership</h3>
+          <p>Graceful handoff to a voter that is caught up. Forwarded to the current leader.</p>
+          <div class="row">
+            <select id="action-transfer-target"></select>
+            <button class="btn primary" type="button" id="action-transfer">Transfer</button>
+          </div>
+          <div class="result" id="action-transfer-result"></div>
+        </section>
+
+        <section class="action-card">
+          <h3>Snapshot</h3>
+          <p>Ask this node for a local snapshot. Safe on any replica.</p>
+          <div class="row"><button class="btn primary" type="button" id="action-snapshot">Snapshot</button></div>
+          <div class="result" id="action-snapshot-result"></div>
+        </section>
+
+        <section class="action-card">
+          <h3>Purge log</h3>
+          <p>Drop this node's local log through a snapshot-covered index. Empty uses the current snapshot.</p>
+          <div class="row">
+            <input id="action-purge-upto" type="number" min="1" placeholder="snapshot index">
+            <button class="btn" type="button" id="action-purge">Purge</button>
+          </div>
+          <div class="result" id="action-purge-result"></div>
+        </section>
+
+        <section class="action-card">
+          <h3>Recent actions</h3>
+          <p>This process's in-memory action log.</p>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>At</th><th>Action</th><th>Result</th><th>Error</th></tr></thead>
+              <tbody id="action-log-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="panel-diagnostics" aria-label="Diagnostics">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Raw node snapshot</h2>
+            <p>The exact JSON served by <span class="mono">GET /console/api/node</span>.</p>
+          </div>
+        </div>
+        <pre class="code-block" id="raw-json">loading…</pre>
+      </section>
+    </section>
+  </div>
+
+  <footer class="footer">
+    <span>Ledger Raft · embedded console · plaintext private network</span>
+    <span class="mono" id="footer-version">—</span>
+  </footer>
+</main>
+</body>
+</html>

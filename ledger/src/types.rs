@@ -34,6 +34,50 @@ pub fn asset_id(code: &str) -> u32 {
     u32::from_le_bytes(hash.as_bytes()[..4].try_into().expect("4-byte hash")).max(1)
 }
 
+/// Deterministic engine cancel key shared by the inline BFF dispatcher and the
+/// standalone outbox dispatcher. Both must send the same key so a duplicate
+/// recovery attempt is deduped by the engine instead of producing a second
+/// `cancelled`/`rejected` entry.
+pub fn engine_cancel_key(order: &Order, ledger_intent: OrderId) -> String {
+    let side = match order.side {
+        matchengine_raft::order_book::OrderSide::Buy => "buy",
+        matchengine_raft::order_book::OrderSide::Sell => "sell",
+    };
+    format!(
+        "cancel:{ledger_intent}:{side}:{}:{}",
+        order.price.raw(),
+        order.sequence
+    )
+}
+
+/// Deterministic engine amend key shared by the inline BFF dispatcher and the
+/// standalone outbox dispatcher. The requested terms are part of the hash so a
+/// corrected retry after a stale-price rejection is a new request, while an
+/// identical retry still dedupes.
+pub fn engine_amend_key(
+    order: &Order,
+    ledger_intent: OrderId,
+    new_price: Option<Fixed>,
+    new_volume: Option<Fixed>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let side: &[u8] = match order.side {
+        matchengine_raft::order_book::OrderSide::Buy => b"buy",
+        matchengine_raft::order_book::OrderSide::Sell => b"sell",
+    };
+    hasher.update(side);
+    hasher.update(&order.price.raw().to_le_bytes());
+    hasher.update(&order.sequence.to_le_bytes());
+    hasher.update(&ledger_intent.to_le_bytes());
+    if let Some(price) = new_price {
+        hasher.update(&price.raw().to_le_bytes());
+    }
+    if let Some(volume) = new_volume {
+        hasher.update(&volume.raw().to_le_bytes());
+    }
+    format!("amend:{}:{}", order.sequence, hasher.finalize().to_hex())
+}
+
 /// Side of the order the intent belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderSide {
@@ -607,4 +651,47 @@ pub struct AccountView {
     pub available: Fixed,
     pub held: Fixed,
     pub seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_raft::order_book::OrderSide;
+
+    #[test]
+    fn engine_keys_are_stable_and_term_sensitive() {
+        let mut order = Order::new(OrderSide::Sell, Fixed::from_units(100), Fixed::ZERO, 7);
+        order.sequence = 7;
+
+        let cancel = engine_cancel_key(&order, 42);
+        assert_eq!(cancel, engine_cancel_key(&order, 42));
+        assert_eq!(cancel, format!("cancel:42:sell:{}:7", order.price.raw()));
+        assert_ne!(cancel, engine_cancel_key(&order, 43));
+        let mut buy = order;
+        buy.side = OrderSide::Buy;
+        assert_ne!(cancel, engine_cancel_key(&buy, 42));
+
+        let amend = engine_amend_key(&order, 42, Some(Fixed::from_units(101)), None);
+        assert_eq!(
+            amend,
+            engine_amend_key(&order, 42, Some(Fixed::from_units(101)), None)
+        );
+        assert_ne!(
+            amend,
+            engine_amend_key(&order, 42, Some(Fixed::from_units(102)), None)
+        );
+        assert_ne!(
+            amend,
+            engine_amend_key(
+                &order,
+                42,
+                Some(Fixed::from_units(101)),
+                Some(Fixed::from_units(1))
+            )
+        );
+        assert_ne!(
+            amend,
+            engine_amend_key(&order, 43, Some(Fixed::from_units(101)), None)
+        );
+    }
 }
