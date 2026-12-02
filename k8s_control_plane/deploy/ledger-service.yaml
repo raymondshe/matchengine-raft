@@ -62,9 +62,9 @@ spec:
     dispatcher: true
   resources:
     requests:
-      cpu: 100m
-      memory: 128Mi
+      cpu: 200m
+      memory: 1Gi
     limits:
-      cpu: "1"
-      memory: 512Mi
+      cpu: "2"
+      memory: 4Gi
   paused: false

@@ -8,6 +8,9 @@
 
 **Decision:** the ledger service is an OpenRaft group (3 voters in production, 1 in development), reusing the MatchEngine's proven Raft patterns and, where possible, its code.
 
+**Storage scaling:** the in-memory state/full-snapshot strategy and the TiKV/durable-state
+alternatives are analysed in [`LEDGER_SCALING.md`](./LEDGER_SCALING.md); tracked as TODO #43.
+
 **Implemented:** `ledger/` has `LedgerTypeConfig`, fixed-width command/response fields (the command
 enum is `Clone`; batch commands carry one `Vec`), a double-entry `LedgerState` with `FxHashMap`
 apply and canonical snapshots, a `RaftStateMachine` with persistent snapshots, direct reuse of

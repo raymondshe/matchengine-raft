@@ -2934,7 +2934,7 @@ fn ledger_resources(ctx: &LedgerCtx<'_>) -> Resources {
         .spec
         .resources
         .clone()
-        .unwrap_or_else(|| Resources::new("100m", "128Mi", "1000m", "512Mi"))
+        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"))
 }
 
 fn ledger_worker_resources(ctx: &LedgerCtx<'_>) -> Resources {
@@ -5962,7 +5962,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: LedgerServiceSpec {
                 cell: "eu-1".to_string(),
-                image: "matchengine-ledger:arm64-v14".to_string(),
+                image: "matchengine-ledger:arm64-v20".to_string(),
                 release: LedgerRelease::default(),
                 replicas: 3,
                 storage: StorageSpec {
@@ -5995,7 +5995,15 @@ mod tests {
         assert_eq!(stateful_set["spec"]["updateStrategy"]["type"], "OnDelete");
         assert_eq!(
             stateful_set["spec"]["template"]["spec"]["containers"][0]["image"],
-            "matchengine-ledger:arm64-v14"
+            "matchengine-ledger:arm64-v20"
+        );
+        assert_eq!(
+            stateful_set["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"],
+            "1Gi"
+        );
+        assert_eq!(
+            stateful_set["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"],
+            "4Gi"
         );
         let script = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"][0]
             .as_str()

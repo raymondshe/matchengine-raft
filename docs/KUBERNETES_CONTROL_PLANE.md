@@ -2118,15 +2118,19 @@ override that. The Deployment intentionally omits `spec.replicas` while the syst
 HPA owns the replica count; a paused system sets it to zero and drops the HPA. CPU targets need a
 metrics-server or a Prometheus adapter; without one the HPA still enforces the one-replica floor.
 
-Order-system upgrades are stateless: `POST /api/v1/order-systems/{name}/upgrade` writes
-`spec.image`, validates the scoped catalog and lets the operator roll one shard at a time. There is
-no Raft quorum, leader transfer or wire-version gate. The order system is **stateless**: every
+Order-system lifecycle is stateless: `POST /api/v1/order-systems/{name}/pause` scales the
+Deployment to zero and drops the HPA; `POST .../start` clears `spec.paused`, restores the configured
+replica floor and lets the HPA resume. Both are reflected in `OrderSystem.status` (a paused system
+reports `Disabled`). `POST .../upgrade` writes `spec.image`, validates the scoped catalog and lets
+the operator roll one shard at a time; upgrades are refused while paused. There is no Raft quorum,
+leader transfer or wire-version gate. The order system is **stateless**: every
 instance serves every user, one Deployment/Service/PDB/HPA is rendered per `OrderSystem`, and the
 base host `http://<spec.ingress>/demo/` is the single order desk (`https` when `spec.tlsSecret` is
 set); the former `<shard>.<ingress>` hosts remain as migration aliases pointing at the same
 Service. `OrderSystem.spec.shards` is now capacity metadata only — no user-ID range is enforced in
 the BFF. The manager **order systems** view lists the ranges, targets, HPA bounds, readiness and one
-**WebUI** link to the base host, plus an **upgrade** button. Its upgrade dialog lists every image
+**WebUI** link to the base host, plus **start**/**pause** and **upgrade** controls. Its upgrade
+dialog lists every image
 cached on a node, currently running in an order-system pod, or recorded in the catalog for the
 system's repository; a free-text field remains for a new digest-pinned reference. The picker is
 backed by `GET /api/v1/images?orderSystem={name}`. Order entry stays in the order system: the

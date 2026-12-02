@@ -1446,6 +1446,27 @@ must advance past the tail the ingestor started at once the first enforced order
 `Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
 `partially_filled`, `filled` or `cancelled`.
 
+### Recover a ledger cell from OOM
+
+The ledger decodes its snapshot and replays the retained WAL tail at startup. A sustained write
+flood can exhaust a 512 MiB voter, and all voters then enter `CrashLoopBackOff`/`OOMKilled`, which
+the console surfaces as `503` because the pinned console Service has no ready endpoint.
+
+1. Stop the writers: pause the `OrderSystem` and scale the ledger workers off
+   (`spec.workers.ingestor: false`, `dispatcher: false`), or scale the BFF to zero.
+2. Raise the voter budget (`resources.requests.memory: 1Gi`, `limits.memory: 4Gi` is the lab
+   default) and restart the voters. Do not let workers add entries while they replay.
+3. If the retained log still cannot be replayed within the budget, reset the disposable cell:
+   pause the `LedgerService`, force-delete the three pods and their PVCs, unpause with workers off,
+   wait for `3/3`, clear all engine books while ingestion is off, re-enable workers with
+   `startAtTail`, seed user balances, then unpause the BFF. Only do this for a lab/demo cell; it
+   discards committed ledger state.
+4. Check `http://ledger.match-eu-1.example/console/` and `/console/api/node` until `ready` is true
+   and `lastAppliedIndex` catches `lastLogIndex`.
+
+`ledger-cli`/the console cannot repair a cell that OOMs during startup; the process must first fit
+its snapshot plus WAL tail in memory.
+
 ### Ledger HA cells (3 or 5 voters)
 
 The `LedgerService` CRD defaults to three voters on ports 7100/7101/7102 and is the only ledger

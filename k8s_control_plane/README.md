@@ -418,6 +418,7 @@ bootstrap, rollout, retention, migration, status and label actions.
 | `GET` | `/api/v1/order-systems/{name}/manifests` | rendered ConfigMap, one Deployment/Service/PDB/HPA, and a base-host Ingress plus per-shard alias Ingresses |
 | — | `http://<shard>.<spec.ingress>/demo/` | the order system's own WebUI; the manager **order systems** table links each shard here and does not proxy order entry |
 | `POST` | `/api/v1/order-systems/{name}/upgrade` | write a new `spec.image`; the GUI picker is backed by `GET /api/v1/images?orderSystem={name}`, and the operator rolls one stateless Deployment with `maxUnavailable: 0` and one surge pod |
+| `POST` | `/api/v1/order-systems/{name}/start`, `/pause` | resume the configured replica floor/HPA or scale the stateless order shards to zero; the GUI exposes both actions |
 | `GET` | `/api/v1/shards` | shard list with per-pod CPU/memory requests, `slots`, `freeSlots`, phase and paused state |
 | `POST` | `/api/v1/shards` | reserve an empty shard from a `SymbolShard` body |
 | `POST` | `/api/v1/shards/{name}/upgrade` | write `spec.image` and `spec.release` to a shard; rejects incompatible releases and per-deployment image overrides; the operator performs the one-pod-at-a-time roll |

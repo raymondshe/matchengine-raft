@@ -136,6 +136,14 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             post(upgrade_order_system),
         )
         .route(
+            "/api/v1/order-systems/{name}/start",
+            post(start_order_system),
+        )
+        .route(
+            "/api/v1/order-systems/{name}/pause",
+            post(pause_order_system),
+        )
+        .route(
             "/api/v1/ledger-services",
             get(ledger_services).post(create_ledger_service),
         )
@@ -1809,6 +1817,74 @@ async fn order_system_manifests(
     Ok(Json(list))
 }
 
+async fn start_order_system(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_order_system_paused(store, name, false).await
+}
+
+async fn pause_order_system(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    set_order_system_paused(store, name, true).await
+}
+
+async fn set_order_system_paused(
+    store: Arc<Store>,
+    name: String,
+    paused: bool,
+) -> Result<Json<Value>, ApiError> {
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let mut system = catalog.order_systems.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "order_system_not_found",
+                    format!("unknown order system {name}"),
+                )
+            })?;
+            if system.spec.paused == paused {
+                result = json!({
+                    "orderSystem": name,
+                    "paused": paused,
+                    "changed": false,
+                    "notes": [if paused {
+                        "the order system is already paused"
+                    } else {
+                        "the order system is already running"
+                    }],
+                });
+                return Ok(());
+            }
+            system.spec.paused = paused;
+            catalog.order_systems.insert(name.clone(), system.clone());
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            result = json!({
+                "orderSystem": name,
+                "paused": paused,
+                "changed": true,
+                "replicas": system.spec.replicas,
+                "image": system.spec.image,
+                "notes": [if paused {
+                    "the operator scales the stateless order shards to zero; socket traffic drains through preStop"
+                } else {
+                    "the operator restores the configured replica floor and HPA; wait for OrderSystem.status.phase=Ready"
+                }],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpgradeOrderSystemRequest {
@@ -3313,6 +3389,35 @@ mod tests {
             detail["orderSystem"]["spec"]["image"],
             "matchengine-order-system:arm64-v2"
         );
+    }
+
+    #[tokio::test]
+    async fn order_system_can_be_paused_and_started() {
+        let app = app();
+        create_order_system(app.clone()).await;
+
+        let (status, body) =
+            post_json_to(app.clone(), "/api/v1/order-systems/orders/pause", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["paused"], true);
+        assert_eq!(body["changed"], true);
+        let (status, detail) = get_json_from(app.clone(), "/api/v1/order-systems/orders").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["orderSystem"]["spec"]["paused"], true);
+
+        let (status, body) =
+            post_json_to(app.clone(), "/api/v1/order-systems/orders/pause", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], false);
+
+        let (status, body) =
+            post_json_to(app.clone(), "/api/v1/order-systems/orders/start", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["paused"], false);
+        assert_eq!(body["changed"], true);
+        let (status, detail) = get_json_from(app, "/api/v1/order-systems/orders").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["orderSystem"]["spec"]["paused"], false);
     }
 
     #[tokio::test]

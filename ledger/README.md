@@ -207,6 +207,14 @@ cargo run --bin ledger-cli -- --addr 127.0.0.1:27000 \
 partial seed converges instead of double-crediting. The external reference is derived from
 `(user, asset, target, current)`, which also makes a retried deposit idempotent.
 
+## Scaling and durable storage
+
+The current state machine is in-memory and snapshots the full state. That is suitable for the demo
+and single-cell lab but not for millions of accounts or hundreds of assets. See
+[`docs/LEDGER_SCALING.md`](../docs/LEDGER_SCALING.md) for the TiKV comparison, the disk-backed
+RocksDB option under the existing Raft, the TiKV/TiDB stateless-ledger option, cross-Region 2PC,
+retention/admission and the migration plan; tracked as TODO #43.
+
 ## Account owners and the external boundary
 
 The ledger is double-entry: for every asset, the sum of all account rows is zero. An
@@ -225,6 +233,17 @@ Orders, fills, transfers and holds never touch `external`; they move value betwe
 buckets and the fee account. The state machine validates that each asset sums to zero and that no
 user available/held bucket is negative. The console hides `external`/`fee`/`suspense` rows by
 default and exposes them through the **Internal accounts** toggle.
+
+## Memory sizing and startup replay
+
+The ledger is in-memory: it decodes the latest snapshot, then replays the retained WAL tail at
+startup. A 512 MiB voter limit is enough for a small demo but OOMs once the log and intent/outbox
+maps grow past roughly a hundred thousand commands, especially while snapshotting. The lab and the
+renderer default are now 1 GiB request / 4 GiB limit. Keep enough headroom for the largest state
+plus one snapshot build, and lower `--snapshot-logs` if a cell has long-lived high write load. The
+`ledger-ha` cell OOMed at 512 MiB after a sustained order-entry load generated ~210k entries; the
+console then returned 503 because all three voters were restarting. See the runbook for the recovery
+procedure (reset the cell if the log cannot be replayed within the memory budget).
 
 ## Kubernetes lab deployment
 
