@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use matchengine_ledger::client::ClientError as LedgerClientError;
 use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::client::LedgerReadMode;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::LedgerErrorCode;
 use matchengine_ledger::types::LedgerOutcome;
@@ -63,7 +64,8 @@ impl LedgerEnforcement {
     /// `http://` URI.
     pub fn new(addr: &str, target: u64, engine_id: u64) -> Result<Self, ApiError> {
         let client = LedgerClient::connect_lazy_uri(addr)
-            .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?;
+            .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?
+            .with_read_mode(LedgerReadMode::PreferFollower);
         Ok(Self {
             client,
             target,
@@ -204,7 +206,7 @@ impl LedgerEnforcement {
     pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
         let view = self
             .client
-            .order_shared(order_id)
+            .order_shared_leader(order_id)
             .await
             .map_err(ledger_client_error)?;
         Ok(view.filter(|view| view.order.target == self.target))
@@ -213,7 +215,7 @@ impl LedgerEnforcement {
     pub async fn order_by_sequence(&self, sequence: u64) -> Result<OrderIntent, ApiError> {
         let view = self
             .client
-            .order_by_sequence_shared(self.target, sequence)
+            .order_by_sequence_shared_leader(self.target, sequence)
             .await
             .map_err(ledger_client_error)?
             .ok_or_else(|| {

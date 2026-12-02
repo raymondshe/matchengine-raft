@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
@@ -17,6 +18,7 @@ use openraft::error::RaftError;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
@@ -80,7 +82,40 @@ impl LedgerApiService {
     }
 
     async fn account(&self, user: u64, asset: u32) -> AccountView {
-        self.state_machine.state().await.account_view(user, asset)
+        self.state_machine.account_view(user, asset).await
+    }
+
+    /// Rejects a follower for a control-plane query that must observe the
+    /// leader's current state (for example cancel/amend intent resolution).
+    fn ensure_leader(&self) -> Result<(), Status> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader == Some(metrics.id) {
+            Ok(())
+        } else {
+            Err(self.leader_redirect("not leader".to_string()))
+        }
+    }
+
+    /// Waits briefly for a read member to apply through `min_seq`. A member
+    /// that cannot catch up redirects to the leader (or reports unavailability
+    /// when there is no leader), so the client can choose a fresher node.
+    async fn ensure_read_seq(&self, min_seq: u64) -> Result<(), Status> {
+        if min_seq == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let seq = self.state_machine.ledger_seq().await;
+            if seq >= min_seq {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    self.leader_redirect(format!("ledger seq {seq} is below min_seq {min_seq}"))
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Builds a redirect for an admin call made on a follower. The leader is
@@ -132,13 +167,8 @@ impl LedgerApi for LedgerApiService {
         request: Request<AccountRequest>,
     ) -> Result<Response<AccountResponse>, Status> {
         let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
         let view = self.account(request.user, request.asset).await;
-        if request.min_seq > view.seq {
-            return Err(self.leader_redirect(format!(
-                "ledger seq {} is below min_seq {}",
-                view.seq, request.min_seq
-            )));
-        }
         let mut buffer = Vec::with_capacity(32);
         encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(AccountResponse { payload: buffer }))
@@ -148,6 +178,10 @@ impl LedgerApi for LedgerApiService {
         &self,
         request: Request<OrderRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
+        if request.get_ref().leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.get_ref().min_seq).await?;
         let order_id: OrderId = decode_value(&request.get_ref().order_id)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let view = self.state_machine.order_view(order_id).await;
@@ -161,6 +195,10 @@ impl LedgerApi for LedgerApiService {
         request: Request<SequenceRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
         let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
         let order = self
             .state_machine
             .order_by_sequence(request.target, request.sequence)
@@ -175,6 +213,7 @@ impl LedgerApi for LedgerApiService {
         request: Request<CursorRequest>,
     ) -> Result<Response<CursorResponse>, Status> {
         let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
         let cursor = self
             .state_machine
             .engine_cursor(request.target, request.engine)
@@ -188,7 +227,9 @@ impl LedgerApi for LedgerApiService {
         &self,
         request: Request<OutboxRequest>,
     ) -> Result<Response<OutboxResponse>, Status> {
-        let limit = request.get_ref().limit.clamp(1, 4096) as usize;
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let limit = request.limit.clamp(1, 4096) as usize;
         let records = self.state_machine.pending_outbox(limit).await;
         let mut buffer = Vec::with_capacity(records.len() * 32);
         encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;

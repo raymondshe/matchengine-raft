@@ -172,6 +172,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Report {
     validate_symbol_ids(catalog, &mut report);
     validate_market_data_services(catalog, &mut report);
     validate_order_systems(catalog, &mut report);
+    validate_ledger_services(catalog, &mut report);
     validate_trading_terminals(catalog, &mut report);
     report
 }
@@ -632,6 +633,89 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
                     feeds.insert(symbol.clone(), feed);
                 }
             }
+        }
+    }
+}
+
+fn validate_ledger_services(catalog: &Catalog, report: &mut Report) {
+    for service in catalog.ledger_services.values() {
+        let object = &service.name;
+        if service.name.trim().is_empty()
+            || dns_label(&service.name) != service.name
+            || service.name.len() > 63
+        {
+            report.error(
+                "ledger_service_name",
+                object,
+                "name must be a lowercase DNS label of at most 63 characters",
+            );
+        }
+        if !catalog.cells.contains_key(&service.spec.cell) {
+            report.error(
+                "ledger_service_cell",
+                object,
+                format!("cell {} is not in the catalog", service.spec.cell),
+            );
+        }
+        if service.spec.image.trim().is_empty() {
+            report.error("ledger_service_image", object, "spec.image is required");
+        } else if !service.spec.image.contains("@sha256:") {
+            report.warn(
+                "ledger_service_image_tag",
+                object,
+                "pin the ledger image by digest in production; a mutable tag cannot gate upgrades",
+            );
+        }
+        if service.spec.replicas == 0
+            || service.spec.replicas.is_multiple_of(2)
+            || service.spec.replicas > 9
+        {
+            report.error(
+                "ledger_service_replicas",
+                object,
+                "replicas must be an odd number from 1 to 9 (3 is the production default)",
+            );
+        }
+        if service.spec.api_port < 1024 || service.spec.api_port >= u16::MAX - 2 {
+            report.error(
+                "ledger_service_port",
+                object,
+                "apiPort must leave room for the derived raft and status ports",
+            );
+        }
+        if service.spec.instance_prefix.trim().is_empty() {
+            report.error(
+                "ledger_service_instance_prefix",
+                object,
+                "instancePrefix is required",
+            );
+        }
+        if service.spec.storage.size.trim().is_empty() {
+            report.error("ledger_service_storage", object, "storage.size is required");
+        }
+        let mut targets = BTreeSet::new();
+        for target in &service.spec.targets {
+            if target.engine_addr.trim().is_empty() {
+                report.error(
+                    "ledger_service_target",
+                    object,
+                    format!("target {} has an empty engineAddr", target.target),
+                );
+            }
+            if !targets.insert(target.target) {
+                report.error(
+                    "ledger_service_target",
+                    object,
+                    format!("target {} is declared more than once", target.target),
+                );
+            }
+        }
+        if service.spec.workers.ingestor && service.spec.targets.is_empty() {
+            report.warn(
+                "ledger_service_no_targets",
+                object,
+                "worker ingestors are enabled but no targets are declared; no ingestors will be rendered",
+            );
         }
     }
 }

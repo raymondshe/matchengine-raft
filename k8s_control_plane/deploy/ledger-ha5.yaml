@@ -196,7 +196,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha5
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v9
+          image: matchengine-ledger:arm64-v10
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

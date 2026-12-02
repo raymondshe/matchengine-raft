@@ -102,7 +102,8 @@ pub enum ReadPath {
     Events,
     /// gRPC `EventService.StreamEvents` anchor.
     StreamEvents,
-    /// `POST /get_linearizer`, used by follower reads.
+    /// `POST /get_linearizer` and gRPC `GetLinearizer`, used by follower reads
+    /// and follower event streams.
     GetLinearizer,
 }
 

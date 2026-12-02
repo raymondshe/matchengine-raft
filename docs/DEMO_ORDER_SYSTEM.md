@@ -63,7 +63,8 @@ The design reuses the operational console's architecture:
 - a separate Actix listener serving the demo assets and a thin BFF,
 - stable server-side schemas instead of exposing raw OpenRaft internals,
 - the console's theme, shell, panels, tables, chips, buttons, forms and event viewer,
-- the leader-aware gRPC `EngineGrpcClient` for writes, reads and event pages.
+- the leader-aware gRPC `EngineGrpcClient` for writes and event pages; periodic state/book reads
+  prefer a non-leader member and carry the last write's log index as an apply barrier.
 
 ## 2. Goals and non-goals
 
@@ -86,8 +87,9 @@ The design reuses the operational console's architecture:
   for the second engine's configured symbol; the demo labels the position side, leverage, notional,
   initial margin and fee it implies. The engine does not hold margin.
 - Reuse the console's CSS and visual language rather than building a second design system.
-- Stay usable on a single node and on a cluster: writes and event pages follow the leader; reads
-  show the serving node's applied state with an explicit follower banner.
+- Stay usable on a single node and on a cluster: writes and event pages follow the leader; periodic
+  reads use a follower and wait for the last observed write index, so the desk does not show a
+  stale own order after a write.
 - Keep the demo self-contained: no npm, no CDN, no external fonts, no chart library.
 - Keep the matching path untouched: the demo only calls existing APIs and reads replicated state.
 

@@ -32,17 +32,18 @@ use crate::api::{format_bytes, format_cpu};
 use crate::crd::{self, CrdKind, DEFAULT_NAMESPACE, ObjectKey};
 use crate::metrics::Metrics;
 use crate::model::{
-    CapacityBlock, Condition, DeploymentState, DeploymentStatus, MarketDataService,
-    MarketDataSymbolStatus, OrderSystemShardStatus, OrderSystemStatus, PackingMode, Phase, Release,
-    ReleaseBlock, RouteState, RouteStatus, ShardClass, ShardNodeStatus, ShardRolloutStatus,
-    ShardStatus, ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol,
-    TradingSymbolStatus, TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label,
+    CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus,
+    MarketDataService, MarketDataSymbolStatus, OrderSystemShardStatus, OrderSystemStatus,
+    PackingMode, Phase, Release, ReleaseBlock, RouteState, RouteStatus, ShardClass,
+    ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment,
+    SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus, TradingTerminal,
+    TradingTerminalStatus, desired_config_hash, dns_label,
 };
 use crate::reconcile::MarketDataObservation;
 use crate::render::{
-    MANAGED_BY, MARKET_DATA_LABEL, ORDER_SYSTEM_LABEL, Profile, RenderOptions,
-    TRADING_TERMINAL_LABEL, render_market_data_service, render_order_system, render_shard,
-    render_trading_terminal,
+    LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, ORDER_SYSTEM_LABEL, Profile,
+    RenderOptions, TRADING_TERMINAL_LABEL, render_ledger_service, render_market_data_service,
+    render_order_system, render_shard, render_trading_terminal,
 };
 use crate::store::Catalog;
 use crate::validate::{parse_cpu_millis, parse_memory_bytes, per_pod_totals};
@@ -134,6 +135,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     shards = stats.shards,
                     market_data_services = stats.market_data_services,
                     order_systems = stats.order_systems,
+                    ledger_services = stats.ledger_services,
                     trading_terminals = stats.trading_terminals,
                     trading_terminal_statuses = stats.trading_terminal_statuses,
                     desired_objects = stats.desired_objects,
@@ -471,6 +473,7 @@ struct ReconcileStats {
     shards: usize,
     market_data_services: usize,
     order_systems: usize,
+    ledger_services: usize,
     trading_terminals: usize,
     trading_terminal_statuses: usize,
     desired_objects: usize,
@@ -481,6 +484,7 @@ struct ReconcileStats {
     membership_changes: usize,
     config_writes: usize,
     rollouts: usize,
+    ledger_rollouts: usize,
     capacity_blocks: usize,
     retention_marks: usize,
     retention_deletes: usize,
@@ -562,6 +566,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         shards: view.catalog.shards.len(),
         market_data_services: view.catalog.market_data_services.len(),
         order_systems: view.catalog.order_systems.len(),
+        ledger_services: view.catalog.ledger_services.len(),
         trading_terminals: view.catalog.trading_terminals.len(),
         ..ReconcileStats::default()
     };
@@ -569,6 +574,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let mut failed_shards = BTreeSet::new();
     let mut failed_market_data = BTreeSet::new();
     let mut failed_order_systems = BTreeSet::new();
+    let mut failed_ledger_services = BTreeSet::new();
     let mut failed_trading_terminals = BTreeSet::new();
 
     for shard in view.catalog.shards.values() {
@@ -621,6 +627,24 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             }
         }
     }
+    for service in view.catalog.ledger_services.values() {
+        match render_ledger_service(&view.catalog, &service.name, None) {
+            Ok(objects) => {
+                for object in objects.into_iter().filter(|object| !object.is_null()) {
+                    let key = workload_key(&object)?;
+                    desired.insert(key, object);
+                }
+            }
+            Err(error) => {
+                warn!(
+                    service = %service.name,
+                    error = %format!("{error:?}"),
+                    "cannot render ledger service; skipping apply/prune"
+                );
+                failed_ledger_services.insert(service.name.clone());
+            }
+        }
+    }
     for terminal in view.catalog.trading_terminals.values() {
         match render_trading_terminal(&view.catalog, &terminal.name, "") {
             Ok(objects) => {
@@ -661,6 +685,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_shards,
             &failed_market_data,
             &failed_order_systems,
+            &failed_ledger_services,
             &failed_trading_terminals,
             options.namespace.as_deref(),
         )
@@ -679,6 +704,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let observations = observe_catalog(&view.catalog, options).await;
     let market_data_observations = observe_market_data(client, &view.catalog, options).await;
     let order_system_statuses = observe_order_systems(client, &view.catalog).await;
+    let ledger_observations = observe_ledger_services(client, &view.catalog).await;
     let trading_terminal_statuses = observe_trading_terminals(client, &view.catalog).await;
     stats.trading_terminal_statuses = trading_terminal_statuses.len();
     if !options.dry_run {
@@ -697,6 +723,8 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         .await?;
         let rollout = rollout_shards(client, &view.catalog, &observations).await?;
         stats.rollouts = rollout.actions;
+        stats.ledger_rollouts =
+            rollout_ledger_services(client, &view.catalog, &ledger_observations).await?;
         stats.status_writes = write_statuses(
             client,
             &view,
@@ -719,6 +747,13 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_order_systems,
         )
         .await?;
+        stats.status_writes += write_ledger_service_statuses(
+            client,
+            &view,
+            &ledger_observations,
+            &failed_ledger_services,
+        )
+        .await?;
         stats.status_writes += write_trading_terminal_statuses(
             client,
             &view,
@@ -732,6 +767,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             deployments = observations.len(),
             market_data = market_data_observations.len(),
             order_systems = order_system_statuses.len(),
+            ledger_services = ledger_observations.len(),
             trading_terminals = trading_terminal_statuses.len(),
             "dry-run: skipping status writes, leader labels and bootstrap/config actions"
         );
@@ -785,12 +821,14 @@ fn is_validation_error(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(response) if response.code == 422)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prune_objects(
     client: &Client,
     desired: &BTreeMap<WorkloadKey, Value>,
     failed_shards: &BTreeSet<String>,
     failed_market_data: &BTreeSet<String>,
     failed_order_systems: &BTreeSet<String>,
+    failed_ledger_services: &BTreeSet<String>,
     failed_trading_terminals: &BTreeSet<String>,
     namespace: Option<&str>,
 ) -> Result<usize> {
@@ -867,6 +905,15 @@ async fn prune_objects(
                 .as_ref()
                 .and_then(|labels| labels.get(ORDER_SYSTEM_LABEL))
                 .is_some_and(|system| failed_order_systems.contains(system))
+            {
+                continue;
+            }
+            if object
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(LEDGER_SERVICE_LABEL))
+                .is_some_and(|service| failed_ledger_services.contains(service))
             {
                 continue;
             }
@@ -3724,6 +3771,326 @@ fn market_data_status(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct LedgerObservation {
+    replicas: u16,
+    ready_replicas: u16,
+    pods: Vec<Pod>,
+    leader_pod: Option<String>,
+    leader_id: Option<u64>,
+    term: Option<u64>,
+    seq: Option<u64>,
+    error: Option<String>,
+}
+
+fn ledger_metric_u64(text: &str, name: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let value = line.strip_prefix(name)?.trim();
+        value.parse().ok()
+    })
+}
+
+fn ledger_metric_is_leader(text: &str) -> bool {
+    text.lines().any(|line| {
+        line.starts_with("ledger_raft_state{")
+            && line.contains("state=\"Leader\"")
+            && line.trim_end().ends_with(" 1")
+    })
+}
+
+fn ledger_voter_pods(pods: Vec<Pod>, stateful_set: &str) -> Vec<Pod> {
+    pods.into_iter()
+        .filter(|pod| {
+            pod.metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|references| {
+                    references.iter().any(|reference| {
+                        reference.kind == "StatefulSet" && reference.name == stateful_set
+                    })
+                })
+        })
+        .collect()
+}
+
+async fn observe_ledger_services(
+    client: &Client,
+    catalog: &Catalog,
+) -> BTreeMap<String, LedgerObservation> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut observations = BTreeMap::new();
+    for service in catalog.ledger_services.values() {
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let mut observation = LedgerObservation::default();
+        match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => {
+                let status = stateful_set.status.clone().unwrap_or_default();
+                observation.replicas = status.replicas.max(0) as u16;
+                observation.ready_replicas = status.ready_replicas.unwrap_or(0).max(0) as u16;
+            }
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => observation.error = Some(format!("{name}: {error}")),
+        }
+        match Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default().labels(&format!(
+                "app.kubernetes.io/name=match-ledger,app.kubernetes.io/instance={}",
+                service.name
+            )))
+            .await
+        {
+            Ok(pods) => {
+                observation.pods = ledger_voter_pods(pods.items, &name);
+                for pod in &observation.pods {
+                    if !pod_ready(pod) {
+                        continue;
+                    }
+                    let Some(ip) = pod
+                        .status
+                        .as_ref()
+                        .and_then(|status| status.pod_ip.as_deref())
+                    else {
+                        continue;
+                    };
+                    let url = format!(
+                        "http://{ip}:{}/metrics",
+                        service.spec.api_port.saturating_add(2)
+                    );
+                    let Ok(response) = http.get(url).send().await else {
+                        continue;
+                    };
+                    let Ok(text) = response.text().await else {
+                        continue;
+                    };
+                    observation.term = ledger_metric_u64(&text, "ledger_raft_term");
+                    observation.leader_id = ledger_metric_u64(&text, "ledger_raft_leader_id");
+                    observation.seq = ledger_metric_u64(&text, "ledger_seq");
+                    if ledger_metric_is_leader(&text) {
+                        observation.leader_pod = pod.metadata.name.clone();
+                    }
+                }
+            }
+            Err(error) => {
+                observation.error = Some(format!(
+                    "{}: {error}",
+                    observation.error.take().unwrap_or_else(|| name.clone())
+                ));
+            }
+        }
+        observations.insert(service.name.clone(), observation);
+    }
+    observations
+}
+
+fn ledger_service_status(
+    service: &crate::model::LedgerService,
+    observation: &LedgerObservation,
+    failed: bool,
+) -> LedgerServiceStatus {
+    let replicas = observation.replicas;
+    let ready = observation.ready_replicas.min(replicas);
+    let missing = observation.pods.is_empty();
+    let phase = if failed {
+        Phase::Failed
+    } else if service.spec.paused {
+        Phase::Disabled
+    } else if missing || replicas == 0 {
+        Phase::Pending
+    } else if observation.error.is_some() {
+        Phase::Degraded
+    } else if ready == replicas {
+        Phase::Ready
+    } else if ready > 0 {
+        Phase::Progressing
+    } else {
+        Phase::Degraded
+    };
+    let leader = observation
+        .leader_pod
+        .as_deref()
+        .map(|pod| format!("leader {pod}"))
+        .unwrap_or_else(|| "no leader reported".to_string());
+    LedgerServiceStatus {
+        phase,
+        conditions: vec![
+            Condition {
+                kind: "Available".to_string(),
+                status: if phase == Phase::Ready {
+                    "True"
+                } else {
+                    "False"
+                }
+                .to_string(),
+                reason: (phase != Phase::Ready).then(|| "VotersNotReady".to_string()),
+                message: Some(format!("{ready}/{replicas} voters ready")),
+            },
+            Condition {
+                kind: "LeaderElected".to_string(),
+                status: if observation.leader_pod.is_some() {
+                    "True"
+                } else {
+                    "False"
+                }
+                .to_string(),
+                reason: observation
+                    .leader_pod
+                    .is_none()
+                    .then(|| "NoLeader".to_string()),
+                message: Some(leader.clone()),
+            },
+        ],
+        replicas,
+        ready_replicas: ready,
+        leader_pod: observation.leader_pod.clone(),
+        leader_id: observation.leader_id,
+        term: observation.term,
+        seq: observation.seq,
+        message: if failed {
+            "render rejected; see operator logs for the validation error".to_string()
+        } else if let Some(error) = &observation.error {
+            error.clone()
+        } else if service.spec.paused {
+            "paused by spec".to_string()
+        } else {
+            format!("{ready}/{replicas} voters ready; {leader}")
+        },
+        previous_image: service.status.previous_image.clone(),
+    }
+}
+
+async fn write_ledger_service_statuses(
+    client: &Client,
+    view: &CrdView,
+    observations: &BTreeMap<String, LedgerObservation>,
+    failed: &BTreeSet<String>,
+) -> Result<usize> {
+    let mut writes = 0;
+    for service in view.catalog.ledger_services.values() {
+        let observation = observations.get(&service.name).cloned().unwrap_or_default();
+        let status = ledger_service_status(service, &observation, failed.contains(&service.name));
+        writes += write_status(
+            client,
+            view,
+            CrdKind::LedgerService,
+            &service.namespace,
+            &service.name,
+            &status,
+        )
+        .await?;
+    }
+    Ok(writes)
+}
+
+/// Roll one stale voter at a time. Non-leaders go first; the leader is only
+/// replaced after every follower is on the desired template.
+async fn rollout_ledger_services(
+    client: &Client,
+    catalog: &Catalog,
+    observations: &BTreeMap<String, LedgerObservation>,
+) -> Result<usize> {
+    let mut actions = 0;
+    for service in catalog.ledger_services.values() {
+        if service.spec.paused {
+            continue;
+        }
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let stateful_set = match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => stateful_set,
+            Err(kube::Error::Api(error)) if error.code == 404 => continue,
+            Err(error) => return Err(error).context("get ledger StatefulSet for rollout"),
+        };
+        let update_revision = stateful_set
+            .status
+            .as_ref()
+            .and_then(|status| status.update_revision.clone());
+        let Some(update_revision) = update_revision else {
+            continue;
+        };
+        let pods = Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default().labels(&format!(
+                "app.kubernetes.io/name=match-ledger,app.kubernetes.io/instance={}",
+                service.name
+            )))
+            .await
+            .with_context(|| format!("list pods for ledger rollout {name}"))?;
+        let voters = ledger_voter_pods(pods.items, &name);
+        if voters.is_empty() {
+            continue;
+        }
+        if voters
+            .iter()
+            .any(|pod| pod.metadata.deletion_timestamp.is_some())
+        {
+            continue;
+        }
+        if voters.iter().any(|pod| !pod_ready(pod)) {
+            continue;
+        }
+        let mut stale: Vec<&Pod> = voters
+            .iter()
+            .filter(|pod| {
+                let revision_old = pod
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("controller-revision-hash"))
+                    .is_none_or(|revision| revision != &update_revision);
+                let image_old = pod
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.containers.first())
+                    .and_then(|container| container.image.as_deref())
+                    != Some(service.spec.image.as_str());
+                revision_old || image_old
+            })
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        let leader = observations
+            .get(&service.name)
+            .and_then(|observation| observation.leader_pod.as_deref());
+        stale.sort_by_key(|pod| {
+            let is_leader = pod.metadata.name.as_deref() == leader;
+            (is_leader, std::cmp::Reverse(pod_index(pod).unwrap_or(0)))
+        });
+        let Some(candidate) = stale.first().and_then(|pod| pod.metadata.name.clone()) else {
+            continue;
+        };
+        match Api::<Pod>::namespaced(client.clone(), namespace)
+            .delete(&candidate, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => {
+                actions += 1;
+                info!(
+                    service = %service.name,
+                    pod = %candidate,
+                    revision = %update_revision,
+                    "deleted one outdated ledger voter"
+                );
+            }
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("delete outdated ledger pod {namespace}/{candidate}")
+                });
+            }
+        }
+    }
+    Ok(actions)
+}
+
 async fn observe_order_systems(
     client: &Client,
     catalog: &Catalog,
@@ -4797,6 +5164,7 @@ mod tests {
             &failed_market_data,
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &BTreeSet::new(),
             None,
         )
         .await
@@ -4822,6 +5190,7 @@ mod tests {
         let pruned = prune_objects(
             &client,
             &BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -5649,5 +6018,59 @@ mod tests {
             trading_terminal_status(&tls, None, false).url,
             "https://terminal.example.com/"
         );
+    }
+
+    #[test]
+    fn ledger_status_tracks_voters_leader_and_pause() {
+        use crate::model::{
+            LedgerRelease, LedgerService, LedgerServiceSpec, LedgerWorkers, StorageSpec,
+        };
+        let service = LedgerService {
+            name: "ledger-ha".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: LedgerServiceSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-ledger:arm64-v10".to_string(),
+                release: LedgerRelease::default(),
+                replicas: 3,
+                storage: StorageSpec {
+                    class_name: "local-path".to_string(),
+                    size: "1Gi".to_string(),
+                },
+                api_port: 7100,
+                instance_prefix: "ledger".to_string(),
+                targets: Vec::new(),
+                workers: LedgerWorkers::default(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        let mut observation = LedgerObservation {
+            replicas: 3,
+            ready_replicas: 2,
+            pods: vec![Pod::default()],
+            leader_pod: Some("ledger-ha-0".to_string()),
+            leader_id: Some(0),
+            term: Some(4),
+            seq: Some(90),
+            error: None,
+        };
+        let status = ledger_service_status(&service, &observation, false);
+        assert_eq!(status.phase, Phase::Progressing);
+        assert_eq!(status.leader_pod.as_deref(), Some("ledger-ha-0"));
+        assert_eq!(status.seq, Some(90));
+
+        observation.ready_replicas = 3;
+        let status = ledger_service_status(&service, &observation, false);
+        assert_eq!(status.phase, Phase::Ready);
+
+        let mut paused = service.clone();
+        paused.spec.paused = true;
+        let status = ledger_service_status(&paused, &observation, false);
+        assert_eq!(status.phase, Phase::Disabled);
+
+        let status = ledger_service_status(&service, &observation, true);
+        assert_eq!(status.phase, Phase::Failed);
     }
 }

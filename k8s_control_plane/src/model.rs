@@ -1533,6 +1533,156 @@ pub fn default_order_system_target_cpu() -> u16 {
 }
 
 // ---------------------------------------------------------------------------
+// Ledger service
+// ---------------------------------------------------------------------------
+
+/// A Raft-replicated ledger cell managed by the control plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerService {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: LedgerServiceSpec,
+    #[serde(default)]
+    pub status: LedgerServiceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerServiceSpec {
+    pub cell: String,
+    pub image: String,
+    #[serde(default)]
+    pub release: LedgerRelease,
+    /// Voter count. One is a development cell; three is the production default;
+    /// five is the optional two-failure profile. Even voter counts are rejected.
+    #[serde(default = "default_ledger_replicas")]
+    pub replicas: u16,
+    #[serde(default = "default_ledger_storage")]
+    pub storage: StorageSpec,
+    #[serde(default = "default_ledger_api_port")]
+    pub api_port: u16,
+    /// Directory prefix under `/data`. Keep `ledger` to adopt a cell created
+    /// from the old static manifest; a new cell can use its own name.
+    #[serde(default = "default_ledger_instance_prefix")]
+    pub instance_prefix: String,
+    /// One engine target per ingestor. The dispatcher gets every target.
+    #[serde(default)]
+    pub targets: Vec<LedgerTarget>,
+    #[serde(default)]
+    pub workers: LedgerWorkers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerRelease {
+    pub wire_version: u16,
+    pub snapshot_version: u16,
+}
+
+impl Default for LedgerRelease {
+    fn default() -> Self {
+        Self {
+            wire_version: 4,
+            snapshot_version: 4,
+        }
+    }
+}
+
+impl LedgerRelease {
+    pub fn can_roll_to(&self, target: &Self) -> bool {
+        self.wire_version == target.wire_version && self.snapshot_version == target.snapshot_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerTarget {
+    /// Stable ledger target id shared by the BFF and the workers.
+    pub target: u64,
+    /// Engine gRPC/HTTP address; the ingestor derives the gRPC port.
+    pub engine_addr: String,
+    #[serde(default)]
+    pub engine_id: u64,
+    #[serde(default = "default_true")]
+    pub start_at_tail: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerWorkers {
+    #[serde(default = "default_true")]
+    pub ingestor: bool,
+    #[serde(default = "default_true")]
+    pub dispatcher: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+}
+
+impl Default for LedgerWorkers {
+    fn default() -> Self {
+        Self {
+            ingestor: true,
+            dispatcher: true,
+            resources: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerServiceStatus {
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub replicas: u16,
+    #[serde(default)]
+    pub ready_replicas: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_pod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_image: Option<String>,
+}
+
+fn default_ledger_replicas() -> u16 {
+    3
+}
+
+fn default_ledger_api_port() -> u16 {
+    7100
+}
+
+fn default_ledger_instance_prefix() -> String {
+    "ledger".to_string()
+}
+
+fn default_ledger_storage() -> StorageSpec {
+    StorageSpec {
+        class_name: "local-path".to_string(),
+        size: "1Gi".to_string(),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Trading terminal
 // ---------------------------------------------------------------------------
 

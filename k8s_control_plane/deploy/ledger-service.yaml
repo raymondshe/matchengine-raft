@@ -1,0 +1,46 @@
+# LedgerService adoption example for the OrbStack lab.
+#
+# The operator renders the three-voter StatefulSet, API/headless Services, PDB,
+# NetworkPolicy, one ingestor per target and one dispatcher. The older static
+# `ledger-ha.yaml` cell is kept as a bootstrap/fallback reference; do not apply
+# both against the same cluster.
+#
+# Target 11 is the btcusdt engine. `instancePrefix: ledger` preserves the
+# existing `/data/ledger-<ordinal>` WAL/snapshot layout when adopting a cell
+# created from the static manifest.
+apiVersion: matching.io/v1
+kind: LedgerService
+metadata:
+  name: ledger-ha
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    matching.io/cell: eu-1
+spec:
+  cell: eu-1
+  image: matchengine-ledger:arm64-v10
+  release:
+    wireVersion: 4
+    snapshotVersion: 4
+  replicas: 3
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7100
+  instancePrefix: ledger
+  targets:
+    - target: 11
+      engineAddr: me-btcusdt-leader.match-eu-1.svc.cluster.local:21001
+      engineId: 0
+      startAtTail: true
+  workers:
+    ingestor: true
+    dispatcher: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  paused: false

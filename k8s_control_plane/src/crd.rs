@@ -1,6 +1,6 @@
 //! CRD-backed desired state.
 //!
-//! The manager never talks to etcd. It writes the eight catalog CRDs through the Kubernetes API
+//! The manager never talks to etcd. It writes the nine catalog CRDs through the Kubernetes API
 //! server, bootstraps its cache from list calls and keeps it fresh with one watcher per kind.
 //! Status is written through the CRD status subresource and is rate-limited; audit history stays
 //! in memory (an external append-only store in production) and is never persisted in etcd.
@@ -23,8 +23,8 @@ use tracing::{debug, warn};
 
 use crate::error::ApiError;
 use crate::model::{
-    Cell, MarketDataService, OrderSystem, SymbolDeployment, SymbolRoute, SymbolShard,
-    TradingSymbol, TradingTerminal,
+    Cell, LedgerService, MarketDataService, OrderSystem, SymbolDeployment, SymbolRoute,
+    SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::store::{Catalog, CatalogStore};
 
@@ -33,7 +33,7 @@ pub const GROUP: &str = "matching.io";
 pub const VERSION: &str = "v1";
 pub const DEFAULT_NAMESPACE: &str = "match-eu-1";
 
-/// One of the eight catalog CRDs.
+/// One of the nine catalog CRDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CrdKind {
     Cell,
@@ -43,11 +43,12 @@ pub enum CrdKind {
     Route,
     MarketData,
     OrderSystem,
+    LedgerService,
     TradingTerminal,
 }
 
 impl CrdKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Cell,
         Self::Shard,
         Self::Symbol,
@@ -55,6 +56,7 @@ impl CrdKind {
         Self::Route,
         Self::MarketData,
         Self::OrderSystem,
+        Self::LedgerService,
         Self::TradingTerminal,
     ];
 
@@ -67,6 +69,7 @@ impl CrdKind {
             Self::Route => "SymbolRoute",
             Self::MarketData => "MarketDataService",
             Self::OrderSystem => "OrderSystem",
+            Self::LedgerService => "LedgerService",
             Self::TradingTerminal => "TradingTerminal",
         }
     }
@@ -80,6 +83,7 @@ impl CrdKind {
             Self::Route => "symbolroutes",
             Self::MarketData => "marketdataservices",
             Self::OrderSystem => "ordersystems",
+            Self::LedgerService => "ledgerservices",
             Self::TradingTerminal => "tradingterminals",
         }
     }
@@ -93,6 +97,7 @@ impl CrdKind {
             Self::Route => "symbolroute",
             Self::MarketData => "marketdataservice",
             Self::OrderSystem => "ordersystem",
+            Self::LedgerService => "ledgerservice",
             Self::TradingTerminal => "tradingterminal",
         }
     }
@@ -122,7 +127,7 @@ pub fn object_kind(object: &DynamicObject) -> Option<CrdKind> {
         .and_then(|types| CrdKind::from_kind(&types.kind))
 }
 
-/// Generate the eight CustomResourceDefinition manifests.
+/// Generate the nine CustomResourceDefinition manifests.
 ///
 /// The schema deliberately preserves unknown fields inside `spec`/`status`: the manager already
 /// validates the catalog before writing it, and the exact typed CRD schema is a follow-up. The
@@ -307,6 +312,17 @@ pub fn order_system_object(system: &OrderSystem, default_namespace: &str) -> Dyn
     )
 }
 
+pub fn ledger_service_object(service: &LedgerService, default_namespace: &str) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::LedgerService,
+        &service.name,
+        &service.namespace,
+        &service.spec,
+        Some(&service.status),
+        default_namespace,
+    )
+}
+
 pub fn trading_terminal_object(
     terminal: &TradingTerminal,
     default_namespace: &str,
@@ -408,6 +424,15 @@ pub fn order_system_from_object(object: &DynamicObject) -> Option<OrderSystem> {
     })
 }
 
+pub fn ledger_service_from_object(object: &DynamicObject) -> Option<LedgerService> {
+    Some(LedgerService {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
 pub fn trading_terminal_from_object(object: &DynamicObject) -> Option<TradingTerminal> {
     Some(TradingTerminal {
         name: parse_name(object)?,
@@ -417,7 +442,7 @@ pub fn trading_terminal_from_object(object: &DynamicObject) -> Option<TradingTer
     })
 }
 
-/// Convert a catalog to the eight CRD object sets, used for CRD/etcd backup and restore tests.
+/// Convert a catalog to the nine CRD object sets, used for CRD/etcd backup and restore tests.
 pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<DynamicObject> {
     let mut objects = Vec::new();
     objects.extend(
@@ -461,6 +486,12 @@ pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<Dyn
             .order_systems
             .values()
             .map(|system| order_system_object(system, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .ledger_services
+            .values()
+            .map(|service| ledger_service_object(service, default_namespace)),
     );
     objects.extend(
         catalog
@@ -542,6 +573,14 @@ fn upsert_object(
                 catalog.order_systems.insert(system.name.clone(), system);
             }
         }
+        CrdKind::LedgerService => {
+            if let Some(mut service) = ledger_service_from_object(object) {
+                service.namespace = namespace.clone();
+                catalog
+                    .ledger_services
+                    .insert(service.name.clone(), service);
+            }
+        }
         CrdKind::TradingTerminal => {
             if let Some(mut terminal) = trading_terminal_from_object(object) {
                 terminal.namespace = namespace.clone();
@@ -580,6 +619,9 @@ fn remove_object(catalog: &mut Catalog, kind: CrdKind, object: &DynamicObject) {
         CrdKind::OrderSystem => {
             catalog.order_systems.remove(name);
         }
+        CrdKind::LedgerService => {
+            catalog.ledger_services.remove(name);
+        }
         CrdKind::TradingTerminal => {
             catalog.trading_terminals.remove(name);
         }
@@ -595,6 +637,7 @@ fn remove_kind(catalog: &mut Catalog, kind: CrdKind) {
         CrdKind::Route => catalog.routes.clear(),
         CrdKind::MarketData => catalog.market_data_services.clear(),
         CrdKind::OrderSystem => catalog.order_systems.clear(),
+        CrdKind::LedgerService => catalog.ledger_services.clear(),
         CrdKind::TradingTerminal => catalog.trading_terminals.clear(),
     }
 }

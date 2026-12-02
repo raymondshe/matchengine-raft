@@ -21,6 +21,7 @@ use matchengine_raft::network::read_policy::TEST_LEASE_SKEW_TARGET_ENV;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::store::MatchEngineRequest;
+use openraft::async_runtime::WatchReceiver;
 use openraft::type_config::TypeConfigExt;
 
 use crate::common::TempDir;
@@ -417,4 +418,143 @@ impl Drop for LeaseSkewEnv {
             }
         }
     }
+}
+
+/// #42: a follower can serve a linearizable read and an event stream by
+/// anchoring on the leader and reading its own applied state.
+#[test]
+fn grpc_follower_reads_and_event_streams_anchor_on_the_leader() {
+    C::run(async {
+        let addrs = [
+            TestAddr::new(21953).to_string(),
+            TestAddr::new(21954).to_string(),
+            TestAddr::new(21955).to_string(),
+        ];
+        let temp = TempDir::new("grpc-follower-read");
+        let storage = StorageConfig::new(temp.path()).with_instance_prefix("grpc-follower-read");
+        let mut nodes = Vec::new();
+        for (index, addr) in addrs.iter().enumerate() {
+            nodes.push(
+                build_match_engine_node(
+                    (index + 1) as u64,
+                    addr.clone(),
+                    default_raft_config(),
+                    storage.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let members = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| ((index + 1) as u64, openraft::BasicNode::new(addr)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        nodes[0].raft.initialize(members).await.unwrap();
+
+        let clients: Vec<_> = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| MatchEngineClient::<C>::new((index + 1) as u64, addr.clone()))
+            .collect();
+        let deadline = Instant::now() + crate::common::wait_secs(15);
+        let leader = loop {
+            let mut leader = None;
+            for (index, node) in nodes.iter().enumerate() {
+                if node.raft.metrics().borrow_watched().current_leader == Some((index + 1) as u64) {
+                    leader = Some((index + 1) as u64);
+                    break;
+                }
+            }
+            if let Some(leader) = leader {
+                break leader;
+            }
+            assert!(Instant::now() < deadline, "cluster never elected a leader");
+            C::sleep(Duration::from_millis(50)).await;
+        };
+
+        let placed = clients[(leader - 1) as usize]
+            .write(&MatchEngineRequest::place(Order::new(
+                OrderSide::Buy,
+                100.0,
+                1.0,
+                0,
+            )))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+        let follower_addr = addrs[(follower - 1) as usize].clone();
+        let follower_grpc = matchengine_raft::network::raft_addr_from_http(&follower_addr).unwrap();
+        let endpoint =
+            tonic::transport::Endpoint::from_shared(format!("http://{follower_grpc}")).unwrap();
+        let mut api = matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient::connect(endpoint.clone())
+            .await
+            .unwrap();
+
+        let read = api
+            .read_linearizable(matchengine_raft::network::grpc::pb::ReadCommand {
+                key: "orderbook_orders".to_string(),
+                min_applied_index: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(read.value.contains("100"), "{}", read.value);
+
+        // A read member can wait for the write's log index without a leader
+        // hop; the local state machine has usually applied it already.
+        let read = api
+            .read(matchengine_raft::network::grpc::pb::ReadCommand {
+                key: "orderbook_sequence".to_string(),
+                min_applied_index: Some(placed.log_id.index),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(read.value, "1");
+
+        let events =
+            matchengine_raft::network::grpc::pb::event_service_client::EventServiceClient::connect(
+                endpoint,
+            )
+            .await
+            .unwrap()
+            .stream_events(matchengine_raft::network::grpc::pb::StreamEventsRequest {
+                after_log_index: None,
+                after_ordinal: None,
+                limit: Some(1),
+                wait_ms: Some(0),
+                max_pages: Some(1),
+            })
+            .await
+            .unwrap();
+        let mut stream = events.into_inner();
+        let page = stream.message().await.unwrap().unwrap();
+        let page = matchengine_raft::network::grpc::decode_event_page(&page.payload).unwrap();
+        assert_eq!(1, page.events.len());
+
+        // Both follower paths must have anchored on the leader's linearizer.
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let status: ReadPolicyStatus = http
+            .get(format!(
+                "http://{}/read-policy/status",
+                addrs[(leader - 1) as usize]
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            status.get_linearizer.lease_attempts >= 2,
+            "leader did not serve follower anchors: {status:?}"
+        );
+
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+    });
 }

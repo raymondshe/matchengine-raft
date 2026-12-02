@@ -1,4 +1,9 @@
-# Three-voter ledger HA cell for the OrbStack lab and the production shape.
+# Static three-voter ledger HA cell for bootstrap and fallback.
+#
+# The managed path is the `LedgerService` CR in `ledger-service.yaml`, rendered
+# by match-operator (including the ingestor/dispatcher workers). Do not apply
+# this file to a cell already managed by the CR; it remains as a bootstrap
+# reference and for clusters without the control plane.
 #
 # This is the OrbStack/production cell; it replaces the single-voter
 # `ledger` Deployment. The cell is a StatefulSet with one PVC per voter, a PDB
@@ -202,7 +207,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v9
+          image: matchengine-ledger:arm64-v10
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -314,7 +319,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ingestor
-          image: matchengine-ledger:arm64-v9
+          image: matchengine-ledger:arm64-v10
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/ingestor
@@ -377,7 +382,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dispatcher
-          image: matchengine-ledger:arm64-v9
+          image: matchengine-ledger:arm64-v10
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/dispatcher

@@ -142,17 +142,16 @@ async fn leader_hint(raft_addr: &str) -> Option<String> {
 
 impl GrpcEventSource {
     /// Connects to the engine's gRPC listener derived from its HTTP address.
-    /// The configured address may be a leader-only Service; when it reports a
-    /// different leader the source connects there directly.
+    /// The configured address may be a leader-only Service or a follower: a
+    /// current engine serves `StreamEvents` from any replica, and an older
+    /// follower's `failed_precondition` triggers a leader reconnect on the
+    /// first page.
     pub async fn connect(engine_http_addr: &str) -> Result<Self, IngestError> {
-        let bootstrap = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
+        let raft_addr = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
             .map_err(IngestError::Engine)?;
-        let raft_addr = leader_hint(&bootstrap)
-            .await
-            .unwrap_or_else(|| bootstrap.clone());
         let client = event_client(&raft_addr)?;
         Ok(Self {
-            bootstrap_raft_addr: bootstrap,
+            bootstrap_raft_addr: raft_addr.clone(),
             raft_addr,
             client,
         })

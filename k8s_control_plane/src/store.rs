@@ -17,8 +17,8 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::images::{ImageChoice, ImageInventory};
 use crate::model::{
-    Cell, DeploymentState, MarketDataService, OrderSystem, SymbolDeployment, SymbolRoute,
-    SymbolShard, TradingSymbol, TradingTerminal,
+    Cell, DeploymentState, LedgerService, MarketDataService, OrderSystem, SymbolDeployment,
+    SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +51,8 @@ pub struct Catalog {
     pub market_data_services: BTreeMap<String, MarketDataService>,
     #[serde(default)]
     pub order_systems: BTreeMap<String, OrderSystem>,
+    #[serde(default)]
+    pub ledger_services: BTreeMap<String, LedgerService>,
     #[serde(default)]
     pub trading_terminals: BTreeMap<String, TradingTerminal>,
     #[serde(default)]
@@ -415,6 +417,24 @@ impl Store {
             )
         })?;
         let current = Some(system.spec.image.clone());
+        self.available_images_for(&catalog, current, Some(name))
+            .await
+    }
+
+    /// Ledger images available for an update. The current image is the cell's
+    /// configured image; running voter pods are annotated in the same inventory.
+    pub async fn available_ledger_service_images(
+        &self,
+        name: &str,
+    ) -> Result<ImageInventory, ApiError> {
+        let catalog = self.snapshot();
+        let service = catalog.ledger_services.get(name).ok_or_else(|| {
+            ApiError::not_found(
+                "ledger_service_not_found",
+                format!("unknown ledger service {name}"),
+            )
+        })?;
+        let current = Some(service.spec.image.clone());
         self.available_images_for(&catalog, current, Some(name))
             .await
     }

@@ -68,7 +68,7 @@ enum Command {
         #[arg(long, env = "ENGINE_CONSOLE_HOST")]
         engine_console_host: Option<String>,
     },
-    /// Print the eight catalog CustomResourceDefinitions as YAML.
+    /// Print the nine catalog CustomResourceDefinitions as YAML.
     Crds {
         /// Write here instead of stdout.
         #[arg(long)]

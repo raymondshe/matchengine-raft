@@ -53,8 +53,14 @@ service EventService {
 service MatchEngineApi {
   // Submit one Place/Cancel/Amend/PurgeExpired/ConfigureSymbol/Batch request.
   rpc Write(WriteCommand) returns (WriteResult);
-  // Local state-machine read by key (the same keys as POST /read).
+  // Local state-machine read by key (the same keys as POST /read). The caller
+  // may wait for a minimum applied index; the response is served locally.
   rpc Read(ReadCommand) returns (ReadResult);
+  // Linearizable read on a follower or the leader: anchor on the leader, wait
+  // for the local state machine, then serve the local value.
+  rpc ReadLinearizable(ReadCommand) returns (ReadResult);
+  // Leader-only linearizer used by follower reads and follower event streams.
+  rpc GetLinearizer(Empty) returns (LinearizerReply);
   // Linearizable event page.
   rpc Events(EventsQuery) returns (EventPage);
   // Event-log retention counters.
@@ -75,10 +81,18 @@ message WriteResult {
 
 message ReadCommand {
   string key = 1;
+  // Optional barrier for a read member after a write: wait until this node has
+  // applied at least this Raft log index before reading.
+  optional uint64 min_applied_index = 2;
 }
 
 message ReadResult {
   string value = 1;
+}
+
+message LinearizerReply {
+  // postcard-encoded `LinearizerData`.
+  bytes payload = 1;
 }
 
 message EventsQuery {

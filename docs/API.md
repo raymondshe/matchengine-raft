@@ -31,16 +31,23 @@ order-entry/read API for the order-system BFF and clearing workers:
 
 - `Write(bytes request)` - postcard `MatchEngineRequest`; returns `{ log_index, response }`, where
   `response` is the postcard wire mirror of `MatchEngineResponse`.
-- `Read(string key)` - the same keys as `POST /read`; returns the JSON view string.
+- `Read(string key, optional min_applied_index)` - the same keys as `POST /read`; returns the
+  JSON view string. A read member may wait for a write log index before answering.
+- `ReadLinearizable(string key)` - a follower-linearizable read: anchor on the leader's linearizer,
+  wait for the local state machine, then serve the local view.
+- `GetLinearizer` - leader-only linearizer used by follower reads and follower event streams.
 - `Events(EventsQuery)` - a leader-consistent page encoded with the compact `EventsResponse`
   postcard mirror.
 - `EventsStatus` - retained-event counters.
 - `NodeStatus` - node id/address, leader id/address, term, Raft state and health.
-- `StreamEvents` on `EventService` remains the streaming form.
+- `StreamEvents` on `EventService` remains the streaming form; a follower may serve it by anchoring
+  the stream on the leader and reading its local applied event window.
 
 The service applies the same edge validation, symbol guard, intake timestamp and admission limit as
-the JSON write handlers. A follower returns `FailedPrecondition` with `leader-id`/`leader-addr`
-metadata; clients follow that hint. Set `MATCHENGINE_HTTP_WRITES=0` to disable the JSON
+the JSON write handlers. Writes, `Events` and `GetLinearizer` require the leader; a follower returns
+`FailedPrecondition` with `leader-id`/`leader-addr` metadata and clients follow that hint. `Read`
+serves local state (optionally after `min_applied_index`), and `ReadLinearizable`/`StreamEvents` may
+be served by a follower after the leader anchor. Set `MATCHENGINE_HTTP_WRITES=0` to disable the JSON
 `/write`/`/write_batch` order mutations in a deployment that admits only the BFF/clearing
 identities to the gRPC port; `ConfigureSymbol` remains available for the operator. The default
 remains enabled for tools, tests and the demo scripts.
@@ -108,17 +115,19 @@ the internal-only HTTP contract; TLS and operator authentication stay at the gat
   admitted and rejected totals.
 - `POST /read` - Read from the local state machine (may be stale)
 - `POST /linearizable_read` - Linearizable read; the request must reach the leader
-- `POST /follower_read` - Linearizable read served locally after fetching a fresh leader linearizer per read; the follower does not cache linearizers because an older one could miss a completed write. Reuses one process-wide HTTP client for the hop.
+- `POST /follower_read` - Linearizable read served locally after fetching a fresh leader linearizer per read; the follower does not cache linearizers because an older one could miss a completed write. Reuses one process-wide HTTP client for the hop. gRPC `ReadLinearizable` and follower `StreamEvents` use the same leader anchor over gRPC.
 - `POST /events` - Read a page of the replicated match-event log (`after`, `limit`, `wait_ms`); linearizable and leader-only, with optional long-poll
 - `GET /events/status` - Retained event window, eviction counters and retention limit
 - gRPC `EventService.StreamEvents` - Stream postcard-encoded event pages with the same cursor, `wait_ms` and `max_pages` on the gRPC listener; `POST /events` remains JSON
 
 #### Read consistency and lease reads
 
-`POST /read` is a local, possibly stale read and is not affected by the read policy. The
-leader-consistent paths default to `local_lease`: `/linearizable_read`, `/events`, the gRPC
-`StreamEvents` anchor and `/get_linearizer` (used by `/follower_read`) use OpenRaft's caller-side
-lease cache, then the core `ReadPolicy::LeaseRead` path. A lease read reuses a recent quorum
+`POST /read` and the gRPC `Read` method are local, possibly stale reads and are not affected by the
+read policy; `min_applied_index` only adds an apply barrier. The leader-consistent paths default to
+`local_lease`: `/linearizable_read`, `/events`, the gRPC `StreamEvents` anchor, gRPC
+`ReadLinearizable` and `/get_linearizer` use OpenRaft's caller-side lease cache, then the core
+`ReadPolicy::LeaseRead` path. On a follower, `ReadLinearizable` and follower `StreamEvents` fetch
+that leader linearizer over gRPC and wait locally. A lease read reuses a recent quorum
 acknowledgement and avoids the fresh round while the leader lease is valid. If the lease is stale,
 the node falls back to `ReadIndex`; if quorum is available the read succeeds at fallback latency,
 otherwise it returns the Raft read error.

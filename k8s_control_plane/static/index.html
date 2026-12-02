@@ -236,6 +236,7 @@
     <button class="view active" type="button" data-view="engine" aria-selected="true">matching engine</button>
     <button class="view" type="button" data-view="marketdata" aria-selected="false" title="Terminal and fast WebSocket fan-out tiers">market data</button>
     <button class="view" type="button" data-view="ordersystem" aria-selected="false" title="User-ID sharded order-entry services">order systems</button>
+    <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated ledger cells and workers">ledger</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
   </nav>
   <div class="stats" id="stats"></div>
@@ -476,6 +477,29 @@
         </div>
       </div>
       <div id="orderSystemRows"></div>
+    </div>
+  </section>
+</main>
+
+<main id="ledgerView" class="workspace market-view" hidden>
+  <section class="content">
+    <div class="headline">
+      <h2>Ledger services</h2>
+      <span class="sub">Raft-replicated asset cells and clearing workers</span>
+      <button id="ledgerRefresh" title="Reload the ledger-service list" style="margin-left:auto">refresh</button>
+    </div>
+    <div class="grid" id="ledgerCards" style="margin-bottom:14px"></div>
+    <div class="card">
+      <div class="aside-head">
+        <div>
+          <h3>Ledger cells</h3>
+          <p class="muted" style="margin:0">Each <span class="mono">LedgerService</span> renders a
+            StatefulSet with one PVC per voter, an API/headless Service, a PDB and a NetworkPolicy.
+            Ingestor and dispatcher Deployments are rendered from <span class="mono">spec.targets</span>.
+            The API is gRPC-only; open a cell's manifests to inspect the objects.</p>
+        </div>
+      </div>
+      <div id="ledgerRows"></div>
     </div>
   </section>
 </main>
@@ -902,6 +926,8 @@ let marketDataLoading = false;
 let marketDataTab = "terminal";
 let orderSystemItems = [];
 let orderSystemLoading = false;
+let ledgerItems = [];
+let ledgerLoading = false;
 let tradingTerminalItems = [];
 let tradingTerminalLoading = false;
 
@@ -951,6 +977,8 @@ function setView(view) {
     currentView = "marketdata";
   } else if (view === "ordersystem") {
     currentView = "ordersystem";
+  } else if (view === "ledger") {
+    currentView = "ledger";
   } else if (view === "tradingterminal") {
     currentView = "tradingterminal";
   } else {
@@ -964,6 +992,7 @@ function setView(view) {
   $("engineView").hidden = currentView !== "engine";
   $("marketDataView").hidden = currentView !== "marketdata";
   $("orderSystemView").hidden = currentView !== "ordersystem";
+  $("ledgerView").hidden = currentView !== "ledger";
   $("tradingTerminalView").hidden = currentView !== "tradingterminal";
   if (currentView === "marketdata") {
     setMarketDataTab(marketDataTab, false);
@@ -972,6 +1001,9 @@ function setView(view) {
   } else if (currentView === "ordersystem") {
     history.replaceState(null, "", "#ordersystem");
     loadOrderSystems();
+  } else if (currentView === "ledger") {
+    history.replaceState(null, "", "#ledger");
+    loadLedgerServices();
   } else if (currentView === "tradingterminal") {
     history.replaceState(null, "", "#tradingterminal");
     loadTradingTerminals();
@@ -1501,6 +1533,95 @@ function openMarketDataPlan() {
   setMarketDataTab("plan");
   refreshMarketDataPlanServices();
   if ($("mdPlanService").value) loadMarketDataPlan();
+}
+
+async function loadLedgerServices() {
+  if (ledgerLoading) return;
+  ledgerLoading = true;
+  try {
+    const result = await api("/api/v1/ledger-services");
+    ledgerItems = result.items || [];
+    renderLedgerServices();
+  } catch (error) {
+    $("ledgerRows").innerHTML = `<div class="issue warning">cannot load ledger services: ${esc(error.message)}</div>`;
+  } finally {
+    ledgerLoading = false;
+  }
+}
+
+function renderLedgerServices() {
+  const ready = ledgerItems.filter((service) => (service.status?.phase || "") === "Ready").length;
+  const voters = ledgerItems.reduce((count, service) => count + Number(service.status?.readyReplicas ?? 0), 0);
+  const targets = ledgerItems.reduce((count, service) => count + (service.spec?.targets || []).length, 0);
+  const leases = ledgerItems.reduce((count, service) => count + Number(service.spec?.replicas ?? 0), 0);
+  const cards = [
+    ["cells", ledgerItems.length, `${ready} ready`],
+    ["ready voters", voters, `${leases} desired`],
+    ["engine targets", targets, "workers"],
+    ["leader", ledgerItems.map((service) => service.status?.leaderPod).filter(Boolean).length, "reported"],
+  ];
+  $("ledgerCards").innerHTML = cards.map(([label, value, note]) =>
+    `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
+  ).join("");
+  const rows = ledgerItems.map((service) => {
+    const spec = service.spec || {};
+    const status = service.status || {};
+    const phase = status.phase || (spec.paused ? "Paused" : "Pending");
+    const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
+    const targetRows = (spec.targets || []).map((target) =>
+      `${esc(target.target)} <span class="muted mono">${esc(target.engineAddr)}</span>`).join("<br>");
+    const leader = status.leaderPod
+      ? `${esc(status.leaderPod)} <span class="muted mono">term ${esc(status.term ?? "—")} · seq ${esc(status.seq ?? "—")}</span>`
+      : `<span class="muted">no leader</span>`;
+    return `<tr>
+      <td><div class="service-name">${esc(service.name)}</div>
+        <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
+        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        <div style="margin-top:6px">
+          <button type="button" data-ledger-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
+        </div></td>
+      <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
+      <td>${targetRows || "—"}</td>
+      <td>${leader}</td>
+      <td><span class="badge ${phaseClass}">${esc(phase)}</span>
+        <div class="muted">${esc(status.message || "")}</div></td>
+    </tr>`;
+  }).join("");
+  $("ledgerRows").innerHTML = rows
+    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:18px 0">No <span class="mono">LedgerService</span> objects yet. Create one with
+       <span class="mono">POST /api/v1/ledger-services</span>.</div>`;
+  document.querySelectorAll("[data-ledger-upgrade]").forEach((button) => {
+    button.addEventListener("click", () => upgradeLedgerService(button.dataset.ledgerUpgrade));
+  });
+}
+
+function ledgerByName(name) {
+  return ledgerItems.find((item) => item.name === name) || null;
+}
+
+async function upgradeLedgerService(name) {
+  const service = ledgerByName(name);
+  let current = service?.spec?.image || "";
+  try {
+    const inventory = await api(`/api/v1/images?ledgerService=${encodeURIComponent(name)}`);
+    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
+    if (choices.length) current = choices.slice(0, 3).join("\n");
+  } catch (_) {}
+  const image = window.prompt(`Target ledger image for ${name}`, current);
+  if (!image || image.trim() === "") return;
+  try {
+    const result = await api(`/api/v1/ledger-services/${encodeURIComponent(name)}/upgrade`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ image: image.trim() }),
+    });
+    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
+    loadLedgerServices();
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 async function loadOrderSystems() {
@@ -2776,6 +2897,7 @@ function bind() {
   $("marketDataScaleForm").addEventListener("submit", submitMarketDataScale);
   $("mdPlanBtn").addEventListener("click", loadMarketDataPlan);
   $("orderSystemRefresh").addEventListener("click", loadOrderSystems);
+  $("ledgerRefresh").addEventListener("click", loadLedgerServices);
   $("tradingTerminalRefresh").addEventListener("click", loadTradingTerminals);
   document.querySelectorAll(".md-tab").forEach((tab) => {
     tab.addEventListener("click", () => setMarketDataTab(tab.dataset.mdTab));
@@ -2885,6 +3007,7 @@ async function refreshLive() {
     }
     if (currentView === "marketdata" && liveTicks % 3 === 0) await loadMarketData();
     if (currentView === "ordersystem" && liveTicks % 3 === 0) await loadOrderSystems();
+    if (currentView === "ledger" && liveTicks % 3 === 0) await loadLedgerServices();
     if (currentView === "tradingterminal" && liveTicks % 3 === 0) await loadTradingTerminals();
     loadAudit();
     liveTicks += 1;

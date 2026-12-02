@@ -6,6 +6,7 @@
 //! and other in-cluster services use this API instead of HTTP.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
@@ -27,23 +28,26 @@ use crate::network::api::MAX_EVENTS_PAGE;
 use crate::network::api::MAX_EVENTS_WAIT_MS;
 use crate::network::api::guard_request_symbol;
 use crate::network::api::read_events_page;
-use crate::network::api::read_state_json;
+use crate::network::api::read_state_owned;
 use crate::network::api::stamp_intake_time;
 use crate::network::api::validate_read_key;
 use crate::network::api::validate_request;
 use crate::network::api::voters_ready;
 use crate::network::grpc::encode_event_page;
 use crate::network::grpc::events::WireMatchEvent;
+use crate::network::grpc::linearizer::ensure_ready;
 use crate::network::grpc::pb::Empty;
 use crate::network::grpc::pb::EventPage;
 use crate::network::grpc::pb::EventsQuery;
 use crate::network::grpc::pb::EventsStatusReply;
+use crate::network::grpc::pb::LinearizerReply;
 use crate::network::grpc::pb::NodeStatusReply;
 use crate::network::grpc::pb::ReadCommand;
 use crate::network::grpc::pb::ReadResult;
 use crate::network::grpc::pb::WriteCommand;
 use crate::network::grpc::pb::WriteResult;
 use crate::network::grpc::pb::match_engine_api_server::MatchEngineApi;
+use crate::network::management::LinearizerData;
 use crate::network::read_policy::ReadPath;
 use crate::store::MatchEngineRequest;
 use crate::store::MatchEngineResponse;
@@ -170,13 +174,84 @@ impl MatchEngineApi for MatchEngineApiService {
     }
 
     async fn read(&self, request: Request<ReadCommand>) -> Result<Response<ReadResult>, Status> {
-        let key = &request.get_ref().key;
-        validate_read_key(key).map_err(Status::invalid_argument)?;
+        let request = request.get_ref();
+        validate_read_key(&request.key).map_err(Status::invalid_argument)?;
+        if let Some(min_applied_index) = request.min_applied_index {
+            self.app
+                .raft
+                .wait(Some(Duration::from_secs(2)))
+                .metrics(
+                    |metrics| {
+                        metrics
+                            .last_applied
+                            .map_or(min_applied_index == 0, |applied| {
+                                applied.index >= min_applied_index
+                            })
+                    },
+                    "read min_applied_index",
+                )
+                .await
+                .map_err(|error| Status::deadline_exceeded(error.to_string()))?;
+        }
         let value = {
             let inner = self.app.state_machine_store.inner().lock().await;
-            read_state_json(&inner, key)
+            read_state_owned(&inner, &request.key)
         };
-        Ok(Response::new(ReadResult { value }))
+        Ok(Response::new(ReadResult {
+            value: value.into_json(),
+        }))
+    }
+
+    async fn read_linearizable(
+        &self,
+        request: Request<ReadCommand>,
+    ) -> Result<Response<ReadResult>, Status> {
+        let key = &request.get_ref().key;
+        validate_read_key(key).map_err(Status::invalid_argument)?;
+        ensure_ready(&self.app, ReadPath::LinearizableRead).await?;
+        let value = {
+            let inner = self.app.state_machine_store.inner().lock().await;
+            read_state_owned(&inner, key)
+        };
+        Ok(Response::new(ReadResult {
+            value: value.into_json(),
+        }))
+    }
+
+    async fn get_linearizer(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<LinearizerReply>, Status> {
+        let metrics = self.app.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(metrics.id) {
+            let mut status = Status::failed_precondition("not leader");
+            if let Some(leader_id) = metrics.current_leader {
+                if let Ok(value) = MetadataValue::try_from(leader_id.to_string()) {
+                    status.metadata_mut().insert("leader-id", value);
+                }
+                if let Some(node) = metrics.membership_config.membership().get_node(&leader_id)
+                    && let Ok(value) = MetadataValue::try_from(node.addr.as_str())
+                {
+                    status.metadata_mut().insert("leader-addr", value);
+                }
+            }
+            return Err(status);
+        }
+        let ret = self
+            .app
+            .read_policy
+            .linearizer(&self.app.raft, ReadPath::GetLinearizer)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let linearizer = ret.map_err(|error| Status::failed_precondition(error.to_string()))?;
+        let data = LinearizerData {
+            node_id: *linearizer.node_id(),
+            read_log_id: *linearizer.read_log_id(),
+            applied: linearizer.applied().cloned(),
+        };
+        let payload =
+            postcard::to_allocvec(&data).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(LinearizerReply { payload }))
     }
 
     async fn events(&self, request: Request<EventsQuery>) -> Result<Response<EventPage>, Status> {

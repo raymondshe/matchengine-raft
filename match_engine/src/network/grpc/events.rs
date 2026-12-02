@@ -20,6 +20,7 @@
 //! the new leader.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use futures::Stream;
 use serde::Deserialize;
@@ -30,8 +31,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
-use crate::MatchEngineRaft;
-use crate::StateMachineStore;
+use crate::app::MatchEngineApp;
 use crate::match_result::EventId;
 use crate::match_result::MatchEvent;
 use crate::match_result::MatchEventKind;
@@ -40,11 +40,11 @@ use crate::network::api::EventsResponse;
 use crate::network::api::MAX_EVENTS_PAGE;
 use crate::network::api::MAX_EVENTS_WAIT_MS;
 use crate::network::api::read_events_page;
+use crate::network::grpc::linearizer::ensure_ready;
 use crate::network::grpc::pb::StreamEventsPage;
 use crate::network::grpc::pb::StreamEventsRequest;
 use crate::network::grpc::pb::event_service_server::EventService;
 use crate::network::read_policy::ReadPath;
-use crate::network::read_policy::ReadPolicyRuntime;
 use crate::order_book::FeeAsset;
 use crate::order_book::Fixed;
 use crate::order_book::MatchErrors;
@@ -172,22 +172,12 @@ pub fn decode_event_page(bytes: &[u8]) -> Result<EventsResponse, postcard::Error
 
 /// Serves `EventService` on the node's gRPC listener.
 pub struct EventStreamService {
-    raft: MatchEngineRaft,
-    store: StateMachineStore,
-    read_policy: ReadPolicyRuntime,
+    app: Arc<MatchEngineApp>,
 }
 
 impl EventStreamService {
-    pub fn new(
-        raft: MatchEngineRaft,
-        store: StateMachineStore,
-        read_policy: ReadPolicyRuntime,
-    ) -> Self {
-        Self {
-            raft,
-            store,
-            read_policy,
-        }
+    pub fn new(app: Arc<MatchEngineApp>) -> Self {
+        Self { app }
     }
 }
 
@@ -230,28 +220,13 @@ impl EventService for EventStreamService {
 
         let max_pages = request.max_pages.unwrap_or(0);
 
-        // Anchor the stream with one linearizable read. Later pages only read
+        // Anchor the stream with one linearizable read. The current leader runs
+        // the configured policy locally; a follower fetches the leader's
+        // linearizer and waits for its own applied state. Later pages only read
         // committed applied events, so they need no extra quorum round-trip.
-        let ret = self
-            .read_policy
-            .linearizer(&self.raft, ReadPath::StreamEvents)
-            .await
-            .map_err(|e| Status::internal(format!("event stream read setup failed: {e}")))?;
-        match ret {
-            Ok(linearizer) => {
-                linearizer
-                    .await_ready(&self.raft)
-                    .await
-                    .map_err(|e| Status::internal(format!("event stream read wait failed: {e}")))?;
-            }
-            Err(error) => {
-                return Err(Status::failed_precondition(format!(
-                    "event stream requires the leader: {error}"
-                )));
-            }
-        }
+        ensure_ready(&self.app, ReadPath::StreamEvents).await?;
 
-        let store = self.store.clone();
+        let store = self.app.state_machine_store.clone();
         let (tx, rx) = mpsc::channel(EVENT_STREAM_CHANNEL_SIZE);
         tokio::spawn(async move {
             let mut cursor = after;

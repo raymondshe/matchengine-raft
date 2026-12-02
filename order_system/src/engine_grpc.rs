@@ -61,6 +61,17 @@ impl EngineGrpcClient {
             .clone()
     }
 
+    /// Prefer a non-leader member for periodic state/book polls. A single-node
+    /// target (or a cluster where only the leader is known) stays on the leader.
+    fn read_candidate(&self) -> (u64, String) {
+        let leader = self.current();
+        self.members
+            .iter()
+            .find(|(id, _)| *id != leader.0)
+            .cloned()
+            .unwrap_or(leader)
+    }
+
     fn set_current(&self, id: u64, addr: String) {
         *self.current.lock().expect("engine grpc leader lock") = (id, addr);
     }
@@ -72,6 +83,11 @@ impl EngineGrpcClient {
     #[cfg(test)]
     pub fn leader(&self) -> (u64, String) {
         self.current()
+    }
+
+    #[cfg(test)]
+    pub fn read_member(&self) -> (u64, String) {
+        self.read_candidate()
     }
 
     async fn client(&self, addr: &str) -> Result<Client, ApiError> {
@@ -196,15 +212,27 @@ impl EngineGrpcClient {
         Err(last.map_or_else(|| ApiError::unavailable("engine write failed"), grpc_error))
     }
 
-    pub async fn read(&self, key: &str) -> Result<String, ApiError> {
+    /// Local read from a read member. `min_applied_index` makes the read wait
+    /// for the follower to apply a write this BFF already observed; a timeout
+    /// falls back to the leader on the next attempt.
+    pub async fn read_at(
+        &self,
+        key: &str,
+        min_applied_index: Option<u64>,
+    ) -> Result<String, ApiError> {
         let mut last = None;
-        for _ in 0..(self.members.len() + 1) {
-            let (_, addr) = self.current();
+        for attempt in 0..(self.members.len() + 2) {
+            let (_, addr) = if attempt == 0 {
+                self.read_candidate()
+            } else {
+                self.current()
+            };
             let mut client = self.client(&addr).await?;
             match tokio::time::timeout(
                 RPC_TIMEOUT,
                 client.read(ReadCommand {
                     key: key.to_string(),
+                    min_applied_index,
                 }),
             )
             .await
@@ -227,6 +255,56 @@ impl EngineGrpcClient {
             }
         }
         Err(last.map_or_else(|| ApiError::unavailable("engine read failed"), grpc_error))
+    }
+
+    pub async fn read(&self, key: &str) -> Result<String, ApiError> {
+        self.read_at(key, None).await
+    }
+
+    /// Follower-linearizable read: the serving node anchors on the leader and
+    /// waits for its local state machine before returning the value.
+    #[allow(dead_code)]
+    pub async fn read_linearizable(&self, key: &str) -> Result<String, ApiError> {
+        let mut last = None;
+        for attempt in 0..(self.members.len() + 2) {
+            let (_, addr) = if attempt == 0 {
+                self.read_candidate()
+            } else {
+                self.current()
+            };
+            let mut client = self.client(&addr).await?;
+            match tokio::time::timeout(
+                RPC_TIMEOUT,
+                client.read_linearizable(ReadCommand {
+                    key: key.to_string(),
+                    min_applied_index: None,
+                }),
+            )
+            .await
+            {
+                Ok(Ok(response)) => return Ok(response.into_inner().value),
+                Ok(Err(status)) => {
+                    if let Some((leader_id, leader_addr)) = Self::leader_hint(&status) {
+                        self.set_current(leader_id, leader_addr);
+                    } else if Self::retryable(&status) {
+                        let _ = self.discover().await;
+                    } else {
+                        return Err(grpc_error(status));
+                    }
+                    last = Some(status);
+                }
+                Err(_) => {
+                    last = Some(Status::deadline_exceeded(
+                        "engine linearizable read timed out",
+                    ));
+                    let _ = self.discover().await;
+                }
+            }
+        }
+        Err(last.map_or_else(
+            || ApiError::unavailable("engine linearizable read failed"),
+            grpc_error,
+        ))
     }
 
     pub async fn events(
@@ -416,12 +494,125 @@ mod tests {
             .unwrap();
         assert_eq!(placed.response.sequence, Some(0));
         assert_eq!(client.read("orderbook_sequence").await.unwrap(), "1");
+        assert_eq!(
+            client
+                .read_at("orderbook_sequence", Some(placed.log_index))
+                .await
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            client
+                .read_linearizable("orderbook_sequence")
+                .await
+                .unwrap(),
+            "1"
+        );
         let page = client.events(None, 10, 0).await.unwrap();
         assert_eq!(page.events.len(), 1);
         let events_status = client.events_status().await.unwrap();
         assert_eq!(events_status.retained_events, 1);
 
         node.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_member_serves_polls_and_waits_for_the_write_index() {
+        let addrs = ["127.0.0.1:21956", "127.0.0.1:21957", "127.0.0.1:21958"];
+        let temp = unique_dir("read-member");
+        let storage = StorageConfig::new(&temp).with_instance_prefix("order-grpc-read-member");
+        let mut nodes = Vec::new();
+        for (index, addr) in addrs.iter().enumerate() {
+            nodes.push(
+                build_match_engine_node(
+                    (index + 1) as u64,
+                    addr.to_string(),
+                    default_raft_config(),
+                    storage.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let members = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| {
+                (
+                    (index + 1) as u64,
+                    openraft::BasicNode::new(addr.to_string()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        nodes[0].raft.initialize(members).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let all_see_leader = nodes.iter().all(|node| {
+                let metrics = node.raft.metrics();
+                let metrics = metrics.borrow_watched();
+                metrics.current_leader == Some(1)
+            });
+            if all_see_leader {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cluster never elected node 1"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let members = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| ((index + 1) as u64, addr.to_string()))
+            .collect::<Vec<_>>();
+        let client = EngineGrpcClient::new(1, addrs[0].to_string(), members);
+
+        client
+            .write(&MatchEngineRequest::ConfigureSymbol {
+                config: SymbolConfig::new(1, 2, 4).unwrap(),
+            })
+            .await
+            .unwrap();
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.symbol_id = 1;
+        let placed = client
+            .write(&MatchEngineRequest::Place {
+                order,
+                client_order_id: Some("read-member".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(Some(0), placed.response.sequence);
+
+        // The leader is node 1, so the read member is a follower. The barrier
+        // makes the poll wait for that follower to apply the write.
+        assert_ne!(1, client.read_member().0);
+        assert_eq!(
+            "1",
+            client
+                .read_at("orderbook_sequence", Some(placed.log_index))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            "1",
+            client
+                .read_linearizable("orderbook_sequence")
+                .await
+                .unwrap()
+        );
+
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
         let _ = std::fs::remove_dir_all(temp);
     }
 }

@@ -49,6 +49,10 @@ message AccountResponse {
 message OrderRequest {
   // Versioned postcard `u128` order id.
   bytes order_id = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+  // Bypass a follower for control-plane status reads.
+  bool leader_only = 3;
 }
 
 message OrderResponse {
@@ -58,6 +62,8 @@ message OrderResponse {
 
 message OutboxRequest {
   uint32 limit = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
 }
 
 message OutboxResponse {
@@ -81,11 +87,17 @@ message OutboxClaimRequest {
 message SequenceRequest {
   uint64 target = 1;
   uint64 sequence = 2;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 3;
+  // Bypass a follower for cancel/amend intent resolution.
+  bool leader_only = 4;
 }
 
 message CursorRequest {
   uint64 target = 1;
   uint64 engine = 2;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 3;
 }
 
 message CursorResponse {

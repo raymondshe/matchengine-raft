@@ -1351,29 +1351,27 @@ directly.
 
 ### Ledger and spot enforcement
 
-The v1 ledger is one Raft cell, deliberately outside the CRD renderer. The OrbStack lab manifest
-is `k8s_control_plane/deploy/ledger-ha.yaml`: three `ledger-ha` voters on API 7100 / Raft 7101 /
-status 7102, one `ledger-ingestor` reading `EventService.StreamEvents` from `<shard>-leader` with
-`--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. The dispatcher claims records
-with a short leader-only lease (`--worker-id`, `--lease-ms`); replicas may be scaled, and an expired
-or failed claim is retried with the same deterministic engine id. Keep the ingestor at one replica
-per target until a per-target ingestion lease exists: the cursor is safe across duplicates, but a
-second worker only adds duplicate gRPC reads. The OrbStack lab also applies
-`ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no broad node CIDR. The former single-voter
-`ledger.yaml` cell has been removed. Build the image from the repository root (the crate
-path-depends on `match_engine`); bump the tag on every rebuild because the pods use
-`imagePullPolicy: IfNotPresent`:
+The v1 ledger is one Raft cell managed by the `LedgerService` CRD. The OrbStack lab CR is
+`k8s_control_plane/deploy/ledger-service.yaml`: three `ledger-ha` voters on API 7100 / Raft 7101 /
+status 7102, one ingestor per `spec.targets` entry reading `EventService.StreamEvents` from
+`<shard>-leader` with `--start-at-tail`, and one dispatcher. The operator renders the StatefulSet,
+Services, PDB, NetworkPolicy and workers; it rolls stale voters one at a time, followers first.
+The dispatcher claims records with a short leader-only lease (`--worker-id`, `--lease-ms`); replicas
+may be scaled, and an expired or failed claim is retried with the same deterministic engine id.
+Keep the ingestor at one replica per target until a per-target ingestion lease exists: the cursor is
+safe across duplicates, but a second worker only adds duplicate gRPC reads. The OrbStack lab also
+applies `ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no broad node CIDR.
+`ledger-ha.yaml` remains as a static bootstrap/fallback and must not be applied to a cell already
+managed by the `LedgerService` CR. The former single-voter `ledger.yaml` cell has been removed.
+Build the image from the repository root (the crate path-depends on `match_engine`); bump the tag
+on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v9 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v10 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
-kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
-# OnDelete: roll one voter at a time. Wait for the old pod to disappear first;
-# `wait --for=condition=Ready` can match the still-terminating pod and return
-# before the replacement is running.
-kubectl -n match-eu-1 delete pod ledger-ha-2
-kubectl -n match-eu-1 wait --for=delete pod/ledger-ha-2 --timeout=180s
-kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=180s
+kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
+kubectl -n match-eu-1 get ledgerservice ledger-ha
+# The operator applies the manifests and deletes one stale voter at a time.
 ```
 
 Enforcement is opt-in per `OrderSystem` target. `ledgerAddr` is the ledger Service DNS name and
@@ -1416,16 +1414,20 @@ must advance past the tail the ingestor started at once the first enforced order
 
 ### Ledger HA cells (3 or 5 voters)
 
-`k8s_control_plane/deploy/ledger-ha.yaml` is the three-voter default on ports 7100/7101/7102 and
-is the only ledger cell in the OrbStack lab. It adds one PVC per voter, a PDB `minAvailable: 2`, preferred
+The `LedgerService` CRD defaults to three voters on ports 7100/7101/7102 and is the only ledger
+cell in the OrbStack lab. The renderer adds one PVC per voter, a PDB `minAvailable: 2`, preferred
 anti-affinity/topology spread, a headless Service with `publishNotReadyAddresses`, an API Service
 selecting every voter and a NetworkPolicy. Only ordinal 0 bootstraps; a follower's
 `ForwardToLeader` response carries the leader's API address and `LedgerClient` re-dials it.
-`ledger-ha5.yaml` is the five-voter two-failure profile on 7200/7201/7202 with PDB
-`minAvailable: 3`; use it only when two simultaneous voter failures must be tolerated, and do not
-deploy it in the OrbStack lab, which keeps only the 3-voter cell to save resources. HPA applies
-to the stateless API/BFF/clearing tiers only; never scale the ledger StatefulSet, because
-membership changes are explicit Raft operations.
+Set `spec.replicas: 5` (or use the static `ledger-ha5.yaml` profile on 7200/7201/7202 with PDB
+`minAvailable: 3`) only when two simultaneous voter failures must be tolerated; do not deploy the
+five-voter cell in the OrbStack lab, which keeps only the 3-voter cell to save resources. HPA
+applies to the stateless API/BFF/clearing tiers only; never scale the ledger StatefulSet directly,
+because membership changes are explicit Raft operations. The manager exposes
+`GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpoints and the **ledger** GUI
+view; `spec.replicas` is fixed at cell creation (1/3/5), and the scale endpoint is a guarded
+no-op for a different voter count because adding or removing voters requires explicit
+`add-learner`/`change-membership` operations through `ledger-cli`.
 
 `--status-addr 0.0.0.0:7102` (7202 for the five-voter cell) serves `/health`, `/ready` and
 `/metrics`; the kubelet probes are HTTP, so there is no sidecar. `/ready` requires a known leader
@@ -1437,7 +1439,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v6 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v10 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

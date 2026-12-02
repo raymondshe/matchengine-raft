@@ -9,6 +9,7 @@ use std::time::Duration;
 pub mod app;
 pub mod client;
 pub mod events;
+pub mod linearizer;
 pub mod metrics;
 pub mod server;
 

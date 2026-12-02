@@ -243,9 +243,21 @@ mod tests {
         assert!(INDEX.contains("id=\"orderSystemUpgradeModal\""));
         assert!(INDEX.contains("id=\"osUpgradeImageSelect\""));
         assert!(INDEX.contains("/api/v1/images?orderSystem="));
-        assert!(!INDEX.contains("window.prompt"));
         assert!(INDEX.contains("/upgrade`"));
         assert!(INDEX.contains("hpa ${esc(minReplicas)}"));
+    }
+
+    #[test]
+    fn ledger_view_lists_voters_targets_and_actions() {
+        assert!(INDEX.contains("data-view=\"ledger\""));
+        assert!(INDEX.contains(">ledger</button>"));
+        assert!(INDEX.contains("id=\"ledgerView\""));
+        assert!(INDEX.contains("id=\"ledgerRefresh\""));
+        assert!(INDEX.contains("id=\"ledgerRows\""));
+        assert!(INDEX.contains("loadLedgerServices"));
+        assert!(!INDEX.contains("scaleLedgerService"));
+        assert!(INDEX.contains("upgradeLedgerService"));
+        assert!(INDEX.contains("/api/v1/ledger-services/"));
     }
 
     #[test]

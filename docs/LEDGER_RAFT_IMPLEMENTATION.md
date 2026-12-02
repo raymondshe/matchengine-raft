@@ -373,22 +373,28 @@ Implemented by `LedgerRaftGrpcService` against `LedgerRaft`:
 
 ### 8.1 Read policy
 
-`GetAccount` returns `seq`; a caller can pass `min_seq` to require read-your-writes. A follower
-whose applied state is below `min_seq` returns `FailedPrecondition` with the leader hint, and the
-leader-aware client re-reads the leader. This is the implemented financial read barrier: it does
-not require a separate quorum round, and it is what the order BFF uses after a write/redirect.
+Every query RPC accepts `min_seq`. A follower waits briefly for its state machine to reach that
+sequence; if it cannot, it returns `FailedPrecondition` with the leader hint and the client follows
+the leader for that read. `GetAccount` returns the current `seq`, and the client advances a
+monotonic watermark from every write (`response.seq + 1`) and account view, then sends it on all
+subsequent queries. This is the implemented financial read barrier: it does not require a separate
+quorum round and is what the order BFF uses after a write/redirect.
 
-A configurable `LedgerReadPolicy` (fresh `read_index` quorum rounds, or local leases under bounded
-clock drift) is a throughput optimization, not a correctness gap; it remains a design item. Reads
-without `min_seq` are local and must not be used for admission.
+`LedgerReadMode::PreferFollower` lets a client use the configured endpoint (a multi-voter API
+Service spreads reads across voters) instead of the cached leader. The BFF opts in and gets
+read-your-writes through the watermark; the default remains leader-first. Control-plane reads that
+must not observe a just-bound intent as missing (order status and engine-sequence resolution for
+cancel/amend) set `leader_only` and follow the leader. A configurable Raft
+`read_index`/lease policy is still a throughput optimization, not a correctness gap. Reads without
+`min_seq` are local and must not be used for admission.
 
 ### 8.2 Client
 
 `LedgerClient` mirrors `MatchEngineClient`:
 
-- the client follows a follower's `leader-id`/`leader-addr` redirect, re-dials the leader's API
-  address and caches that client for subsequent writes and `min_seq` reads; member-list discovery
-  and the Raft read policy remain open;
+- the client follows a follower's `leader-id`/`leader-addr` redirect for writes and re-dials the
+  leader's API address; a read mode selects the cached leader (default) or a follower-first read
+  path. Writes still follow the leader; member-list discovery and the Raft read policy remain open;
 - the API server maps the leader's Raft host to the cell's uniform API port in `leader-addr`, so a
   client behind a multi-voter API Service can reach the leader pod directly;
 - typed errors: `Transport`, `Status`, `Wire`, `Decode`; a redirect carries the leader hint;
@@ -570,11 +576,16 @@ A replay that hits an unbound fill still blocks (never skips) by design.
   (probe/metrics) only from the node/CNI and monitoring namespace; Postgres from the projector;
   engine gRPC/HTTP from the leader ingestor/dispatcher.
 
-The checked-in lab cell is `k8s_control_plane/deploy/ledger-ha.yaml`: three `ledger-ha` voters
-(API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one `ledger-ingestor`
-(`--start-at-tail`, pointed at the engine's `<shard>-leader` Service) and one `ledger-dispatcher`.
-It is deliberately outside the CRD renderer: v1 is a single ledger cell, and the ledger is not a
-`matching.io` workload. The former single-voter `ledger.yaml` cell has been removed. The image is
+The checked-in lab cell is a `LedgerService` CR (`k8s_control_plane/deploy/ledger-service.yaml`):
+three `ledger-ha` voters (API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one
+ingestor per `spec.targets` entry (`--start-at-tail`, pointed at the engine's `<shard>-leader`
+Service) and one dispatcher. The operator renders and reconciles the StatefulSet, Services, PDB,
+NetworkPolicy and worker Deployments, writes `status` (phase, ready voters, leader/term/seq) and
+rolls stale voters one at a time, followers first. The manager exposes
+`GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade and
+`GET /api/v1/images?ledgerService={name}`, with a **ledger** GUI view. The static
+`ledger-ha.yaml` is retained as a bootstrap/fallback and must not be applied to a CR-managed cell.
+The former single-voter `ledger.yaml` cell has been removed. The image is
 `ledger/docker/k8s.Dockerfile` (built from the repository root because the crate path-depends on
 `match_engine`).
 
@@ -656,7 +667,7 @@ Port the MatchEngine cluster-test discipline:
 | Rolling restart | `rolling_restart_keeps_the_cluster_writable` restarts both followers and the leader on their old Raft addresses; a write commits through every window and all voters converge |
 | Partition | `partitioned_leader_steps_down_and_rejoins` isolates the leader in both directions; the two followers elect and commit, then the healed leader rejoins as a follower and applies the missed write |
 | Log reversion | Implemented in `reverted_uncommitted_tail_is_truncated`: an uncommitted command injected into a stopped voter's WAL loses to the new leader's committed entry at the same index; the stale tail is truncated and never reaches the state machine |
-| Read policy | `min_seq` read-your-writes with a follower→leader redirect (implemented); `read_index`/lease Raft reads remain a throughput design item |
+| Read policy | `min_seq` read-your-writes with a follower→leader redirect (implemented); `PreferFollower` queries serve locally and `prefer_follower_reads_serve_local_state_without_the_leader` proves a follower read after the leader and another voter stop; `read_index`/lease Raft reads remain a throughput design item |
 | Status | `/health` reports the Raft core, `/ready` requires a leader plus an applied durable tail, `/metrics` exports term/log/applied/leader/voters/state and `ledger_seq`/balance-row/hold/order/outbox/lease counts |
 | Restart | WAL replay + snapshot; state hash identical |
 | Membership | Add/remove voter/learner; in-flight change rejected |

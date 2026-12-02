@@ -222,33 +222,59 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
 
   const cancelOrder = useCallback(
     async (entry: DeskOrderEntry) => {
-      const result = await desk.cancel({
-        user_id: userId,
-        target,
-        side: entry.order.side,
-        price: entry.order.price,
-        sequence: entry.order.sequence,
-      });
-      afterWrite();
-      return result;
+      const sequence = entry.order.sequence;
+      try {
+        const result = await desk.cancel({
+          user_id: userId,
+          target,
+          side: entry.order.side,
+          price: entry.order.price,
+          sequence,
+        });
+        const rejected = result.events?.find((event) => event.kind === "rejected");
+        if (result.error || rejected) {
+          const message = result.error || rejected?.reason || "engine rejected the cancel";
+          setWarning(`cancel ${sequence}: ${message}`);
+          throw new Error(message);
+        }
+        afterWrite();
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setWarning(`cancel ${sequence}: ${message}`);
+        throw error;
+      }
     },
     [userId, target, afterWrite],
   );
 
   const amendOrder = useCallback(
     async (entry: DeskOrderEntry, newPrice: string | null, newVolume: string | null) => {
+      const sequence = entry.order.sequence;
       const body: Parameters<typeof desk.amend>[0] = {
         user_id: userId,
         target,
         side: entry.order.side,
         price: entry.order.price,
-        sequence: entry.order.sequence,
+        sequence,
       };
       if (newPrice) body.new_price = newPrice;
       if (newVolume) body.new_volume = newVolume;
-      const result = await desk.amend(body);
-      afterWrite();
-      return result;
+      try {
+        const result = await desk.amend(body);
+        const rejected = result.events?.find((event) => event.kind === "rejected");
+        if (result.error || rejected) {
+          const message = result.error || rejected?.reason || "engine rejected the amend";
+          setWarning(`amend ${sequence}: ${message}`);
+          throw new Error(message);
+        }
+        afterWrite();
+        return result;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setWarning(`amend ${sequence}: ${message}`);
+        throw error;
+      }
     },
     [userId, target, afterWrite],
   );

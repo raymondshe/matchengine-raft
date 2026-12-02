@@ -16,6 +16,9 @@ use matchengine_ledger::LedgerRaft;
 use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::LedgerTypeConfig;
 use matchengine_ledger::Outcome;
+use matchengine_ledger::api;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::client::LedgerReadMode;
 use matchengine_ledger::network::grpc::LedgerGrpcNetwork;
 use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::RaftServerHandle;
@@ -184,6 +187,10 @@ fn test_config() -> Arc<openraft::Config> {
 }
 
 async fn spawn_node(id: u64) -> TestNode {
+    spawn_node_at(id, [127, 0, 0, 1]).await
+}
+
+async fn spawn_node_at(id: u64, ip: [u8; 4]) -> TestNode {
     let dir = unique_dir(id);
     std::fs::create_dir_all(&dir).unwrap();
     let log =
@@ -200,7 +207,7 @@ async fn spawn_node(id: u64) -> TestNode {
     )
     .await
     .unwrap();
-    let server = spawn_server(raft.clone(), SocketAddr::from(([127, 0, 0, 1], 0)))
+    let server = spawn_server(raft.clone(), SocketAddr::from((ip, 0)))
         .await
         .unwrap();
 
@@ -1081,4 +1088,82 @@ async fn partitioned_leader_steps_down_and_rejoins() {
         node.server.shutdown().await;
         let _ = std::fs::remove_dir_all(node.dir);
     }
+}
+
+/// A read-only client can serve local queries from a follower with a
+/// read-your-writes barrier; the read must not require the cached leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefer_follower_reads_serve_local_state_without_the_leader() {
+    let nodes = vec![
+        spawn_node(1).await,
+        spawn_node(2).await,
+        spawn_node(3).await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+
+    let mut apis = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        apis.push(Some(
+            api::spawn(node.raft.clone(), node.state_machine.clone())
+                .await
+                .unwrap(),
+        ));
+    }
+
+    let deposit = write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(7),
+            external_ref: 700,
+        },
+    )
+    .await;
+    let barrier = deposit.seq.saturating_add(1);
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(7), Fixed::ZERO).await;
+
+    let follower_index = nodes.iter().position(|node| node.id != leader).unwrap();
+    let follower_api = apis[follower_index].as_ref().unwrap().addr;
+    let reader = LedgerClient::connect(follower_api)
+        .await
+        .unwrap()
+        .with_read_mode(LedgerReadMode::PreferFollower);
+    let view = reader.account_shared_at(21, 1, barrier).await.unwrap();
+    assert_eq!(view.available, Fixed::from_units(7));
+    assert!(view.seq >= barrier);
+
+    // Once the client has observed the sequence, the implicit barrier lets a
+    // subsequent read work with no leader at all.
+    let view = reader.account_shared(21, 1).await.unwrap();
+    assert_eq!(view.available, Fixed::from_units(7));
+
+    let mut nodes = nodes;
+    let follower = nodes.remove(follower_index);
+    for node in nodes {
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
+    for (index, api) in apis.iter_mut().enumerate() {
+        if index != follower_index
+            && let Some(api) = api.take()
+        {
+            api.shutdown().await;
+        }
+    }
+    let view = reader.account_shared(21, 1).await.unwrap();
+    assert_eq!(view.available, Fixed::from_units(7));
+
+    follower.raft.shutdown().await.unwrap();
+    follower.server.shutdown().await;
+    if let Some(api) = apis[follower_index].take() {
+        api.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(follower.dir);
 }

@@ -794,11 +794,7 @@ pub async fn build_match_engine_node(
         storage.snapshot_dir(node_id),
         transport_metrics.clone(),
     );
-    let event_service = EventStreamService::new(
-        raft.clone(),
-        state_machine_store.clone(),
-        read_policy.clone(),
-    );
+    let event_service = EventStreamService::new(app_data.clone().into_inner());
     let (grpc_shutdown, grpc_shutdown_rx) = tokio::sync::oneshot::channel();
     let (grpc_failure_tx, grpc_failure_rx) = tokio::sync::oneshot::channel();
     let grpc_health_task = grpc_health.clone();

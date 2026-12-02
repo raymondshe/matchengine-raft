@@ -1036,9 +1036,9 @@ Constraints and risks:
 - Follower lag: a local read may be older than the leader's commit. The 1 s desk poll tolerates
   that; read-after-write does not. Use the leader or a `min_log_index` wait for the refresh after a
   write.
-- The follower's state-machine lock is also held during the large JSON read, so a single hot
-  follower can lag. Spread reads or serialize outside the lock; `read_state_json` currently runs
-  under `inner.lock().await`.
+- The follower's state-machine lock is held while the large view is cloned, but JSON serialization
+  now runs after the guard is released. A hot follower can still lag while cloning
+  `orderbook_orders`; spread reads across members or compact the view if that becomes the limit.
 - `local_lease` assumes bounded clock drift; `ReadIndex` remains the fallback. A follower read that
   uses the leader linearizer inherits that contract.
 - The leader still coordinates `ReadIndex`/lease; the offload removes data serving, not the anchor.
@@ -1048,7 +1048,15 @@ and `/read-policy/status` before and after; run `cargo bench --bench read_e2e --
 a BFF state-poll load. If apply/WAL/replication dominates, follower reads will not move the needle;
 measure the market-data publication path separately.
 
-Status: design only, no implementation; tracked as TODO #42.
+Implementation status: the gRPC API now has `ReadLinearizable` and leader-anchored
+`GetLinearizer`; `StreamEvents` serves from a follower after the same anchor; `Read` accepts
+`min_applied_index` and serializes outside the state-machine lock; and the order BFF prefers a
+non-leader `engineMembers` address for periodic state/book polls, passing the last successful write's
+log index as the barrier and falling back to the leader. The ledger client mirrors the policy with
+`LedgerReadMode::PreferFollower` and a `min_seq` watermark: the BFF wallet poll can be served by a
+voter, while order-status and cancel/amend sequence resolution stay leader-pinned. The remaining
+work is a dedicated state-poll load measurement (leader/follower CPU and apply p99) and any tuning
+it justifies.
 
 ### OpenRaft minimal benchmark comparison (2026-11-08)
 
@@ -1079,7 +1087,8 @@ What transfers:
 - **Lease reads are the largest read-side lever.** Our `/linearizable_read` and `/events` use
   the configured read policy (`src/network/api.rs`); the gRPC `StreamEvents` stream anchors once
   per stream (`src/network/grpc/events.rs`), and follower reads fetch a leader linearizer through
-  `src/network/management.rs`. Lease reads (the caller-side local cache by default) avoid the
+  `src/network/management.rs`. A follower stream or gRPC `ReadLinearizable` pays one anchor hop on
+  the leader and then serves pages/values locally through `src/network/grpc/linearizer.rs`. Lease reads (the caller-side local cache by default) avoid the
   heartbeat round while the lease is valid; a stale lease falls back to `ReadIndex`, which pays the
   quorum round trip.
   The upstream benchmark reports 90.4x/3.9x for its local lease path. Stable

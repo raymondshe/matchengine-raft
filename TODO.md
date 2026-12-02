@@ -10,7 +10,7 @@ state.
 18-scale `Fixed` values, the full v11 order-type set with STP and asset-aware fees, a replicated
 event log, local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or
 cluster trades one symbol; multi-symbol isolation is deployment-level. The control plane manages
-eight `matching.io/v1` CRDs through the API server, with a Lease-elected operator, one-pod-at-a-time
+nine `matching.io/v1` CRDs through the API server, with a Lease-elected operator, one-pod-at-a-time
 rolls, release/capacity gates, cross-shard migration, scheduled signed backups and a manager GUI
 with create/edit/scale/rollback and read-only preview plans for shards, market-data services and the
 terminal. Four fast-only market-data services and one global terminal service feed the React
@@ -50,10 +50,12 @@ slice adds the `dispatcher` outbox recovery worker, `ledger-cli` (`deposit`/`see
 lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane renders per-target `ledgerAddr`/`ledgerTarget` into `targets.json`,
 validates the pair, exposes the gRPC listener on dedicated `<shard>-leader` Services and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
-active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9`: exact holds,
-fills, cancels, balances and cursor across a ledger restart. Not yet implemented: a separate clearing
-policy service, PostgreSQL projection/reconciliation, asset registry, scoped authorization,
-generic batched/streaming RPC, dispatcher claim/lease and per-target clearing leases/HPA.
+active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
+ledger restart. The lab now runs engine `k8s-nats-arm64-v9`, ledger `arm64-v10` and BFF `arm64-v15`,
+with the dispatcher claim/lease, ledger follower reads and engine follower reads/event streams
+implemented. Not yet implemented: a separate clearing policy service, PostgreSQL
+projection/reconciliation, asset registry, scoped authorization, generic batched/streaming RPC,
+per-target clearing leases/HPA and the database-failover drill.
 Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
 **Working order.** The queue below is lab-first: data-integrity/correctness, WebSocket
@@ -87,13 +89,13 @@ maintaining a second roadmap.
 | 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
 | 2 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v23`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
 | 3 | 38 | P1 | Ops/Data | Ledger PostgreSQL projection, reconciliation and recovery | open | partial | Design §8.4/§14/§15. Projector batch + checkpoint + outbox, schema/migrations, rebuild from journal, lag/backpressure, engine open-order/hold reconciliation, custody checks and backup/restore drill; verify the DB remains a projection, not the authority. |
-| 4 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | lab-validated; production hardening open | partial | Implementation doc §7/§11/§13. Done: bidirectional `AppendStream`, role-specific replication/heartbeat/snapshot channels, server HTTP/2 windows/keepalive, a bounded gRPC drain on shutdown, `RPCOption`-driven snapshot chunk sizing, leader-aware API redirects (`ForwardToLeader` maps the leader's Raft host to the uniform API port; `LedgerClient` caches the leader), the 3-voter `ledger-ha` StatefulSet (one PVC per voter, PDB `minAvailable: 2`, anti-affinity/topology spread, API/headless Services, ordinal-0-only bootstrap; leader pod recreated on its PVC and a follower deposit replicated to all three) and the 5-voter `ledger-ha5` profile (ports 7200/7201/7202, PDB 3; bootstrapped 5/5 and served a live `transfer-leader` 0→3, then removed to save lab resources). Also done: `--status-addr` `/health`/`/ready`/`/metrics` with HTTP probes instead of a sidecar; admin RPCs `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` plus `ledger-cli`; the `min_seq` read barrier (follower redirect + leader-aware client); quorum-loss fail-closed and uncommitted-tail log-reversion tests; and an `OnDelete` roll of all three v5 voters with the account preserved; the OrbStack lab now runs 3-voter engine shards and only the 3-voter ledger cell, with `ledger-ha5` removed. The base NetworkPolicy is now lab-CIDR-free; `ledger-ha-lab.yaml` is the OrbStack overlay and the base admits the monitoring namespace to 7102. Added `rolling_restart_keeps_the_cluster_writable` (follower and leader restarts with writes) and `partitioned_leader_steps_down_and_rejoins` (bidirectional leader isolation, follower election, commit, rejoin) to `ledger/tests/cluster.rs`; ledger suite 46 tests. Remaining: HPA on the stateless BFF/clearing/ingestor tiers (the dispatcher can now share work through #37's `ClaimOutbox`; the ingestor stays a singleton per target until a per-target lease exists; the ledger API runs on the voters and the core StatefulSet stays fixed) and DB failover (blocked on the #38 projector); the Raft `read_index`/lease read policy stays a throughput design item. |
+| 4 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | lab-validated; production hardening open | partial | Implementation doc §7/§11/§13. Done: bidirectional `AppendStream`, role-specific replication/heartbeat/snapshot channels, server HTTP/2 windows/keepalive, a bounded gRPC drain on shutdown, `RPCOption`-driven snapshot chunk sizing, leader-aware API redirects (`ForwardToLeader` maps the leader's Raft host to the uniform API port; `LedgerClient` caches the leader), the 3-voter `ledger-ha` StatefulSet (one PVC per voter, PDB `minAvailable: 2`, anti-affinity/topology spread, API/headless Services, ordinal-0-only bootstrap; leader pod recreated on its PVC and a follower deposit replicated to all three) and the 5-voter `ledger-ha5` profile (ports 7200/7201/7202, PDB 3; bootstrapped 5/5 and served a live `transfer-leader` 0→3, then removed to save lab resources). Also done: `--status-addr` `/health`/`/ready`/`/metrics` with HTTP probes instead of a sidecar; admin RPCs `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` plus `ledger-cli`; the `min_seq` read barrier (follower redirect + leader-aware client); quorum-loss fail-closed and uncommitted-tail log-reversion tests; and an `OnDelete` roll of all three v5 voters with the account preserved; the OrbStack lab now runs 3-voter engine shards and only the 3-voter ledger cell, with `ledger-ha5` removed. The base NetworkPolicy is now lab-CIDR-free; `ledger-ha-lab.yaml` is the OrbStack overlay and the base admits the monitoring namespace to 7102. Added `rolling_restart_keeps_the_cluster_writable` (follower and leader restarts with writes) and `partitioned_leader_steps_down_and_rejoins` (bidirectional leader isolation, follower election, commit, rejoin) to `ledger/tests/cluster.rs`; ledger suite 46 tests. Remaining: HPA on the stateless BFF/clearing/ingestor tiers (the dispatcher can now share work through #37's `ClaimOutbox`; the ingestor stays a singleton per target until a per-target lease exists; the ledger API runs on the voters and the core StatefulSet stays fixed) and DB failover (blocked on the #38 projector); The ledger cell is now managed by the `LedgerService` CRD (`ledger-service.yaml`): the operator renders voters and workers, writes leader/term/seq status and rolls voters one at a time; the manager exposes ledger list/detail/manifests/scale/upgrade and a ledger GUI view, and the static `ledger-ha.yaml` is a bootstrap fallback. The Raft `read_index`/lease read policy stays a throughput design item. |
 | 5 | 40 | P1 | Security | Ledger authorization, withdrawals and admin controls | open | partial | Design §16; overlaps #1. Scoped mTLS/auth for submit/settle/read/admin, `user_id` from session, withdrawal holds/approvals/allowlists, dual-control adjustments, hash-chained audit and no direct DB writes. |
 | 6 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | lab-validated; hardening open | yes | Design §7.5/§8.6/§9.7. Implemented: gRPC `MatchEngineApi` (`Write`/`Read`/`Events`/`EventsStatus`/`NodeStatus`), order BFF uses gRPC engine and optional ledger `PlaceIntent`/bind plus cancel/amend intents (the ledger ingestor applies ordered events), `MATCHENGINE_HTTP_WRITES=0` refuses JSON order mutations, the clearing ingestor is gRPC, a `dispatcher` worker recovers committed intents, a `202` unknown-outcome response plus `GET /demo/api/orders/{intent_id}` status polling keep a durable hold from becoming a retry-with-a-new-key, and a three-voter place/fill/cancel acceptance test spans a leader kill. The 2026-12-02 OrbStack pass ran the active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9` with `btcusdt` target 11: exact holds, fills, cancels, balances and cursor, including a ledger restart; no BFF HTTP writes reached the engine. Two defects found and fixed: the BFF gRPC client had tonic's 4 MiB decode limit (eurusd's full-book read is 4.8 MB), and `--start-at-tail` read `/events/status` over HTTP although the shard policy admits only gRPC 22001 (now `MatchEngineApi.EventsStatus`). Remaining (production hardening, not a lab blocker): a durable/replicated claim lease and per-target clearing lease/HPA (the advisory `ClaimOutbox` lease now lets dispatcher replicas share work safely), network identity/mTLS (with #1/#40), live 202-timeout and `Σ user + clearing = 0` probes, and the lab `MATCHENGINE_HTTP_WRITES=0` switch. The ingestor now follows a failed-over leader through `NodeStatus` before retrying a page. The 4.8 MB `orderbook_orders` read is #42. |
 | 7 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
 | 8 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
 | 9 | 41 | P2 | Perf | Ledger RPC and apply-path performance | partial | yes | Design §8.4/§11.5; wire bench is 33 B / 17.2 ns encode / 16.5 ns decode versus JSON 98 B / 110.6 ns / 243.2 ns. Remaining: copy-on-write batch overlay (current `SettleBatch`/`ApplyEngineEvents` stage a full state clone), `SubmitBatch` in one Raft entry, custom Bytes/zero-copy codec, buffer pool, dedicated Raft runtime, 1M-account/hold soak, ingest throughput and gRPC e2e p50/p99. |
-| 10 | 42 | P1 | Perf/Func | Engine leader read offload and follower reads | open | yes | Design: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). The BFF state poll reads `orderbook_orders`/`_stops` (eurusd ~4.8 MB) from the leader every second; the gRPC `Read` handler serializes JSON under the state-machine lock, so it can delay apply. Add a read-member mode to `EngineGrpcClient` (periodic state/book reads on a non-leader; post-write refresh on the leader or a `min_log_index` wait), a gRPC follower-linearizable read using the leader linearizer, and follower `StreamEvents` (leader anchor + local pages) for the ledger ingestor. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader. Measure `/metrics`, `/read-policy/status` and per-pod CPU first; do not offload if apply/WAL dominates. |
+| 10 | 42 | P1 | Perf/Func | Engine and ledger leader read offload and follower reads | live-validated; measurement pending | yes | Design: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). The BFF state poll reads `orderbook_orders`/`_stops` (eurusd ~4.8 MB) from the leader every second. Implemented: gRPC `ReadLinearizable` + leader-anchored `GetLinearizer`, `Read.min_applied_index` with JSON serialization outside the state-machine lock, follower `StreamEvents` (leader anchor + local pages), and a BFF read member for periodic state/book reads with a post-write log-index barrier and leader fallback. The same offload policy is implemented on the ledger client (`LedgerReadMode::PreferFollower` plus a `min_seq` watermark on every query; the BFF opts in), with a 3-voter follower-read test. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader. Remaining: measure `/metrics`, `/read-policy/status` and per-pod CPU under a state-poll load and add a dedicated follower-read benchmark row; do not tune further if apply/WAL dominates. |
 | 11 | 14 | P1 | Security | Defence in depth | open | yes | MDS-S01 plus remaining console/desk hardening: manager CSP, correlation IDs, `/events` long-poll admission, URL/redirect policy and nonce CSRF where not covered by #1. |
 | 12 | 7 | P1 | Security | Supply-chain and namespace hardening | open | partial | MDS-S02; CODE_REVIEW S9/S10/S15. Pin Actions/base images, `contents: read`, advisory/SBOM job, restricted/default-deny namespaces, TDengine policy and namespace-scoped bridge/backup RBAC. |
 | 13 | 13 | P1 | Functional | Profile A feed hardening | open | partial | Aeron image-registration race, single-node multi-subscriber behavior, readiness-gated source startup or source generation, and the 5–30 s watchdog without restart loops. |
@@ -167,6 +169,55 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   remaining hardening.
 
 ## History
+
+- **2026-12-02 — Trading-terminal cancel/amend correctness.**
+  Cancel and amend dedupe keys now include the order identity the caller is
+  acting on. A prior cancel at a stale price used `cancel:<sequence>` and the
+  engine replayed that rejection forever; the key now includes side and raw
+  price. Amend now includes side, current price, sequence, ledger intent and
+  the requested terms, so a corrected retry after a stale-price rejection is a
+  new request while an identical retry still dedupes. The BFF state display is
+  newest-sequence-first before the 200-row cap; a price/volume-increasing amend
+  re-inserts under a new sequence and previously disappeared from the first-200
+  window. The terminal surfaces rejected cancel/amend events in the warning
+  banner instead of closing silently. Live: BFF `arm64-v18`, terminal
+  `arm64-v10`; a wrong-price amend rejected, the corrected retry amended, and
+  the new sequence appeared at the top; a BTC/USDT ledger amend moved the hold
+  and cancelled cleanly. Order-system suite 58 tests, terminal type-check
+  clean.
+
+- **2026-12-02 — LedgerService CRD and control-plane management.**
+  Added the ninth `matching.io/v1` kind, `LedgerService`, with the manager API
+  (`GET/POST /api/v1/ledger-services`, detail, manifests, scale, upgrade and
+  `GET /api/v1/images?ledgerService=`), a **ledger** GUI view, CRD/backup/RBAC plumbing and a
+  deterministic renderer. The operator applies the voter StatefulSet (one PVC per voter), API and
+  headless Services, PDB, production-safe NetworkPolicy, one ingestor per target and one dispatcher;
+  it writes phase/ready/leader/term/seq status and rolls stale voters one at a time, followers
+  first. The adopted OrbStack cell is `ledger-ha` (`ledger-service.yaml`, `instancePrefix: ledger`):
+  status Ready 3/3, leader `ledger-ha-0`, seq 95, account `BTC 16.00001` preserved; the manual
+  ingestor/dispatcher were removed and the duplicate dispatcher churn from the first adoption pass
+  was fixed by scoping rollout pods to the StatefulSet owner. Control-plane tests 266, fmt/clippy
+  clean; manager/operator image `operator-v115`.
+
+- **2026-12-02 — Engine #42 leader read offload and follower reads.**
+  Added gRPC `ReadLinearizable` and a leader-only `GetLinearizer`; a follower fetches the leader's
+  linearizer, waits for its local applied state, then serves the value without a leader data read.
+  The same anchor lets a follower serve `EventService.StreamEvents` from its local event window.
+  gRPC `Read` now accepts `min_applied_index` and serializes JSON after releasing the state-machine
+  lock. The order BFF prefers a non-leader `engineMembers` address for periodic state/book polls
+  and passes its last successful write index; a follower that cannot apply the barrier in 2s is
+  bypassed in favour of the leader. The ledger ingestor may point at a follower (an older node's
+  `failed_precondition` still triggers the leader reconnect). Tests: 3-voter gRPC follower read,
+  follower event stream and leader-anchor counters; 3-voter BFF read-member write/barrier test.
+  The same policy is implemented on the ledger service: every query RPC accepts `min_seq`, the
+  client tracks the `seq` watermark from writes/account views, and `LedgerReadMode::PreferFollower`
+  lets the BFF serve balances from the configured voter with a leader redirect only on a barrier
+  miss; order status and cancel/amend sequence resolution stay leader-pinned. A 3-voter test reads a
+  follower after the leader and another voter stop. Ledger suite 50 tests. Live OrbStack: engine
+  `k8s-nats-arm64-v9` (all active shards), ledger `arm64-v10` (3/3 plus workers) and BFF `arm64-v15`
+  rolled; a BTC/USDT buy placed and cancelled through the BFF moved the ledger hold and released it,
+  and the BFF held a follower engine gRPC connection plus a separate ledger Service read
+  connection. Benchmarking the state-poll load remains open.
 
 - **2026-12-02 — Ledger #37 dispatcher claim/lease and leader-aware ingestion.**
   Added a leader-only `ClaimOutbox` RPC and a `LedgerClient` redirect path. The dispatcher claims a

@@ -984,10 +984,17 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs eight kinds
+management cluster. The reference implementation currently installs nine kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
-`MarketDataService`, `OrderSystem`, `TradingTerminal`); `ClusterTemplate`, `Backup` and `Operation`
-remain design-level contracts. See [`ETCD_STORAGE.md`](./ETCD_STORAGE.md)
+`MarketDataService`, `OrderSystem`, `LedgerService`, `TradingTerminal`); `ClusterTemplate`,
+`Backup` and `Operation` remain design-level contracts.
+
+`LedgerService` is the ledger cell contract. The operator renders a StatefulSet with one PVC per
+voter, API/headless Services, a PDB and a NetworkPolicy, plus one ingestor per `spec.targets` entry
+and one dispatcher. Only ordinal 0 passes `--init`; a voter that already has durable membership
+keeps it. `spec.replicas` is odd (1/3/5), `spec.image` is rolled one stale voter at a time
+(followers first), and `instancePrefix` preserves the existing `/data/ledger-<n>` layout when an
+operator-managed cell adopts the former static `ledger-ha` manifest. See [`ETCD_STORAGE.md`](./ETCD_STORAGE.md)
 for the actual etcd key map and live object inventory.
 
 There are two placement facts, and each has exactly one owner:
@@ -1278,7 +1285,7 @@ status:
 ```
 
 The reference CLI writes a self-verifying bundle instead of relying on the `Backup` object alone:
-`catalog.json` (all eight CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
+`catalog.json` (all nine CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
 restore tests), `SHA256SUMS` and an optional externally produced etcd snapshot. `backup` creates
 one `VolumeGroupSnapshot` (or one `VolumeSnapshot` per PVC), restores each snapshot into a
 temporary PVC, hashes every file and records the result. `backup-verify` checks the bundle, and
@@ -1286,7 +1293,7 @@ temporary PVC, hashes every file and records the result. `backup-verify` checks 
 Snapshots are crash-consistent; the CLI does not quiesce writes, so drain the gateway route first
 when a quiesced point is required.
 
-The desired-state catalog lives in the eight CRDs (etcd via the API server). Postgres stores
+The desired-state catalog lives in the nine CRDs (etcd via the API server). Postgres stores
 approvals, audit events and read-model caches; it is not a second desired-state source of truth.
 
 ### 6.6 Status conditions

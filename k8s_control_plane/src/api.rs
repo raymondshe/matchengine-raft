@@ -27,8 +27,8 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::model::dns_label;
 use crate::model::{
-    Cell, DeploymentState, MarketDataService, MarketDataServiceSpec, OrderSystem, Release,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    Cell, DeploymentState, LedgerService, MarketDataService, MarketDataServiceSpec, OrderSystem,
+    Release, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::provision::{self, CreateSymbolRequest};
 use crate::reconcile::{
@@ -36,8 +36,8 @@ use crate::reconcile::{
     ShardObservation, summarize,
 };
 use crate::render::{
-    Profile, RenderOptions, as_list, render_market_data_service, render_order_system, render_shard,
-    render_trading_terminal,
+    Profile, RenderOptions, as_list, render_ledger_service, render_market_data_service,
+    render_order_system, render_shard, render_trading_terminal,
 };
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
 use crate::validate::{Report, per_pod_totals, validate_bundle, validate_catalog, validate_symbol};
@@ -136,6 +136,23 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             post(upgrade_order_system),
         )
         .route(
+            "/api/v1/ledger-services",
+            get(ledger_services).post(create_ledger_service),
+        )
+        .route("/api/v1/ledger-services/{name}", get(ledger_service_detail))
+        .route(
+            "/api/v1/ledger-services/{name}/manifests",
+            get(ledger_service_manifests),
+        )
+        .route(
+            "/api/v1/ledger-services/{name}/scale",
+            post(scale_ledger_service),
+        )
+        .route(
+            "/api/v1/ledger-services/{name}/upgrade",
+            post(upgrade_ledger_service),
+        )
+        .route(
             "/api/v1/trading-terminals",
             get(trading_terminals).post(create_trading_terminal),
         )
@@ -215,6 +232,8 @@ struct ImagesQuery {
     #[serde(default)]
     order_system: Option<String>,
     #[serde(default)]
+    ledger_service: Option<String>,
+    #[serde(default)]
     trading_terminal: Option<String>,
 }
 
@@ -230,24 +249,27 @@ async fn images(
         query.shard.is_some(),
         query.market_data_service.is_some(),
         query.order_system.is_some(),
+        query.ledger_service.is_some(),
         query.trading_terminal.is_some(),
     ];
     if selectors.iter().filter(|selected| **selected).count() > 1 {
         return Err(ApiError::bad_request(
             "images_query",
-            "pass only one of shard, marketDataService, orderSystem or tradingTerminal",
+            "pass only one of shard, marketDataService, orderSystem, ledgerService or tradingTerminal",
         ));
     }
     let inventory = match (
         query.shard.as_deref(),
         query.market_data_service.as_deref(),
         query.order_system.as_deref(),
+        query.ledger_service.as_deref(),
         query.trading_terminal.as_deref(),
     ) {
-        (_, Some(name), _, _) => store.available_market_data_images(name).await?,
-        (_, _, Some(name), _) => store.available_order_system_images(name).await?,
-        (_, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
-        (shard, None, None, None) => store.available_images(shard).await?,
+        (_, Some(name), _, _, _) => store.available_market_data_images(name).await?,
+        (_, _, Some(name), _, _) => store.available_order_system_images(name).await?,
+        (_, _, _, Some(name), _) => store.available_ledger_service_images(name).await?,
+        (_, _, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
+        (shard, None, None, None, None) => store.available_images(shard).await?,
     };
     Ok(Json(json!(inventory)))
 }
@@ -266,6 +288,7 @@ fn counts(catalog: &Catalog) -> Value {
         "routes": catalog.routes.len(),
         "marketDataServices": catalog.market_data_services.len(),
         "orderSystems": catalog.order_systems.len(),
+        "ledgerServices": catalog.ledger_services.len(),
         "tradingTerminals": catalog.trading_terminals.len(),
         "processes": active_processes,
     })
@@ -286,6 +309,7 @@ fn catalog_value(catalog: &Catalog, report: &Report) -> Value {
         "routes": catalog.routes,
         "marketDataServices": catalog.market_data_services,
         "orderSystems": catalog.order_systems,
+        "ledgerServices": catalog.ledger_services,
         "tradingTerminals": catalog.trading_terminals,
         "counts": counts(catalog),
         "validation": report,
@@ -1904,6 +1928,305 @@ fn trading_terminal_upstreams(terminal: &TradingTerminal) -> Value {
 }
 
 /// Stateless SPA terminals, with the advertised URL and proxied upstreams for each one.
+async fn ledger_services(State(store): State<Arc<Store>>) -> Json<Value> {
+    let catalog = store.snapshot();
+    Json(json!({
+        "items": catalog.ledger_services.values().collect::<Vec<_>>(),
+    }))
+}
+
+fn validate_ledger_service_spec(service: &LedgerService) -> Result<(), ApiError> {
+    if service.name.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "ledger-service name is required",
+        ));
+    }
+    if service.spec.cell.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "cell_required",
+            "spec.cell is required",
+        ));
+    }
+    if service.spec.image.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "spec.image is required",
+        ));
+    }
+    if service.spec.replicas == 0
+        || service.spec.replicas.is_multiple_of(2)
+        || service.spec.replicas > 9
+    {
+        return Err(ApiError::bad_request(
+            "invalid_replicas",
+            "spec.replicas must be an odd number from 1 to 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || service.spec.api_port >= u16::MAX - 2 {
+        return Err(ApiError::bad_request(
+            "invalid_port",
+            "spec.apiPort must leave room for the derived raft and status ports",
+        ));
+    }
+    if service.spec.instance_prefix.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_instance_prefix",
+            "spec.instancePrefix is required",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "storage_required",
+            "spec.storage.size is required",
+        ));
+    }
+    let mut targets = BTreeSet::new();
+    for target in &service.spec.targets {
+        if target.engine_addr.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "invalid_target",
+                format!("target {} has an empty engineAddr", target.target),
+            ));
+        }
+        if !targets.insert(target.target) {
+            return Err(ApiError::bad_request(
+                "duplicate_target",
+                format!("target {} is declared more than once", target.target),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn create_ledger_service(
+    State(store): State<Arc<Store>>,
+    Json(mut service): Json<LedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    service.name = service.name.trim().to_string();
+    validate_ledger_service_spec(&service)?;
+    let name = service.name.clone();
+    store
+        .mutate(|catalog| {
+            if !catalog.cells.contains_key(&service.spec.cell) {
+                return Err(ApiError::bad_request(
+                    "unknown_cell",
+                    format!("cell {} is not in the catalog", service.spec.cell),
+                ));
+            }
+            if service.namespace.is_empty() {
+                service.namespace = catalog
+                    .cells
+                    .get(&service.spec.cell)
+                    .map(|cell| cell.namespace.clone())
+                    .unwrap_or_default();
+            }
+            if catalog.ledger_services.contains_key(&name) {
+                return Err(ApiError::bad_request(
+                    "duplicate_name",
+                    format!("ledger service {name} already exists"),
+                ));
+            }
+            catalog
+                .ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "ledgerService": service })))
+}
+
+async fn ledger_service_detail(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let service = catalog.ledger_services.get(&name).ok_or_else(|| {
+        ApiError::not_found(
+            "ledger_service_not_found",
+            format!("unknown ledger service {name}"),
+        )
+    })?;
+    let report = validate_catalog(&catalog);
+    let mut scope = BTreeSet::new();
+    scope.insert(name.clone());
+    let api = format!(
+        "{}.{}.svc.cluster.local:{}",
+        dns_label(&service.name),
+        service.namespace,
+        service.spec.api_port
+    );
+    let raft = format!(
+        "{}-headless.{}.svc.cluster.local:{}",
+        dns_label(&service.name),
+        service.namespace,
+        service.spec.api_port.saturating_add(1)
+    );
+    let status = format!(
+        "{}.{}.svc.cluster.local:{}",
+        dns_label(&service.name),
+        service.namespace,
+        service.spec.api_port.saturating_add(2)
+    );
+    Ok(Json(json!({
+        "ledgerService": service,
+        "urls": {
+            "api": api,
+            "raft": raft,
+            "status": status,
+        },
+        "validation": report.scoped(&scope),
+    })))
+}
+
+async fn ledger_service_manifests(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let objects = render_ledger_service(&catalog, &name, None)?;
+    let mut list = as_list(objects);
+    list["metadata"] = json!({
+        "name": format!("{name}-manifests"),
+        "annotations": { "matching.io/rendered-by": "k8s_control_plane" },
+    });
+    Ok(Json(list))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScaleLedgerServiceRequest {
+    replicas: u16,
+}
+
+async fn scale_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(request): Json<ScaleLedgerServiceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if request.replicas == 0 || request.replicas % 2 == 0 || request.replicas > 9 {
+        return Err(ApiError::bad_request(
+            "invalid_replicas",
+            "replicas must be an odd number from 1 to 9",
+        ));
+    }
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog.ledger_services.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "ledger_service_not_found",
+                    format!("unknown ledger service {name}"),
+                )
+            })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "ledger_service_paused",
+                    format!("ledger service {name} is paused; resume it before scaling"),
+                ));
+            }
+            if request.replicas != service.spec.replicas {
+                return Err(ApiError::conflict(
+                    "ledger_membership_manual",
+                    format!(
+                        "changing a ledger voter set requires add-learner/change-membership; use ledger-cli on {name} or create a new cell"
+                    ),
+                ));
+            }
+            result = json!({
+                "ledgerService": name,
+                "replicas": request.replicas,
+                "changed": false,
+                "notes": ["the voter count is unchanged; membership changes are explicit Raft operations"],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradeLedgerServiceRequest {
+    image: String,
+}
+
+async fn upgrade_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(request): Json<UpgradeLedgerServiceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let image = request.image.trim().to_string();
+    if image.is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "target image must not be empty",
+        ));
+    }
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog.ledger_services.get(&name).cloned().ok_or_else(|| {
+                ApiError::not_found(
+                    "ledger_service_not_found",
+                    format!("unknown ledger service {name}"),
+                )
+            })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "ledger_service_paused",
+                    format!("ledger service {name} is paused; resume it before changing the image"),
+                ));
+            }
+            if service.spec.image == image {
+                result = json!({
+                    "ledgerService": name,
+                    "image": image,
+                    "changed": false,
+                    "steps": [],
+                    "notes": ["the ledger service already has this image"],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.ledger_services.get_mut(&name) {
+                target.spec.image = image.clone();
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "image update requested; operator rolling the ledger voters".to_string();
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            result = json!({
+                "ledgerService": name,
+                "image": image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "apply the new ledger image to the StatefulSet",
+                    "delete one voter at a time, followers first, and wait for Ready",
+                    "verify the API Service and /ready on every voter"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
 async fn trading_terminals(State(store): State<Arc<Store>>) -> Json<Value> {
     let catalog = store.snapshot();
     let items: Vec<Value> = catalog
@@ -4060,5 +4383,100 @@ mod tests {
         assert_eq!(format_cpu(2000), "2");
         assert_eq!(format_bytes(1024 * 1024), "1Mi");
         assert_eq!(format_bytes(1536), "1536");
+    }
+
+    #[tokio::test]
+    async fn ledger_service_can_be_created_scaled_rendered_and_upgraded() {
+        let app = app();
+        let body = json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:arm64-v10",
+                "replicas": 3,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7100,
+                "instancePrefix": "ledger",
+                "targets": [{
+                    "target": 11,
+                    "engineAddr": "me-btcusdt-leader.match-eu-1.svc.cluster.local:21001",
+                    "engineId": 0,
+                    "startAtTail": true
+                }],
+                "workers": { "ingestor": true, "dispatcher": true }
+            }
+        });
+        let (status, created) = post_json_to(app.clone(), "/api/v1/ledger-services", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["ledgerService"]["spec"]["replicas"], 3);
+
+        let (status, list) = get_json_from(app.clone(), "/api/v1/ledger-services").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+
+        let (status, detail) =
+            get_json_from(app.clone(), "/api/v1/ledger-services/ledger-ha").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["urls"]["api"],
+            "ledger-ha.match-eu-1.svc.cluster.local:7100"
+        );
+
+        let (status, manifests) =
+            get_json_from(app.clone(), "/api/v1/ledger-services/ledger-ha/manifests").await;
+        assert_eq!(status, StatusCode::OK, "{manifests}");
+        let kinds: Vec<&str> = manifests["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"StatefulSet"), "{kinds:?}");
+        assert!(kinds.contains(&"Deployment"), "{kinds:?}");
+
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/scale",
+            json!({ "replicas": 3 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed"], false);
+
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/scale",
+            json!({ "replicas": 5 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "ledger_membership_manual");
+
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/scale",
+            json!({ "replicas": 4 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/ledger-services/ledger-ha/upgrade",
+            json!({ "image": "matchengine-ledger:arm64-v11" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previousImage"], "matchengine-ledger:arm64-v10");
+        let (_, detail) = get_json_from(app, "/api/v1/ledger-services/ledger-ha").await;
+        assert_eq!(
+            detail["ledgerService"]["spec"]["image"],
+            "matchengine-ledger:arm64-v11"
+        );
+        assert_eq!(
+            detail["ledgerService"]["status"]["previousImage"],
+            "matchengine-ledger:arm64-v10"
+        );
     }
 }

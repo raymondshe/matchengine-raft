@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -158,6 +160,9 @@ pub struct EngineBackend {
     book_cache: AsyncMutex<Option<CachedBook>>,
     /// Full all-user snapshot per depth, shared by every client of this engine.
     state_cache: AsyncMutex<HashMap<usize, CachedState>>,
+    /// Highest write log index this BFF observed. Reads from a follower wait
+    /// for this index so the post-write refresh is not served from stale state.
+    min_applied: AtomicU64,
 }
 
 impl EngineBackend {
@@ -201,6 +206,7 @@ impl EngineBackend {
             leverages: Mutex::new(HashMap::new()),
             book_cache: AsyncMutex::new(None),
             state_cache: AsyncMutex::new(HashMap::new()),
+            min_applied: AtomicU64::new(0),
         }
     }
 
@@ -747,13 +753,11 @@ impl EngineBackend {
             ledger.cancel_intent(intent.id).await?;
             ledger_intent = Some(intent.id);
         }
+        let client_request_id = cancel_request_id(&order, ledger_intent);
         let result = self
             .write(MatchEngineRequest::Cancel {
                 order,
-                client_request_id: Some(match ledger_intent {
-                    Some(order_id) => format!("cancel:{order_id}"),
-                    None => format!("cancel:{sequence}"),
-                }),
+                client_request_id: Some(client_request_id),
             })
             .await?;
         if result.error.is_none() {
@@ -811,15 +815,14 @@ impl EngineBackend {
         // Do not touch the leverage tag until the engine has answered. A
         // transport/timeout failure must leave the tag on the still-resting
         // order; only a completed write can move it.
+        let engine_request_id =
+            amend_request_id(&order, ledger_amend, request.new_price, request.new_volume);
         let result = self
             .write(MatchEngineRequest::Amend {
                 order,
                 price: request.new_price,
                 volume: request.new_volume,
-                client_request_id: Some(match ledger_amend {
-                    Some(order_id) => format!("amend:{order_id}"),
-                    None => amend_request_id(old_sequence, request.new_price, request.new_volume),
-                }),
+                client_request_id: Some(engine_request_id),
             })
             .await;
         if let (Some(ledger), Some(intent_id)) = (&self.ledger, ledger_amend) {
@@ -882,15 +885,15 @@ impl EngineBackend {
     }
 
     async fn write(&self, request: MatchEngineRequest) -> Result<OrderResult, ApiError> {
-        let result = self
-            .client
-            .write(&request)
-            .await
-            .map(|response| order_result(response, &self.id, self.product));
+        let result = self.client.write(&request).await;
+        if let Ok(response) = &result {
+            self.min_applied
+                .fetch_max(response.log_index, Ordering::AcqRel);
+        }
         // Any write attempt may have changed the ledger; never serve a stale
         // cached snapshot to the desk that just submitted it.
         self.invalidate_caches().await;
-        result
+        result.map(|response| order_result(response, &self.id, self.product))
     }
 
     async fn symbol_id(&self) -> Result<u32, ApiError> {
@@ -908,7 +911,12 @@ impl EngineBackend {
     }
 
     async fn read_text(&self, key: &str) -> Result<String, ApiError> {
-        self.client.read(key).await
+        let min = self.min_applied.load(Ordering::Acquire);
+        if min > 0 {
+            self.client.read_at(key, Some(min)).await
+        } else {
+            self.client.read(key).await
+        }
     }
 
     async fn read_json<T: DeserializeOwned>(&self, key: &str) -> Result<T, ApiError> {
@@ -1103,16 +1111,53 @@ impl DemoApp {
     }
 }
 
-fn amend_request_id(sequence: u64, price: Option<Fixed>, volume: Option<Fixed>) -> String {
+/// Cancel dedupe key must include the order identity the caller believes it is
+/// cancelling. A stale price/side (for example after an amend) must not poison
+/// every later retry through `cancel:<sequence>`: the engine would replay the
+/// first rejection forever.
+fn cancel_request_id(order: &Order, ledger_intent: Option<u128>) -> String {
+    let side = match order.side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    };
+    match ledger_intent {
+        Some(order_id) => format!(
+            "cancel:{order_id}:{side}:{}:{}",
+            order.price.raw(),
+            order.sequence
+        ),
+        None => format!("cancel:{side}:{}:{}", order.price.raw(), order.sequence),
+    }
+}
+
+/// Amend dedupe key includes the order identity the caller is amending
+/// (`side`, current price, sequence) plus the requested terms. A retry after a
+/// stale-price rejection must not reuse the rejected key; an identical retry
+/// still dedupes.
+fn amend_request_id(
+    order: &Order,
+    ledger_intent: Option<u128>,
+    new_price: Option<Fixed>,
+    new_volume: Option<Fixed>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&sequence.to_le_bytes());
-    if let Some(price) = price {
+    let side: &[u8] = match order.side {
+        OrderSide::Buy => b"buy",
+        OrderSide::Sell => b"sell",
+    };
+    hasher.update(side);
+    hasher.update(&order.price.raw().to_le_bytes());
+    hasher.update(&order.sequence.to_le_bytes());
+    if let Some(order_id) = ledger_intent {
+        hasher.update(&order_id.to_le_bytes());
+    }
+    if let Some(price) = new_price {
         hasher.update(&price.raw().to_le_bytes());
     }
-    if let Some(volume) = volume {
+    if let Some(volume) = new_volume {
         hasher.update(&volume.raw().to_le_bytes());
     }
-    format!("amend:{sequence}:{}", hasher.finalize().to_hex())
+    format!("amend:{}:{}", order.sequence, hasher.finalize().to_hex())
 }
 
 fn is_definite_rejection(error: &ApiError) -> bool {
@@ -1323,6 +1368,16 @@ impl EngineState {
                 .retain(|entry| entry.order.owner_id == Some(owner));
             self.freeze = freeze_state(&self.orders.items, &self.stops.items);
         }
+        // Show the newest sequences first. An amend that changes price or
+        // increases volume re-inserts the order under a new sequence, so a
+        // first-200-by-ascending-sequence window would hide the amended order
+        // even though the write succeeded.
+        self.orders
+            .items
+            .sort_by_key(|entry| std::cmp::Reverse(entry.order.sequence));
+        self.stops
+            .items
+            .sort_by_key(|entry| std::cmp::Reverse(entry.order.sequence));
         self.orders.total = self.orders.items.len();
         self.orders.truncated = self.orders.total > MAX_STATE_ORDERS;
         self.orders.items.truncate(MAX_STATE_ORDERS);
@@ -1712,6 +1767,62 @@ mod tests {
     }
 
     #[test]
+    fn cancel_request_id_includes_side_and_price() {
+        let sell = order(OrderSide::Sell, 1, 1, 7);
+        let key = cancel_request_id(&sell, None);
+        assert_eq!(key, cancel_request_id(&sell, None));
+        assert!(key.contains("sell"), "{key}");
+        assert!(key.ends_with(":7"), "{key}");
+
+        let buy = order(OrderSide::Buy, 1, 1, 7);
+        assert_ne!(key, cancel_request_id(&buy, None));
+
+        let amended = order(OrderSide::Sell, 2, 1, 7);
+        assert_ne!(key, cancel_request_id(&amended, None));
+
+        let ledger_key = cancel_request_id(&sell, Some(42));
+        assert!(ledger_key.contains(":42:"), "{ledger_key}");
+        assert_ne!(key, ledger_key);
+    }
+
+    #[test]
+    fn amend_request_id_includes_the_current_order_identity() {
+        let sell = order(OrderSide::Sell, 1, 1, 7);
+        let key = amend_request_id(&sell, None, Some(Fixed::from_units(2)), None);
+        assert_eq!(
+            key,
+            amend_request_id(&sell, None, Some(Fixed::from_units(2)), None)
+        );
+        assert!(key.starts_with("amend:7:"), "{key}");
+
+        let buy = order(OrderSide::Buy, 1, 1, 7);
+        assert_ne!(
+            key,
+            amend_request_id(&buy, None, Some(Fixed::from_units(2)), None)
+        );
+
+        let moved = order(OrderSide::Sell, 3, 1, 7);
+        assert_ne!(
+            key,
+            amend_request_id(&moved, None, Some(Fixed::from_units(2)), None)
+        );
+
+        assert_ne!(
+            key,
+            amend_request_id(&sell, Some(42), Some(Fixed::from_units(2)), None)
+        );
+        assert_ne!(
+            key,
+            amend_request_id(
+                &sell,
+                None,
+                Some(Fixed::from_units(2)),
+                Some(Fixed::from_units(1))
+            )
+        );
+    }
+
+    #[test]
     fn cached_state_filters_orders_by_owner() {
         let symbol = SymbolConfig::default();
         let mut alice_order = order(OrderSide::Buy, 100, 1, 1);
@@ -1797,6 +1908,86 @@ mod tests {
         let bob = state.for_user(Some(8));
         assert_eq!(1, bob.orders.items.len());
         assert_eq!(2, bob.orders.items[0].order.sequence);
+    }
+
+    #[test]
+    fn display_cap_keeps_the_newest_sequences() {
+        let symbol = SymbolConfig::default();
+        let entries: Vec<DeskOrder> = (0..(MAX_STATE_ORDERS as u64 + 5))
+            .map(|index| {
+                let mut order = order(OrderSide::Sell, 100, 1, index + 1);
+                order.owner_id = Some(1);
+                DeskOrder {
+                    order,
+                    product: Product::Spot,
+                    leverage: None,
+                    economics: None,
+                }
+            })
+            .collect();
+        let state = EngineState {
+            node: NodeState {
+                id: 1,
+                http_addr: "127.0.0.1:21001".into(),
+                is_leader: true,
+                leader_id: Some(1),
+                leader_addr: None,
+                term: 1,
+                raft_state: "Leader".into(),
+                healthy: true,
+                ready: true,
+            },
+            symbol: SymbolState {
+                config: symbol,
+                locked: true,
+            },
+            book: BookState {
+                sequence: 1,
+                spread: None,
+                last_trade_price: None,
+                depth: DepthState {
+                    bids: Vec::new(),
+                    asks: Vec::new(),
+                },
+            },
+            orders: OrdersState {
+                total: entries.len(),
+                truncated: false,
+                items: entries,
+            },
+            stops: OrdersState {
+                total: 0,
+                truncated: false,
+                items: Vec::new(),
+            },
+            freeze: FreezeState {
+                orders: Vec::new(),
+                stops: Vec::new(),
+                total: Vec::new(),
+                estimated: 0,
+                unestimated: 0,
+            },
+            events: EventsState {
+                oldest_event_id: None,
+                last_event_id: None,
+                retained_events: 0,
+                evictions_total: 0,
+                retention_limit: 262_144,
+            },
+            market_data: MarketDataState {
+                enabled: false,
+                status: None,
+            },
+        };
+        let view = state.for_user(Some(1));
+        assert_eq!(MAX_STATE_ORDERS + 5, view.orders.total);
+        assert!(view.orders.truncated);
+        assert_eq!(MAX_STATE_ORDERS, view.orders.items.len());
+        assert_eq!(
+            (MAX_STATE_ORDERS + 5) as u64,
+            view.orders.items[0].order.sequence
+        );
+        assert_eq!(6, view.orders.items[MAX_STATE_ORDERS - 1].order.sequence);
     }
 
     #[test]

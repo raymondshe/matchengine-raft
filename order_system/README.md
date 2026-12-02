@@ -8,8 +8,13 @@ The demo has two pieces:
 
 - an Actix Web BFF (`order_system/src/`) that exposes the browser-facing JSON API and calls every
   internal engine/ledger API over gRPC. It follows engine leadership through `leader-addr` metadata
-  and uses the compact `MatchEngineApi`/`LedgerApi` postcard payloads. Freeze/settlement and
-  linear-perpetual margin estimates live in `order_system/src/freeze.rs`.
+  and uses the compact `MatchEngineApi`/`LedgerApi` postcard payloads. Periodic state/book polls
+  prefer a non-leader `engineMembers` address; after a write the BFF passes that write's log index
+  as `min_applied_index`, so a follower read waits for the write or the client falls back to the
+  leader. Ledger reads use `LedgerReadMode::PreferFollower` and the client's `seq` watermark, so
+  balances and intents can be served by a voter without going through the leader on every poll.
+  Freeze/settlement and linear-perpetual margin estimates live in
+  `order_system/src/freeze.rs`.
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
   console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 

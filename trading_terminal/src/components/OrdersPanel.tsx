@@ -118,6 +118,8 @@ function OrdersTable({
                         setPending(order.sequence);
                         try {
                           await onCancel(entry);
+                        } catch {
+                          // The desk hook surfaces the rejection in the warning banner.
                         } finally {
                           setPending(null);
                         }
@@ -206,6 +208,9 @@ function AmendForm({
         setBusy(true);
         try {
           await onSubmit(price.trim() || null, volume.trim() || null);
+        } catch {
+          // Keep the form open so the operator can correct the rejection;
+          // the desk hook surfaces it in the warning banner.
         } finally {
           setBusy(false);
         }

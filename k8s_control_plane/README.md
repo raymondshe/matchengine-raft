@@ -232,7 +232,7 @@ manifests, event data or engine payloads in CRs.
 
 ### Backup and restore
 
-`backup` writes one self-verifying bundle: `catalog.json` (all eight CRDs), `backup.json`
+`backup` writes one self-verifying bundle: `catalog.json` (all nine CRDs), `backup.json`
 (snapshot names, per-file SHA-256 checksums, restore tests), `SHA256SUMS`, and an optional
 externally produced etcd snapshot. It creates a CSI `VolumeGroupSnapshot`, or one `VolumeSnapshot`
 per PVC with `--mode volume`, then restores each snapshot into a temporary PVC and hashes every
@@ -306,14 +306,16 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the eight CRDs, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the nine CRDs, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
   `match-control/match-engine-operator`; renews every 5s with a 15s duration. A non-holder waits
   and only reconciles after acquiring the Lease.
 - **Apply** — server-side apply of the desired ConfigMap, Services, PodDisruptionBudget,
-  NetworkPolicy and StatefulSet, with field manager `match-engine-operator`.
+  NetworkPolicy and StatefulSet, with field manager `match-engine-operator`. A `LedgerService`
+  renders its voter StatefulSet, Services, PDB, NetworkPolicy and optional ingestor/dispatcher
+  Deployments; the operator rolls stale voters one at a time, followers first.
 - **Prune** — managed objects labeled `app.kubernetes.io/managed-by=match-engine-operator` that are
   no longer desired are deleted. Shard render failures are treated as unsafe and their objects are
   not pruned. PVCs are never deleted by the operator.

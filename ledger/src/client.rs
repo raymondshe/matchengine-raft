@@ -3,6 +3,8 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::RwLock;
@@ -69,12 +71,27 @@ impl From<tonic::Status> for ClientError {
     }
 }
 
-/// A leader-aware client. The configured endpoint is a Service or a single
-/// node; a follower's `not leader` status carries the leader's API address and
-/// the client re-dials it once, caching the leader for subsequent calls.
+/// Where local ledger queries are served.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LedgerReadMode {
+    /// Prefer the cached leader (the pre-offload behavior).
+    #[default]
+    Leader,
+    /// Prefer the configured endpoint (a multi-voter Service spreads reads
+    /// across voters). Writes still follow the leader. A query that cannot
+    /// satisfy its `min_seq` barrier follows one leader hint for that read.
+    PreferFollower,
+}
+
+/// A leader-aware client. Writes follow a follower's `not leader` hint and
+/// cache the leader. Reads use [`LedgerReadMode`]; every response advances a
+/// monotonic `last_seq`, which is sent as a read-your-writes barrier so a
+/// follower cannot serve state older than a write this client already saw.
 pub struct LedgerClient {
     inner: LedgerApiClient<Channel>,
     leader: Arc<RwLock<Option<LeaderClient>>>,
+    read_mode: LedgerReadMode,
+    last_seq: AtomicU64,
     encode_buffer: Vec<u8>,
 }
 
@@ -115,8 +132,33 @@ impl LedgerClient {
         Self {
             inner: api_client(channel),
             leader: Arc::new(RwLock::new(None)),
+            read_mode: LedgerReadMode::Leader,
+            last_seq: AtomicU64::new(0),
             encode_buffer: Vec::with_capacity(64),
         }
+    }
+
+    /// Selects where local queries are served. The default remains leader-first
+    /// for callers that have not opted into read offload.
+    pub fn with_read_mode(mut self, policy: LedgerReadMode) -> Self {
+        self.read_mode = policy;
+        self
+    }
+
+    pub fn read_mode(&self) -> LedgerReadMode {
+        self.read_mode
+    }
+
+    /// State-sequence watermark this client has observed. A write response at
+    /// `seq` means the state machine is at least at `seq + 1`; a query view's
+    /// `seq` is already the state sequence. Query methods send it as the
+    /// `min_seq` barrier.
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq.load(Ordering::Acquire)
+    }
+
+    fn note_seq(&self, seq: u64) {
+        self.last_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
     pub async fn submit(&mut self, command: &LedgerCommand) -> Result<LedgerResponse, ClientError> {
@@ -165,8 +207,10 @@ impl LedgerClient {
                 .await
             {
                 Ok(response) => {
-                    return decode_response(&response.into_inner().response)
-                        .map_err(ClientError::Wire);
+                    let decoded = decode_response(&response.into_inner().response)
+                        .map_err(ClientError::Wire)?;
+                    self.note_seq(decoded.seq.saturating_add(1));
+                    return Ok(decoded);
                 }
                 Err(status) => {
                     let follow = Self::is_not_leader(&status);
@@ -186,7 +230,10 @@ impl LedgerClient {
             .await
         {
             Ok(response) => {
-                decode_response(&response.into_inner().response).map_err(ClientError::Wire)
+                let decoded =
+                    decode_response(&response.into_inner().response).map_err(ClientError::Wire)?;
+                self.note_seq(decoded.seq.saturating_add(1));
+                Ok(decoded)
             }
             Err(status) => {
                 if !Self::is_not_leader(&status) {
@@ -204,6 +251,7 @@ impl LedgerClient {
                     .await?;
                 let decoded =
                     decode_response(&response.into_inner().response).map_err(ClientError::Wire)?;
+                self.note_seq(decoded.seq.saturating_add(1));
                 *self.leader.write().await = Some(LeaderClient { client });
                 Ok(decoded)
             }
@@ -211,32 +259,33 @@ impl LedgerClient {
     }
 
     async fn read_client(&self) -> LedgerApiClient<Channel> {
+        if self.read_mode == LedgerReadMode::PreferFollower {
+            return self.inner.clone();
+        }
         self.cached_leader()
             .await
             .unwrap_or_else(|| self.inner.clone())
+    }
+
+    async fn read_leader(
+        &self,
+        status: tonic::Status,
+    ) -> Result<LedgerApiClient<Channel>, ClientError> {
+        self.redirect_leader(status).await
     }
 
     pub async fn account(&mut self, user: u64, asset: u32) -> Result<AccountView, ClientError> {
         self.account_shared(user, asset).await
     }
 
-    /// Shared-client variant for concurrent balance reads. The BFF polls the
-    /// terminal's base/quote balances without taking a process-wide mutex.
+    /// Shared-client variant for concurrent balance reads. The query carries
+    /// the client's high-water sequence so a follower cannot serve a balance
+    /// older than a write this client already observed.
     pub async fn account_shared(&self, user: u64, asset: u32) -> Result<AccountView, ClientError> {
-        let mut inner = self.read_client().await;
-        let response = inner
-            .get_account(AccountRequest {
-                user,
-                asset,
-                min_seq: 0,
-            })
-            .await?;
-        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+        self.account_shared_at(user, asset, self.last_seq()).await
     }
 
-    /// Reads an account with a read-your-writes barrier. A lagging follower
-    /// returns the leader hint and the call retries on the leader.
-    pub async fn account_with_min_seq(
+    pub async fn account_shared_at(
         &self,
         user: u64,
         asset: u32,
@@ -247,33 +296,35 @@ impl LedgerClient {
             asset,
             min_seq,
         };
-        if let Some(mut client) = self.cached_leader().await {
-            match client.get_account(request).await {
-                Ok(response) => {
-                    return decode_value(&response.into_inner().payload).map_err(ClientError::Wire);
-                }
-                Err(status) => {
-                    let follow = Self::is_not_leader(&status);
-                    self.clear_leader().await;
-                    if !follow && status.code() != tonic::Code::Unavailable {
-                        return Err(ClientError::Status(status));
-                    }
-                }
-            }
-        }
-
-        let mut base = self.inner.clone();
-        match base.get_account(request).await {
-            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
-            Err(status) => {
-                let mut leader = self.redirect_leader(status).await?;
-                let response = leader.get_account(request).await?;
-                let view =
+        let mut client = self.read_client().await;
+        match client.get_account(request).await {
+            Ok(response) => {
+                let view: AccountView =
                     decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
-                *self.leader.write().await = Some(LeaderClient { client: leader });
+                self.note_seq(view.seq);
+                Ok(view)
+            }
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.get_account(request).await?;
+                let view: AccountView =
+                    decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                self.note_seq(view.seq);
                 Ok(view)
             }
         }
+    }
+
+    /// Reads an account with an explicit read-your-writes barrier. The
+    /// stronger of `min_seq` and this client's observed sequence is used.
+    pub async fn account_with_min_seq(
+        &self,
+        user: u64,
+        asset: u32,
+        min_seq: u64,
+    ) -> Result<AccountView, ClientError> {
+        self.account_shared_at(user, asset, min_seq.max(self.last_seq()))
+            .await
     }
 
     pub async fn order_by_sequence(
@@ -290,11 +341,53 @@ impl LedgerClient {
         target: u64,
         sequence: u64,
     ) -> Result<Option<OrderView>, ClientError> {
-        let mut inner = self.read_client().await;
-        let response = inner
-            .get_order_by_sequence(SequenceRequest { target, sequence })
-            .await?;
-        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+        self.order_by_sequence_shared_at(target, sequence, self.last_seq())
+            .await
+    }
+
+    pub async fn order_by_sequence_shared_at(
+        &self,
+        target: u64,
+        sequence: u64,
+        min_seq: u64,
+    ) -> Result<Option<OrderView>, ClientError> {
+        self.order_by_sequence_inner(target, sequence, min_seq, false)
+            .await
+    }
+
+    /// Resolve an engine sequence on the leader. Cancel/amend use this because
+    /// a lagging follower may not have the bind yet.
+    pub async fn order_by_sequence_shared_leader(
+        &self,
+        target: u64,
+        sequence: u64,
+    ) -> Result<Option<OrderView>, ClientError> {
+        self.order_by_sequence_inner(target, sequence, self.last_seq(), true)
+            .await
+    }
+
+    async fn order_by_sequence_inner(
+        &self,
+        target: u64,
+        sequence: u64,
+        min_seq: u64,
+        leader_only: bool,
+    ) -> Result<Option<OrderView>, ClientError> {
+        let request = SequenceRequest {
+            target,
+            sequence,
+            min_seq,
+            leader_only,
+        };
+        let mut client = self.read_client().await;
+        match client.get_order_by_sequence(request).await {
+            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.get_order_by_sequence(request).await?;
+                decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+            }
+        }
     }
 
     pub async fn cursor(
@@ -302,14 +395,29 @@ impl LedgerClient {
         target: u64,
         engine_id: u64,
     ) -> Result<Option<matchengine_raft::match_result::EventId>, ClientError> {
-        let mut inner = self.read_client().await;
-        let response = inner
-            .get_cursor(CursorRequest {
-                target,
-                engine: engine_id,
-            })
-            .await?;
-        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+        self.cursor_at(target, engine_id, self.last_seq()).await
+    }
+
+    pub async fn cursor_at(
+        &self,
+        target: u64,
+        engine_id: u64,
+        min_seq: u64,
+    ) -> Result<Option<matchengine_raft::match_result::EventId>, ClientError> {
+        let request = CursorRequest {
+            target,
+            engine: engine_id,
+            min_seq,
+        };
+        let mut client = self.read_client().await;
+        match client.get_cursor(request).await {
+            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.get_cursor(request).await?;
+                decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+            }
+        }
     }
 
     pub async fn order(&mut self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
@@ -318,17 +426,68 @@ impl LedgerClient {
 
     /// Shared-client variant for concurrent BFF status reads.
     pub async fn order_shared(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
+        self.order_shared_at(order_id, self.last_seq()).await
+    }
+
+    pub async fn order_shared_at(
+        &self,
+        order_id: OrderId,
+        min_seq: u64,
+    ) -> Result<Option<OrderView>, ClientError> {
+        self.order_inner(order_id, min_seq, false).await
+    }
+
+    /// Status reads that must observe the leader's current intent state.
+    pub async fn order_shared_leader(
+        &self,
+        order_id: OrderId,
+    ) -> Result<Option<OrderView>, ClientError> {
+        self.order_inner(order_id, self.last_seq(), true).await
+    }
+
+    async fn order_inner(
+        &self,
+        order_id: OrderId,
+        min_seq: u64,
+        leader_only: bool,
+    ) -> Result<Option<OrderView>, ClientError> {
         let mut buffer = Vec::with_capacity(16);
         encode_value(&order_id, &mut buffer)?;
-        let mut inner = self.read_client().await;
-        let response = inner.get_order(OrderRequest { order_id: buffer }).await?;
-        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+        let request = OrderRequest {
+            order_id: buffer,
+            min_seq,
+            leader_only,
+        };
+        let mut client = self.read_client().await;
+        match client.get_order(request.clone()).await {
+            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.get_order(request).await?;
+                decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+            }
+        }
     }
 
     pub async fn pending_outbox(&mut self, limit: u32) -> Result<Vec<OutboxRecord>, ClientError> {
-        let mut inner = self.read_client().await;
-        let response = inner.pending_outbox(OutboxRequest { limit }).await?;
-        decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+        self.pending_outbox_at(limit, self.last_seq()).await
+    }
+
+    pub async fn pending_outbox_at(
+        &self,
+        limit: u32,
+        min_seq: u64,
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        let request = OutboxRequest { limit, min_seq };
+        let mut client = self.read_client().await;
+        match client.pending_outbox(request).await {
+            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.pending_outbox(request).await?;
+                decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+            }
+        }
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims

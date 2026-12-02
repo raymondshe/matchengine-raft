@@ -182,7 +182,14 @@ impl LedgerApi for Leader {
         &self,
         _request: Request<OrderRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
-        Err(Status::unimplemented("get_order"))
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Option::<matchengine_ledger::types::OrderView>::None,
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(OrderResponse { payload }))
     }
 
     async fn get_order_by_sequence(
@@ -329,6 +336,31 @@ async fn claim_outbox_follows_the_leader_redirect() {
             .is_empty()
     );
     assert_eq!(2, leader_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leader_only_order_read_follows_the_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let view = client.order_shared_leader(7).await.unwrap();
+    assert!(view.is_none());
+    assert_eq!(1, leader_hits.load(Ordering::SeqCst));
 
     leader_task.abort();
     follower_task.abort();

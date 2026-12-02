@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::model::{
-    Cell, DeploymentState, MarketDataService, MarketDataTransportMode, OrderSystem,
+    Cell, DeploymentState, LedgerService, MarketDataService, MarketDataTransportMode, OrderSystem,
     OrderSystemProduct, PackingMode, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment,
     SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
     is_multicast_ipv4, port_name,
@@ -2836,6 +2836,561 @@ pub fn render_order_system(
 }
 
 // ---------------------------------------------------------------------------
+// Ledger service
+// ---------------------------------------------------------------------------
+
+/// Label that ties worker Deployments to one `LedgerService`.
+pub const LEDGER_SERVICE_LABEL: &str = "matching.io/ledger-service";
+
+struct LedgerCtx<'a> {
+    service: &'a LedgerService,
+    cell: &'a Cell,
+    namespace: String,
+}
+
+impl LedgerCtx<'_> {
+    fn name(&self) -> String {
+        dns_label(&self.service.name)
+    }
+
+    fn api_port(&self) -> u16 {
+        self.service.spec.api_port
+    }
+
+    fn raft_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(1)
+    }
+
+    fn status_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(2)
+    }
+
+    fn headless(&self) -> String {
+        format!("{}-headless", self.name())
+    }
+}
+
+/// Selector labels deliberately match the pre-CRD `ledger-ha` manifest so an
+/// existing StatefulSet can be adopted without an immutable-selector change.
+fn ledger_selector(ctx: &LedgerCtx<'_>) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "app.kubernetes.io/name".to_string(),
+            "match-ledger".to_string(),
+        ),
+        (
+            "app.kubernetes.io/instance".to_string(),
+            ctx.service.name.clone(),
+        ),
+    ])
+}
+
+fn ledger_labels(ctx: &LedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = ledger_selector(ctx);
+    labels.insert("matching.io/ledger".to_string(), ctx.service.name.clone());
+    labels.insert(LEDGER_SERVICE_LABEL.to_string(), ctx.service.name.clone());
+    labels.insert("matching.io/cell".to_string(), ctx.cell.name.clone());
+    labels.insert(
+        "matching.io/cluster-id".to_string(),
+        ctx.cell.spec.cluster_id.clone(),
+    );
+    labels
+}
+
+fn ledger_meta_labels(ctx: &LedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = ledger_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    labels
+}
+
+fn ledger_resources(ctx: &LedgerCtx<'_>) -> Resources {
+    ctx.service
+        .spec
+        .resources
+        .clone()
+        .unwrap_or_else(|| Resources::new("100m", "128Mi", "1000m", "512Mi"))
+}
+
+fn ledger_worker_resources(ctx: &LedgerCtx<'_>) -> Resources {
+    ctx.service
+        .spec
+        .workers
+        .resources
+        .clone()
+        .unwrap_or_else(|| Resources::new("50m", "64Mi", "500m", "256Mi"))
+}
+
+fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&ledger_selector(ctx));
+    let labels = labels_value(&ledger_meta_labels(ctx));
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let status = ctx.status_port();
+    vec![
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": headless,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "clusterIP": "None",
+                "publishNotReadyAddresses": true,
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                    { "name": "raft", "port": raft, "targetPort": "raft" },
+                ],
+            },
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                ],
+            },
+        }),
+        json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "minAvailable": ctx.service.spec.replicas.saturating_sub(1).max(1),
+                "selector": { "matchLabels": selector },
+            },
+        }),
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "podSelector": { "matchLabels": selector },
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [{ "podSelector": { "matchLabels": selector } }],
+                        "ports": [
+                            { "port": api, "protocol": "TCP" },
+                            { "port": raft, "protocol": "TCP" },
+                        ],
+                    },
+                    {
+                        "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-ledger" } } }],
+                        "ports": [{ "port": api, "protocol": "TCP" }],
+                    },
+                    {
+                        "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                        "ports": [{ "port": api, "protocol": "TCP" }],
+                    },
+                    {
+                        "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                        "ports": [{ "port": status, "protocol": "TCP" }],
+                    },
+                ],
+            },
+        }),
+    ]
+}
+
+fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&ledger_selector(ctx));
+    let labels = labels_value(&ledger_meta_labels(ctx));
+    let template_labels = labels_value(&ledger_labels(ctx));
+    let resources = ledger_resources(ctx);
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let status = ctx.status_port();
+    let replicas = if ctx.service.spec.paused {
+        0
+    } else {
+        ctx.service.spec.replicas
+    };
+    let members = (0..ctx.service.spec.replicas)
+        .map(|ordinal| {
+            format!(
+                "{ordinal}={name}-{ordinal}.{headless}.${{POD_NAMESPACE}}.svc.cluster.local:{raft}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --members \"${{members}}\"\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/ledger \"$@\"",
+        prefix = ctx.service.spec.instance_prefix,
+    );
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": name,
+            "namespace": ctx.namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "serviceName": headless,
+            "replicas": replicas,
+            "podManagementPolicy": "Parallel",
+            "updateStrategy": { "type": "OnDelete" },
+            "persistentVolumeClaimRetentionPolicy": {
+                "whenDeleted": "Retain",
+                "whenScaled": "Retain",
+            },
+            "selector": { "matchLabels": selector },
+            "template": {
+                "metadata": {
+                    "labels": template_labels,
+                },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "terminationGracePeriodSeconds": 30,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "fsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [{
+                                "weight": 100,
+                                "podAffinityTerm": {
+                                    "topologyKey": "kubernetes.io/hostname",
+                                    "labelSelector": { "matchLabels": selector },
+                                },
+                            }],
+                        },
+                    },
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "kubernetes.io/hostname",
+                        "whenUnsatisfiable": "ScheduleAnyway",
+                        "labelSelector": { "matchLabels": selector },
+                    }],
+                    "containers": [{
+                        "name": "ledger",
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/bin/sh", "-c"],
+                        "args": [script],
+                        "env": [
+                            {
+                                "name": "POD_ORDINAL",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.labels['apps.kubernetes.io/pod-index']" } },
+                            },
+                            {
+                                "name": "POD_NAMESPACE",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } },
+                            },
+                        ],
+                        "ports": [
+                            { "name": "api", "containerPort": api },
+                            { "name": "raft", "containerPort": raft },
+                            { "name": "status", "containerPort": status },
+                        ],
+                        "readinessProbe": {
+                            "httpGet": { "path": "/ready", "port": "status" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 2,
+                        },
+                        "livenessProbe": {
+                            "httpGet": { "path": "/health", "port": "status" },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 10,
+                            "failureThreshold": 6,
+                        },
+                        "resources": {
+                            "requests": {
+                                "cpu": resources.requests.cpu,
+                                "memory": resources.requests.memory,
+                            },
+                            "limits": {
+                                "cpu": resources.limits.cpu,
+                                "memory": resources.limits.memory,
+                            },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            { "name": "data", "mountPath": "/data" },
+                            { "name": "tmp", "mountPath": "/tmp" },
+                        ],
+                    }],
+                    "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                },
+            },
+            "volumeClaimTemplates": [{
+                "metadata": { "name": "data" },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": ctx.service.spec.storage.class_name,
+                    "resources": { "requests": { "storage": ctx.service.spec.storage.size } },
+                },
+            }],
+        },
+    })
+}
+
+fn ledger_worker_labels(
+    ctx: &LedgerCtx<'_>,
+    role: &str,
+    target: Option<u64>,
+) -> BTreeMap<String, String> {
+    let mut labels = ledger_labels(ctx);
+    labels.insert("matching.io/ledger-role".to_string(), role.to_string());
+    if let Some(target) = target {
+        labels.insert("matching.io/ledger-target".to_string(), target.to_string());
+    }
+    labels
+}
+
+fn ledger_worker_deployment(
+    ctx: &LedgerCtx<'_>,
+    name: &str,
+    role: &str,
+    target: Option<u64>,
+    binary: &str,
+    args: Vec<Value>,
+) -> Value {
+    let labels = ledger_worker_labels(ctx, role, target);
+    let mut meta = labels.clone();
+    meta.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    let resources = ledger_worker_resources(ctx);
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": name,
+            "namespace": ctx.namespace,
+            "labels": labels_value(&meta),
+        },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": labels_value(&labels) },
+            "template": {
+                "metadata": { "labels": labels_value(&labels) },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": role,
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": [format!("/usr/local/bin/{binary}")],
+                        "args": args,
+                        "resources": {
+                            "requests": {
+                                "cpu": resources.requests.cpu,
+                                "memory": resources.requests.memory,
+                            },
+                            "limits": {
+                                "cpu": resources.limits.cpu,
+                                "memory": resources.limits.memory,
+                            },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                    }],
+                    "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                },
+            },
+        },
+    })
+}
+
+fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
+    let spec = &ctx.service.spec;
+    if spec.paused || spec.targets.is_empty() {
+        return Vec::new();
+    }
+    let ledger_addr = format!(
+        "{}.{}.svc.cluster.local:{}",
+        ctx.name(),
+        ctx.namespace,
+        ctx.api_port()
+    );
+    let mut objects = Vec::new();
+    if spec.workers.ingestor {
+        for target in &spec.targets {
+            let name = format!("{}-ingestor-{}", ctx.name(), target.target);
+            let mut args = vec![
+                json!("--ledger-addr"),
+                json!(ledger_addr),
+                json!("--engine-addr"),
+                json!(target.engine_addr),
+                json!("--engine-id"),
+                json!(target.engine_id.to_string()),
+                json!("--target"),
+                json!(target.target.to_string()),
+            ];
+            if target.start_at_tail {
+                args.push(json!("--start-at-tail"));
+            }
+            objects.push(ledger_worker_deployment(
+                ctx,
+                &name,
+                "ingestor",
+                Some(target.target),
+                "ingestor",
+                args,
+            ));
+        }
+    }
+    if spec.workers.dispatcher {
+        let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+        for target in &spec.targets {
+            args.push(json!("--engine"));
+            args.push(json!(format!(
+                "{}={}={}",
+                target.target, target.engine_addr, target.engine_id
+            )));
+        }
+        objects.push(ledger_worker_deployment(
+            ctx,
+            &format!("{}-dispatcher", ctx.name()),
+            "dispatcher",
+            None,
+            "dispatcher",
+            args,
+        ));
+    }
+    objects
+}
+
+/// Render one ledger cell: voters, API/headless Services, PDB, NetworkPolicy
+/// and optional ingestor/dispatcher workers.
+pub fn render_ledger_service(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let service = catalog.ledger_services.get(name).ok_or_else(|| {
+        ApiError::not_found(
+            "ledger_service_not_found",
+            format!("unknown ledger service {name}"),
+        )
+    })?;
+    let cell = catalog.cells.get(&service.spec.cell).ok_or_else(|| {
+        market_data_error(
+            "ledger_service_cell",
+            name,
+            format!("cell {} is not registered", service.spec.cell),
+        )
+    })?;
+    if service.spec.image.trim().is_empty() {
+        return Err(market_data_error(
+            "ledger_service_image",
+            name,
+            "spec.image is required",
+        ));
+    }
+    if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 {
+        return Err(market_data_error(
+            "ledger_service_replicas",
+            name,
+            "spec.replicas must be an odd number (1, 3 or 5)",
+        ));
+    }
+    if service.spec.replicas > 9 {
+        return Err(market_data_error(
+            "ledger_service_replicas",
+            name,
+            "spec.replicas must be at most 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || u32::from(service.spec.api_port) + 2 > u32::from(u16::MAX) {
+        return Err(market_data_error(
+            "ledger_service_ports",
+            name,
+            "spec.apiPort must leave room for the derived raft and status ports",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(market_data_error(
+            "ledger_service_storage",
+            name,
+            "spec.storage.size is required",
+        ));
+    }
+    let mut targets = BTreeSet::new();
+    for target in &service.spec.targets {
+        if target.engine_addr.trim().is_empty() {
+            return Err(market_data_error(
+                "ledger_service_target",
+                name,
+                format!("target {} has an empty engineAddr", target.target),
+            ));
+        }
+        if !targets.insert(target.target) {
+            return Err(market_data_error(
+                "ledger_service_target",
+                name,
+                format!("target {} is declared more than once", target.target),
+            ));
+        }
+    }
+    let namespace = namespace
+        .map(str::to_string)
+        .filter(|namespace| !namespace.is_empty())
+        .or_else(|| {
+            if service.namespace.is_empty() {
+                Some(cell.namespace.clone())
+            } else {
+                Some(service.namespace.clone())
+            }
+        })
+        .unwrap_or_default();
+    let ctx = LedgerCtx {
+        service,
+        cell,
+        namespace,
+    };
+    let mut objects = ledger_service_objects(&ctx);
+    objects.push(ledger_stateful_set(&ctx));
+    objects.extend(ledger_worker_objects(&ctx));
+    Ok(objects)
+}
+
+// ---------------------------------------------------------------------------
 // Trading terminal
 // ---------------------------------------------------------------------------
 
@@ -5211,5 +5766,104 @@ mod tests {
                 .iter()
                 .any(|issue| issue.code == "market_data_release")
         );
+    }
+
+    #[test]
+    fn ledger_service_renders_voters_workers_and_safe_defaults() {
+        use crate::model::{
+            LedgerRelease, LedgerService, LedgerServiceSpec, LedgerTarget, LedgerWorkers,
+            StorageSpec,
+        };
+        let mut catalog = demo_catalog();
+        let service = LedgerService {
+            name: "ledger-ha".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: LedgerServiceSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-ledger:arm64-v10".to_string(),
+                release: LedgerRelease::default(),
+                replicas: 3,
+                storage: StorageSpec {
+                    class_name: "local-path".to_string(),
+                    size: "1Gi".to_string(),
+                },
+                api_port: 7100,
+                instance_prefix: "ledger".to_string(),
+                targets: vec![LedgerTarget {
+                    target: 11,
+                    engine_addr: "me-btcusdt-leader.match-eu-1.svc.cluster.local:21001".to_string(),
+                    engine_id: 0,
+                    start_at_tail: true,
+                }],
+                workers: LedgerWorkers::default(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog
+            .ledger_services
+            .insert(service.name.clone(), service);
+        let objects = render_ledger_service(&catalog, "ledger-ha", None).unwrap();
+
+        let stateful_set = object(&objects, "StatefulSet");
+        assert_eq!(stateful_set["metadata"]["name"], "ledger-ha");
+        assert_eq!(stateful_set["spec"]["replicas"], 3);
+        assert_eq!(stateful_set["spec"]["updateStrategy"]["type"], "OnDelete");
+        assert_eq!(
+            stateful_set["spec"]["template"]["spec"]["containers"][0]["image"],
+            "matchengine-ledger:arm64-v10"
+        );
+        let script = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"][0]
+            .as_str()
+            .unwrap();
+        assert!(script.contains("--instance-prefix ledger"), "{script}");
+        assert!(
+            script.contains("ledger-ha-0.ledger-ha-headless"),
+            "{script}"
+        );
+        assert!(script.contains("--init"), "{script}");
+        assert_eq!(
+            stateful_set["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"],
+            "local-path"
+        );
+        assert_eq!(
+            stateful_set["spec"]["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"],
+            "1Gi"
+        );
+
+        let services: Vec<&Value> = objects
+            .iter()
+            .filter(|object| object["kind"] == "Service")
+            .collect();
+        assert!(services.iter().any(|service| {
+            service["metadata"]["name"] == "ledger-ha-headless"
+                && service["spec"]["publishNotReadyAddresses"] == true
+        }));
+        let pdb = object(&objects, "PodDisruptionBudget");
+        assert_eq!(pdb["spec"]["minAvailable"], 2);
+        let policy = object(&objects, "NetworkPolicy");
+        assert!(!policy.to_string().contains("ipBlock"), "{policy}");
+
+        let deployments: Vec<&Value> = objects
+            .iter()
+            .filter(|object| object["kind"] == "Deployment")
+            .collect();
+        assert!(
+            deployments
+                .iter()
+                .any(|deployment| deployment["metadata"]["name"] == "ledger-ha-ingestor-11")
+        );
+        let dispatcher = deployments
+            .iter()
+            .find(|deployment| deployment["metadata"]["name"] == "ledger-ha-dispatcher")
+            .expect("dispatcher deployment");
+        let args: Vec<&str> = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"11=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=0"));
     }
 }

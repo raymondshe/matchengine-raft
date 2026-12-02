@@ -824,13 +824,13 @@ pub async fn follower_read(
 
 /// An owned read result, so JSON serialization can happen after the
 /// state-machine lock is released.
-enum ReadState {
+pub(crate) enum ReadState {
     Orders(Vec<Order>),
     Text(String),
 }
 
 impl ReadState {
-    fn into_json(self) -> String {
+    pub(crate) fn into_json(self) -> String {
         match self {
             ReadState::Orders(orders) => serde_json::to_string(&orders).unwrap_or_default(),
             ReadState::Text(text) => text,
@@ -844,7 +844,7 @@ impl ReadState {
 /// than lookups in a key-value map. Unknown keys return an empty string, which
 /// keeps the endpoint total. Large views are cloned here and serialized by the
 /// caller after the guard is dropped; small scalar views are already strings.
-fn read_state_owned<C>(inner: &StateMachineStoreInner<C>, key: &str) -> ReadState
+pub(crate) fn read_state_owned<C>(inner: &StateMachineStoreInner<C>, key: &str) -> ReadState
 where
     C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
 {
@@ -888,13 +888,6 @@ where
         }
         _ => ReadState::Text(String::new()),
     }
-}
-
-pub(crate) fn read_state_json<C>(inner: &StateMachineStoreInner<C>, key: &str) -> String
-where
-    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
-{
-    read_state_owned(inner, key).into_json()
 }
 
 #[cfg(test)]

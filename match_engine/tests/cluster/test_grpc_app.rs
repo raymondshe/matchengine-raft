@@ -110,6 +110,7 @@ fn grpc_app_api_writes_reads_events_and_reports_status() {
         let read = client
             .read(ReadCommand {
                 key: "orderbook_sequence".to_string(),
+                min_applied_index: None,
             })
             .await
             .unwrap()
@@ -191,6 +192,7 @@ fn grpc_write_uses_the_same_edge_validation_and_leader_error() {
         let error = client
             .read(ReadCommand {
                 key: "x".repeat(129),
+                min_applied_index: None,
             })
             .await
             .unwrap_err();
