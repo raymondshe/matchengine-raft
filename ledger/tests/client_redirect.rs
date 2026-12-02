@@ -15,6 +15,7 @@ use matchengine_ledger::api::pb::CursorResponse;
 use matchengine_ledger::api::pb::InitRequest;
 use matchengine_ledger::api::pb::OrderRequest;
 use matchengine_ledger::api::pb::OrderResponse;
+use matchengine_ledger::api::pb::OutboxClaimRequest;
 use matchengine_ledger::api::pb::OutboxRequest;
 use matchengine_ledger::api::pb::OutboxResponse;
 use matchengine_ledger::api::pb::SequenceRequest;
@@ -101,6 +102,14 @@ impl LedgerApi for Follower {
     ) -> Result<Response<OutboxResponse>, Status> {
         Err(self.redirect())
     }
+
+    async fn claim_outbox(
+        &self,
+        _request: Request<OutboxClaimRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        Err(self.redirect())
+    }
+
     async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
         Err(Status::unimplemented("init"))
     }
@@ -196,6 +205,21 @@ impl LedgerApi for Leader {
     ) -> Result<Response<OutboxResponse>, Status> {
         Err(Status::unimplemented("pending_outbox"))
     }
+
+    async fn claim_outbox(
+        &self,
+        _request: Request<OutboxClaimRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Vec::<matchengine_ledger::types::OutboxRecord>::new(),
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(OutboxResponse { payload }))
+    }
+
     async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
         Err(Status::unimplemented("init"))
     }
@@ -269,6 +293,41 @@ async fn a_follower_redirect_is_followed_and_cached() {
     assert_eq!(7, second.seq);
 
     assert_eq!(1, follower_hits.load(Ordering::SeqCst));
+    assert_eq!(2, leader_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claim_outbox_follows_the_leader_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let records = client.claim_outbox(5, 1_000, 500, 16, &[1]).await.unwrap();
+    assert!(records.is_empty());
+    assert_eq!(1, leader_hits.load(Ordering::SeqCst));
+
+    // The redirected leader is cached for the next claim.
+    assert!(
+        client
+            .claim_outbox(5, 1_100, 500, 16, &[1])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(2, leader_hits.load(Ordering::SeqCst));
 
     leader_task.abort();

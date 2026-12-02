@@ -70,6 +70,13 @@ async fn wait_for_leader(raft: &LedgerRaft) {
     panic!("ledger did not elect itself");
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 fn engine_order(side: matchengine_ledger::types::OrderSide, price: i128, volume: i128) -> Order {
     let side = match side {
         matchengine_ledger::types::OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
@@ -339,6 +346,46 @@ async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
     assert_eq!(
         order.submit,
         matchengine_ledger::types::OutboxState::Pending
+    );
+
+    // A dispatcher lease is exclusive across workers, renewable by its owner,
+    // scoped to the claimed targets, and reclaimable after expiry.
+    let claimed_at = now_ms();
+    let first = client
+        .claim_outbox(11, claimed_at, 500, 10, &[1])
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(
+        client
+            .claim_outbox(12, claimed_at + 100, 500, 10, &[1])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        client
+            .claim_outbox(12, claimed_at + 100, 500, 10, &[2])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .claim_outbox(11, claimed_at + 100, 500, 10, &[1])
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        client
+            .claim_outbox(12, now_ms(), 500, 10, &[1])
+            .await
+            .unwrap()
+            .len(),
+        2
     );
 
     let fill = LedgerCommand::SettleFill {

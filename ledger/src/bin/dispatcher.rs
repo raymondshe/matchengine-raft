@@ -13,6 +13,7 @@ use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::dispatch::DispatchError;
 use matchengine_ledger::dispatch::Dispatcher;
 use matchengine_ledger::dispatch::EngineTarget;
+use matchengine_ledger::dispatch::default_worker_id;
 
 #[derive(Parser, Debug)]
 #[command(about = "Dispatch pending ledger order intents to the match engine")]
@@ -29,6 +30,15 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 100)]
     poll_ms: u64,
+    /// Advisory outbox lease in milliseconds. It must outlive one engine
+    /// dispatch attempt (three 5s RPC attempts) so another replica does not
+    /// duplicate work while this one is still waiting.
+    #[arg(long, default_value_t = 30_000)]
+    lease_ms: u64,
+    /// Stable dispatcher id for lease ownership. Defaults to a hash of the
+    /// hostname and process id.
+    #[arg(long)]
+    worker_id: Option<u64>,
 }
 
 fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
@@ -70,6 +80,11 @@ async fn main() -> anyhow::Result<()> {
         "--page-limit must be 1..=4096"
     );
     anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
+    anyhow::ensure!(
+        (1..=300_000).contains(&opt.lease_ms),
+        "--lease-ms must be 1..=300000"
+    );
+    anyhow::ensure!(opt.worker_id != Some(0), "--worker-id must be non-zero");
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
         .await
@@ -82,19 +97,23 @@ async fn main() -> anyhow::Result<()> {
     if targets.len() != opt.engines.len() {
         anyhow::bail!("duplicate ledger target in --engine");
     }
+    let worker_id = opt.worker_id.unwrap_or_else(default_worker_id);
     let mut dispatcher = Dispatcher::new(
         ledger,
         targets,
         opt.page_limit,
         Duration::from_millis(opt.poll_ms),
     )
-    .map_err(|error: DispatchError| anyhow::anyhow!(error))?;
+    .map_err(|error: DispatchError| anyhow::anyhow!(error))?
+    .with_lease(worker_id, opt.lease_ms);
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms",
         opt.ledger_addr,
         opt.engines.len(),
-        opt.poll_ms
+        opt.poll_ms,
+        dispatcher.worker_id(),
+        opt.lease_ms
     );
     dispatcher
         .run_until(async {

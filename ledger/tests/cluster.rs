@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -12,15 +14,32 @@ use matchengine_ledger::LedgerCommand;
 use matchengine_ledger::LedgerLogStore;
 use matchengine_ledger::LedgerRaft;
 use matchengine_ledger::LedgerStateMachine;
+use matchengine_ledger::LedgerTypeConfig;
 use matchengine_ledger::Outcome;
+use matchengine_ledger::network::grpc::LedgerGrpcNetwork;
 use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::RaftServerHandle;
 use matchengine_ledger::network::grpc::spawn_server;
 use matchengine_raft::order_book::Fixed;
 use openraft::BasicNode;
+use openraft::OptionalSend;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
+use openraft::error::RPCError;
 use openraft::error::RaftError;
+use openraft::error::ReplicationClosed;
+use openraft::error::StreamingError;
+use openraft::error::Unreachable;
+use openraft::network::RPCOption;
+use openraft::network::RaftNetworkFactory;
+use openraft::network::RaftNetworkV2;
+use openraft::raft::AppendEntriesRequest;
+use openraft::raft::AppendResult;
+use openraft::raft::SnapshotResponse;
+use openraft::raft::VoteRequest;
+use openraft::raft::VoteResponse;
+use openraft::type_config::alias::SnapshotOf;
+use openraft::type_config::alias::VoteOf;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -30,6 +49,7 @@ struct TestNode {
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     server: RaftServerHandle,
+    partitioned: Arc<AtomicBool>,
 }
 
 fn unique_dir(id: u64) -> PathBuf {
@@ -42,6 +62,110 @@ fn unique_dir(id: u64) -> PathBuf {
         "matchengine-ledger-cluster-{}-{stamp}-{counter}-{id}",
         std::process::id()
     ))
+}
+
+struct PartitionedNetworkFactory {
+    inner: LedgerGrpcNetworkFactory,
+    partitioned: Arc<AtomicBool>,
+}
+
+impl PartitionedNetworkFactory {
+    fn new(local_id: u64, partitioned: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: LedgerGrpcNetworkFactory::new(local_id),
+            partitioned,
+        }
+    }
+}
+
+struct PartitionedNetwork {
+    inner: LedgerGrpcNetwork,
+    partitioned: Arc<AtomicBool>,
+}
+
+fn partition_error<T>() -> Result<T, RPCError<LedgerTypeConfig>> {
+    Err(RPCError::Unreachable(Unreachable::from_string(
+        "test network partition",
+    )))
+}
+
+impl RaftNetworkFactory<LedgerTypeConfig> for PartitionedNetworkFactory {
+    type Network = PartitionedNetwork;
+
+    async fn new_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        PartitionedNetwork {
+            inner: self.inner.new_client(target, node).await,
+            partitioned: self.partitioned.clone(),
+        }
+    }
+
+    async fn new_heartbeat_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        PartitionedNetwork {
+            inner: self.inner.new_heartbeat_client(target, node).await,
+            partitioned: self.partitioned.clone(),
+        }
+    }
+
+    async fn new_snapshot_client(&mut self, target: u64, node: &BasicNode) -> Self::Network {
+        PartitionedNetwork {
+            inner: self.inner.new_snapshot_client(target, node).await,
+            partitioned: self.partitioned.clone(),
+        }
+    }
+}
+
+impl RaftNetworkV2<LedgerTypeConfig> for PartitionedNetwork {
+    type SnapshotData = Arc<[u8]>;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<LedgerTypeConfig>,
+        option: RPCOption,
+    ) -> Result<AppendResult<LedgerTypeConfig>, RPCError<LedgerTypeConfig>> {
+        if self.partitioned.load(Ordering::SeqCst) {
+            return partition_error();
+        }
+        self.inner.append_entries(rpc, option).await
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<LedgerTypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<LedgerTypeConfig>, RPCError<LedgerTypeConfig>> {
+        if self.partitioned.load(Ordering::SeqCst) {
+            return partition_error();
+        }
+        self.inner.vote(rpc, option).await
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<LedgerTypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<LedgerTypeConfig>, RPCError<LedgerTypeConfig>> {
+        if self.partitioned.load(Ordering::SeqCst) {
+            return partition_error();
+        }
+        self.inner.pre_vote(rpc, option).await
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<LedgerTypeConfig>,
+        snapshot: SnapshotOf<LedgerTypeConfig, Self::SnapshotData>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<LedgerTypeConfig>, StreamingError<LedgerTypeConfig>> {
+        if self.partitioned.load(Ordering::SeqCst) {
+            return Err(StreamingError::Unreachable(Unreachable::from_string(
+                "test network partition",
+            )));
+        }
+        self.inner
+            .full_snapshot(vote, snapshot, cancel, option)
+            .await
+    }
 }
 
 fn test_config() -> Arc<openraft::Config> {
@@ -66,10 +190,11 @@ async fn spawn_node(id: u64) -> TestNode {
         LedgerLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
     let state_machine = LedgerStateMachine::open(dir.join("snapshot")).unwrap();
     let config = test_config();
+    let partitioned = Arc::new(AtomicBool::new(false));
     let raft = openraft::Raft::new(
         id,
         config,
-        LedgerGrpcNetworkFactory::new(id),
+        PartitionedNetworkFactory::new(id, partitioned.clone()),
         log,
         state_machine.clone(),
     )
@@ -85,6 +210,7 @@ async fn spawn_node(id: u64) -> TestNode {
         raft,
         state_machine,
         server,
+        partitioned,
     }
 }
 
@@ -92,10 +218,11 @@ async fn restart_node(id: u64, dir: PathBuf, raft_addr: SocketAddr) -> TestNode 
     let log =
         LedgerLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
     let state_machine = LedgerStateMachine::open(dir.join("snapshot")).unwrap();
+    let partitioned = Arc::new(AtomicBool::new(false));
     let raft = openraft::Raft::new(
         id,
         test_config(),
-        LedgerGrpcNetworkFactory::new(id),
+        PartitionedNetworkFactory::new(id, partitioned.clone()),
         log,
         state_machine.clone(),
     )
@@ -108,6 +235,7 @@ async fn restart_node(id: u64, dir: PathBuf, raft_addr: SocketAddr) -> TestNode 
         raft,
         state_machine,
         server,
+        partitioned,
     }
 }
 
@@ -784,6 +912,169 @@ async fn reverted_uncommitted_tail_is_truncated() {
             "an uncommitted tail must never reach the state machine"
         );
     }
+
+    for node in nodes {
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
+}
+
+async fn deposit_units(nodes: &[TestNode], external_ref: u128) -> Fixed {
+    let amount = Fixed::from_units(1);
+    write_on_leader(
+        nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount,
+            external_ref,
+        },
+    )
+    .await;
+    amount
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rolling_restart_keeps_the_cluster_writable() {
+    let mut nodes = vec![
+        spawn_node(1).await,
+        spawn_node(2).await,
+        spawn_node(3).await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+
+    let mut units = 0;
+    let first = deposit_units(&nodes, 100).await;
+    units += 1;
+    wait_for_account(&nodes, 21, 1, first, Fixed::ZERO).await;
+
+    let followers = nodes
+        .iter()
+        .filter(|node| node.id != leader)
+        .map(|node| node.id)
+        .collect::<Vec<_>>();
+    for (index, id) in followers.iter().enumerate() {
+        let position = nodes.iter().position(|node| node.id == *id).unwrap();
+        let node = nodes.remove(position);
+        let dir = node.dir.clone();
+        let addr = node.server.addr;
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+
+        let _ = deposit_units(&nodes, 101 + index as u128).await;
+        units += 1;
+
+        let restarted = restart_node(*id, dir, addr).await;
+        nodes.push(restarted);
+        wait_for_account(&nodes, 21, 1, Fixed::from_units(units), Fixed::ZERO).await;
+    }
+
+    // The leader goes last: the remaining two voters must elect a replacement
+    // and accept a write while the old leader is down.
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+    let position = nodes.iter().position(|node| node.id == leader).unwrap();
+    let node = nodes.remove(position);
+    let dir = node.dir.clone();
+    let addr = node.server.addr;
+    node.raft.shutdown().await.unwrap();
+    node.server.shutdown().await;
+
+    let replacement = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+    assert_ne!(leader, replacement);
+    let _ = deposit_units(&nodes, 200).await;
+    units += 1;
+
+    let restarted = restart_node(leader, dir, addr).await;
+    nodes.push(restarted);
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(units), Fixed::ZERO).await;
+
+    for node in nodes {
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_leader_steps_down_and_rejoins() {
+    let mut nodes = vec![
+        spawn_node(1).await,
+        spawn_node(2).await,
+        spawn_node(3).await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+
+    write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(1),
+            external_ref: 400,
+        },
+    )
+    .await;
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(1), Fixed::ZERO).await;
+
+    // Isolate the leader: it can reach nobody, and nobody can reach it. The
+    // two followers still have a quorum and must elect a replacement.
+    let position = nodes.iter().position(|node| node.id == leader).unwrap();
+    let mut isolated = nodes.remove(position);
+    let isolated_addr = isolated.server.addr;
+    isolated.partitioned.store(true, Ordering::SeqCst);
+    isolated.server.shutdown().await;
+
+    let replacement = wait_for_leader(&nodes, Duration::from_secs(15)).await;
+    assert_ne!(leader, replacement);
+
+    write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(5),
+            external_ref: 401,
+        },
+    )
+    .await;
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(6), Fixed::ZERO).await;
+
+    // Heal the partition. The old leader must drop its term, become a
+    // follower of the replacement and apply the write it missed.
+    isolated.partitioned.store(false, Ordering::SeqCst);
+    isolated.server = spawn_server(isolated.raft.clone(), isolated_addr)
+        .await
+        .unwrap();
+    let isolated_id = isolated.id;
+    nodes.push(isolated);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let node = nodes.iter().find(|node| node.id == isolated_id).unwrap();
+        let metrics = node.raft.metrics().borrow_watched().clone();
+        if metrics.state == openraft::ServerState::Follower
+            && metrics.current_leader == Some(replacement)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the isolated leader did not rejoin as a follower"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(6), Fixed::ZERO).await;
 
     for node in nodes {
         node.raft.shutdown().await.unwrap();

@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
@@ -35,6 +37,23 @@ use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_LEASE_MS: u64 = 30_000;
+
+/// Stable-ish default worker id for a dispatcher process. The hostname makes
+/// replicas distinct; the pid keeps two local processes apart across restarts.
+pub fn default_worker_id() -> u64 {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_default();
+    let seed = format!("{hostname}:{}", std::process::id());
+    let hash = blake3::hash(seed.as_bytes());
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8-byte hash")).max(1)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
 
 /// One engine address for a ledger target.
 #[derive(Debug, Clone)]
@@ -155,6 +174,8 @@ pub struct Dispatcher {
     targets: HashMap<u64, TargetClient>,
     page_limit: u32,
     idle: Duration,
+    worker_id: u64,
+    lease_ms: u64,
     last_attempt: HashMap<(u128, OutboxKind), Instant>,
     stats: DispatchStats,
 }
@@ -175,9 +196,24 @@ impl Dispatcher {
             targets: clients,
             page_limit,
             idle,
+            worker_id: default_worker_id(),
+            lease_ms: DEFAULT_LEASE_MS,
             last_attempt: HashMap::new(),
             stats: DispatchStats::default(),
         })
+    }
+
+    /// Overrides the advisory lease identity and duration. A lease must outlive
+    /// one dispatch attempt (bounded by the engine RPC timeout and retries) or
+    /// another replica can duplicate the call before the first one completes.
+    pub fn with_lease(mut self, worker_id: u64, lease_ms: u64) -> Self {
+        self.worker_id = worker_id.max(1);
+        self.lease_ms = lease_ms.max(1);
+        self
+    }
+
+    pub fn worker_id(&self) -> u64 {
+        self.worker_id
     }
 
     pub fn stats(&self) -> DispatchStats {
@@ -185,12 +221,35 @@ impl Dispatcher {
     }
 
     /// Claims one page of pending outbox records and dispatches them.
+    ///
+    /// The claim distributes records across dispatcher replicas; it is not a
+    /// correctness barrier. If a worker dies, its leases expire and another
+    /// replica retries the same records. The engine client-order id and the
+    /// ledger bind/reject commands make the retry idempotent.
     pub async fn run_once(&mut self) -> Result<usize, DispatchError> {
-        let records = self
+        let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
+        let records = match self
             .ledger
-            .pending_outbox(self.page_limit)
+            .claim_outbox(
+                self.worker_id,
+                unix_ms(),
+                self.lease_ms,
+                self.page_limit,
+                &targets,
+            )
             .await
-            .map_err(ledger_error)?;
+        {
+            Ok(records) => records,
+            // Rolling upgrade compatibility: an older ledger has no claim RPC.
+            // Fall back to the shared pending page; dispatch stays idempotent.
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => self
+                .ledger
+                .pending_outbox(self.page_limit)
+                .await
+                .map_err(ledger_error)?,
+            Err(error) => return Err(ledger_error(error)),
+        };
         let scanned = records.len();
         for record in records {
             let key = (record.order_id, record.kind);

@@ -4,8 +4,8 @@
 //! The implemented slice covers the replicated state machine, order intents,
 //! holds, an in-ledger outbox, fill/batch settlement, engine event ingestion,
 //! snapshots, the gRPC API/Raft harness and the outbox recovery dispatcher.
-//! A durable dispatcher claim/lease, a separate clearing policy service and the
-//! PostgreSQL projector are added in later slices.
+//! The dispatcher uses a leader-only advisory claim/lease; a separate clearing
+//! policy service and the PostgreSQL projector are added in later slices.
 
 pub mod api;
 pub mod client;

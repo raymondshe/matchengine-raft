@@ -54,8 +54,8 @@ clearing policy service and the PostgreSQL projector are the next milestones. Th
 the same `(user, target, client_key)` and identical terms returns the original intent; a changed
 payload is rejected with `duplicate_client_key`. The engine submission is an idempotent outbox saga:
 
-1. the dispatcher reads `PendingOutbox`, calls the engine with the same client key and appends
-   `BindOrder` (accepted) or `RejectOrder` (definite failure);
+1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
+   the same client key and appends `BindOrder` (accepted) or `RejectOrder` (definite failure);
 2. `CancelIntent`/`AmendIntent` append their own outbox records; a cancel never releases the hold
    until the engine confirms a terminal event, and an amend reserves an increase before dispatch;
 3. `SettleFill` settles both order sides and fees in one entry, consumes the holds, advances
@@ -109,7 +109,7 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
 - Internal gRPC ledger API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`) using `bytes`/postcard payloads.
+  `PendingOutbox`, `ClaimOutbox`) using `bytes`/postcard payloads.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
   shutdown.
@@ -123,10 +123,14 @@ the postings, so a crash cannot advance the cursor without settling the page.
   ledger's cursor at the engine's current event tail, so a new ledger can join an engine that
   already has history instead of replaying orders it never reserved. The tail is read over the
   selected transport (`EventsStatus` over gRPC by default), so the gRPC worker never needs the
-  engine's HTTP port.
+  engine's HTTP port. A gRPC worker that receives `failed_precondition` from a former leader asks
+  `NodeStatus` for the new leader and reconnects before retrying the page.
 - `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
-  and the worker drains `PendingOutbox` through the gRPC `MatchEngineApi` with deterministic
-  `intent:<order_id>`, `cancel:<order_id>` and `amend:<order_id>` ids.
+  and the worker claims `PendingOutbox` pages with a short, leader-only advisory lease before
+  draining them through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`,
+  `cancel:<order_id>` and `amend:<order_id>` ids. The lease is process-local and not replicated;
+  another replica can reclaim after expiry, and the deterministic ids keep a retry idempotent.
+  `--worker-id` overrides the hostname/pid default and `--lease-ms` sets the lease duration.
 - `ledger-cli` for boundary administration: `deposit`, `seed` (top up a user range to a target
   balance per asset), `account` and `cursor`.
 - Leader-aware `LedgerClient`: follows a follower's `ForwardToLeader` hint, re-dials the leader's
@@ -146,8 +150,12 @@ Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrd
 `CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch` and
 `ApplyEngineEvents`.
 
-Not implemented yet: a durable dispatcher claim/lease (the current worker relies on engine and
-ledger idempotency), a separate clearing policy service, PostgreSQL projection/reconciliation and
+The dispatcher lease is deliberately advisory rather than a replicated per-record field: it
+distributes work while a leader is stable, and a leader change or worker restart may briefly
+duplicate a dispatch. Engine client-order ids and ledger idempotency make that safe, and avoiding a
+lease field keeps the snapshot/wire schema unchanged.
+
+Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
 an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
 status listener and the 3/5-voter profiles are implemented; the Raft `read_index`/lease read policy
 remains a throughput optimization.
@@ -194,7 +202,8 @@ partial seed converges instead of double-crediting. The external reference is de
 
 `k8s_control_plane/deploy/ledger-ha.yaml` is the OrbStack lab cell: three `ledger-ha` voters
 (API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one `ingestor` pointed at the
-engine's leader Service with `--start-at-tail`, and one `dispatcher`. The former single-voter
+engine's leader Service with `--start-at-tail`, and one `dispatcher`. The base policy has no broad
+node CIDR; the OrbStack lab also applies `ledger-ha-lab.yaml`. The former single-voter
 `ledger.yaml` cell has been removed. The image is `ledger/docker/k8s.Dockerfile` (build from the
 repository root because the crate has a path dependency on `match_engine`).
 
@@ -228,6 +237,7 @@ recreated voter does not keep the cached image.
 ```shell
 docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
   -t matchengine-ledger:arm64-v6 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 # OnDelete: roll one voter at a time and wait for it to be Ready between deletions.
 kubectl -n match-eu-1 delete pod ledger-ha-2
@@ -245,13 +255,15 @@ recommended because it tolerates the same one failure as 2/3 with a larger quoru
 the stateless API/BFF/clearing tiers only; never scale the ledger StatefulSet, because membership
 is an explicit Raft operation.
 
-The lab NetworkPolicy allows the OrbStack node/pod CIDR (`192.168.194.0/24`) for kubelet probes and
-same-node voter traffic; a production overlay must replace that allowance with the cluster's
-node/CNI policy. Live-validated on OrbStack: leader pod deleted and recreated on its PVC, a direct
+The base NetworkPolicy has no broad node CIDR. The OrbStack lab overlay (`ledger-ha-lab.yaml`)
+allows the node/pod CIDR (`192.168.194.0/24`) for kubelet probes and same-node voter traffic; a
+production cluster adds its own node/CNI CIDR only if its CNI evaluates kubelet probes against
+NetworkPolicy. The base also admits the `match-observability` namespace to the status listener
+(7102) for scrapes. Live-validated on OrbStack: leader pod deleted and recreated on its PVC, a direct
 follower deposit redirected to the leader and replicated to all three voters, an `OnDelete` roll of
 all three with the account preserved, and the PDB allowed one voluntary disruption. The five-voter
-cell bootstrapped 5/5, moved leadership with `ledger-cli transfer-leader`, and committed a deposit
-while two followers were frozen (3/5); resuming them converged all five.
+cell bootstrapped 5/5 and moved leadership with `ledger-cli transfer-leader`; the isolated-leader
+and rejoin path is covered deterministically by the 3-voter partition test.
 
 
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and

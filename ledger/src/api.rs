@@ -51,6 +51,7 @@ use pb::InitRequest;
 use pb::Member;
 use pb::OrderRequest;
 use pb::OrderResponse;
+use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
 use pb::SequenceRequest;
@@ -189,6 +190,32 @@ impl LedgerApi for LedgerApiService {
     ) -> Result<Response<OutboxResponse>, Status> {
         let limit = request.get_ref().limit.clamp(1, 4096) as usize;
         let records = self.state_machine.pending_outbox(limit).await;
+        let mut buffer = Vec::with_capacity(records.len() * 32);
+        encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OutboxResponse { payload: buffer }))
+    }
+
+    async fn claim_outbox(
+        &self,
+        request: Request<OutboxClaimRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(metrics.id) {
+            return Err(self.leader_redirect("not leader".to_string()));
+        }
+        let request = request.get_ref();
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let lease_ms = request.lease_ms.clamp(1, 300_000);
+        let records = self
+            .state_machine
+            .claim_outbox(
+                request.worker,
+                request.now_ms,
+                lease_ms,
+                limit,
+                &request.targets,
+            )
+            .await;
         let mut buffer = Vec::with_capacity(records.len() * 32);
         encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OutboxResponse { payload: buffer }))

@@ -162,25 +162,40 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     );
     assert_eq!(ledger.pending_outbox(10).await.unwrap().len(), 1);
 
-    let mut dispatcher = Dispatcher::new(
-        ledger,
-        HashMap::from([(
-            1,
-            EngineTarget {
-                http_addr: ENGINE_ADDR.to_string(),
-                engine_id: 1,
-            },
-        )]),
+    let targets = HashMap::from([(
+        1,
+        EngineTarget {
+            http_addr: ENGINE_ADDR.to_string(),
+            engine_id: 1,
+        },
+    )]);
+    let mut first = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets.clone(),
         16,
         Duration::from_millis(50),
     )
-    .unwrap();
-    let scanned = dispatcher.run_once().await.unwrap();
-    assert_eq!(scanned, 1);
-    assert_eq!(dispatcher.stats().submitted, 1);
+    .unwrap()
+    .with_lease(101, 5_000);
+    let mut second = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(202, 5_000);
 
-    // The dispatcher owns the ledger client; inspect the engine and reopen the
-    // ledger API for the bound state.
+    // Two recovery replicas run at once. The advisory claim gives the record
+    // to exactly one of them; the other must not duplicate the engine write.
+    let (first_scanned, second_scanned) = tokio::join!(first.run_once(), second.run_once());
+    assert_eq!(
+        first_scanned.unwrap() + second_scanned.unwrap(),
+        1,
+        "exactly one dispatcher should claim the pending record"
+    );
+    assert_eq!(first.stats().submitted + second.stats().submitted, 1);
+
     let raw = engine_client
         .read(&"orderbook_orders".to_string())
         .await
@@ -195,8 +210,9 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     assert_eq!(view.order.engine_sequence, Some(0));
     assert!(check.pending_outbox(10).await.unwrap().is_empty());
 
-    // A second dispatcher pass is a no-op and does not create a second order.
-    let scanned = dispatcher.run_once().await.unwrap();
+    // A second pass from either replica is a no-op and does not create a
+    // second order.
+    let scanned = first.run_once().await.unwrap() + second.run_once().await.unwrap();
     assert_eq!(scanned, 0);
     let raw = engine_client
         .read(&"orderbook_orders".to_string())

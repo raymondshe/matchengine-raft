@@ -15,6 +15,9 @@ service LedgerApi {
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
   rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
+  // Leader-only advisory claim for dispatcher replicas. Claim state is
+  // in-memory and is not part of the Raft log or snapshot.
+  rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
   // Bootstrap and membership administration. These are leader-routed and must
   // be reachable only from the operator/admin network.
   rpc Init(InitRequest) returns (AdminReply);
@@ -60,6 +63,19 @@ message OutboxRequest {
 message OutboxResponse {
   // Versioned postcard `Vec<OutboxRecord>`.
   bytes payload = 1;
+}
+
+message OutboxClaimRequest {
+  // Stable id of the dispatcher process. A claimant may renew its own lease.
+  uint64 worker = 1;
+  // Caller wall clock in Unix milliseconds; the lease is deterministic because
+  // the value travels in the request rather than being read during apply.
+  uint64 now_ms = 2;
+  // Lease length in milliseconds (clamped by the server).
+  uint64 lease_ms = 3;
+  uint32 limit = 4;
+  // Optional target filter; empty means every configured target.
+  repeated uint64 targets = 5;
 }
 
 message SequenceRequest {

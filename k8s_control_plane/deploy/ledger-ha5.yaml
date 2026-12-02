@@ -2,10 +2,13 @@
 #
 # This is an optional cell separate from the three-voter `ledger-ha` cell in
 # `ledger-ha.yaml`; it uses ports 7200/7201 and is not deployed in the OrbStack
-# lab, which keeps the 3-voter cell to save resources. The production cell is a StatefulSet with one PVC per voter, a PDB and
-# anti-affinity; the API Service selects every voter and the leader-aware
+# lab, which keeps the 3-voter cell to save resources. The production cell is a StatefulSet with
+# one PVC per voter, a PDB and anti-affinity; the API Service selects every voter and the leader-aware
 # `LedgerClient` follows a follower's `ForwardToLeader` hint to the leader's
 # pod API address.
+#
+# The base policy has no broad node CIDR; a production cluster adds its node/CNI
+# CIDR only if its CNI evaluates kubelet probes against NetworkPolicy.
 #
 # Bootstrap: only ordinal 0 calls `--init`. The other voters start with empty
 # stores and receive the initial membership entry from the leader. The headless
@@ -97,19 +100,6 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # The OrbStack CNI delivers kubelet probes and same-node pod traffic from
-    # the node/pod CIDR. Production overlays should replace this allowance with
-    # the cluster's node/CNI policy.
-    - from:
-        - ipBlock:
-            cidr: 192.168.194.0/24
-      ports:
-        - port: 7200
-          protocol: TCP
-        - port: 7201
-          protocol: TCP
-        - port: 7202
-          protocol: TCP
     # Voters: API and Raft.
     - from:
         - podSelector:
@@ -136,6 +126,14 @@ spec:
               app.kubernetes.io/name: match-order-system
       ports:
         - port: 7200
+          protocol: TCP
+    # Monitoring scrapes the status listener.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: match-observability
+      ports:
+        - port: 7202
           protocol: TCP
 ---
 apiVersion: apps/v1
@@ -198,7 +196,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha5
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v6
+          image: matchengine-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

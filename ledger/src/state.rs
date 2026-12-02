@@ -121,6 +121,10 @@ pub struct LedgerState {
     orders: FxHashMap<OrderId, OrderIntent>,
     client_orders: FxHashMap<(UserId, TargetId, ClientKey), OrderId>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
+    /// Advisory dispatcher leases. Deliberately excluded from the canonical
+    /// snapshot: a lease is process-local coordination, and a new leader must
+    /// be able to reclaim stuck records immediately after failover.
+    outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
     seen_external: FxHashSet<(u8, ExternalRef)>,
     /// `event -> payload hash` for fill idempotency.
     seen_fills: FxHashMap<FillKey, u64>,
@@ -133,6 +137,15 @@ pub struct LedgerState {
     seq: u64,
 }
 
+/// A short advisory claim held by one dispatcher. Leases are intentionally not
+/// replicated: they only distribute work while a leader is stable, and every
+/// dispatch is idempotent at the engine and in the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxLease {
+    pub owner: u64,
+    pub expires_at_ms: u64,
+}
+
 /// Cheap scalar view of the replicated state for the status listener.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LedgerStats {
@@ -141,6 +154,8 @@ pub struct LedgerStats {
     pub holds: usize,
     pub orders: usize,
     pub outbox: usize,
+    /// Active advisory dispatcher claims in this process.
+    pub outbox_leases: usize,
 }
 
 impl LedgerState {
@@ -157,6 +172,7 @@ impl LedgerState {
             holds: self.holds.len(),
             orders: self.orders.len(),
             outbox: self.outbox.len(),
+            outbox_leases: self.outbox_leases.len(),
         }
     }
 
@@ -239,6 +255,58 @@ impl LedgerState {
         records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
         records.truncate(limit);
         records
+    }
+
+    /// Claims up to `limit` pending outbox records for `worker`.
+    ///
+    /// A record is claimable when it has no lease, its lease belongs to the
+    /// same worker (renewal), or its lease has expired at `now_ms`. The lease
+    /// expiry is saturated so a hostile `now_ms` cannot overflow it.
+    pub fn claim_outbox(
+        &mut self,
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let expires_at_ms = now_ms.saturating_add(lease_ms);
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| record.state == OutboxState::Pending)
+            .filter(|record| {
+                targets.is_empty()
+                    || self
+                        .orders
+                        .get(&record.order_id)
+                        .is_some_and(|order| targets.contains(&order.target))
+            })
+            .filter(|record| {
+                self.outbox_leases
+                    .get(&(record.order_id, record.kind))
+                    .is_none_or(|lease| lease.owner == worker || lease.expires_at_ms <= now_ms)
+            })
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        for record in &records {
+            self.outbox_leases.insert(
+                (record.order_id, record.kind),
+                OutboxLease {
+                    owner: worker,
+                    expires_at_ms,
+                },
+            );
+        }
+        records
+    }
+
+    /// Returns the current lease for a record, if any. Used by tests and the
+    /// dispatcher status surface; leases never enter the canonical state.
+    pub fn outbox_lease(&self, order_id: OrderId, kind: OutboxKind) -> Option<OutboxLease> {
+        self.outbox_leases.get(&(order_id, kind)).copied()
     }
 
     pub fn available(&self, user: UserId, asset: AssetId) -> Fixed {
@@ -509,6 +577,7 @@ impl LedgerState {
         self.orders.insert(order_id, order);
         self.client_orders
             .insert((user, target, client_key), order_id);
+        self.outbox_leases.remove(&(order_id, OutboxKind::Submit));
         self.outbox.insert(
             (order_id, OutboxKind::Submit),
             OutboxRecord {
@@ -550,6 +619,7 @@ impl LedgerState {
         order.updated_seq = seq;
         let updated = *order;
         let outcome = self.intent_outcome(&updated);
+        self.outbox_leases.remove(&(order_id, OutboxKind::Cancel));
         self.outbox.insert(
             (order_id, OutboxKind::Cancel),
             OutboxRecord {
@@ -644,6 +714,7 @@ impl LedgerState {
         order.updated_seq = seq;
         let updated = *order;
         let outcome = self.intent_outcome(&updated);
+        self.outbox_leases.remove(&(order_id, OutboxKind::Amend));
         self.outbox.insert(
             (order_id, OutboxKind::Amend),
             OutboxRecord {
@@ -1387,6 +1458,9 @@ impl LedgerState {
         if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
             record.state = state;
         }
+        if state != OutboxState::Pending {
+            self.outbox_leases.remove(&(order_id, kind));
+        }
     }
 
     fn intent_outcome(&self, order: &OrderIntent) -> LedgerOutcome {
@@ -1739,6 +1813,7 @@ impl LedgerState {
                 Default::default(),
             ),
             outbox: FxHashMap::with_capacity_and_hasher(canonical.outbox.len(), Default::default()),
+            outbox_leases: FxHashMap::default(),
             seen_external: FxHashSet::with_capacity_and_hasher(
                 canonical.seen_external.len(),
                 Default::default(),
@@ -2042,6 +2117,42 @@ mod tests {
             }
         );
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn outbox_claim_is_exclusive_until_expiry_and_clears_on_completion() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_buy(&mut state, 101, 901, 7, 100, 10, 1_000);
+
+        let first = state.claim_outbox(11, 1_000, 500, 10, &[1]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            state.outbox_lease(100, OutboxKind::Submit).unwrap().owner,
+            11
+        );
+        assert!(state.claim_outbox(12, 1_100, 500, 10, &[1]).is_empty());
+        assert_eq!(state.claim_outbox(11, 1_100, 500, 10, &[1]).len(), 2);
+        assert!(state.claim_outbox(12, 1_100, 500, 10, &[2]).is_empty());
+
+        let expired = state.claim_outbox(12, 1_600, 500, 10, &[1]);
+        assert_eq!(expired.len(), 2);
+        assert_eq!(
+            state.outbox_lease(100, OutboxKind::Submit).unwrap().owner,
+            12
+        );
+
+        let bound = state.apply(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 1,
+        });
+        assert!(bound.is_ok());
+        assert!(state.outbox_lease(100, OutboxKind::Submit).is_none());
+        assert!(state.outbox_lease(101, OutboxKind::Submit).is_some());
+        assert_eq!(state.claim_outbox(12, 1_700, 500, 10, &[1]).len(), 1);
         state.validate().unwrap();
     }
 

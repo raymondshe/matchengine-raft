@@ -156,6 +156,23 @@ impl LedgerStateMachine {
         self.inner.lock().await.state.pending_outbox(limit)
     }
 
+    /// Claims pending outbox records for one dispatcher. Lease state lives only
+    /// in this process and is intentionally absent from snapshots.
+    pub async fn claim_outbox(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .claim_outbox(worker, now_ms, lease_ms, limit, targets)
+    }
+
     async fn build_snapshot_inner(
         &mut self,
     ) -> io::Result<SnapshotOf<LedgerTypeConfig, Arc<[u8]>>> {

@@ -16,6 +16,7 @@ use crate::api::pb::CursorRequest;
 use crate::api::pb::InitRequest;
 use crate::api::pb::Member;
 use crate::api::pb::OrderRequest;
+use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitRequest;
@@ -246,8 +247,23 @@ impl LedgerClient {
             asset,
             min_seq,
         };
-        let mut client = self.read_client().await;
-        match client.get_account(request).await {
+        if let Some(mut client) = self.cached_leader().await {
+            match client.get_account(request).await {
+                Ok(response) => {
+                    return decode_value(&response.into_inner().payload).map_err(ClientError::Wire);
+                }
+                Err(status) => {
+                    let follow = Self::is_not_leader(&status);
+                    self.clear_leader().await;
+                    if !follow && status.code() != tonic::Code::Unavailable {
+                        return Err(ClientError::Status(status));
+                    }
+                }
+            }
+        }
+
+        let mut base = self.inner.clone();
+        match base.get_account(request).await {
             Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
             Err(status) => {
                 let mut leader = self.redirect_leader(status).await?;
@@ -313,6 +329,55 @@ impl LedgerClient {
         let mut inner = self.read_client().await;
         let response = inner.pending_outbox(OutboxRequest { limit }).await?;
         decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+    }
+
+    /// Claims one page of pending outbox records for this dispatcher. Claims
+    /// are leader-only and advisory; the client follows one leader hint.
+    pub async fn claim_outbox(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        targets: &[u64],
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        let request = OutboxClaimRequest {
+            worker,
+            now_ms,
+            lease_ms,
+            limit,
+            targets: targets.to_vec(),
+        };
+        // A cached leader may have been deleted by a rollout. Drop it on
+        // `Unavailable` and re-resolve through the configured Service, matching
+        // the submit path.
+        if let Some(mut client) = self.cached_leader().await {
+            match client.claim_outbox(request.clone()).await {
+                Ok(response) => {
+                    return decode_value(&response.into_inner().payload).map_err(ClientError::Wire);
+                }
+                Err(status) => {
+                    let follow = Self::is_not_leader(&status);
+                    self.clear_leader().await;
+                    if !follow && status.code() != tonic::Code::Unavailable {
+                        return Err(ClientError::Status(status));
+                    }
+                }
+            }
+        }
+
+        let mut base = self.inner.clone();
+        match base.claim_outbox(request.clone()).await {
+            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Err(status) => {
+                let mut leader = self.redirect_leader(status).await?;
+                let response = leader.claim_outbox(request).await?;
+                let records =
+                    decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                *self.leader.write().await = Some(LeaderClient { client: leader });
+                Ok(records)
+            }
+        }
     }
 
     /// Initializes a fresh cluster. Requires the full voter set; the ledger API

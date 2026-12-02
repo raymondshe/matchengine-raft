@@ -93,27 +93,68 @@ impl EngineEventSource for MatchEngineClient<MatchEngineTypeConfig> {
 
 /// gRPC `StreamEvents` source. Payloads are postcard pages; the source opens a
 /// fresh one-page stream per call so each page re-anchors on the current leader.
+/// The engine rejects a stream on a follower with `failed_precondition`; the
+/// source then asks the same node's `NodeStatus` for the new leader and
+/// reconnects before retrying the page once.
 pub struct GrpcEventSource {
+    /// Service or pod address supplied at startup; also the fallback when the
+    /// current connection dies before it can report a leader.
+    bootstrap_raft_addr: String,
     raft_addr: String,
     client: EventServiceClient<Channel>,
 }
 
+fn event_client(raft_addr: &str) -> Result<EventServiceClient<Channel>, IngestError> {
+    let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
+        .map_err(|error| IngestError::Engine(error.to_string()))?
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5));
+    Ok(EventServiceClient::new(endpoint.connect_lazy())
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE))
+}
+
+fn engine_api_client(raft_addr: &str) -> Result<MatchEngineApiClient<Channel>, IngestError> {
+    let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
+        .map_err(|error| IngestError::Engine(error.to_string()))?
+        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5));
+    Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE))
+}
+
+/// Asks one engine node which node is the current Raft leader. Returns the
+/// leader's derived gRPC address. Any transport or decode failure is treated as
+/// "no hint" so the caller can fall back to its bootstrap Service.
+async fn leader_hint(raft_addr: &str) -> Option<String> {
+    let mut client = engine_api_client(raft_addr).ok()?;
+    let reply = client
+        .node_status(matchengine_raft::network::grpc::pb::Empty {})
+        .await
+        .ok()?
+        .into_inner();
+    if reply.leader_addr.is_empty() {
+        return None;
+    }
+    matchengine_raft::network::raft_addr_from_http(&reply.leader_addr).ok()
+}
+
 impl GrpcEventSource {
     /// Connects to the engine's gRPC listener derived from its HTTP address.
+    /// The configured address may be a leader-only Service; when it reports a
+    /// different leader the source connects there directly.
     pub async fn connect(engine_http_addr: &str) -> Result<Self, IngestError> {
-        let raft_addr = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
+        let bootstrap = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
             .map_err(IngestError::Engine)?;
-        let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
-            .map_err(|error| IngestError::Engine(error.to_string()))?
-            .timeout(Duration::from_secs(5))
-            .connect()
+        let raft_addr = leader_hint(&bootstrap)
             .await
-            .map_err(|error| IngestError::Engine(error.to_string()))?;
+            .unwrap_or_else(|| bootstrap.clone());
+        let client = event_client(&raft_addr)?;
         Ok(Self {
+            bootstrap_raft_addr: bootstrap,
             raft_addr,
-            client: EventServiceClient::new(endpoint)
-                .max_decoding_message_size(MAX_MESSAGE_SIZE)
-                .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            client,
         })
     }
 
@@ -121,21 +162,47 @@ impl GrpcEventSource {
         &self.raft_addr
     }
 
+    /// Replaces the event channel after a leadership change. The current node is
+    /// asked for a hint first; if it is unreachable, a fresh connection to the
+    /// bootstrap Service lets Kubernetes route to the new leader.
+    async fn reconnect(&mut self) -> Result<(), IngestError> {
+        let hinted = leader_hint(&self.raft_addr).await;
+        let target = hinted.unwrap_or_else(|| self.bootstrap_raft_addr.clone());
+        self.client = event_client(&target)?;
+        self.raft_addr = target;
+        Ok(())
+    }
+
+    async fn stream_page(
+        &mut self,
+        request: StreamEventsRequest,
+        wait_ms: u64,
+    ) -> Result<EventsResponse, tonic::Status> {
+        let mut stream = self.client.stream_events(request).await?.into_inner();
+        let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
+        match tokio::time::timeout(wait, stream.message()).await {
+            Ok(Ok(Some(page))) => matchengine_raft::network::grpc::decode_event_page(&page.payload)
+                .map_err(|error| tonic::Status::internal(error.to_string())),
+            Ok(Ok(None)) => Err(tonic::Status::unavailable(
+                "event stream closed without a page",
+            )),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(tonic::Status::deadline_exceeded(
+                "event stream timed out waiting for a page",
+            )),
+        }
+    }
+
     /// Reads the engine's retained-event tail over the gRPC
-    /// `MatchEngineApi.EventsStatus` RPC. Point this at the leader (for example
-    /// a `<shard>-leader` Service); a follower reports its local applied tail.
+    /// `MatchEngineApi.EventsStatus` RPC. The call follows the reported leader
+    /// so a fresh ledger starts at the leader's applied tail.
     pub async fn tail(engine_http_addr: &str) -> Result<Option<EventId>, IngestError> {
-        let raft_addr = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
+        let bootstrap = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
             .map_err(IngestError::Engine)?;
-        let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
-            .map_err(|error| IngestError::Engine(error.to_string()))?
-            .timeout(Duration::from_secs(5))
-            .connect()
+        let raft_addr = leader_hint(&bootstrap)
             .await
-            .map_err(|error| IngestError::Engine(error.to_string()))?;
-        let mut client = MatchEngineApiClient::new(endpoint)
-            .max_decoding_message_size(MAX_MESSAGE_SIZE)
-            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+            .unwrap_or_else(|| bootstrap.clone());
+        let mut client = engine_api_client(&raft_addr)?;
         let reply = client
             .events_status(matchengine_raft::network::grpc::pb::Empty {})
             .await
@@ -163,23 +230,22 @@ impl EngineEventSource for GrpcEventSource {
             wait_ms: Some(wait_ms as u32),
             max_pages: Some(1),
         };
-        let mut stream = self
-            .client
-            .stream_events(request)
-            .await
-            .map_err(|error| IngestError::Engine(error.to_string()))?
-            .into_inner();
-        let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
-        match tokio::time::timeout(wait, stream.message()).await {
-            Ok(Ok(Some(page))) => matchengine_raft::network::grpc::decode_event_page(&page.payload)
-                .map_err(|error| IngestError::Engine(error.to_string())),
-            Ok(Ok(None)) => Err(IngestError::Engine(
-                "event stream closed without a page".to_string(),
-            )),
-            Ok(Err(error)) => Err(IngestError::Engine(error.to_string())),
-            Err(_) => Err(IngestError::Engine(
-                "event stream timed out waiting for a page".to_string(),
-            )),
+        match self.stream_page(request, wait_ms).await {
+            Ok(page) => Ok(page),
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::FailedPrecondition | tonic::Code::Unavailable
+                ) =>
+            {
+                self.reconnect()
+                    .await
+                    .map_err(|error| IngestError::Engine(error.to_string()))?;
+                self.stream_page(request, wait_ms)
+                    .await
+                    .map_err(|error| IngestError::Engine(error.to_string()))
+            }
+            Err(status) => Err(IngestError::Engine(status.to_string())),
         }
     }
 }

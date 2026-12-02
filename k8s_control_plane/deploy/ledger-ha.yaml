@@ -12,6 +12,7 @@
 # stores and receive the initial membership entry from the leader. The headless
 # Service publishes not-ready addresses so the members resolve during bootstrap.
 #
+#   kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 #   kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 #   kubectl -n match-eu-1 rollout status statefulset/ledger-ha --timeout=180s
 #   kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
@@ -27,6 +28,12 @@
 # recommended: it tolerates the same one failure as 2/3 with a larger write
 # quorum and more replicas. The status listener serves `/health`, `/ready` and
 # `/metrics` on 7102 for the probes.
+#
+# Node access: this base policy intentionally has no lab node CIDR. OrbStack
+# applies `ledger-ha-lab.yaml` for the node/pod CIDR that delivers kubelet
+# probes and same-node traffic. A production cluster should add its own
+# node/CNI CIDR on 7100-7102 only if its CNI evaluates kubelet probes against
+# NetworkPolicy; do not reuse the OrbStack CIDR.
 apiVersion: v1
 kind: Service
 metadata:
@@ -98,19 +105,6 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # The OrbStack CNI delivers kubelet probes and same-node pod traffic from
-    # the node/pod CIDR. Production overlays should replace this allowance with
-    # the cluster's node/CNI policy.
-    - from:
-        - ipBlock:
-            cidr: 192.168.194.0/24
-      ports:
-        - port: 7100
-          protocol: TCP
-        - port: 7101
-          protocol: TCP
-        - port: 7102
-          protocol: TCP
     # Voters: API and Raft.
     - from:
         - podSelector:
@@ -137,6 +131,15 @@ spec:
               app.kubernetes.io/name: match-order-system
       ports:
         - port: 7100
+          protocol: TCP
+    # Monitoring scrapes the status listener. The namespace label is set by
+    # Kubernetes; adjust it if the monitoring stack lives elsewhere.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: match-observability
+      ports:
+        - port: 7102
           protocol: TCP
 ---
 apiVersion: apps/v1
@@ -199,7 +202,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v6
+          image: matchengine-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -311,7 +314,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ingestor
-          image: matchengine-ledger:arm64-v6
+          image: matchengine-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/ingestor
@@ -374,7 +377,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dispatcher
-          image: matchengine-ledger:arm64-v6
+          image: matchengine-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/dispatcher

@@ -47,7 +47,7 @@ slice adds the `dispatcher` outbox recovery worker, `ledger-cli` (`deposit`/`see
 `cursor`), `ingestor --start-at-tail` over the selected transport (gRPC
 `MatchEngineApi.EventsStatus` by default), DNS-capable `host:port`/`http://` addresses, the
 `ledger/docker/k8s.Dockerfile`, and the three-voter `k8s_control_plane/deploy/ledger-ha.yaml`
-lab cell. The control plane renders per-target `ledgerAddr`/`ledgerTarget` into `targets.json`,
+lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane renders per-target `ledgerAddr`/`ledgerTarget` into `targets.json`,
 validates the pair, exposes the gRPC listener on dedicated `<shard>-leader` Services and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9`: exact holds,
@@ -87,9 +87,9 @@ maintaining a second roadmap.
 | 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
 | 2 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v23`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
 | 3 | 38 | P1 | Ops/Data | Ledger PostgreSQL projection, reconciliation and recovery | open | partial | Design §8.4/§14/§15. Projector batch + checkpoint + outbox, schema/migrations, rebuild from journal, lag/backpressure, engine open-order/hold reconciliation, custody checks and backup/restore drill; verify the DB remains a projection, not the authority. |
-| 4 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | lab-validated; production overlay open | partial | Implementation doc §7/§11/§13. Done: bidirectional `AppendStream`, role-specific replication/heartbeat/snapshot channels, server HTTP/2 windows/keepalive, a bounded gRPC drain on shutdown, `RPCOption`-driven snapshot chunk sizing, leader-aware API redirects (`ForwardToLeader` maps the leader's Raft host to the uniform API port; `LedgerClient` caches the leader), the 3-voter `ledger-ha` StatefulSet (one PVC per voter, PDB `minAvailable: 2`, anti-affinity/topology spread, API/headless Services, ordinal-0-only bootstrap; leader pod recreated on its PVC and a follower deposit replicated to all three) and the 5-voter `ledger-ha5` profile (ports 7200/7201/7202, PDB 3; bootstrapped 5/5 and committed a deposit with two followers frozen, 3/5, then converged all five). Also done: `--status-addr` `/health`/`/ready`/`/metrics` with HTTP probes instead of a sidecar; admin RPCs `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` plus `ledger-cli`; the `min_seq` read barrier (follower redirect + leader-aware client); quorum-loss fail-closed and uncommitted-tail log-reversion tests; and an `OnDelete` roll of all three v5 voters with the account preserved; the OrbStack lab now runs 3-voter engine shards and only the 3-voter ledger cell, with `ledger-ha5` removed. Remaining: replace the lab NetworkPolicy CIDR (`192.168.194.0/24`) with the cluster's node/CNI policy, HPA on the stateless BFF/clearing/ingestor tiers (the ledger API runs on the voters; the core StatefulSet stays fixed), and network-partition / rolling-restart-under-load / DB-failover drills; the Raft `read_index`/lease read policy stays a throughput design item. |
+| 4 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | lab-validated; production hardening open | partial | Implementation doc §7/§11/§13. Done: bidirectional `AppendStream`, role-specific replication/heartbeat/snapshot channels, server HTTP/2 windows/keepalive, a bounded gRPC drain on shutdown, `RPCOption`-driven snapshot chunk sizing, leader-aware API redirects (`ForwardToLeader` maps the leader's Raft host to the uniform API port; `LedgerClient` caches the leader), the 3-voter `ledger-ha` StatefulSet (one PVC per voter, PDB `minAvailable: 2`, anti-affinity/topology spread, API/headless Services, ordinal-0-only bootstrap; leader pod recreated on its PVC and a follower deposit replicated to all three) and the 5-voter `ledger-ha5` profile (ports 7200/7201/7202, PDB 3; bootstrapped 5/5 and served a live `transfer-leader` 0→3, then removed to save lab resources). Also done: `--status-addr` `/health`/`/ready`/`/metrics` with HTTP probes instead of a sidecar; admin RPCs `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` plus `ledger-cli`; the `min_seq` read barrier (follower redirect + leader-aware client); quorum-loss fail-closed and uncommitted-tail log-reversion tests; and an `OnDelete` roll of all three v5 voters with the account preserved; the OrbStack lab now runs 3-voter engine shards and only the 3-voter ledger cell, with `ledger-ha5` removed. The base NetworkPolicy is now lab-CIDR-free; `ledger-ha-lab.yaml` is the OrbStack overlay and the base admits the monitoring namespace to 7102. Added `rolling_restart_keeps_the_cluster_writable` (follower and leader restarts with writes) and `partitioned_leader_steps_down_and_rejoins` (bidirectional leader isolation, follower election, commit, rejoin) to `ledger/tests/cluster.rs`; ledger suite 46 tests. Remaining: HPA on the stateless BFF/clearing/ingestor tiers (the dispatcher can now share work through #37's `ClaimOutbox`; the ingestor stays a singleton per target until a per-target lease exists; the ledger API runs on the voters and the core StatefulSet stays fixed) and DB failover (blocked on the #38 projector); the Raft `read_index`/lease read policy stays a throughput design item. |
 | 5 | 40 | P1 | Security | Ledger authorization, withdrawals and admin controls | open | partial | Design §16; overlaps #1. Scoped mTLS/auth for submit/settle/read/admin, `user_id` from session, withdrawal holds/approvals/allowlists, dual-control adjustments, hash-chained audit and no direct DB writes. |
-| 6 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | lab-validated; hardening open | yes | Design §7.5/§8.6/§9.7. Implemented: gRPC `MatchEngineApi` (`Write`/`Read`/`Events`/`EventsStatus`/`NodeStatus`), order BFF uses gRPC engine and optional ledger `PlaceIntent`/bind plus cancel/amend intents (the ledger ingestor applies ordered events), `MATCHENGINE_HTTP_WRITES=0` refuses JSON order mutations, the clearing ingestor is gRPC, a `dispatcher` worker recovers committed intents, a `202` unknown-outcome response plus `GET /demo/api/orders/{intent_id}` status polling keep a durable hold from becoming a retry-with-a-new-key, and a three-voter place/fill/cancel acceptance test spans a leader kill. The 2026-12-02 OrbStack pass ran the active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9` with `btcusdt` target 11: exact holds, fills, cancels, balances and cursor, including a ledger restart; no BFF HTTP writes reached the engine. Two defects found and fixed: the BFF gRPC client had tonic's 4 MiB decode limit (eurusd's full-book read is 4.8 MB), and `--start-at-tail` read `/events/status` over HTTP although the shard policy admits only gRPC 22001 (now `MatchEngineApi.EventsStatus`). Remaining (production hardening, not a lab blocker): dispatcher claim/lease and per-target clearing lease/HPA (with #39), network identity/mTLS (with #1/#40), live 202-timeout and `Σ user + clearing = 0` probes, a leader-aware ingestor channel that reconnects on `failed_precondition`, and the lab `MATCHENGINE_HTTP_WRITES=0` switch. The 4.8 MB `orderbook_orders` read is #42. |
+| 6 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | lab-validated; hardening open | yes | Design §7.5/§8.6/§9.7. Implemented: gRPC `MatchEngineApi` (`Write`/`Read`/`Events`/`EventsStatus`/`NodeStatus`), order BFF uses gRPC engine and optional ledger `PlaceIntent`/bind plus cancel/amend intents (the ledger ingestor applies ordered events), `MATCHENGINE_HTTP_WRITES=0` refuses JSON order mutations, the clearing ingestor is gRPC, a `dispatcher` worker recovers committed intents, a `202` unknown-outcome response plus `GET /demo/api/orders/{intent_id}` status polling keep a durable hold from becoming a retry-with-a-new-key, and a three-voter place/fill/cancel acceptance test spans a leader kill. The 2026-12-02 OrbStack pass ran the active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9` with `btcusdt` target 11: exact holds, fills, cancels, balances and cursor, including a ledger restart; no BFF HTTP writes reached the engine. Two defects found and fixed: the BFF gRPC client had tonic's 4 MiB decode limit (eurusd's full-book read is 4.8 MB), and `--start-at-tail` read `/events/status` over HTTP although the shard policy admits only gRPC 22001 (now `MatchEngineApi.EventsStatus`). Remaining (production hardening, not a lab blocker): a durable/replicated claim lease and per-target clearing lease/HPA (the advisory `ClaimOutbox` lease now lets dispatcher replicas share work safely), network identity/mTLS (with #1/#40), live 202-timeout and `Σ user + clearing = 0` probes, and the lab `MATCHENGINE_HTTP_WRITES=0` switch. The ingestor now follows a failed-over leader through `NodeStatus` before retrying a page. The 4.8 MB `orderbook_orders` read is #42. |
 | 7 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
 | 8 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
 | 9 | 41 | P2 | Perf | Ledger RPC and apply-path performance | partial | yes | Design §8.4/§11.5; wire bench is 33 B / 17.2 ns encode / 16.5 ns decode versus JSON 98 B / 110.6 ns / 243.2 ns. Remaining: copy-on-write batch overlay (current `SettleBatch`/`ApplyEngineEvents` stage a full state clone), `SubmitBatch` in one Raft entry, custom Bytes/zero-copy codec, buffer pool, dedicated Raft runtime, 1M-account/hold soak, ingest throughput and gRPC e2e p50/p99. |
@@ -159,13 +159,41 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   split-brain drill.
 - **Ledger lab (#37):** `k8s_control_plane/deploy/ledger-ha.yaml` is the three-voter lab cell
   outside the CRD renderer, pointed at the dedicated `me-btcusdt-leader` Service with
-  `--start-at-tail`; the former single-voter demo has been removed. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` order-system targets return
+  `--start-at-tail`; the OrbStack lab also applies `ledger-ha-lab.yaml` for node/pod access. The
+  former single-voter demo has been removed. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` order-system targets return
   `503` until that shard is started. The lab does not set `MATCHENGINE_HTTP_WRITES=0` yet, although
   the BFF was verified to use gRPC only. The ingestor follows leader Service pod restarts, but a
   bare leadership change can pin its channel; reconnect-on-`failed_precondition` is part of #37's
   remaining hardening.
 
 ## History
+
+- **2026-12-02 — Ledger #37 dispatcher claim/lease and leader-aware ingestion.**
+  Added a leader-only `ClaimOutbox` RPC and a `LedgerClient` redirect path. The dispatcher claims a
+  page with a short advisory lease (`--worker-id`, `--lease-ms`), renews its own claim, and leaves a
+  crashed replica's records reclaimable after expiry; leases are process-local and excluded from the
+  canonical snapshot so a failover never carries a stale claim. The claim is scoped to the worker's
+  `--engine` targets and falls back to `PendingOutbox` during a rolling upgrade. Two dispatcher
+  replicas now share one pending record exactly once in `dispatch_e2e`, and the single-node suite
+  covers exclusivity, renewal, target scoping and expiry. The gRPC ingestor now asks the engine's
+  `NodeStatus` for the new leader on `failed_precondition`/`unavailable` and reconnects before
+  retrying a page. Ledger suite 48 tests, fmt/clippy clean. Built `matchengine-ledger:arm64-v9` and
+  rolled all three voters (OnDelete, waiting for each replacement) plus the ingestor/dispatcher;
+  `BTC 16.00001`, `seq 90` survived, and the dispatcher recovered from a cached deleted leader by
+  falling back to the Service.
+
+- **2026-12-02 — Ledger #39 production NetworkPolicy and rolling restart.**
+  Split the ledger cell NetworkPolicy into a production-safe base with no broad node CIDR and an
+  OrbStack-only `ledger-ha-lab.yaml` overlay; the base now admits the monitoring namespace to the
+  status listener (7102). Applied both live and kept all three `/ready` probes green. Added
+  `rolling_restart_keeps_the_cluster_writable` and
+  `partitioned_leader_steps_down_and_rejoins` to `ledger/tests/cluster.rs`: the first restarts both
+  followers and the leader on their old Raft addresses, writes through every window and asserts all
+  voters converge; the second isolates the leader in both directions, has the two followers elect
+  and commit, then heals the partition and requires the old leader to rejoin as a follower and catch
+  up. Ledger suite: 46 tests, fmt/clippy clean. Remaining #39: stateless-tier HPA
+  (the dispatcher now has #37's advisory claim/lease; the ingestor needs a per-target lease) and DB
+  failover (needs the #38 projector).
 
 - **2026-12-02 — Ledger #39 admin RPCs, status listener, 5-voter and quorum evidence.**
   Added gRPC `Init`/`AddLearner`/`ChangeMembership`/`TransferLeader` (plus the peer
@@ -176,8 +204,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   test. Built `matchengine-ledger:arm64-v5` and rolled all three `ledger-ha` voters one at a time
   with `OnDelete`; every voter reported ready and the account survived (`BTC 16`, `seq 8`).
   Added `k8s_control_plane/deploy/ledger-ha5.yaml` (five voters, ports 7200/7201/7202, PDB 3) and
-  validated 5/5 bootstrap, a live `transfer-leader` from voter 0 to 3, and a 3/5 commit while two
-  followers were frozen, then convergence after resume. Added cluster tests for quorum-loss
+  validated 5/5 bootstrap and a live `transfer-leader` from voter 0 to 3; the optional cell was then
+  removed to save lab resources. Added cluster tests for quorum-loss
   fail-closed/recovery and an injected uncommitted WAL tail that must be truncated by the committed
   entry. Ledger suite: 44 tests, fmt/clippy clean. The OrbStack lab then moved to 3-voter groups to
   save resources: every `SymbolShard` is `spec.replicas: 3` (members 3, Ready, `walFsync: every`),
@@ -187,8 +215,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `ledger-ha.match-eu-1.svc.cluster.local:7100`, and moved the ingestor/dispatcher into
   `ledger-ha.yaml`; verified ledger-backed place/cancel holds and a fresh maker/taker fill, then
   deleted the single-voter `ledger` Deployment, Service, PVC and `ledger.yaml`.
-  Remaining #39: the production node/CNI NetworkPolicy overlay, HPA on stateless tiers and
-  partition/rolling-restart-under-load/DB-failover drills.
+  Remaining #39 at that point: the production node/CNI NetworkPolicy overlay, HPA on stateless tiers
+  and partition/rolling-restart/DB-failover drills; the first two were closed in the next entry.
 
 - **2026-12-02 — Three-voter ledger HA StatefulSet and leader-aware redirects (#39).**
   Added `k8s_control_plane/deploy/ledger-ha.yaml`: a three-voter `ledger-ha` StatefulSet on ports

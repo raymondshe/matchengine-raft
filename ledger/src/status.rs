@@ -147,7 +147,8 @@ fn metrics_text(metrics: &openraft::RaftMetrics<LedgerTypeConfig>, stats: &Ledge
          ledger_account_rows {account_rows}\n\
          ledger_holds {holds}\n\
          ledger_orders {orders}\n\
-         ledger_outbox {outbox}\n",
+         ledger_outbox {outbox}\n\
+         ledger_outbox_leases {outbox_leases}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
         seq = stats.seq,
@@ -155,5 +156,6 @@ fn metrics_text(metrics: &openraft::RaftMetrics<LedgerTypeConfig>, stats: &Ledge
         holds = stats.holds,
         orders = stats.orders,
         outbox = stats.outbox,
+        outbox_leases = stats.outbox_leases,
     )
 }

@@ -1354,17 +1354,26 @@ directly.
 The v1 ledger is one Raft cell, deliberately outside the CRD renderer. The OrbStack lab manifest
 is `k8s_control_plane/deploy/ledger-ha.yaml`: three `ledger-ha` voters on API 7100 / Raft 7101 /
 status 7102, one `ledger-ingestor` reading `EventService.StreamEvents` from `<shard>-leader` with
-`--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. The former single-voter
+`--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. The dispatcher claims records
+with a short leader-only lease (`--worker-id`, `--lease-ms`); replicas may be scaled, and an expired
+or failed claim is retried with the same deterministic engine id. Keep the ingestor at one replica
+per target until a per-target ingestion lease exists: the cursor is safe across duplicates, but a
+second worker only adds duplicate gRPC reads. The OrbStack lab also applies
+`ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no broad node CIDR. The former single-voter
 `ledger.yaml` cell has been removed. Build the image from the repository root (the crate
 path-depends on `match_engine`); bump the tag on every rebuild because the pods use
 `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v6 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v9 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
-# OnDelete: roll one voter at a time and wait for Ready between deletions.
+# OnDelete: roll one voter at a time. Wait for the old pod to disappear first;
+# `wait --for=condition=Ready` can match the still-terminating pod and return
+# before the replacement is running.
 kubectl -n match-eu-1 delete pod ledger-ha-2
-kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=120s
+kubectl -n match-eu-1 wait --for=delete pod/ledger-ha-2 --timeout=180s
+kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=180s
 ```
 
 Enforcement is opt-in per `OrderSystem` target. `ledgerAddr` is the ledger Service DNS name and
@@ -1429,6 +1438,7 @@ at a time and wait for its replacement:
 
 ```sh
 docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v6 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2
 kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=120s
@@ -1438,12 +1448,14 @@ kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   seed --users 0-2 --fund BTC=10 --fund USDT=1000000
 ```
 
-The lab NetworkPolicy allows the OrbStack node/pod CIDR (`192.168.194.0/24`) for kubelet probes and
-same-node voter traffic; a production overlay must replace that allowance with the cluster's
-node/CNI policy. Live-validated with a leader pod delete/recreate on its PVC, a direct follower
+The base NetworkPolicy has no broad node CIDR. The lab overlay (`ledger-ha-lab.yaml`) allows the
+OrbStack node/pod CIDR (`192.168.194.0/24`) for kubelet probes and same-node voter traffic; a
+production cluster adds its own node/CNI CIDR only if its CNI evaluates kubelet probes against
+NetworkPolicy. The base also admits `match-observability` to 7102 for scrapes. Live-validated with a leader pod delete/recreate on its PVC, a direct follower
 deposit that redirected to the leader and replicated to all three voters, and a one-at-a-time
-`OnDelete` roll that preserved the account. The five-voter cell bootstrapped 5/5 and committed a
-deposit while two followers were frozen, then converged all five after they resumed. Rebuild the
+`OnDelete` roll that preserved the account. The five-voter cell bootstrapped 5/5 and moved leadership
+with `ledger-cli transfer-leader`; isolated-leader election/rejoin is covered by the deterministic
+3-voter partition test. Rebuild the
 order-system BFF image with the leader-aware ledger client before pointing an `OrderSystem` target's
 `ledgerAddr` at this cell.
 

@@ -1,0 +1,34 @@
+# OrbStack-only node/pod access for the three-voter ledger cell.
+#
+# The base `ledger-ha.yaml` NetworkPolicy has no broad node CIDR so the
+# production shape is safe by default. OrbStack delivers kubelet probes and
+# same-node pod traffic from its node/pod CIDR, so the lab applies this
+# additional policy. Apply it before the base manifest (NetworkPolicies are
+# additive) and never reuse this CIDR in production.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ledger-ha-node-access
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha
+    matching.io/ledger: ledger-ha
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: ledger-ha
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.194.0/24
+      ports:
+        - port: 7100
+          protocol: TCP
+        - port: 7101
+          protocol: TCP
+        - port: 7102
+          protocol: TCP

@@ -32,14 +32,19 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `--status-addr` serving `/health`/`/ready`/`/metrics` for probes and scrapes).
   `k8s_control_plane/deploy/ledger-ha5.yaml` is the optional five-voter two-failure profile (ports
   7200/7201/7202, PDB 3); it is not deployed in the OrbStack lab. The admin RPCs (`Init`/`AddLearner`/`ChangeMembership`/`TransferLeader`),
-  the `min_seq` read barrier, quorum-loss fail-closed and uncommitted-tail reversion tests, and the
-  3/5-voter drills are implemented; remaining #39 is the production node/CNI NetworkPolicy overlay,
-  HPA on stateless tiers, and partition/rolling-restart/DB-failover drills. The order BFF has an
-  inline spot dispatcher; dispatcher
-  claim/lease, a separate clearing policy service and the PostgreSQL projector are not implemented
-  yet. `ledger/docker/k8s.Dockerfile` builds the four binaries for Linux from the repository root,
+  the `min_seq` read barrier, quorum-loss fail-closed and uncommitted-tail reversion tests, the
+  rolling-restart test and the isolated-leader partition test are implemented; the 5-voter profile
+  boots and serves leader transfer. Remaining #39 is HPA on stateless tiers and a DB-failover drill
+  (blocked on the #38 projector). The base NetworkPolicy is lab-CIDR-free; `ledger-ha-lab.yaml`
+  adds the OrbStack node/pod CIDR. The order BFF has an
+  inline spot dispatcher; the standalone dispatcher uses a leader-only advisory claim/lease
+  (`ClaimOutbox`; process-local, not replicated) so replicas can share recovery work, and the
+  ingestor follows a failed-over leader through `NodeStatus` before retrying. A separate clearing
+  policy service and the PostgreSQL projector are not implemented yet.
+  `ledger/docker/k8s.Dockerfile` builds the four binaries for Linux from the repository root,
   and `k8s_control_plane/deploy/ledger-ha.yaml` is the OrbStack cell (3 voters + ingestor with
-  `--start-at-tail` + dispatcher); the former single-voter `ledger.yaml` has been removed. See
+  `--start-at-tail` + dispatcher; the base policy has no broad node CIDR, and
+  `ledger-ha-lab.yaml` adds the OrbStack CIDR); the former single-voter `ledger.yaml` has been removed. See
   `ledger/README.md` and
   `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
