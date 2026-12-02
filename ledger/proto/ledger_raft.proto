@@ -6,9 +6,11 @@ package matchengine.ledger.raft.v1;
 // postcard-encoded openraft types.
 service LedgerRaftService {
   rpc AppendEntries(AppendRequest) returns (AppendResponse);
+  rpc AppendStream(stream AppendRequest) returns (stream AppendResponse);
   rpc Vote(VoteCallRequest) returns (VoteCallResponse);
   rpc PreVote(VoteCallRequest) returns (VoteCallResponse);
   rpc InstallSnapshot(stream SnapshotChunk) returns (SnapshotResponse);
+  rpc TransferLeader(TransferLeaderCall) returns (TransferLeaderResponse);
 }
 
 message AppendRequest {
@@ -36,5 +38,13 @@ message SnapshotChunk {
 }
 
 message SnapshotResponse {
+  bytes payload = 1;
+}
+
+message TransferLeaderCall {
+  bytes payload = 1;
+}
+
+message TransferLeaderResponse {
   bytes payload = 1;
 }

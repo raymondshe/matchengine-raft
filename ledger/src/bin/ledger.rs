@@ -28,6 +28,9 @@ struct Opt {
     /// Raft peer transport listen address.
     #[arg(long, default_value = "127.0.0.1:7001")]
     raft_addr: SocketAddr,
+    /// Optional HTTP status/metrics listen address, for example `0.0.0.0:7002`.
+    #[arg(long, env = "LEDGER_STATUS_ADDR")]
+    status_addr: Option<SocketAddr>,
     /// Root for `<prefix>-<id>/{log,snapshot}`.
     #[arg(long, default_value = "/tmp/matchengine-ledger")]
     data_dir: PathBuf,
@@ -115,12 +118,21 @@ async fn main() -> anyhow::Result<()> {
     let api_server = api::spawn_at(raft.clone(), state_machine.clone(), opt.api_addr)
         .await
         .context("serve ledger API")?;
+    let status_server = match opt.status_addr {
+        Some(addr) => Some(
+            matchengine_ledger::status::spawn(raft.clone(), state_machine.clone(), addr)
+                .await
+                .context("serve ledger status")?,
+        ),
+        None => None,
+    };
 
     println!(
-        "ledger id={} api={} raft={} data={}",
+        "ledger id={} api={} raft={} status={:?} data={}",
         opt.id,
         api_server.addr,
         raft_server.addr,
+        status_server.as_ref().map(|server| server.addr),
         node_dir.display()
     );
 
@@ -212,8 +224,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     println!("ledger shutting down");
+    if let Some(status) = status_server {
+        status.shutdown().await;
+    }
     api_server.shutdown().await;
-    raft_server.shutdown().await;
     raft.shutdown().await.context("shutdown Raft")?;
+    raft_server.shutdown().await;
     Ok(())
 }

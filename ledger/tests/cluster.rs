@@ -44,22 +44,28 @@ fn unique_dir(id: u64) -> PathBuf {
     ))
 }
 
+fn test_config() -> Arc<openraft::Config> {
+    let config = openraft::Config {
+        cluster_name: "ledger-cluster-test".to_string(),
+        // Production timings: the old 100/300 ms heartbeat/election pair is too
+        // tight for the streaming AppendStream handshake in a debug test build.
+        election_timeout_min: 1500,
+        election_timeout_max: 3000,
+        heartbeat_interval: 500,
+        enable_pre_vote: Some(true),
+        snapshot_policy: openraft::SnapshotPolicy::Never,
+        ..Default::default()
+    };
+    Arc::new(config.validate().unwrap())
+}
+
 async fn spawn_node(id: u64) -> TestNode {
     let dir = unique_dir(id);
     std::fs::create_dir_all(&dir).unwrap();
     let log =
         LedgerLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
     let state_machine = LedgerStateMachine::open(dir.join("snapshot")).unwrap();
-    let config = openraft::Config {
-        cluster_name: "ledger-cluster-test".to_string(),
-        election_timeout_min: 300,
-        election_timeout_max: 600,
-        heartbeat_interval: 100,
-        enable_pre_vote: Some(true),
-        snapshot_policy: openraft::SnapshotPolicy::Never,
-        ..Default::default()
-    };
-    let config = Arc::new(config.validate().unwrap());
+    let config = test_config();
     let raft = openraft::Raft::new(
         id,
         config,
@@ -82,6 +88,29 @@ async fn spawn_node(id: u64) -> TestNode {
     }
 }
 
+async fn restart_node(id: u64, dir: PathBuf, raft_addr: SocketAddr) -> TestNode {
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
+    let state_machine = LedgerStateMachine::open(dir.join("snapshot")).unwrap();
+    let raft = openraft::Raft::new(
+        id,
+        test_config(),
+        LedgerGrpcNetworkFactory::new(id),
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    let server = spawn_server(raft.clone(), raft_addr).await.unwrap();
+    TestNode {
+        id,
+        dir,
+        raft,
+        state_machine,
+        server,
+    }
+}
+
 fn current_leader(raft: &LedgerRaft) -> Option<u64> {
     raft.metrics().borrow_watched().current_leader
 }
@@ -90,7 +119,9 @@ async fn wait_for_leader(nodes: &[TestNode], timeout: Duration) -> u64 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         for node in nodes {
-            if let Some(leader) = current_leader(&node.raft) {
+            if let Some(leader) = current_leader(&node.raft)
+                && nodes.iter().any(|candidate| candidate.id == leader)
+            {
                 return leader;
             }
         }
@@ -234,8 +265,10 @@ async fn three_voters_replicate_and_fail_over() {
         node.state_machine.state().await.validate().unwrap();
     }
 
-    for node in nodes {
+    for node in &nodes {
         node.raft.shutdown().await.unwrap();
+    }
+    for node in nodes {
         node.server.shutdown().await;
         let _ = std::fs::remove_dir_all(node.dir);
     }
@@ -304,10 +337,12 @@ async fn learner_installs_snapshot_after_log_purge() {
     }
 
     learner.raft.shutdown().await.unwrap();
+    for node in &nodes {
+        node.raft.shutdown().await.unwrap();
+    }
     learner.server.shutdown().await;
     let _ = std::fs::remove_dir_all(&learner.dir);
     for node in nodes {
-        node.raft.shutdown().await.unwrap();
         node.server.shutdown().await;
         let _ = std::fs::remove_dir_all(node.dir);
     }
@@ -516,6 +551,238 @@ async fn three_voters_accept_place_fill_and_cancel_across_failover() {
         assert_eq!(sell.filled_volume, Fixed::from_units(4));
         assert_eq!(sell.hold_amount, Fixed::ZERO);
         state.validate().unwrap();
+    }
+
+    for node in &nodes {
+        node.raft.shutdown().await.unwrap();
+    }
+    for node in nodes {
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quorum_loss_fails_closed_and_recovers() {
+    let mut nodes = vec![
+        spawn_node(1).await,
+        spawn_node(2).await,
+        spawn_node(3).await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+
+    write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(10),
+            external_ref: 1,
+        },
+    )
+    .await;
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(10), Fixed::ZERO).await;
+
+    // Keep the leader and stop the other two voters. The leader must not commit
+    // without a quorum.
+    let leader_position = nodes.iter().position(|node| node.id == leader).unwrap();
+    let mut stopped = Vec::new();
+    for index in (0..nodes.len()).rev() {
+        if index != leader_position {
+            stopped.push(nodes.remove(index));
+        }
+    }
+    let mut restart_nodes = Vec::new();
+    for node in stopped {
+        let id = node.id;
+        let dir = node.dir.clone();
+        let addr = node.server.addr;
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        restart_nodes.push((id, dir, addr));
+    }
+    assert_eq!(
+        1,
+        nodes.len(),
+        "the leader should be the only running voter"
+    );
+
+    let failed_write = nodes[0].raft.client_write(LedgerCommand::Deposit {
+        user: 99,
+        asset: 1,
+        amount: Fixed::from_units(10),
+        external_ref: 2,
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), failed_write).await;
+    assert!(
+        result.is_err() || result.unwrap().is_err(),
+        "a write must fail closed without a quorum"
+    );
+
+    // Stop the leader too, then restart the whole cell. A full restart gives
+    // every voter a fresh transport and proves recovery when the quorum returns.
+    let leader_node = nodes.pop().unwrap();
+    restart_nodes.push((
+        leader_node.id,
+        leader_node.dir.clone(),
+        leader_node.server.addr,
+    ));
+    leader_node.raft.shutdown().await.unwrap();
+    leader_node.server.shutdown().await;
+
+    let mut recovered = Vec::new();
+    for (id, dir, addr) in restart_nodes {
+        recovered.push(restart_node(id, dir, addr).await);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let ready = recovered.iter().all(|node| {
+            let metrics = node.raft.metrics().borrow_watched().clone();
+            metrics.current_leader.is_some() && metrics.last_log_index.unwrap_or(0) >= 2
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restarted voters did not load the log"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let response = write_on_leader(
+        &recovered,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(5),
+            external_ref: 3,
+        },
+    )
+    .await;
+    assert!(matches!(response.outcome, Outcome::Applied { .. }));
+    wait_for_account(&recovered, 21, 1, Fixed::from_units(15), Fixed::ZERO).await;
+
+    for node in recovered {
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reverted_uncommitted_tail_is_truncated() {
+    use openraft::Entry;
+    use openraft::EntryPayload;
+    use openraft::LogId;
+    use openraft::entry::RaftEntry;
+    use openraft::storage::RaftLogStorageExt;
+
+    let mut nodes = vec![
+        spawn_node(1).await,
+        spawn_node(2).await,
+        spawn_node(3).await,
+    ];
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+
+    write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(10),
+            external_ref: 1,
+        },
+    )
+    .await;
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(10), Fixed::ZERO).await;
+
+    // Take the leader out; the other two voters elect a new leader and commit
+    // an entry at the index the old leader would have reused.
+    let leader_position = nodes.iter().position(|node| node.id == leader).unwrap();
+    let old_leader = nodes.remove(leader_position);
+    let last_log_id = old_leader
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .expect("the initialized cluster has a committed log");
+    let old_leader_addr = old_leader.server.addr;
+    old_leader.raft.shutdown().await.unwrap();
+    old_leader.server.shutdown().await;
+
+    wait_for_leader(&nodes, Duration::from_secs(10)).await;
+    write_on_leader(
+        &nodes,
+        LedgerCommand::Deposit {
+            user: 21,
+            asset: 1,
+            amount: Fixed::from_units(5),
+            external_ref: 3,
+        },
+    )
+    .await;
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(15), Fixed::ZERO).await;
+
+    // Simulate the old leader having accepted a write in the window before its
+    // lease expired: the command is durable in its WAL but was never
+    // replicated to a quorum. The new leader's entry at the same index must
+    // win and the stale tail must be truncated.
+    let injected_log_id = LogId::new(*last_log_id.committed_leader_id(), last_log_id.index + 1);
+    let mut log =
+        LedgerLogStore::open_with_segment_size_and_sync(old_leader.dir.join("log"), 1 << 20, true)
+            .unwrap();
+    log.blocking_append([Entry::new(
+        injected_log_id,
+        EntryPayload::Normal(LedgerCommand::Deposit {
+            user: 99,
+            asset: 1,
+            amount: Fixed::from_units(10),
+            external_ref: 4,
+        }),
+    )])
+    .await
+    .unwrap();
+    drop(log);
+
+    let restarted = restart_node(old_leader.id, old_leader.dir.clone(), old_leader_addr).await;
+    nodes.push(restarted);
+
+    wait_for_account(&nodes, 21, 1, Fixed::from_units(15), Fixed::ZERO).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let caught_up = nodes.iter().all(|node| {
+            let metrics = node.raft.metrics().borrow_watched().clone();
+            metrics
+                .last_applied
+                .is_some_and(|id| id.index >= injected_log_id.index)
+        });
+        if caught_up {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the reverted voter did not apply the committed entry"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    for node in &nodes {
+        let state = node.state_machine.state().await;
+        assert_eq!(
+            Fixed::ZERO,
+            state.available(99, 1),
+            "an uncommitted tail must never reach the state machine"
+        );
     }
 
     for node in nodes {

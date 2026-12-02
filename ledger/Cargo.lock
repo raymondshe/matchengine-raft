@@ -1681,6 +1681,7 @@ name = "matchengine-ledger"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
  "blake3",
  "clap",

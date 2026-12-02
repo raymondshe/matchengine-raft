@@ -23,7 +23,8 @@ monitoring.
 
 This document proposes:
 
-1. A **Kubernetes deployment template** for a **SymbolShard**: one StatefulSet with four pods,
+1. A **Kubernetes deployment template** for a **SymbolShard**: one StatefulSet with three or
+   four pods (four in the production profile; three in the OrbStack lab),
    each running one or several single-symbol engine processes. One process serves one symbol;
    packing several processes per pod does not merge their Raft groups. Each process keeps its own
    Raft group, WAL, snapshot, state machine, event window, configuration, ports and leader; the
@@ -43,7 +44,11 @@ This document proposes:
    one-symbol-per-process model is unchanged: there is no multi-symbol Raft group and no
    multi-group engine refactor.
 
-The primary unit is a **SymbolShard**: four pods, each running N single-symbol engine processes.
+The primary unit is a **SymbolShard**: three or four pods, each running N single-symbol engine
+processes. The voter count is `SymbolShard.spec.replicas`: production defaults to four for the
+no-fsync profile, while the OrbStack lab uses three with `raft.walFsync.mode: every` to save
+resources (three voters keep a 2/3 quorum and tolerate one failure, but require fsync every append;
+the binary rejects fewer than four voters when WAL fsync is unset).
 Hot symbols get a dedicated shard (`N=1`); low-volume symbols share a packed shard (`N=10–20`).
 Packing cuts pod, IP and scheduler overhead, but each process still reserves its own memory and
 listeners; size per-process requests honestly and keep hot symbols dedicated. The design keeps
@@ -88,11 +93,15 @@ first accepted order, and the public edge is plaintext behind a trusted gateway.
 
 | Constraint | Consequence for Kubernetes |
 |---|---|
-| Current engine: one symbol per process | The primary unit is a **SymbolShard**: four pods, each running N single-symbol engine processes. Direct shard (`N=1`) for hot symbols; packed shard (`N=10–20`) for low-volume symbols. The default is one container per process; an optional supervisor container can spawn processes dynamically. |
+| Current engine: one symbol per process | The primary unit is a **SymbolShard**: three or four pods, each running N single-symbol engine
+processes. The voter count is `SymbolShard.spec.replicas`: production defaults to four for the
+no-fsync profile, while the OrbStack lab uses three with `raft.walFsync.mode: every` to save
+resources (three voters keep a 2/3 quorum and tolerate one failure, but require fsync every append;
+the binary rejects fewer than four voters when WAL fsync is unset). Direct shard (`N=1`) for hot symbols; packed shard (`N=10–20`) for low-volume symbols. The default is one container per process; an optional supervisor container can spawn processes dynamically. |
 | `BasicNode.addr` is the HTTP API address; Raft gRPC is `host:port + 1000` | Each process advertises its own pod DNS at its own HTTP port; peers use `<pod>.<headless>:<httpPort>` and `<httpPort+1000>`. Allocate a unique port per process slot; never share a port in the pod network namespace. |
 | Each process has its own listener, WAL, state machine and Raft group | No group ID or transport change is needed. The port identifies the process; `/init`, `/add-learner` and `/change-membership` are called separately for each symbol process. |
 | No advertise-vs-bind split in the binary today | Bind to the pod's stable DNS name (it resolves to the pod IP), or add `--advertise-http-addr` / `--advertise-raft-addr` as a hardening change. See §13. |
-| Four voters are recommended; `min_voters = 4` when WAL fsync is unset | Default to four voters per shard and a PDB that tolerates one pod disruption. Every symbol process replicates across the same four pods, on that symbol's port. `min_voters` checks the **configured membership**, not live voters: a 4-voter shard with 3 reachable voters still accepts writes, while a 3-voter membership is rejected at `/init`/`/change-membership`. |
+| Four voters are recommended; `min_voters = 4` when WAL fsync is unset | Default to four voters per shard and a PDB that tolerates one pod disruption. Every symbol process replicates across the same pods, on that symbol's port. `min_voters` checks the **configured membership**, not live voters: a 4-voter shard with 3 reachable voters still accepts writes, while a 3-voter membership is rejected at `/init`/`/change-membership` unless fsync is enabled. The OrbStack lab runs 3 voters with `walFsync: every`. |
 | Symbol configuration is replicated and locked after the first accepted order | Treat each symbol process's configuration as immutable after activation. Changes require a new process/generation and a controlled client cutover. |
 | No mixed-version rolling upgrade (older peers return `Unimplemented` for PreVote) | A rolling update that changes the wire/snapshot version is unsafe. Same-version restarts (same wire v7 / snapshot v11, including digest-only rebuilds) may roll one pod at a time with leader transfer. The operator uses `strategy: auto`: rolling when the target release is wire/snapshot-compatible, stop-the-world otherwise. Packing increases the blast radius, so shards are kept small. |
 | Snapshot v11 / wire v7; older snapshots are rejected | Store snapshot/wire versions per process and block image changes that cross an incompatible boundary. |

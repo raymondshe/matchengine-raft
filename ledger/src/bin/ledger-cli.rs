@@ -57,6 +57,9 @@ enum Command {
         /// Asset code (for example `BTC`) or a numeric asset id.
         #[arg(long)]
         asset: String,
+        /// Optional read-your-writes barrier (ledger sequence).
+        #[arg(long, default_value_t = 0)]
+        min_seq: u64,
     },
     /// Print the replicated engine cursor for one target as JSON.
     Cursor {
@@ -64,6 +67,30 @@ enum Command {
         target: u64,
         #[arg(long, default_value_t = 0)]
         engine_id: u64,
+    },
+    /// Initialize a fresh cluster from explicit `id=raft_addr` members.
+    Init {
+        #[arg(long = "member", value_parser = parse_member)]
+        members: Vec<(u64, String)>,
+    },
+    /// Add a node as a non-voting learner.
+    AddLearner {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        addr: String,
+        #[arg(long, default_value_t = true)]
+        blocking: bool,
+    },
+    /// Change the voter set. Learners must already exist with their addresses.
+    ChangeMembership {
+        #[arg(long = "voter")]
+        voters: Vec<u64>,
+    },
+    /// Ask the current leader to transfer leadership to `id`.
+    TransferLeader {
+        #[arg(long)]
+        id: u64,
     },
 }
 
@@ -135,13 +162,39 @@ async fn main() -> anyhow::Result<()> {
             }
             println!("seeded deposits={created} already_funded={skipped}");
         }
-        Command::Account { user, asset } => {
+        Command::Account {
+            user,
+            asset,
+            min_seq,
+        } => {
             let asset = parse_asset(&asset);
-            let account = client.account(user, asset).await?;
+            let account = if min_seq > 0 {
+                client.account_with_min_seq(user, asset, min_seq).await?
+            } else {
+                client.account(user, asset).await?
+            };
             println!(
                 "{{\"user\":{user},\"asset\":{asset},\"available\":\"{}\",\"held\":\"{}\",\"seq\":{}}}",
                 account.available, account.held, account.seq
             );
+        }
+        Command::Init { members } => {
+            anyhow::ensure!(!members.is_empty(), "at least one --member is required");
+            client.admin_init(&members).await?;
+            println!("initialized with {} voters", members.len());
+        }
+        Command::AddLearner { id, addr, blocking } => {
+            client.admin_add_learner(id, &addr, blocking).await?;
+            println!("added learner id={id} addr={addr}");
+        }
+        Command::ChangeMembership { voters } => {
+            anyhow::ensure!(!voters.is_empty(), "at least one --voter is required");
+            client.admin_change_membership(&voters).await?;
+            println!("changed membership voters={voters:?}");
+        }
+        Command::TransferLeader { id } => {
+            client.admin_transfer_leader(id).await?;
+            println!("requested leadership transfer to id={id}");
         }
         Command::Cursor { target, engine_id } => {
             let cursor = client.cursor(target, engine_id).await?;
@@ -173,6 +226,19 @@ fn parse_amount(value: &str) -> anyhow::Result<Fixed> {
         .with_context(|| format!("invalid amount {value:?}"))?;
     anyhow::ensure!(amount > Fixed::ZERO, "amount must be positive");
     Ok(amount)
+}
+
+fn parse_member(value: &str) -> Result<(u64, String), String> {
+    let (id, addr) = value
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --member {value:?}; expected id=raft_addr"))?;
+    let id = id
+        .parse::<u64>()
+        .map_err(|error| format!("invalid member id in {value:?}: {error}"))?;
+    if addr.is_empty() {
+        return Err(format!("invalid --member {value:?}; address is empty"));
+    }
+    Ok((id, addr.to_string()))
 }
 
 fn parse_fund(value: &str) -> Result<(String, Fixed), String> {

@@ -110,7 +110,9 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - Versioned postcard wire codec and `wire` benchmark.
 - Internal gRPC ledger API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`) using `bytes`/postcard payloads.
-- gRPC Raft transport: unary AppendEntries/Vote/PreVote and chunked InstallSnapshot.
+- gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
+  channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
+  shutdown.
 - Three-voter cluster test with leader kill and post-failover writes, including a
   place/fill/cancel intent lifecycle that spans the failover.
 - Forced-snapshot + purged-log learner test proving chunked snapshot install.
@@ -127,6 +129,14 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `intent:<order_id>`, `cancel:<order_id>` and `amend:<order_id>` ids.
 - `ledger-cli` for boundary administration: `deposit`, `seed` (top up a user range to a target
   balance per asset), `account` and `cursor`.
+- Leader-aware `LedgerClient`: follows a follower's `ForwardToLeader` hint, re-dials the leader's
+  API address and caches it; the API server maps the leader's Raft host to the cell's uniform API
+  port, so a multi-voter API Service works without a leader-only selector.
+- `k8s_control_plane/deploy/ledger-ha.yaml`: three-voter StatefulSet, one PVC per voter, PDB
+  `minAvailable: 2`, preferred anti-affinity/topology spread, NetworkPolicy and an API Service that
+  selects every voter; only ordinal 0 bootstraps the cell. `ledger-ha5.yaml` is the five-voter
+  two-failure profile (`minAvailable: 3`). An optional `--status-addr` listener serves `/health`,
+  `/ready` and `/metrics` for kubelet probes and scrapes without a sidecar.
 - Ledger endpoints accept `host:port` or an `http://` URI, so a Kubernetes Service DNS name works for
   the BFF, the ingestor and the dispatcher.
 - Sequence index, replicated engine cursor, `ApplyEngineEvents`, `SettleBatch` and
@@ -137,8 +147,10 @@ Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrd
 `ApplyEngineEvents`.
 
 Not implemented yet: a durable dispatcher claim/lease (the current worker relies on engine and
-ledger idempotency), a separate clearing policy service, PostgreSQL projection/reconciliation, an
-asset registry, role-specific gRPC channels and streaming AppendEntries.
+ledger idempotency), a separate clearing policy service, PostgreSQL projection/reconciliation and
+an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
+status listener and the 3/5-voter profiles are implemented; the Raft `read_index`/lease read policy
+remains a throughput optimization.
 
 ## Run
 
@@ -180,25 +192,66 @@ partial seed converges instead of double-crediting. The external reference is de
 
 ## Kubernetes lab deployment
 
-`k8s_control_plane/deploy/ledger.yaml` is the single-voter lab cell used by the OrbStack integration
-test: one `ledger` Deployment (API 7000, Raft 7001, `local-path` PVC), one `ingestor` pointed at the
-engine's leader Service with `--start-at-tail`, and one `dispatcher`. The image is
-`ledger/docker/k8s.Dockerfile` (build from the repository root because the crate has a path
-dependency on `match_engine`):
-
-```shell
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
-  -t matchengine-ledger:arm64-v3 .
-```
+`k8s_control_plane/deploy/ledger-ha.yaml` is the OrbStack lab cell: three `ledger-ha` voters
+(API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one `ingestor` pointed at the
+engine's leader Service with `--start-at-tail`, and one `dispatcher`. The former single-voter
+`ledger.yaml` cell has been removed. The image is `ledger/docker/k8s.Dockerfile` (build from the
+repository root because the crate has a path dependency on `match_engine`).
 
 The order system enables enforcement per target: the `OrderSystem` CR target carries `ledgerAddr`
-(`ledger.<namespace>.svc.cluster.local:7000`) and a stable `ledgerTarget`, and the renderer copies
-both into `targets.json`. The same `ledgerTarget` must appear in the ingestor's `--target` and the
-dispatcher's `--engine <target>=<engine-addr>=<engine-id>`.
+(`ledger-ha.<namespace>.svc.cluster.local:7100`) and a stable `ledgerTarget`, and the renderer
+copies both into `targets.json`. The same `ledgerTarget` must appear in the ingestor's `--target`
+and the dispatcher's `--engine <target>=<engine-addr>=<engine-id>`.
 
 The engine shard NetworkPolicy admits `app.kubernetes.io/name: match-ledger` to the gRPC listener
 (HTTP port + 1000) for `EventService.StreamEvents` and `MatchEngineApi`, and admits
 `match-order-system` to the same listener. A v1 cell is one Raft group; the BFF shards all share it.
+
+### HA cells (3 or 5 voters)
+
+`k8s_control_plane/deploy/ledger-ha.yaml` is the three-voter default on ports
+**7100/7101/7102**, the only ledger cell in the OrbStack lab. It has a `ledger-ha` StatefulSet
+(one PVC per voter, `podManagementPolicy: Parallel`, retained PVCs, `OnDelete` updates), a headless
+Service with `publishNotReadyAddresses: true`, an API Service that selects every voter, a PDB
+`minAvailable: 2`, preferred anti-affinity/topology spread and a NetworkPolicy.
+
+Only ordinal 0 calls `--init`; the other voters start empty and receive the initial membership from
+the leader. A follower's `ForwardToLeader` response maps the leader's Raft host to the cell's
+uniform API port; `LedgerClient` re-dials the leader pod and caches it, so writes and `min_seq`
+reads through the multi-voter API Service work without a leader-only selector. `--status-addr
+0.0.0.0:7102` serves `/health`, `/ready` and `/metrics`; the kubelet probes use HTTP, so no sidecar
+is needed.
+
+Pods use `imagePullPolicy: IfNotPresent`; bump the tag on every rebuild (v7, v8, ...) so a
+recreated voter does not keep the cached image.
+
+```shell
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
+  -t matchengine-ledger:arm64-v6 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
+# OnDelete: roll one voter at a time and wait for it to be Ready between deletions.
+kubectl -n match-eu-1 delete pod ledger-ha-2
+kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=120s
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+  seed --users 0-2 --fund BTC=10 --fund USDT=1000000
+curl -s http://<voter-pod-ip>:7102/ready
+```
+
+`k8s_control_plane/deploy/ledger-ha5.yaml` is the five-voter two-failure profile on ports
+**7200/7201/7202**, voters 0-4 and PDB `minAvailable: 3`. Use it only when the failure domain must
+survive two simultaneous voter failures; three voters are the default. A 4-voter group (3/4) is not
+recommended because it tolerates the same one failure as 2/3 with a larger quorum. HPA belongs on
+the stateless API/BFF/clearing tiers only; never scale the ledger StatefulSet, because membership
+is an explicit Raft operation.
+
+The lab NetworkPolicy allows the OrbStack node/pod CIDR (`192.168.194.0/24`) for kubelet probes and
+same-node voter traffic; a production overlay must replace that allowance with the cluster's
+node/CNI policy. Live-validated on OrbStack: leader pod deleted and recreated on its PVC, a direct
+follower deposit redirected to the leader and replicated to all three voters, an `OnDelete` roll of
+all three with the account preserved, and the PDB allowed one voluntary disruption. The five-voter
+cell bootstrapped 5/5, moved leadership with `ledger-cli transfer-leader`, and committed a deposit
+while two followers were frozen (3/5); resuming them converged all five.
 
 
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and

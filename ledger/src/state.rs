@@ -133,9 +133,31 @@ pub struct LedgerState {
     seq: u64,
 }
 
+/// Cheap scalar view of the replicated state for the status listener.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerStats {
+    pub seq: u64,
+    pub account_rows: usize,
+    pub holds: usize,
+    pub orders: usize,
+    pub outbox: usize,
+}
+
 impl LedgerState {
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn stats(&self) -> LedgerStats {
+        // O(1): raw balance rows (available/held buckets and the external
+        // boundary), so a scrape never scans the account map under the lock.
+        LedgerStats {
+            seq: self.seq,
+            account_rows: self.accounts.len(),
+            holds: self.holds.len(),
+            orders: self.orders.len(),
+            outbox: self.outbox.len(),
+        }
     }
 
     pub fn accounts(&self) -> &FxHashMap<AccountKey, Fixed> {

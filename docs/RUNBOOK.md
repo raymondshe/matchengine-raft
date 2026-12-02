@@ -99,10 +99,12 @@ Check `GET /api/v1/health` reports `"store":"crd"`. Only the Lease holder reconc
 
 ### 4. Render shards and bootstrap Raft
 
-The operator applies the rendered workloads but each four-voter group is bootstrapped exactly once
+The operator applies the rendered workloads but each Raft group is bootstrapped exactly once
 through `/init`. Follow [Create the catalog and apply shards](#create-the-catalog-and-apply-shards)
 for the `manifests` call, the per-process `/init` request and `ConfigureSymbol`. Render every shard
-listed by `GET /api/v1/shards`, then confirm four Ready pods per shard before continuing.
+listed by `GET /api/v1/shards`, then confirm the configured Ready pods per shard before continuing.
+The OrbStack lab uses `spec.replicas: 3` with `raft.walFsync.mode: every` to save resources;
+the production profile defaults to four voters with no/periodic fsync.
 
 ### 5. Ingress and the local front door
 
@@ -1349,16 +1351,20 @@ directly.
 
 ### Ledger and spot enforcement
 
-The v1 ledger is one Raft cell, deliberately outside the CRD renderer. The lab manifest is
-`k8s_control_plane/deploy/ledger.yaml`: one `ledger` Deployment (`--id 1 --init`, API 7000, Raft
-7001, `Recreate` + `local-path` PVC), one `ledger-ingestor` reading `EventService.StreamEvents` from
-`<shard>-leader` with `--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. Build the
-image from the repository root (the crate path-depends on `match_engine`):
+The v1 ledger is one Raft cell, deliberately outside the CRD renderer. The OrbStack lab manifest
+is `k8s_control_plane/deploy/ledger-ha.yaml`: three `ledger-ha` voters on API 7100 / Raft 7101 /
+status 7102, one `ledger-ingestor` reading `EventService.StreamEvents` from `<shard>-leader` with
+`--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. The former single-voter
+`ledger.yaml` cell has been removed. Build the image from the repository root (the crate
+path-depends on `match_engine`); bump the tag on every rebuild because the pods use
+`imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v3 .
-kubectl apply -f k8s_control_plane/deploy/ledger.yaml
-kubectl -n match-eu-1 rollout status deploy/ledger deploy/ledger-ingestor deploy/ledger-dispatcher
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v6 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
+# OnDelete: roll one voter at a time and wait for Ready between deletions.
+kubectl -n match-eu-1 delete pod ledger-ha-2
+kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=120s
 ```
 
 Enforcement is opt-in per `OrderSystem` target. `ledgerAddr` is the ledger Service DNS name and
@@ -1370,7 +1376,7 @@ kubectl -n match-eu-1 patch ordersystem orders --type=json -p '[
   {"op":"replace","path":"/spec/targets","value":[
     {"symbol":"eurusd","label":"EUR/USD","product":"spot"},
     {"symbol":"btcusdt","label":"BTC/USDT","product":"spot",
-     "ledgerAddr":"ledger.match-eu-1.svc.cluster.local:7000","ledgerTarget":11}
+     "ledgerAddr":"ledger-ha.match-eu-1.svc.cluster.local:7100","ledgerTarget":11}
   ]}]'
 ```
 
@@ -1384,13 +1390,13 @@ Seed balances before trading. Asset ids are `blake3(code)[..4]` little-endian an
 and the CLI, so `--asset BTC` and the BFF's `asset_ids` agree:
 
 ```sh
-kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
-  --addr ledger.match-eu-1.svc.cluster.local:7000 \
-  seed --users 0-999 --fund BTC=10 --fund USDT=1000000
-kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
-  --addr ledger.match-eu-1.svc.cluster.local:7000 account --user 0 --asset USDT
-kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
-  --addr ledger.match-eu-1.svc.cluster.local:7000 cursor --target 11 --engine-id 0
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+  seed --users 0-2 --fund BTC=10 --fund USDT=1000000
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 account --user 0 --asset USDT
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 cursor --target 11 --engine-id 0
 ```
 
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
@@ -1398,6 +1404,48 @@ must advance past the tail the ingestor started at once the first enforced order
 `POST /demo/api/orders` means the intent is committed but the engine outcome is unknown; poll the
 `Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
 `partially_filled`, `filled` or `cancelled`.
+
+### Ledger HA cells (3 or 5 voters)
+
+`k8s_control_plane/deploy/ledger-ha.yaml` is the three-voter default on ports 7100/7101/7102 and
+is the only ledger cell in the OrbStack lab. It adds one PVC per voter, a PDB `minAvailable: 2`, preferred
+anti-affinity/topology spread, a headless Service with `publishNotReadyAddresses`, an API Service
+selecting every voter and a NetworkPolicy. Only ordinal 0 bootstraps; a follower's
+`ForwardToLeader` response carries the leader's API address and `LedgerClient` re-dials it.
+`ledger-ha5.yaml` is the five-voter two-failure profile on 7200/7201/7202 with PDB
+`minAvailable: 3`; use it only when two simultaneous voter failures must be tolerated, and do not
+deploy it in the OrbStack lab, which keeps only the 3-voter cell to save resources. HPA applies
+to the stateless API/BFF/clearing tiers only; never scale the ledger StatefulSet, because
+membership changes are explicit Raft operations.
+
+`--status-addr 0.0.0.0:7102` (7202 for the five-voter cell) serves `/health`, `/ready` and
+`/metrics`; the kubelet probes are HTTP, so there is no sidecar. `/ready` requires a known leader
+and an applied log at least as new as the durable tail.
+
+The StatefulSet uses `OnDelete`, so `kubectl rollout status` does not apply. The pods use
+`imagePullPolicy: IfNotPresent`, so rebuild under a **new tag** (v7, v8, ...) rather than reusing
+a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, then delete one voter
+at a time and wait for its replacement:
+
+```sh
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v6 .
+kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
+kubectl -n match-eu-1 delete pod ledger-ha-2
+kubectl -n match-eu-1 wait --for=condition=Ready pod/ledger-ha-2 --timeout=120s
+# repeat for -1 and the leader last; check /ready on 7102 after each pod
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+  seed --users 0-2 --fund BTC=10 --fund USDT=1000000
+```
+
+The lab NetworkPolicy allows the OrbStack node/pod CIDR (`192.168.194.0/24`) for kubelet probes and
+same-node voter traffic; a production overlay must replace that allowance with the cluster's
+node/CNI policy. Live-validated with a leader pod delete/recreate on its PVC, a direct follower
+deposit that redirected to the leader and replicated to all three voters, and a one-at-a-time
+`OnDelete` roll that preserved the account. The five-voter cell bootstrapped 5/5 and committed a
+deposit while two followers were frozen, then converged all five after they resumed. Rebuild the
+order-system BFF image with the leader-aware ledger client before pointing an `OrderSystem` target's
+`ledgerAddr` at this cell.
 
 
 

@@ -1,0 +1,284 @@
+# Five-voter ledger HA cell (two-failure production profile).
+#
+# This is an optional cell separate from the three-voter `ledger-ha` cell in
+# `ledger-ha.yaml`; it uses ports 7200/7201 and is not deployed in the OrbStack
+# lab, which keeps the 3-voter cell to save resources. The production cell is a StatefulSet with one PVC per voter, a PDB and
+# anti-affinity; the API Service selects every voter and the leader-aware
+# `LedgerClient` follows a follower's `ForwardToLeader` hint to the leader's
+# pod API address.
+#
+# Bootstrap: only ordinal 0 calls `--init`. The other voters start with empty
+# stores and receive the initial membership entry from the leader. The headless
+# Service publishes not-ready addresses so the members resolve during bootstrap.
+#
+#   kubectl apply -f k8s_control_plane/deploy/ledger-ha5.yaml
+#   kubectl -n match-eu-1 rollout status statefulset/ledger-ha5 --timeout=180s
+#   kubectl -n match-eu-1 exec ledger-ha5-0 -- ledger-cli \
+#     --addr ledger-ha5.match-eu-1.svc.cluster.local:7200 \
+#     seed --users 0-2 --fund BTC=10 --fund USDT=1000000
+#
+# Failover drill: delete the pod whose log says "becomes leader", wait for a
+# new leader, submit another deposit through the `ledger-ha5` Service, and read
+# the account back from each pod's direct API address.
+#
+# Voter count: 3 voters (2/3 quorum, PDB 2) is the production default; this
+# five-voter cell (3/5, PDB 3) is for a domain that must survive two simultaneous
+# voter failures. A 4-voter group (3/4) is not recommended: it tolerates the same
+# one failure as 2/3 with a larger write quorum and more replicas. The status
+# listener serves `/health`, `/ready` and `/metrics` on 7202 for the probes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-ha5-headless
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+    matching.io/ledger: ledger-ha5
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+  ports:
+    - name: api
+      port: 7200
+      targetPort: api
+    - name: raft
+      port: 7201
+      targetPort: raft
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-ha5
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+spec:
+  selector:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+  ports:
+    - name: api
+      port: 7200
+      targetPort: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ledger-ha5
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+spec:
+  minAvailable: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: ledger-ha5
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ledger-ha5
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: ledger-ha5
+  policyTypes:
+    - Ingress
+  ingress:
+    # The OrbStack CNI delivers kubelet probes and same-node pod traffic from
+    # the node/pod CIDR. Production overlays should replace this allowance with
+    # the cluster's node/CNI policy.
+    - from:
+        - ipBlock:
+            cidr: 192.168.194.0/24
+      ports:
+        - port: 7200
+          protocol: TCP
+        - port: 7201
+          protocol: TCP
+        - port: 7202
+          protocol: TCP
+    # Voters: API and Raft.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-ledger
+              app.kubernetes.io/instance: ledger-ha5
+      ports:
+        - port: 7200
+          protocol: TCP
+        - port: 7201
+          protocol: TCP
+    # Ingestor, dispatcher and CLI pods in the ledger family.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-ledger
+      ports:
+        - port: 7200
+          protocol: TCP
+    # Order BFF spot enforcement.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-order-system
+      ports:
+        - port: 7200
+          protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ledger-ha5
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ha5
+    matching.io/ledger: ledger-ha5
+spec:
+  serviceName: ledger-ha5-headless
+  replicas: 5
+  podManagementPolicy: Parallel
+  # A ledger release changes the wire/snapshot versions; roll one pod at a time
+  # through the operator, never through an automatic StatefulSet update.
+  updateStrategy:
+    type: OnDelete
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger
+      app.kubernetes.io/instance: ledger-ha5
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-ledger
+        app.kubernetes.io/instance: ledger-ha5
+        matching.io/ledger: ledger-ha5
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: match-ledger
+                    app.kubernetes.io/instance: ledger-ha5
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-ledger
+              app.kubernetes.io/instance: ledger-ha5
+      containers:
+        - name: ledger
+          image: matchengine-ledger:arm64-v6
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+          args:
+            - |
+              set -eu
+              members="0=ledger-ha5-0.ledger-ha5-headless.${POD_NAMESPACE}.svc.cluster.local:7201"
+              members="${members},1=ledger-ha5-1.ledger-ha5-headless.${POD_NAMESPACE}.svc.cluster.local:7201"
+              members="${members},2=ledger-ha5-2.ledger-ha5-headless.${POD_NAMESPACE}.svc.cluster.local:7201"
+              members="${members},3=ledger-ha5-3.ledger-ha5-headless.${POD_NAMESPACE}.svc.cluster.local:7201"
+              members="${members},4=ledger-ha5-4.ledger-ha5-headless.${POD_NAMESPACE}.svc.cluster.local:7201"
+              set -- --id "${POD_ORDINAL}" \
+                --api-addr 0.0.0.0:7200 \
+                --raft-addr 0.0.0.0:7201 \
+                --status-addr 0.0.0.0:7202 \
+                --data-dir /data \
+                --instance-prefix ledger \
+                --members "${members}"
+              if [ "${POD_ORDINAL}" = "0" ]; then
+                set -- "$@" --init
+              fi
+              exec /usr/local/bin/ledger "$@"
+          env:
+            - name: POD_ORDINAL
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          ports:
+            - name: api
+              containerPort: 7200
+            - name: raft
+              containerPort: 7201
+            - name: status
+              containerPort: 7202
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 1Gi

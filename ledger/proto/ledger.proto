@@ -15,6 +15,12 @@ service LedgerApi {
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
   rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
+  // Bootstrap and membership administration. These are leader-routed and must
+  // be reachable only from the operator/admin network.
+  rpc Init(InitRequest) returns (AdminReply);
+  rpc AddLearner(AddLearnerRequest) returns (AdminReply);
+  rpc ChangeMembership(ChangeMembershipRequest) returns (AdminReply);
+  rpc TransferLeader(TransferLeaderRequest) returns (AdminReply);
 }
 
 message SubmitRequest {
@@ -28,6 +34,9 @@ message SubmitResponse {
 message AccountRequest {
   uint64 user = 1;
   uint32 asset = 2;
+  // Optional read-your-writes barrier: the serving state machine must have
+  // applied at least this sequence. A lagging follower redirects to the leader.
+  uint64 min_seq = 3;
 }
 
 message AccountResponse {
@@ -67,3 +76,32 @@ message CursorResponse {
   // Versioned postcard `Option<EventId>`.
   bytes payload = 1;
 }
+
+message Member {
+  uint64 id = 1;
+  // Raft transport address, for example ledger-0.ledger-headless:7101.
+  string addr = 2;
+}
+
+message InitRequest {
+  // Empty is rejected; pass the full initial voter set explicitly.
+  repeated Member members = 1;
+}
+
+message AddLearnerRequest {
+  uint64 id = 1;
+  string addr = 2;
+  bool blocking = 3;
+}
+
+message ChangeMembershipRequest {
+  // Voters must already be learners with their Raft addresses registered.
+  repeated uint64 voters = 1;
+  bool retain = 2;
+}
+
+message TransferLeaderRequest {
+  uint64 id = 1;
+}
+
+message AdminReply {}

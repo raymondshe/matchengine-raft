@@ -991,6 +991,65 @@ p50/p99 by about 60%, because the leader avoids a fresh quorum round inside the 
 cost is the HTTP request itself; caching the linearizer would remove it but weaken the read
 guarantee, so it stays per-read. Follower `/read` is still the local, possibly stale option.
 
+### Leader read offload: BFF state reads and event streaming (2026-12-02)
+
+The order-system BFF polls `GET /demo/api/state` every second. Each poll reads `symbol_config`,
+`orderbook_orders`, `orderbook_stops`, `orderbook_sequence`, `orderbook_spread` and
+`orderbook_last_trade_price` through the leader-aware gRPC client; `read()` uses the currently
+discovered leader. `orderbook_orders` is every resting order, and on the eurusd book the JSON is
+about 4.8 MB. The gRPC `Read` handler serializes that state while holding the state-machine lock,
+so a large read competes with apply on the leader. This is the main read-side risk, not just CPU.
+
+The same leader is the only node that serves `EventService.StreamEvents`: the service obtains a
+leader linearizer, then streams pages, and the ledger ingestor holds that long-lived stream.
+Followers already support `POST /follower_read` (leader linearizer plus local state), and local
+`POST /read` is explicitly stale-tolerant.
+
+| Query | Current serving node | Offload |
+|---|---|---|
+| `POST /read` | Any node (local, possibly stale) | Point probes/diagnostics at followers |
+| `POST /follower_read` | Follower data + leader linearizer | Already offloaded; one HTTP hop per read |
+| `POST /linearizable_read`, `POST /events` | Leader linearizer + local data | Leader anchor only; the data can move |
+| `EventService.StreamEvents` | Leader | Needs a follower anchor path |
+| BFF `Read` (`symbol_config`, `orderbook_*`) | Leader | Periodic polls on a follower; post-write reads on the leader |
+| `/events/status`, `/health`, `/metrics` | Any node (local) | Point monitoring at followers |
+| Market-data publication | Leader-gated | Not a query; needs per-stream leaders/dedicated feed |
+
+Recommended split:
+
+1. Give `EngineGrpcClient` a read member (a non-leader from `members()`) for the 1 s state/book
+   polls. Keep writes, the immediate post-write refresh and `events` on the leader, or pass the
+   write's `log_index` as a `min_log_index` and have the follower wait for `last_applied` before
+   answering. A short leader pin (for example 250 ms) after a write is the cheap version.
+2. Add a gRPC follower-linearizable read (`ReadLinearizable`/`FollowerRead`) that mirrors
+   `/follower_read`: fetch the leader linearizer, `await_ready` on the follower, then read the
+   local state machine. The leader pays only the small linearizer request. Do not cache the
+   linearizer across writes; the freshness rule from the 2026-11-11 follower-read note applies.
+3. Extend `StreamEvents` to followers: the follower fetches the leader linearizer for the stream
+   anchor, waits, then serves pages from its local event window. Point the ledger ingestor at a
+   follower. The leader keeps the anchor, not the long-lived page encoding.
+4. Keep writes/apply, Raft replication, the leader lease/ReadIndex anchor, membership,
+   snapshot/purge and the market-data leader gate on the leader.
+
+Constraints and risks:
+
+- Follower lag: a local read may be older than the leader's commit. The 1 s desk poll tolerates
+  that; read-after-write does not. Use the leader or a `min_log_index` wait for the refresh after a
+  write.
+- The follower's state-machine lock is also held during the large JSON read, so a single hot
+  follower can lag. Spread reads or serialize outside the lock; `read_state_json` currently runs
+  under `inner.lock().await`.
+- `local_lease` assumes bounded clock drift; `ReadIndex` remains the fallback. A follower read that
+  uses the leader linearizer inherits that contract.
+- The leader still coordinates `ReadIndex`/lease; the offload removes data serving, not the anchor.
+
+Measurement plan: compare leader and follower CPU, apply p99, `data_metrics`, `transport_metrics`
+and `/read-policy/status` before and after; run `cargo bench --bench read_e2e -- --policy ...` and
+a BFF state-poll load. If apply/WAL/replication dominates, follower reads will not move the needle;
+measure the market-data publication path separately.
+
+Status: design only, no implementation; tracked as TODO #42.
+
 ### OpenRaft minimal benchmark comparison (2026-11-08)
 
 The upstream [`openraft/benchmarks/minimal`](https://github.com/databendlabs/openraft/tree/main/benchmarks/minimal)

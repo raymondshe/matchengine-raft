@@ -4,9 +4,13 @@
 //! the versioned postcard payload from [`crate::wire`]. There is no JSON on
 //! this path.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 
+use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
 use openraft::error::ForwardToLeader;
 use openraft::error::RaftError;
@@ -38,8 +42,13 @@ pub mod pb {
 
 use pb::AccountRequest;
 use pb::AccountResponse;
+use pb::AddLearnerRequest;
+use pb::AdminReply;
+use pb::ChangeMembershipRequest;
 use pb::CursorRequest;
 use pb::CursorResponse;
+use pb::InitRequest;
+use pb::Member;
 use pb::OrderRequest;
 use pb::OrderResponse;
 use pb::OutboxRequest;
@@ -47,6 +56,7 @@ use pb::OutboxResponse;
 use pb::SequenceRequest;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
+use pb::TransferLeaderRequest;
 use pb::ledger_api_server::LedgerApi;
 use pb::ledger_api_server::LedgerApiServer;
 
@@ -54,18 +64,45 @@ use pb::ledger_api_server::LedgerApiServer;
 pub struct LedgerApiService {
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
+    /// The uniform API port this cell serves. A follower's redirect carries the
+    /// leader's Raft host with this API port, so clients can re-dial the leader.
+    api_port: u16,
 }
 
 impl LedgerApiService {
-    pub fn new(raft: LedgerRaft, state_machine: LedgerStateMachine) -> Self {
+    pub fn new(raft: LedgerRaft, state_machine: LedgerStateMachine, api_port: u16) -> Self {
         Self {
             raft,
             state_machine,
+            api_port,
         }
     }
 
     async fn account(&self, user: u64, asset: u32) -> AccountView {
         self.state_machine.state().await.account_view(user, asset)
+    }
+
+    /// Builds a redirect for an admin call made on a follower. The leader is
+    /// taken from the local Raft metrics; its Raft host is mapped to the cell's
+    /// uniform API port.
+    fn leader_redirect(&self, message: String) -> Status {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if let Some(leader_id) = metrics.current_leader
+            && leader_id != metrics.id
+        {
+            let mut status = Status::failed_precondition(message);
+            if let Ok(value) = MetadataValue::try_from(leader_id.to_string()) {
+                status.metadata_mut().insert("leader-id", value);
+            }
+            if let Some(node) = metrics.membership_config.membership().get_node(&leader_id) {
+                let api_addr = api_addr_from_raft(&node.addr, self.api_port);
+                if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
+                    status.metadata_mut().insert("leader-addr", value);
+                }
+            }
+            return status;
+        }
+        Status::unavailable(message)
     }
 }
 
@@ -85,7 +122,7 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|error| Status::internal(error.to_string()))?;
                 Ok(Response::new(SubmitResponse { response: buffer }))
             }
-            Err(error) => Err(map_client_write_error(error)),
+            Err(error) => Err(map_client_write_error(error, self.api_port)),
         }
     }
 
@@ -95,6 +132,12 @@ impl LedgerApi for LedgerApiService {
     ) -> Result<Response<AccountResponse>, Status> {
         let request = request.get_ref();
         let view = self.account(request.user, request.asset).await;
+        if request.min_seq > view.seq {
+            return Err(self.leader_redirect(format!(
+                "ledger seq {} is below min_seq {}",
+                view.seq, request.min_seq
+            )));
+        }
         let mut buffer = Vec::with_capacity(32);
         encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(AccountResponse { payload: buffer }))
@@ -150,34 +193,116 @@ impl LedgerApi for LedgerApiService {
         encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OutboxResponse { payload: buffer }))
     }
+
+    async fn init(&self, request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
+        if self
+            .raft
+            .is_initialized()
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            return Err(Status::already_exists(
+                "ledger cluster is already initialized",
+            ));
+        }
+        let members: BTreeMap<u64, BasicNode> = request
+            .into_inner()
+            .members
+            .into_iter()
+            .map(|Member { id, addr }| (id, BasicNode::new(addr)))
+            .collect();
+        if members.is_empty() {
+            return Err(Status::invalid_argument(
+                "init requires at least one member",
+            ));
+        }
+        self.raft
+            .initialize(members)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn add_learner(
+        &self,
+        request: Request<AddLearnerRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let request = request.into_inner();
+        self.raft
+            .add_learner(request.id, BasicNode::new(request.addr), request.blocking)
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn change_membership(
+        &self,
+        request: Request<ChangeMembershipRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let request = request.into_inner();
+        let voters: BTreeSet<u64> = request.voters.into_iter().collect();
+        if voters.is_empty() {
+            return Err(Status::invalid_argument(
+                "change_membership requires at least one voter",
+            ));
+        }
+        self.raft
+            .change_membership(voters, request.retain)
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn transfer_leader(
+        &self,
+        request: Request<TransferLeaderRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let target = request.into_inner().id;
+        match self.raft.trigger().transfer_leader(target).await {
+            Ok(()) => Ok(Response::new(AdminReply {})),
+            Err(error) => Err(self.leader_redirect(error.to_string())),
+        }
+    }
 }
 
 fn map_client_write_error(
     error: RaftError<crate::LedgerTypeConfig, ClientWriteError<crate::LedgerTypeConfig>>,
+    api_port: u16,
 ) -> Status {
     match error {
         RaftError::APIError(
             ClientWriteError::ForwardToLeader(forward)
             | ClientWriteError::LogEntryDiscarded(forward),
-        ) => forward_status(forward),
+        ) => forward_status(forward, api_port),
         RaftError::APIError(other) => Status::internal(other.to_string()),
         RaftError::Fatal(fatal) => Status::unavailable(fatal.to_string()),
     }
 }
 
-fn forward_status(forward: ForwardToLeader<crate::LedgerTypeConfig>) -> Status {
+fn forward_status(forward: ForwardToLeader<crate::LedgerTypeConfig>, api_port: u16) -> Status {
     let mut status = Status::failed_precondition("not leader");
     if let Some(leader_id) = forward.leader_id
         && let Ok(value) = MetadataValue::try_from(leader_id.to_string())
     {
         status.metadata_mut().insert("leader-id", value);
     }
-    if let Some(node) = forward.leader_node
-        && let Ok(value) = MetadataValue::try_from(node.addr.as_str())
-    {
-        status.metadata_mut().insert("leader-addr", value);
+    if let Some(node) = forward.leader_node {
+        let api_addr = api_addr_from_raft(&node.addr, api_port);
+        if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
+            status.metadata_mut().insert("leader-addr", value);
+        }
     }
     status
+}
+
+/// Replaces the leader's Raft port with the cell's uniform API port. The
+/// `--members` map stays Raft addresses; the client only needs the host and the
+/// API port to follow the redirect.
+fn api_addr_from_raft(raft_addr: &str, api_port: u16) -> String {
+    match raft_addr.rsplit_once(':') {
+        Some((host, _)) => format!("{host}:{api_port}"),
+        None => raft_addr.to_string(),
+    }
 }
 
 /// A running API server and its shutdown handle.
@@ -208,7 +333,7 @@ pub async fn spawn_at(
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let service = LedgerApiService::new(raft, state_machine);
+    let service = LedgerApiService::new(raft, state_machine, addr.port());
 
     let join = tokio::spawn(async move {
         Server::builder()
@@ -247,4 +372,22 @@ pub fn decode_cursor(
     bytes: &[u8],
 ) -> Result<Option<matchengine_raft::match_result::EventId>, wire::WireError> {
     decode_value(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::api_addr_from_raft;
+
+    #[test]
+    fn redirect_replaces_the_raft_port_with_the_api_port() {
+        assert_eq!(
+            "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7100",
+            api_addr_from_raft(
+                "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7101",
+                7100
+            )
+        );
+        assert_eq!("127.0.0.1:7100", api_addr_from_raft("127.0.0.1:7101", 7100));
+        assert_eq!("no-port", api_addr_from_raft("no-port", 7100));
+    }
 }

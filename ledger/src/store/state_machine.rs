@@ -113,6 +113,11 @@ impl LedgerStateMachine {
         self.inner.lock().await.state.seq()
     }
 
+    /// Cheap scalar counts for the status listener; does not clone the state.
+    pub async fn stats(&self) -> crate::state::LedgerStats {
+        self.inner.lock().await.state.stats()
+    }
+
     /// Reads one account without cloning the full ledger state.
     pub async fn account_view(&self, user: u64, asset: u32) -> AccountView {
         self.inner.lock().await.state.account_view(user, asset)

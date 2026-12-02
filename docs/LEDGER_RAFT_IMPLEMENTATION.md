@@ -12,7 +12,8 @@
 enum is `Clone`; batch commands carry one `Vec`), a double-entry `LedgerState` with `FxHashMap`
 apply and canonical snapshots, a `RaftStateMachine` with persistent snapshots, direct reuse of
 `matchengine_raft::store::LogStore`, a one-node Raft harness, a `bytes`/postcard gRPC ledger API, a
-gRPC Raft transport (unary AppendEntries/Vote/PreVote and chunked InstallSnapshot), a node binary, a
+gRPC Raft transport (bidirectional AppendStream, unary AppendEntries/Vote/PreVote, role-specific
+replication/heartbeat/snapshot channels and chunked InstallSnapshot), a node binary, a
 three-voter leader-kill test, a three-voter place/fill/cancel acceptance test and a late-learner
 snapshot-install test. It also has `PlaceIntent`
 (reserve + intent + outbox in one entry), scoped idempotency, cancel/amend with delta reserve and
@@ -20,8 +21,10 @@ confirmation, `SettleFill`/`SettleBatch` for both sides with fees, fill dedupe a
 lifecycle invariant test. The engine ingestor reads gRPC `StreamEvents` or JSON `/events` in log
 order, stores the cursor in the same Raft entry as the postings, blocks on unknown sequences or
 unavailable exact fields, and supports CL1 in-process or CL2 clearing-side submission.
-The dispatcher claim/lease, clearing policy service, PostgreSQL projector and role-specific/streaming
-transport optimizations are the next slices.
+The dispatcher claim/lease, clearing policy service, PostgreSQL projector, Raft read policy
+(`read_index`/lease) and per-stream transport counters are the next slices. The admin/membership
+RPCs, status listener, `min_seq` read barrier, quorum-loss fail-closed and log-reversion evidence
+are implemented.
 
 ---
 
@@ -316,41 +319,52 @@ Payloads are `postcard`-encoded OpenRaft types; envelopes are protobuf. Copy the
 - 1 MiB HTTP/2 stream window, 4 MiB connection window;
 - 5 s keepalive interval, 3 s timeout;
 - snapshot chunks from `RPCOption::snapshot_chunk_size`, capped at 8 MiB;
-- 256 MiB snapshot cap, staged file with running CRC.
+- 256 MiB snapshot cap; the server validates the buffered body before install (a staged CRC file is
+  a follow-up).
+
+Implemented: `AppendEntries`, `AppendStream`, `Vote`, `PreVote` and `InstallSnapshot`. The server
+drains for 5 s on shutdown and then aborts a lingering `AppendStream`, so a deposed peer cannot hold
+the process open. `TransferLeader` remains an admin follow-up.
 
 ### 7.2 Network factory
 
-Copy `GrpcNetworkFactory` and parameterize it over `LedgerTypeConfig`:
+Implemented by `LedgerGrpcNetworkFactory` for `LedgerTypeConfig`:
 
-- three explicit channels per peer: replication, heartbeat, snapshot;
+- three explicit lazy channels per peer: replication, heartbeat, snapshot;
 - role-specific profiles so a snapshot cannot head-of-line-block a vote;
 - `RaftNetworkV2` implementation with unary append/vote, `stream_append` over `AppendStream`, and
   chunked `full_snapshot` honoring `cancel`;
+- snapshot chunks follow `RPCOption::snapshot_chunk_size`, capped at 8 MiB;
 - error mapping: tonic `Unavailable` → `RPCError::Unreachable`, `DeadlineExceeded`/soft TTL →
   `Timeout`, other statuses → `Network`.
 
 ### 7.3 Server
 
-Copy `RaftGrpcService` and bind it to `LedgerRaft`:
+Implemented by `LedgerRaftGrpcService` against `LedgerRaft`:
 
 - decode the envelope, call `Raft::append_entries`/`vote`/`pre_vote`/`install_snapshot`/
-  `stream_append`/`transfer_leader`;
+  `stream_append`;
 - `AppendStream` feeds `Raft::stream_append`;
-- snapshot chunks write to `snapshot-staging-*` with a running CRC and size cap;
+- snapshot chunks write to a bounded body with a size cap and are installed through
+  `install_full_snapshot`;
 - only the ledger's own `LedgerCommand` payloads reach the state machine; transport errors never
   mutate state;
-- fail-fast: a dropped gRPC server task stops the node and returns an error (same as the engine).
+- 64 MiB message limits, 1 MiB stream / 4 MiB connection windows and 5 s keepalive;
+- shutdown stops accepting, drains for 5 s, then aborts lingering streams.
 
 ### 7.4 Bootstrap and membership
 
-- `POST /init`: initialize a fresh cluster with a voter map. A one-node dev cluster uses one voter;
+- gRPC `Init`: initialize a fresh cluster with a voter map. A one-node dev cluster uses one voter;
   production uses 3 (or 5). Do not initialize an already-initialized node.
-- `POST /add-learner`: add a non-voter, wait for snapshot/log catch-up.
-- `POST /change-membership`: promote/demote voters; one change at a time; reject while a previous
+- gRPC `AddLearner`: add a non-voter, wait for snapshot/log catch-up.
+- gRPC `ChangeMembership`: promote/demote voters; one change at a time; reject while a previous
   change is in flight.
+- gRPC `TransferLeader`: ask the current leader to hand off to a target voter (also triggered from
+  the peer transport, `ledger-cli transfer-leader` and the control plane).
 - The control plane/operator bootstraps the ledger group per cell, analogous to the engine's
   `/init`/`/add-learner`/`/change-membership` flow.
-- Never use HPA to change membership.
+- Current: the node bootstraps with `--init --members` (idempotent) or `Init`; `ledger-cli` exposes
+  all four admin commands. Never use HPA to change membership.
 
 ---
 
@@ -358,23 +372,24 @@ Copy `RaftGrpcService` and bind it to `LedgerRaft`:
 
 ### 8.1 Read policy
 
-`LedgerReadPolicy` supports:
-
-- `read_index` (default for financial reads): a fresh quorum round; safest when clocks are not
-  bounded.
-- `local_lease`/`lease`: lower latency, requires bounded clock drift; use only with a clock
-  discipline/SLA.
-- `/read`-style local reads: non-financial debug only; never for admission.
-
 `GetAccount` returns `seq`; a caller can pass `min_seq` to require read-your-writes. A follower
-that cannot serve the required seq redirects to the leader.
+whose applied state is below `min_seq` returns `FailedPrecondition` with the leader hint, and the
+leader-aware client re-reads the leader. This is the implemented financial read barrier: it does
+not require a separate quorum round, and it is what the order BFF uses after a write/redirect.
+
+A configurable `LedgerReadPolicy` (fresh `read_index` quorum rounds, or local leases under bounded
+clock drift) is a throughput optimization, not a correctness gap; it remains a design item. Reads
+without `min_seq` are local and must not be used for admission.
 
 ### 8.2 Client
 
 `LedgerClient` mirrors `MatchEngineClient`:
 
-- the current client connects to one node and surfaces `leader-id`/`leader-addr` metadata on a
-  redirect; member-list discovery and automatic re-dial are the next client slice;
+- the client follows a follower's `leader-id`/`leader-addr` redirect, re-dials the leader's API
+  address and caches that client for subsequent writes and `min_seq` reads; member-list discovery
+  and the Raft read policy remain open;
+- the API server maps the leader's Raft host to the cell's uniform API port in `leader-addr`, so a
+  client behind a multi-voter API Service can reach the leader pod directly;
 - typed errors: `Transport`, `Status`, `Wire`, `Decode`; a redirect carries the leader hint;
 - `PlaceIntent`/`CancelIntent`/`AmendIntent` always carry the idempotency key; retries are safe;
 - a follower API returns `FailedPrecondition` with the leader hint, not a generic 503.
@@ -419,7 +434,7 @@ The ledger is an internal service, so the hot path is binary end to end:
 
 The command/response types, `postcard` wire codec, gRPC `bytes` envelope and gRPC `Submit`/
 `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor` and `PendingOutbox` handlers are
-implemented. A generic `SubmitBatch` envelope and streaming AppendEntries are next; the specific
+implemented. A generic `SubmitBatch` envelope remains; streaming AppendEntries is implemented; the specific
 `SettleBatch`/`ApplyEngineEvents` commands already carry batches in one Raft entry.
 
 **Measured wire benchmark** (`cargo bench --bench wire`, Apple silicon, optimized `bench` profile,
@@ -451,7 +466,8 @@ Rules for the hot path:
 - Read one account under the state-machine lock (`account_view`); never clone the full ledger for a
   query. The gRPC `GetAccount` path does this.
 - Keep the Raft transport's `bytes` payload path allocation-light; streaming AppendEntries and
-  role-specific channels are the next transport optimization.
+  role-specific channels are implemented, with per-stream transport counters and explicit
+  backpressure next.
 - Measure before optimizing: `cargo bench --bench wire` for encoding, and a follow-up
   `cargo bench --bench api` for gRPC round trips.
 
@@ -532,19 +548,75 @@ A replay that hits an unbound fill still blocks (never skips) by design.
 
 - Ledger core: **StatefulSet, 3 or 5 replicas**, headless service, one PVC per voter, PDB
   `minAvailable: 2` (3 voters) or `3` (5), pod anti-affinity/topology spread.
-- Ledger API: Deployment, HPA (CPU/RPS), PDB.
+- Three voters are the default (one failure); five voters are for a domain that must survive two
+  simultaneous voter failures. A 4-voter group (3/4) is not recommended: it tolerates the same one
+  failure as 2/3 with a larger write quorum and one more replica.
+- Ledger API: currently served by every voter pod (the API listener is in the ledger process), so
+  a multi-voter Service is enough and writes redirect to the leader. A separate stateless API
+  Deployment/HPA is a future scale-out item. HPA applies to stateless BFF/clearing/ingestor tiers
+  only; the core StatefulSet never scales horizontally and membership is explicit and
+  operator-driven.
 - BFF/clearing/admin: Deployments, HPA as in the parent design.
 - Projector: leader task initially; later a dedicated Deployment/learner, one active per partition.
-- NetworkPolicy: API only from BFF/clearing/admin; Raft gRPC only between ledger voters; Postgres
-  from the projector; engine gRPC/HTTP from the leader ingestor/dispatcher.
-- No HPA on the StatefulSet. Membership changes are explicit and operator-driven.
+- NetworkPolicy: API only from BFF/clearing/admin; Raft gRPC only between ledger voters; status
+  (probe/metrics) only from the node/CNI and monitoring namespace; Postgres from the projector;
+  engine gRPC/HTTP from the leader ingestor/dispatcher.
 
-The checked-in lab slice is `k8s_control_plane/deploy/ledger.yaml`: one `ledger` Deployment
-(`--id 1 --init`, API 7000, Raft 7001, `local-path` PVC, `Recreate`), one `ledger-ingestor`
+The checked-in lab cell is `k8s_control_plane/deploy/ledger-ha.yaml`: three `ledger-ha` voters
+(API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one `ledger-ingestor`
 (`--start-at-tail`, pointed at the engine's `<shard>-leader` Service) and one `ledger-dispatcher`.
-It is deliberately outside the CRD renderer: v1 is a single cell, and the ledger is not a
-`matching.io` workload. The image is `ledger/docker/k8s.Dockerfile` (built from the repository root
-because the crate path-depends on `match_engine`).
+It is deliberately outside the CRD renderer: v1 is a single ledger cell, and the ledger is not a
+`matching.io` workload. The former single-voter `ledger.yaml` cell has been removed. The image is
+`ledger/docker/k8s.Dockerfile` (built from the repository root because the crate path-depends on
+`match_engine`).
+
+`k8s_control_plane/deploy/ledger-ha.yaml` is the three-voter production shape on ports
+7100/7101/7102:
+
+- a `ledger-ha` StatefulSet with one PVC per voter, `podManagementPolicy: Parallel`, `OnDelete`
+  updates and retained PVCs;
+- a headless `ledger-ha-headless` Service with `publishNotReadyAddresses: true`, a ClusterIP
+  `ledger-ha` API Service, a PDB `minAvailable: 2`, preferred anti-affinity/topology spread and an
+  ingress NetworkPolicy for voters, the ledger family and the order BFF;
+- only ordinal 0 calls `--init`; the other voters start empty and receive the initial membership
+  from the leader. Do not wipe an initialized voter's PVC;
+- the API Service selects every voter. A follower returns `ForwardToLeader` with the leader's Raft
+  host mapped to the cell's uniform API port (`7100`), and `LedgerClient` re-dials and caches the
+  leader pod. This is the leader-aware redirect path; the API Service itself does not need a
+  leader-only selector. A `min_seq` read on a follower that is behind returns the same
+  `FailedPrecondition`/leader hint, so the client re-reads the leader.
+- `--status-addr 0.0.0.0:7102` serves `/health`, `/ready` and `/metrics` over plain HTTP for the
+  kubelet probes and Prometheus-style scrapes; no sidecar is required. `/ready` requires a known
+  leader and an applied log at least as new as the durable tail; `/health` only requires the Raft
+  core to be running. `/metrics` exports the Raft term/log/applied/snapshot/leader/voters/state
+  plus the state-machine `ledger_seq` and O(1) balance-row/hold/order/outbox counts. The
+  listener is plaintext like the API and stays behind the cell NetworkPolicy.
+- Live OrbStack validation (2026-12-02, `matchengine-ledger:arm64-v5`/`v6`): ordinal 0 bootstrapped the
+  3-voter group; the seed through the `ledger-ha` Service redirected to the leader; a rolling
+  `OnDelete` restart of all three voters one at a time preserved the account (`BTC 16`, `seq 8`),
+  the HTTP probes reported ready, and a direct follower read redirected to the leader. Deleting the
+  leader pod earlier recreated it on its PVC and all three voters became Ready; the PDB allowed one
+  voluntary disruption. The lab NetworkPolicy allows the OrbStack node/pod CIDR
+  (`192.168.194.0/24`) so kubelet probes and same-node voter traffic are not dropped; production
+  overlays must replace that allowance with the cluster's node/CNI policy.
+
+`k8s_control_plane/deploy/ledger-ha5.yaml` is the five-voter two-failure profile on ports
+7200/7201/7202. It uses the same StatefulSet shape with voters 0-4, `minAvailable: 3`, and one
+`--members` entry per voter. Live OrbStack validation (2026-12-02): all five voters bootstrapped
+with `voters 5` and one leader; the seed through the Service wrote six deposits; freezing two
+followers (`SIGSTOP`) left a true 3/5 window, in which a `deposit 2 BTC` still committed
+(`seq 8 -> 9`); resuming both converged all five voters to the same account. `ledger-cli
+transfer-leader --id 3` moved leadership from voter 0 to voter 3 with every voter reporting the new
+leader, and the next deposit committed and replicated (`BTC 15 -> 16`, `seq 10`). The status probes
+were ready on every voter and the PDB allowed two voluntary disruptions. This is the evidence table
+for 3/5 elections and 3/5 writes; it does not replace the 3-voter default. The OrbStack lab now
+runs only the 3-voter cell (the 5-voter cell was removed after validation to save resources); the
+`ledger-ha5.yaml` manifest remains as the optional production two-failure profile.
+
+The remaining #39 work is the production node/CNI NetworkPolicy overlay, HPA on the stateless
+BFF/clearing/ingestor tiers, and partition/rolling-restart/DB-failover drills. The ledger Raft read
+policy (`read_index`/lease) remains a throughput optimization; the correctness barrier is the
+`min_seq` leader redirect above.
 
 The engine side is rendered: an `OrderSystem` target carries `ledgerAddr`/`ledgerTarget`, the
 renderer emits both into `targets.json` and rejects a half-set pair, a duplicate target id or a
@@ -565,11 +637,13 @@ Port the MatchEngine cluster-test discipline:
 | 1-voter boot | Initialize, `PlaceIntent`, account/hold visible, restart recovers |
 | 3-voter boot | Leader elected, all voters apply the same seq/state hash |
 | Leader kill | New leader commits; intents/outbox survive; dispatcher resumes; no double settle |
+| HA StatefulSet | Three-voter `ledger-ha` boots on OrbStack, rolls one voter at a time with its state preserved, a follower deposit redirects to the leader, and deleting the leader pod reuses its PVC; the five-voter `ledger-ha5` cell bootstraps 5/5 and commits with 3/5 |
 | Late join | Learner installs snapshot, catches up, promotes |
 | Snapshot | Install over gRPC, validate CRC/state hash, restart from snapshot + tail |
-| Quorum loss | Writes fail closed; no split-brain writes; recovery when quorum returns |
-| Log reversion | A reverted follower is repaired by snapshot/reversion; committed state wins |
-| Read policy | `read_index`/lease/follower redirect; `min_seq` read-your-writes |
+| Quorum loss | Implemented in `ledger/tests/cluster.rs::quorum_loss_fails_closed_and_recovers`: a leader without a quorum rejects the write (`LeaseExpired`) or times out, and a full-cluster restart recovers and commits |
+| Log reversion | Implemented in `reverted_uncommitted_tail_is_truncated`: an uncommitted command injected into a stopped voter's WAL loses to the new leader's committed entry at the same index; the stale tail is truncated and never reaches the state machine |
+| Read policy | `min_seq` read-your-writes with a follower→leader redirect (implemented); `read_index`/lease Raft reads remain a throughput design item |
+| Status | `/health` reports the Raft core, `/ready` requires a leader plus an applied durable tail, `/metrics` exports term/log/applied/leader/voters/state and `ledger_seq`/balance-row/hold/order/outbox counts |
 | Restart | WAL replay + snapshot; state hash identical |
 | Membership | Add/remove voter/learner; in-flight change rejected |
 | Admission | 429/backpressure; in-flight cap |
@@ -603,8 +677,11 @@ the benchmark is stable.
 
 ### Slice 2 — transport and cluster
 
-- Adapt gRPC client/server; 3-voter boot; `/init`, `/add-learner`, `/change-membership`.
-- Leader kill/late join/snapshot tests.
+- Implemented: gRPC client/server with bidirectional `AppendStream`, role-specific
+  replication/heartbeat/snapshot channels, 3-voter boot, leader kill and learner snapshot install.
+- Implemented: membership/bootstrap RPCs (`Init`, `AddLearner`, `ChangeMembership`), `TransferLeader`
+  (peer RPC plus admin trigger and `ledger-cli`), the status listener, quorum-loss fail-closed and
+  uncommitted-tail reversion tests.
 
 ### Slice 3 — API and BFF integration
 
@@ -631,7 +708,13 @@ the benchmark is stable.
 
 ### Slice 5 — HA evidence
 
-- Quorum loss, rolling restart, partition, log reversion, read-policy fallback, DB failover.
+- Live-validated: three-voter `ledger-ha` StatefulSet, leader pod delete/recreate on its PVC,
+  follower-to-leader API redirect, a one-at-a-time `OnDelete` image roll with state preserved, and
+  a five-voter `ledger-ha5` cell that commits with two followers frozen (3/5).
+- Test-validated: quorum loss fails closed and recovers after a full restart; a stale uncommitted
+  WAL tail is truncated when the committed entry wins.
+- Open: a true network partition, rolling restart under load, the Raft read policy (`read_index`/
+  lease), and PostgreSQL failover.
 
 ---
 
@@ -665,5 +748,6 @@ the benchmark is stable.
 - The BFF can place/cancel/amend through the ledger; no direct engine `/write` path for enforced
   targets.
 - The projector keeps up; a leader change resumes from `projected_seq` without a duplicate entry.
-- `/health`, `/ready`, `/metrics` expose Raft state, ledger seq, hold count and projection lag.
+- `/health`, `/ready`, `/metrics` expose Raft state, ledger seq and balance-row/hold/order/outbox
+  counts; projector lag joins once the PostgreSQL projector exists.
 - The cluster tests above pass with `cargo test` and a 3-voter local harness.

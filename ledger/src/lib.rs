@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod ingest;
 pub mod network;
 pub mod state;
+pub mod status;
 pub mod store;
 pub mod types;
 pub mod wire;

@@ -1,0 +1,303 @@
+//! The follower redirect path used by a multi-voter API Service.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
+
+use matchengine_ledger::api::pb::AccountRequest;
+use matchengine_ledger::api::pb::AccountResponse;
+use matchengine_ledger::api::pb::AddLearnerRequest;
+use matchengine_ledger::api::pb::AdminReply;
+use matchengine_ledger::api::pb::ChangeMembershipRequest;
+use matchengine_ledger::api::pb::CursorRequest;
+use matchengine_ledger::api::pb::CursorResponse;
+use matchengine_ledger::api::pb::InitRequest;
+use matchengine_ledger::api::pb::OrderRequest;
+use matchengine_ledger::api::pb::OrderResponse;
+use matchengine_ledger::api::pb::OutboxRequest;
+use matchengine_ledger::api::pb::OutboxResponse;
+use matchengine_ledger::api::pb::SequenceRequest;
+use matchengine_ledger::api::pb::SubmitRequest;
+use matchengine_ledger::api::pb::SubmitResponse;
+use matchengine_ledger::api::pb::TransferLeaderRequest;
+use matchengine_ledger::api::pb::ledger_api_server::LedgerApi;
+use matchengine_ledger::api::pb::ledger_api_server::LedgerApiServer;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::types::AccountView;
+use matchengine_ledger::types::LedgerCommand;
+use matchengine_ledger::types::LedgerOutcome;
+use matchengine_ledger::types::LedgerResponse;
+use matchengine_ledger::wire::encode_response;
+use matchengine_ledger::wire::encode_value;
+use matchengine_raft::order_book::Fixed;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::metadata::MetadataValue;
+
+struct Follower {
+    leader: String,
+    hits: Arc<AtomicU32>,
+}
+
+impl Follower {
+    fn redirect(&self) -> Status {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut status = Status::failed_precondition("not leader");
+        status
+            .metadata_mut()
+            .insert("leader-id", MetadataValue::try_from("2").unwrap());
+        status.metadata_mut().insert(
+            "leader-addr",
+            MetadataValue::try_from(self.leader.as_str()).unwrap(),
+        );
+        status
+    }
+}
+
+#[tonic::async_trait]
+impl LedgerApi for Follower {
+    async fn submit(
+        &self,
+        _request: Request<SubmitRequest>,
+    ) -> Result<Response<SubmitResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_account(
+        &self,
+        _request: Request<AccountRequest>,
+    ) -> Result<Response<AccountResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_order(
+        &self,
+        _request: Request<OrderRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_order_by_sequence(
+        &self,
+        _request: Request<SequenceRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_cursor(
+        &self,
+        _request: Request<CursorRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn pending_outbox(
+        &self,
+        _request: Request<OutboxRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        Err(self.redirect())
+    }
+    async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("init"))
+    }
+
+    async fn add_learner(
+        &self,
+        _request: Request<AddLearnerRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("add_learner"))
+    }
+
+    async fn change_membership(
+        &self,
+        _request: Request<ChangeMembershipRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("change_membership"))
+    }
+
+    async fn transfer_leader(
+        &self,
+        _request: Request<TransferLeaderRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("transfer_leader"))
+    }
+}
+
+struct Leader {
+    hits: Arc<AtomicU32>,
+    account_hits: Arc<AtomicU32>,
+}
+
+#[tonic::async_trait]
+impl LedgerApi for Leader {
+    async fn submit(
+        &self,
+        _request: Request<SubmitRequest>,
+    ) -> Result<Response<SubmitResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_response(
+            &LedgerResponse {
+                seq: 7,
+                outcome: LedgerOutcome::Empty,
+            },
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(SubmitResponse { response: payload }))
+    }
+
+    async fn get_account(
+        &self,
+        _request: Request<AccountRequest>,
+    ) -> Result<Response<AccountResponse>, Status> {
+        self.account_hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &AccountView {
+                available: Fixed::from_units(10),
+                held: Fixed::ZERO,
+                seq: 7,
+            },
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(AccountResponse { payload }))
+    }
+
+    async fn get_order(
+        &self,
+        _request: Request<OrderRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        Err(Status::unimplemented("get_order"))
+    }
+
+    async fn get_order_by_sequence(
+        &self,
+        _request: Request<SequenceRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        Err(Status::unimplemented("get_order_by_sequence"))
+    }
+
+    async fn get_cursor(
+        &self,
+        _request: Request<CursorRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        Err(Status::unimplemented("get_cursor"))
+    }
+
+    async fn pending_outbox(
+        &self,
+        _request: Request<OutboxRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        Err(Status::unimplemented("pending_outbox"))
+    }
+    async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("init"))
+    }
+
+    async fn add_learner(
+        &self,
+        _request: Request<AddLearnerRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("add_learner"))
+    }
+
+    async fn change_membership(
+        &self,
+        _request: Request<ChangeMembershipRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("change_membership"))
+    }
+
+    async fn transfer_leader(
+        &self,
+        _request: Request<TransferLeaderRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        Err(Status::unimplemented("transfer_leader"))
+    }
+}
+
+async fn serve<S>(service: S) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    S: LedgerApi + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(LedgerApiServer::new(service))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    (addr, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_redirect_is_followed_and_cached() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let follower_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: follower_hits.clone(),
+    })
+    .await;
+
+    let mut client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let deposit = || LedgerCommand::Deposit {
+        user: 1,
+        asset: 1,
+        amount: Fixed::from_units(1),
+        external_ref: 1,
+    };
+
+    let first = client.submit(&deposit()).await.unwrap();
+    assert_eq!(7, first.seq);
+    let second = client.submit(&deposit()).await.unwrap();
+    assert_eq!(7, second.seq);
+
+    assert_eq!(1, follower_hits.load(Ordering::SeqCst));
+    assert_eq!(2, leader_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_min_seq_follows_the_leader_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let account_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits,
+        account_hits: account_hits.clone(),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+
+    let client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let view = client.account_with_min_seq(1, 1, 7).await.unwrap();
+    assert_eq!(7, view.seq);
+    assert_eq!(Fixed::from_units(10), view.available);
+    assert_eq!(1, account_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
