@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-01. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-02. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -32,7 +32,7 @@ durable-gap finality, exact `/klines`/`/bars` values, repair cursors and the `50
 The lab `match-observability` stack was intentionally scaled to zero to save memory requests; restore
 it before relying on Grafana, Prometheus or Loki.
 
-**Ledger baseline (2026-12-01).** A new standalone `ledger/` crate now provides the OpenRaft 0.10
+**Ledger baseline (2026-12-02).** A new standalone `ledger/` crate now provides the OpenRaft 0.10
 foundation for in-memory asset management: fixed-width `Copy` commands/responses, double-entry
 accounts and holds, `FxHashMap` apply with canonical snapshots, direct reuse of the engine's
 segmented `LogStore`, gRPC `Submit`/`GetAccount`, unary Raft AppendEntries/Vote/PreVote, chunked
@@ -42,9 +42,18 @@ postcard wire benchmark is 33 B / 17.2 ns encode and 16.5 ns decode for a `Reser
 bind/reject/expire/confirm, an in-ledger outbox and `SettleFill` with maker/taker fees, idempotent
 client keys, fill dedupe and property tests. The ingestion slice adds gRPC `StreamEvents`/JSON
 `/events` consumption, a replicated cursor, sequence indexing, atomic `ApplyEngineEvents` and
-`SettleBatch`, and block-and-retry on unknown fill sequences/overflowed fields. Not yet implemented: the
-dispatcher, a separate clearing policy service, PostgreSQL projection/reconciliation, asset
-registry, control-plane rendering, scoped authorization and generic batched/streaming RPC.
+`SettleBatch`, and block-and-retry on unknown fill sequences/overflowed fields. The enforcement
+slice adds the `dispatcher` outbox recovery worker, `ledger-cli` (`deposit`/`seed`/`account`/
+`cursor`), `ingestor --start-at-tail` over the selected transport (gRPC
+`MatchEngineApi.EventsStatus` by default), DNS-capable `host:port`/`http://` addresses, the
+`ledger/docker/k8s.Dockerfile`, and the single-voter `k8s_control_plane/deploy/ledger.yaml` lab
+cell. The control plane renders per-target `ledgerAddr`/`ledgerTarget` into `targets.json`,
+validates the pair, exposes the gRPC listener on dedicated `<shard>-leader` Services and admits
+`match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
+active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9`: exact holds,
+fills, cancels, balances and cursor across a ledger restart. Not yet implemented: a separate clearing
+policy service, PostgreSQL projection/reconciliation, asset registry, scoped authorization,
+generic batched/streaming RPC, dispatcher claim/lease and per-target clearing leases/HPA.
 Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
 **Working order.** The queue below is lab-first: data-integrity/correctness, WebSocket
@@ -77,7 +86,7 @@ maintaining a second roadmap.
 |---:|---:|---|---|---|---|---|---|
 | 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
 | 2 | 2 | P1 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | lab-validated; HA gates open | partial | MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04 residuals are implemented and live-validated in the OrbStack lab (`history-arm64-v23`): exact DDL, TIMESTAMP/BOOL REST encoding, verified KEEP, DECIMAL validation, sealing and gap finality, `/klines`/`/bars`, repair cursors and `503` on outage. Two live-only defects were fixed: reserved-column quoting for `keep` and `bar_state.first_ts` reconciliation. Still unverified: `410` (lab KEEP is 3650d), duplicate-`NOW` behavior, `REPLICA 3`/VGROUP placement and non-UTC `INTERVAL`. |
-| 3 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | open | yes | Design §7.5/§8.6/§9.7. BFF calls `PlaceIntent` then dispatcher, fails closed without quorum, returns `202` for unknown outcomes, compensates cancel/amend, and blocks direct engine `/write` bypass; end-to-end place/fill/cancel against a 3-voter ledger; HPA BFF/clearing/API. |
+| 3 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | lab-validated; hardening open | yes | Design §7.5/§8.6/§9.7. Implemented: gRPC `MatchEngineApi` (`Write`/`Read`/`Events`/`EventsStatus`/`NodeStatus`), order BFF uses gRPC engine and optional ledger `PlaceIntent`/bind plus cancel/amend intents (the ledger ingestor applies ordered events), `MATCHENGINE_HTTP_WRITES=0` refuses JSON order mutations, the clearing ingestor is gRPC, a `dispatcher` worker recovers committed intents, a `202` unknown-outcome response plus `GET /demo/api/orders/{intent_id}` status polling keep a durable hold from becoming a retry-with-a-new-key, and a three-voter place/fill/cancel acceptance test spans a leader kill. The 2026-12-02 OrbStack pass ran the active engine shards on `k8s-nats-arm64-v8`, ledger `arm64-v3` and BFF `arm64-v9` with `btcusdt` target 11: exact holds, fills, cancels, balances and cursor, including a ledger restart; no BFF HTTP writes reached the engine. Two defects found and fixed: the BFF gRPC client had tonic's 4 MiB decode limit (eurusd's full-book read is 4.8 MB), and `--start-at-tail` read `/events/status` over HTTP although the shard policy admits only gRPC 22001 (now `MatchEngineApi.EventsStatus`). Remaining: dispatcher claim/lease, per-target clearing lease/HPA, network identity/mTLS, live 202-timeout and `Σ user + clearing = 0` probes, a filtered/paginated `orderbook_orders` read for the BFF state snapshot (eurusd is 4.8 MB per poll), and a leader-aware ingestor channel that reconnects on `failed_precondition` instead of pinning the old leader pod. |
 | 4 | 38 | P1 | Ops/Data | Ledger PostgreSQL projection, reconciliation and recovery | open | partial | Design §8.4/§14/§15. Projector batch + checkpoint + outbox, schema/migrations, rebuild from journal, lag/backpressure, engine open-order/hold reconciliation, custody checks and backup/restore drill; verify the DB remains a projection, not the authority. |
 | 5 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | partial | partial | Implementation doc §7/§11/§13. Add streaming AppendEntries, role-specific channels, read policy/`min_seq`, membership/bootstrap APIs, transport metrics/health, quorum-loss/log-reversion/late-join tests; render the Ledger StatefulSet/PVC/PDB/anti-affinity with fixed 3/5 voters; HPA only API/BFF/clearing. |
 | 6 | 40 | P1 | Security | Ledger authorization, withdrawals and admin controls | open | partial | Design §16; overlaps #1. Scoped mTLS/auth for submit/settle/read/admin, `user_id` from session, withdrawal holds/approvals/allowlists, dual-control adjustments, hash-chained audit and no direct DB writes. |
@@ -117,7 +126,7 @@ and the ledger foundation are recorded in History.
 
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
 2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions, CSP/CSRF/redirect/long-poll probes, and namespace/RBAC/default-deny.
-3. **#37–#38 ledger correctness** — wire the order-system/clearing enforcement, then project to PostgreSQL and fail over a 3-voter group; #39–#41 follow for HA, controls and performance.
+3. **#37–#38 ledger correctness** — the order-system/clearing enforcement is lab-validated; next add dispatcher claim/lease and live 202-timeout/invariant probes, then project to PostgreSQL and fail over a 3-voter group; #39–#41 follow for HA, controls and performance. The user-range cell (D7) is the scale-out follow-up after one cell's throughput is measured.
 4. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
 
 The `P0`–`P5` phases inside the historical-bar design are implementation phases, not this file's
@@ -147,8 +156,89 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `ReadWriteOnce` spool PVC; btcusdt wrote a spool file, rejected a higher fence, restarted, and
   replayed the post-cursor fill. Remaining: PVC quota/eviction behavior and a true two-writer
   split-brain drill.
+- **Ledger lab (#37):** `k8s_control_plane/deploy/ledger.yaml` is a single-voter cell outside the
+  CRD renderer, pointed at the dedicated `me-btcusdt-leader` Service with `--start-at-tail`; it is
+  not HA evidence. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` order-system targets return
+  `503` until that shard is started. The lab does not set `MATCHENGINE_HTTP_WRITES=0` yet, although
+  the BFF was verified to use gRPC only. The ingestor follows leader Service pod restarts, but a
+  bare leadership change can pin its channel; reconnect-on-`failed_precondition` is part of #37's
+  remaining hardening.
 
 ## History
+
+- **2026-12-02 — Terminal ledger wallet with Binance `Avbl`/`Max` (#37).**
+  Added `GET /demo/api/assets?target=&user_id=` to the order BFF. It reads the ledger
+  `GetAccount` for the target's base/quote assets and returns Binance-shaped balances
+  (`{ asset, free, locked }`, with `free` = ledger available and `locked` = held) as exact
+  `Fixed` decimal strings. A target without `ledgerAddr` reads the selected pair's base/quote
+  through the first ledger-enabled target's client and merges in that target's pair, so the wallet
+  can show GBP/USD and BTC/USDT together; `enforced` stays false for that symbol.
+  The trading terminal polls it with the 1 s desk state and renders a Wallet panel
+  (Total/Free/Locked) plus the ticket `Avbl` line for the spend asset (quote on a buy, base on a
+  sell) and a `Max` button that floors to `base_lot` for base-volume orders or the quote precision
+  for quote-volume orders. Also fixed the post-write state refresh to pass `user_id`, so a write no
+  longer briefly replaces the per-user view with the all-user snapshot. Live-verified on OrbStack
+  with user 1 on BTC/USDT (`9 BTC`, `1,050,005 USDT`): a `Max` buy of `20.998 BTC` at `50,005`
+  froze `1,050,004.99 USDT`, the wallet showed it under Locked while free dropped to `0.01`, and the
+  cancel released it. The lab ledger was seeded with GBP/USD (`10,000` each for users 0-999), and
+  the default GBP/USD screen showed GBP/USD alongside BTC/USDT. Deployed as
+  `matchengine-order-system:arm64-v13` and `matchengine-trading-terminal:arm64-v8`; screenshots
+  `docs/trading-terminal-wallet.png` and `docs/trading-terminal-wallet-gbpusd.png`.
+  Order-system 54 and ledger 37 tests pass, with fmt/clippy clean.
+
+- **2026-12-02 — OrbStack #37 integration test, gRPC-only fixes and ledger lab cell.**
+  Deployed the enforcement stack to OrbStack: engine shards `fx-eu-01`, `fx-sup-01` and
+  `me-btcusdt` on `matchengine-raft:k8s-nats-arm64-v8` (`fx-eu-02` remains Reserved), ledger
+  `matchengine-ledger:arm64-v3`, order BFF `matchengine-order-system:arm64-v9`, manager/operator
+  `operator-v110`. The operator reconciled the dedicated `me-btcusdt-leader` Service with the gRPC
+  port (`21001` + `22001`) and the shard NetworkPolicy admitting `match-ledger` on `22001`. The
+  ledger was seeded with 1,000 users × 10 BTC / 1,000,000 USDT (2,000 deposits, idempotent on
+  re-run), the ingestor bootstrapped at the engine tail `8820:0` and the `btcusdt` target ran with
+  `ledgerTarget: 11`. Live evidence: a 1 BTC buy at 50,005 froze exactly 50,005 USDT; a crossing
+  sell at 50,000 filled at 50,005 and moved user 0 to 11 BTC / 949,995 USDT and user 1 to 9 BTC /
+  1,050,005 USDT with the hold released; a 0.5 BTC cancel released its hold; the cursor advanced
+  `8822 → 8823 → 8825`. After the ledger v3 restart the cursor and balances were unchanged and the
+  ingestor restored `8825:0` (no tail jump); a second 0.1 BTC round-trip settled 5,000.5 and moved
+  the cursor to `8827:0`, matching the engine tail. Two defects were found and fixed: the order
+  BFF gRPC client used tonic's 4 MiB decode default, so the 4.8 MB eurusd full-book read failed
+  (`order_system/src/engine_grpc.rs` and the ledger clients now use 64 MiB); and
+  `ingestor --start-at-tail` called the engine's HTTP `/events/status` even though the shard
+  policy only admits the gRPC port, so `GrpcEventSource::tail` now uses
+  `MatchEngineApi.EventsStatus` for the default transport. The BFF made zero HTTP `/write` or
+  `/events` calls; the only engine HTTP event log was the operator's own tail probe. Verification:
+  engine `fmt` and 358 tests, order-system 54, ledger 37, control-plane 247 lib plus integration
+  tests, and all four fmt checks pass. Lab caveats: the ledger is a single voter outside the
+  renderer, `fx-eu-02` is Reserved so `audusd`/`usdjpy` return `503`, the live 202-timeout and
+  `Σ user + clearing = 0` probes were not forced (unit/cluster coverage only), and the ingestor's
+  leader Service channel follows pod restarts but can pin a demoted leader until the connection
+  resets. No commit or push.
+
+- **2026-12-02 — Ledger scale-out investigation: user-range cells, not asset/symbol shards.**
+  Clarified `docs/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1/§6.2/§11.5 and
+  `docs/LEDGER_RAFT_IMPLEMENTATION.md`: the v1 ledger stays one Raft cell; the scale-out key is a
+  contiguous user range (D7), with pre-trade holds, per-cell clearing accounts and projector
+  reconciliation. Per-asset sharding is for custody/treasury, per-symbol for derivative
+  positions/margin, not for spot balances. Open: a `SettleBatch` throughput benchmark, a stored
+  user→cell mapping, and a durable match-event bus before running many cells.
+
+- **2026-12-02 — Order-system and clearing enforcement integration, gRPC internal APIs (#37, partial).**
+  Added the trusted-service `MatchEngineApi` on the engine gRPC listener (`Write`, `Read`, `Events`,
+  `EventsStatus`, `NodeStatus`) with the same edge validation, symbol guard, intake timestamp and
+  admission limit as the JSON routes. The order desk now uses a leader-aware gRPC engine client and,
+  when a target has `ledgerAddr`/`--ledger-addr`, reserves spot funds with `PlaceIntent`, binds the
+  engine sequence and leaves ordered event application to the ledger ingestor; a rejected amend
+  releases its delta, while a cancel stays pending until a terminal event. The `dispatcher` binary
+  drains committed intents after a BFF crash. `MATCHENGINE_HTTP_WRITES=0`
+  refuses order mutations on JSON `/write`/`/write_batch` while keeping `ConfigureSymbol`; the ledger
+  `ingestor` remains the stateless clearing worker over gRPC `StreamEvents` and `LedgerApi`. The
+  intent now carries the complete engine order (`wire`/snapshot v4). Tests: engine gRPC service (2), order-system gRPC client
+  (1), order-system ledger intent flow (1), dispatcher recovery e2e (1) and the full
+  engine/order/ledger suites. The `202` unknown-outcome response and
+  `GET /demo/api/orders/{intent_id}` status polling are implemented; the ledger parks a fill that
+  races a pending amend (`fill_during_pending_amend_is_parked`), and
+  `three_voters_accept_place_fill_and_cancel_across_failover` proves the intent lifecycle spans a
+  leader kill. Remaining: dispatcher claim/lease, per-target clearing leases/HPA and network identity
+  enforcement.
 
 - **2026-12-02 — Ledger fill ingestion, settlement and clearing (#36).**
   Added `ApplyEngineEvents` and `SettleBatch`; a replicated `(target, engine_id)` cursor, a

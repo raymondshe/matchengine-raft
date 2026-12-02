@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as desk from "../lib/desk";
 import type {
+  DeskAssets,
   DeskBackends,
   DeskEvent,
   DeskOrderEntry,
@@ -17,6 +18,7 @@ import type {
 export interface DeskSnapshot {
   backends: DeskBackends | null;
   state: DeskState | null;
+  assets: DeskAssets | null;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
   paused: boolean;
@@ -51,6 +53,7 @@ function eventKey(id: { log_index: number; ordinal: number }): string {
 export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const [backends, setBackends] = useState<DeskBackends | null>(null);
   const [state, setState] = useState<DeskState | null>(null);
+  const [assets, setAssets] = useState<DeskAssets | null>(null);
   const [events, setEvents] = useState<DeskEvent[]>([]);
   const [cursor, setCursor] = useState<{ log_index: number; ordinal: number } | null>(null);
   const [paused, setPaused] = useState(false);
@@ -98,8 +101,14 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       if (document.hidden || loadingRef.current.state) return;
       loadingRef.current.state = true;
       try {
-        const next = await desk.getState(target, 20, userId);
-        if (!cancelled) applyState(next);
+        const [next, nextAssets] = await Promise.all([
+          desk.getState(target, 20, userId),
+          desk.getAssets(target, userId).catch(() => null),
+        ]);
+        if (!cancelled) {
+          applyState(next);
+          if (nextAssets) setAssets(nextAssets);
+        }
       } catch (error) {
         if (!cancelled) setWarning(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
       } finally {
@@ -189,13 +198,18 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const afterWrite = useCallback(() => {
     void (async () => {
       try {
-        applyState(await desk.getState(target));
+        const [next, nextAssets] = await Promise.all([
+          desk.getState(target, 20, userId),
+          desk.getAssets(target, userId).catch(() => null),
+        ]);
+        applyState(next);
+        if (nextAssets) setAssets(nextAssets);
       } catch {
         // the next poll surfaces the failure
       }
       void pullEvents(false);
     })();
-  }, [target, applyState, pullEvents]);
+  }, [target, userId, applyState, pullEvents]);
 
   const place = useCallback(
     async (body: PlaceBody) => {
@@ -250,6 +264,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   return {
     backends,
     state,
+    assets,
     events,
     cursor,
     paused,

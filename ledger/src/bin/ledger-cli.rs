@@ -1,0 +1,226 @@
+//! Small administrative CLI for the Raft ledger.
+//!
+//! The order BFF creates intents and the ingestor settles engine events; this
+//! binary only performs boundary operations the demo stack needs: seeding
+//! deposits, reading one account and inspecting the replicated cursor. It
+//! talks to the same internal gRPC API as the other services.
+
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use anyhow::Context;
+use clap::Parser;
+use clap::Subcommand;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::types::LedgerCommand;
+use matchengine_ledger::types::asset_id;
+use matchengine_raft::order_book::Fixed;
+
+#[derive(Parser, Debug)]
+#[command(about = "Administrative CLI for the Raft-replicated asset ledger")]
+struct Opt {
+    /// Ledger API address (`host:port` or an `http://` URI).
+    #[arg(long, default_value = "127.0.0.1:7000", global = true)]
+    addr: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Credit one user from the external boundary.
+    Deposit {
+        #[arg(long)]
+        user: u64,
+        /// Asset code (for example `BTC`) or a numeric asset id.
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        amount: String,
+        /// Optional numeric external reference. Omit for a unique value.
+        #[arg(long)]
+        external_ref: Option<u128>,
+    },
+    /// Top up a range of users to a target balance for each asset.
+    Seed {
+        /// Inclusive range, for example `0-999` or a single id.
+        #[arg(long)]
+        users: String,
+        /// Repeatable `ASSET=amount`, for example `--fund BTC=10`.
+        #[arg(long = "fund", value_parser = parse_fund)]
+        funds: Vec<(String, Fixed)>,
+    },
+    /// Print one account as JSON.
+    Account {
+        #[arg(long)]
+        user: u64,
+        /// Asset code (for example `BTC`) or a numeric asset id.
+        #[arg(long)]
+        asset: String,
+    },
+    /// Print the replicated engine cursor for one target as JSON.
+    Cursor {
+        #[arg(long)]
+        target: u64,
+        #[arg(long, default_value_t = 0)]
+        engine_id: u64,
+    },
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let opt = Opt::parse();
+    let mut client = LedgerClient::connect_uri(&opt.addr)
+        .await
+        .with_context(|| format!("connect ledger at {}", opt.addr))?;
+
+    match opt.command {
+        Command::Deposit {
+            user,
+            asset,
+            amount,
+            external_ref,
+        } => {
+            let asset = parse_asset(&asset);
+            let amount = parse_amount(&amount)?;
+            let external_ref = external_ref.unwrap_or_else(|| unique_ref("deposit"));
+            let response = client
+                .submit(&LedgerCommand::Deposit {
+                    user,
+                    asset,
+                    amount,
+                    external_ref,
+                })
+                .await?;
+            anyhow::ensure!(response.is_ok(), "deposit rejected: {:?}", response.outcome);
+            println!(
+                "deposited user={user} asset={asset} amount={amount} seq={}",
+                response.seq
+            );
+        }
+        Command::Seed { users, funds } => {
+            anyhow::ensure!(!funds.is_empty(), "at least one --fund is required");
+            let users = parse_users(&users)?;
+            let funds: Vec<(u32, Fixed)> = funds
+                .into_iter()
+                .map(|(asset, amount)| (parse_asset(&asset), amount))
+                .collect();
+            let mut created = 0u32;
+            let mut skipped = 0u32;
+            for user in users {
+                for &(asset, target) in &funds {
+                    let account = client.account(user, asset).await?;
+                    let current = account.available + account.held;
+                    if current >= target {
+                        skipped = skipped.saturating_add(1);
+                        continue;
+                    }
+                    let amount = target - current;
+                    let external_ref = seed_ref(user, asset, target, current);
+                    let response = client
+                        .submit(&LedgerCommand::Deposit {
+                            user,
+                            asset,
+                            amount,
+                            external_ref,
+                        })
+                        .await?;
+                    anyhow::ensure!(
+                        response.is_ok(),
+                        "seed deposit rejected for user={user} asset={asset}: {:?}",
+                        response.outcome
+                    );
+                    created = created.saturating_add(1);
+                }
+            }
+            println!("seeded deposits={created} already_funded={skipped}");
+        }
+        Command::Account { user, asset } => {
+            let asset = parse_asset(&asset);
+            let account = client.account(user, asset).await?;
+            println!(
+                "{{\"user\":{user},\"asset\":{asset},\"available\":\"{}\",\"held\":\"{}\",\"seq\":{}}}",
+                account.available, account.held, account.seq
+            );
+        }
+        Command::Cursor { target, engine_id } => {
+            let cursor = client.cursor(target, engine_id).await?;
+            match cursor {
+                Some(cursor) => println!(
+                    "{{\"target\":{target},\"engine_id\":{engine_id},\"log_index\":{},\"ordinal\":{}}}",
+                    cursor.log_index, cursor.ordinal
+                ),
+                None => println!(
+                    "{{\"target\":{target},\"engine_id\":{engine_id},\"log_index\":null,\"ordinal\":null}}"
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_asset(value: &str) -> u32 {
+    if !value.is_empty() && value.chars().all(|character| character.is_ascii_digit()) {
+        value.parse().unwrap_or_else(|_| asset_id(value))
+    } else {
+        asset_id(value)
+    }
+}
+
+fn parse_amount(value: &str) -> anyhow::Result<Fixed> {
+    let amount = value
+        .parse::<Fixed>()
+        .with_context(|| format!("invalid amount {value:?}"))?;
+    anyhow::ensure!(amount > Fixed::ZERO, "amount must be positive");
+    Ok(amount)
+}
+
+fn parse_fund(value: &str) -> Result<(String, Fixed), String> {
+    let (asset, amount) = value
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --fund {value:?}; expected ASSET=amount"))?;
+    if asset.trim().is_empty() {
+        return Err(format!("invalid --fund {value:?}; asset is empty"));
+    }
+    let amount = amount
+        .parse::<Fixed>()
+        .map_err(|_| format!("invalid amount in --fund {value:?}"))?;
+    if amount <= Fixed::ZERO {
+        return Err(format!("--fund {value:?} must be positive"));
+    }
+    Ok((asset.trim().to_string(), amount))
+}
+
+fn parse_users(value: &str) -> anyhow::Result<Vec<u64>> {
+    let (start, end) = if let Some((start, end)) = value.split_once('-') {
+        (start.parse()?, end.parse()?)
+    } else {
+        let user = value.parse()?;
+        (user, user)
+    };
+    anyhow::ensure!(start <= end, "user range start must not exceed end");
+    anyhow::ensure!(
+        end - start < 100_000,
+        "user range is too large; seed at most 100,000 users"
+    );
+    Ok((start..=end).collect())
+}
+
+fn seed_ref(user: u64, asset: u32, target: Fixed, current: Fixed) -> u128 {
+    let hash =
+        blake3::hash(format!("seed:{user}:{asset}:{}:{}", target.raw(), current.raw()).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    u128::from_le_bytes(bytes).max(1)
+}
+
+fn unique_ref(prefix: &str) -> u128 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let hash = blake3::hash(format!("{prefix}:{nanos}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    u128::from_le_bytes(bytes).max(1)
+}

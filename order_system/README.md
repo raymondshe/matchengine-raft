@@ -6,9 +6,10 @@ process** in `order_system/`; the engine binary is not modified. See
 
 The demo has two pieces:
 
-- an Actix Web BFF (`order_system/src/`) that calls one or two engines' public HTTP APIs through the
-  leader-aware `MatchEngineClient`, and computes demo-side freeze/settlement and linear-perpetual
-  margin estimates in `order_system/src/freeze.rs`,
+- an Actix Web BFF (`order_system/src/`) that exposes the browser-facing JSON API and calls every
+  internal engine/ledger API over gRPC. It follows engine leadership through `leader-addr` metadata
+  and uses the compact `MatchEngineApi`/`LedgerApi` postcard payloads. Freeze/settlement and
+  linear-perpetual margin estimates live in `order_system/src/freeze.rs`.
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
   console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 
@@ -64,10 +65,16 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 - `--addr`: demo WebUI/BFF address.
 - `--targets <file>`: JSON file with one target per engine/symbol. Every instance serves every
   user and can select every target; Kubernetes load-balances across identical replicas.
-- `--engine`: HTTP API address of the legacy Spot engine target.
+- `--engine`: HTTP/member address of the legacy Spot engine target; the gRPC port is derived as
+  `port + 1000`.
 - `--engine-id`: that node's Raft id.
-- `--perp-engine`: optional HTTP API address of a **second** engine for the legacy Perpetual target.
+- `--perp-engine`: optional HTTP/member address of a **second** engine for the legacy Perpetual target.
 - `--perp-engine-id`: the perpetual node's Raft id (default 1).
+- `--ledger-addr`: optional ledger API address. When set, spot orders reserve funds and create a
+  ledger intent before the engine write. `--ledger-target` sets the stable ledger target id; set it
+  explicitly and pass the same value to the clearing worker's `--target` (the default is a hash of
+  the target id). Point `--ledger-addr` at the ledger leader; automatic ledger-leader forwarding is
+  a follow-up.
 - User-ID ranges are no longer enforced in the process. Deployments are stateless and any replica
   serves any user; per-user state would live in a sharded store (design-level, see
   `docs/GATEWAY_ROUTING.md`).
@@ -76,7 +83,8 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 
 ```json
 {"targets":[
-  {"id":"gbpusd","label":"GBP/USD","engine":"127.0.0.1:21002","engineId":1,"product":"spot"},
+  {"id":"gbpusd","label":"GBP/USD","engine":"127.0.0.1:21002","engineId":1,"product":"spot",
+   "ledgerAddr":"127.0.0.1:27000","ledgerTarget":11},
   {"id":"btcusdt","label":"BTC/USDT","engine":"127.0.0.1:21001","engineId":1,"product":"spot"}
 ]}
 ```
@@ -169,10 +177,29 @@ this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
 - a binary gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` API with versioned postcard payloads;
 - persistent state-machine snapshots and a node binary.
 
-The current demo does **not** call the ledger yet: `order_system/src/freeze.rs` still computes
-labelled estimates and the engine remains balance-agnostic. Wiring the desk to
-`PlaceIntent`/cancel/amend, the dispatcher and the PostgreSQL projection is the next integration
-milestone; the ledger-side event ingestor is already available. The design and current implementation are in
+When `ledgerAddr`/`--ledger-addr` is set for a spot target, the BFF calls `PlaceIntent` before the
+engine write, binds the returned engine sequence, leaves ordered event application to the ledger
+ingestor; a definite amend rejection releases its reserved delta, while a cancel stays pending until a
+terminal engine event. A transport/timeout keeps the hold and the durable intent and returns
+`202 Accepted` with `intent_id` and `status_url`; poll `GET /demo/api/orders/{intent_id}?target=<target>`
+until the ledger reports a terminal or open state. Retry with the same `client_order_id`; never use a
+new key after a durable reserve. The ledger event ingestor must be running because it applies ordered
+fills and terminal cancel events, and the ledger `dispatcher` binary can drain a committed intent if
+the BFF dies. The
+inline BFF dispatcher and the standalone recovery worker are implemented; dispatcher claim/lease, a
+clearing policy service and the PostgreSQL projector remain. Perpetual remains a
+synthetic demo overlay and is not enforced by the spot ledger; enforcement currently requires
+base-volume spot orders and a Received/Quote fee policy (a Base-policy sell holds quote collateral,
+which the current spot intent model does not represent). Deposits are an admin/custody
+operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
+must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor.
+Engine and ledger clients are gRPC only; setting `MATCHENGINE_HTTP_WRITES=0` disables the engine's
+JSON order-write routes.
+
+The demo derives ledger asset ids by hashing the symbol's base/quote codes; a production deployment
+should use the shared asset registry (a later slice).
+
+The design and current implementation are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md),
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md) and
 [`ledger/README.md`](../ledger/README.md).

@@ -8,6 +8,7 @@
 
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -21,6 +22,17 @@ pub type TargetId = u64;
 pub type SettlementId = u128;
 /// `(engine_id, log_index, ordinal)` of an applied fill.
 pub type FillKey = (u64, u64, u32);
+
+/// Stable numeric id for an asset code.
+///
+/// The order BFF, the seed CLI and the ledger all derive the same id from the
+/// asset code, so the single-cell lab needs no asset registry. A production
+/// deployment should replace this with explicit ids from the custody/asset
+/// service; changing the function is a ledger-wide migration.
+pub fn asset_id(code: &str) -> u32 {
+    let hash = blake3::hash(code.as_bytes());
+    u32::from_le_bytes(hash.as_bytes()[..4].try_into().expect("4-byte hash")).max(1)
+}
 
 /// Side of the order the intent belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +60,20 @@ impl OrderState {
             self,
             Self::Filled | Self::Cancelled | Self::Rejected | Self::Expired
         )
+    }
+
+    /// Stable lowercase label for the status API and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingSubmit => "pending_submit",
+            Self::Open => "open",
+            Self::PartiallyFilled => "partially_filled",
+            Self::Filled => "filled",
+            Self::Cancelled => "cancelled",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+            Self::Unknown => "unknown",
+        }
     }
 }
 
@@ -94,6 +120,8 @@ pub struct OrderIntent {
     pub engine_id: Option<u64>,
     pub engine_sequence: Option<u64>,
     pub pending_amend: Option<PendingAmend>,
+    /// Complete engine order payload, used by the recovery dispatcher.
+    pub engine_order: Order,
     pub created_seq: u64,
     pub updated_seq: u64,
 }
@@ -116,6 +144,17 @@ pub enum OutboxState {
     Pending,
     Done,
     Dead,
+}
+
+impl OutboxState {
+    /// Stable lowercase label for the status API and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Dead => "dead",
+        }
+    }
 }
 
 /// Durable external-dispatch record. The dispatcher claims Pending records and
@@ -203,6 +242,7 @@ pub struct FillInstruction {
 /// and allocation-free; the enum is `Clone` rather than `Copy` because the
 /// `SettleBatch` and `ApplyEngineEvents` variants carry one `Vec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum LedgerCommand {
     /// A no-op used by tests and administrative barriers.
     Noop,
@@ -220,6 +260,8 @@ pub enum LedgerCommand {
         hold_id: HoldId,
         hold_asset: AssetId,
         hold_amount: Fixed,
+        /// Complete engine order payload for the idempotent outbox dispatcher.
+        engine_order: Order,
     },
     /// Record a cancel request. The hold is not released until the engine
     /// confirms the terminal event.

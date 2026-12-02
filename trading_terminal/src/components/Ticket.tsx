@@ -6,6 +6,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { newClientId } from "../lib/desk";
+import { formatAmount } from "../lib/format";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type { DeskSnapshot } from "../hooks/useDesk";
@@ -92,6 +93,28 @@ function percent(rate: string): string {
   return `${Number((value * 100).toFixed(6))}%`;
 }
 
+function stepDecimals(step?: string): number {
+  if (!step) return 0;
+  const dot = step.indexOf(".");
+  return dot < 0 ? 0 : step.length - dot - 1;
+}
+
+function floorToStep(value: number, step?: string): number {
+  const size = Number(step);
+  if (!Number.isFinite(size) || size <= 0) return value;
+  // The epsilon only absorbs floating-point noise from `value / size`.
+  return Math.floor(value / size + 1e-9) * size;
+}
+
+function floorToDecimals(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.floor(value * factor + 1e-9) / factor;
+}
+
+function formatStep(value: number, decimals: number): string {
+  return value.toFixed(decimals).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+}
+
 export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }: Props) {
   const { bbo, symbol } = useMarketFeed();
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
@@ -159,6 +182,36 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
       : form.volumeUnit === "quote" && form.volume
         ? Number(form.volume)
         : null;
+
+  // Binance-style `Avbl`: the balance of the asset the order spends (quote for
+  // a buy, base for a sell) and a `Max` button that floors to the lot/tick.
+  const balances = desk.assets?.balances ?? [];
+  const enforced = desk.assets?.enforced === true;
+  const spendAsset = form.side === "Buy" ? quote : base;
+  const spendBalance = balances.find((balance) => balance.asset === spendAsset) ?? null;
+  const spendFree = Number(spendBalance?.free ?? "0");
+  const referencePrice = Number(form.price || (form.side === "Buy" ? bbo.ask : bbo.bid) || 0);
+  const maxDisabled =
+    !enforced ||
+    !spendBalance ||
+    !Number.isFinite(spendFree) ||
+    spendFree <= 0 ||
+    (form.side === "Buy" && form.volumeUnit === "base" && !(referencePrice > 0)) ||
+    (form.side === "Sell" && form.volumeUnit === "quote" && !(referencePrice > 0));
+
+  const fillMax = () => {
+    if (maxDisabled || !spendBalance) return;
+    if (form.volumeUnit === "base") {
+      const raw = form.side === "Buy" ? spendFree / referencePrice : spendFree;
+      const amount = floorToStep(raw, config?.base_lot);
+      if (amount > 0) update("volume", formatStep(amount, stepDecimals(config?.base_lot)));
+    } else {
+      const raw = form.side === "Buy" ? spendFree : spendFree * referencePrice;
+      const decimals = config?.quote_asset.decimals ?? 2;
+      const amount = floorToDecimals(raw, decimals);
+      if (amount > 0) update("volume", formatStep(amount, decimals));
+    }
+  };
 
   return (
     <div className="panel ticket-panel">
@@ -264,6 +317,25 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
             </select>
           </span>
         </label>
+        <div className="balance-row">
+          <span className="muted small">
+            Avbl{" "}
+            <span className="mono">
+              {!desk.assets
+                ? "—"
+                : enforced && spendBalance
+                  ? `${formatAmount(spendBalance.free)} ${spendAsset}`
+                  : "—"}
+            </span>
+          </span>
+          {enforced ? (
+            <button type="button" className="max-button" onClick={fillMax} disabled={maxDisabled}>
+              Max
+            </button>
+          ) : (
+            <span className="muted small">{desk.assets ? "ledger off" : ""}</span>
+          )}
+        </div>
         {total !== null && Number.isFinite(total) ? (
           <div className="total-row">
             <span className="muted small">Total</span>

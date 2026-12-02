@@ -37,7 +37,7 @@ use crate::types::TargetId;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]

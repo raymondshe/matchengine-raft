@@ -1,5 +1,7 @@
 mod api;
+mod engine_grpc;
 mod freeze;
+mod ledger_flow;
 mod state;
 
 use std::fs;
@@ -44,6 +46,16 @@ struct Opt {
     /// Raft node id of the engine at --perp-engine.
     #[arg(long, default_value_t = 1)]
     perp_engine_id: u64,
+
+    /// Ledger API address (`host:port` or an `http://` URI). When set, spot
+    /// orders reserve funds before the engine write; only the legacy spot
+    /// target uses this flag.
+    #[arg(long, env = "LEDGER_ADDR")]
+    ledger_addr: Option<String>,
+
+    /// Stable ledger target id for the legacy spot target.
+    #[arg(long, env = "LEDGER_TARGET")]
+    ledger_target: Option<u64>,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -59,7 +71,15 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if opt.ledger_target.is_some() && opt.ledger_addr.is_none() {
+        anyhow::bail!("--ledger-target requires --ledger-addr");
+    }
     let targets = if let Some(path) = &opt.targets {
+        if opt.ledger_addr.is_some() || opt.ledger_target.is_some() {
+            anyhow::bail!(
+                "--ledger-addr/--ledger-target apply to the legacy --engine target; use ledgerAddr/ledgerTarget inside --targets"
+            );
+        }
         let raw = fs::read_to_string(path)
             .map_err(|error| anyhow::anyhow!("read --targets {}: {error}", path.display()))?;
         serde_json::from_str::<TargetsFile>(&raw)
@@ -73,6 +93,8 @@ async fn main() -> anyhow::Result<()> {
             engine_id: opt.engine_id,
             product: Product::Spot,
             engine_members: Vec::new(),
+            ledger_addr: opt.ledger_addr,
+            ledger_target: opt.ledger_target,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -82,6 +104,8 @@ async fn main() -> anyhow::Result<()> {
                 engine_id: opt.perp_engine_id,
                 product: Product::Perpetual,
                 engine_members: Vec::new(),
+                ledger_addr: None,
+                ledger_target: None,
             });
         }
         targets
@@ -124,9 +148,11 @@ async fn main() -> anyhow::Result<()> {
             .service(api::ready)
             .service(api::backends)
             .service(api::state)
+            .service(api::assets)
             .service(api::book)
             .service(api::events)
             .service(api::place)
+            .service(api::order_status)
             .service(api::freeze_preview)
             .service(api::cancel)
             .service(api::amend)

@@ -41,7 +41,7 @@ docker build --platform linux/arm64 \
 
 # Pure frontend terminal (own Vite build, no Rust).
 docker build --platform linux/arm64 -f trading_terminal/Dockerfile \
-  -t matchengine-trading-terminal:arm64-v5 trading_terminal
+  -t matchengine-trading-terminal:arm64-v8 trading_terminal
 ```
 
 ### 2. Namespaces, CRDs and desired state
@@ -1347,7 +1347,59 @@ fill tape. It is a pure frontend project that proxies the global market-data
 feed and the order-system BFF same-origin and never talks to an engine
 directly.
 
-### Retention window
+### Ledger and spot enforcement
+
+The v1 ledger is one Raft cell, deliberately outside the CRD renderer. The lab manifest is
+`k8s_control_plane/deploy/ledger.yaml`: one `ledger` Deployment (`--id 1 --init`, API 7000, Raft
+7001, `Recreate` + `local-path` PVC), one `ledger-ingestor` reading `EventService.StreamEvents` from
+`<shard>-leader` with `--start-at-tail`, and one `ledger-dispatcher` for outbox recovery. Build the
+image from the repository root (the crate path-depends on `match_engine`):
+
+```sh
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v3 .
+kubectl apply -f k8s_control_plane/deploy/ledger.yaml
+kubectl -n match-eu-1 rollout status deploy/ledger deploy/ledger-ingestor deploy/ledger-dispatcher
+```
+
+Enforcement is opt-in per `OrderSystem` target. `ledgerAddr` is the ledger Service DNS name and
+`ledgerTarget` is the stable target id used by the BFF, the ingestor and the dispatcher:
+
+```sh
+kubectl -n match-eu-1 get ordersystem orders -o jsonpath='{.spec.targets}' | jq .
+kubectl -n match-eu-1 patch ordersystem orders --type=json -p '[
+  {"op":"replace","path":"/spec/targets","value":[
+    {"symbol":"eurusd","label":"EUR/USD","product":"spot"},
+    {"symbol":"btcusdt","label":"BTC/USDT","product":"spot",
+     "ledgerAddr":"ledger.match-eu-1.svc.cluster.local:7000","ledgerTarget":11}
+  ]}]'
+```
+
+The renderer copies both fields into `targets.json` and rejects a half-set pair, a duplicate
+`(ledgerAddr, ledgerTarget)` or a non-spot product. A target without `ledgerAddr` keeps the
+engine-only path, so enforcement can be rolled out one symbol at a time. The enforced target must
+name a symbol on a **dedicated** shard: only those render a `<shard>-leader` Service, and that
+Service now also exposes the gRPC listener (`httpPort + 1000`) the ingestor and dispatcher use.
+
+Seed balances before trading. Asset ids are `blake3(code)[..4]` little-endian and shared by the BFF
+and the CLI, so `--asset BTC` and the BFF's `asset_ids` agree:
+
+```sh
+kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
+  --addr ledger.match-eu-1.svc.cluster.local:7000 \
+  seed --users 0-999 --fund BTC=10 --fund USDT=1000000
+kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
+  --addr ledger.match-eu-1.svc.cluster.local:7000 account --user 0 --asset USDT
+kubectl -n match-eu-1 exec deploy/ledger -- ledger-cli \
+  --addr ledger.match-eu-1.svc.cluster.local:7000 cursor --target 11 --engine-id 0
+```
+
+`seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
+must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
+`POST /demo/api/orders` means the intent is committed but the engine outcome is unknown; poll the
+`Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
+`partially_filled`, `filled` or `cancelled`.
+
+
 
 An orphaned shard PVC is labeled by the renderer and marked with
 `matching.io/retain-until` (Unix seconds) or `manual`. The operator deletes it after the configured

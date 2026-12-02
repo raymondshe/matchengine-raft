@@ -1,0 +1,296 @@
+//! Trusted-service gRPC application API.
+//!
+//! This is the binary, internal counterpart to the JSON HTTP application API.
+//! Payloads are `postcard`-encoded Rust values carried inside protobuf `bytes`
+//! fields; gRPC owns framing, deadlines and streaming. Order-system, clearing
+//! and other in-cluster services use this API instead of HTTP.
+
+use std::sync::Arc;
+
+use openraft::async_runtime::WatchReceiver;
+use openraft::error::ClientWriteError;
+use openraft::error::ForwardToLeader;
+use openraft::error::RaftError;
+use serde::Deserialize;
+use serde::Serialize;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::metadata::MetadataValue;
+
+use crate::MatchEngineTypeConfig;
+use crate::app::MatchEngineApp;
+use crate::match_result::EventId;
+use crate::network::api::DEFAULT_EVENTS_PAGE;
+use crate::network::api::EventsStatus;
+use crate::network::api::MAX_EVENTS_PAGE;
+use crate::network::api::MAX_EVENTS_WAIT_MS;
+use crate::network::api::guard_request_symbol;
+use crate::network::api::read_events_page;
+use crate::network::api::read_state_json;
+use crate::network::api::stamp_intake_time;
+use crate::network::api::validate_read_key;
+use crate::network::api::validate_request;
+use crate::network::api::voters_ready;
+use crate::network::grpc::encode_event_page;
+use crate::network::grpc::events::WireMatchEvent;
+use crate::network::grpc::pb::Empty;
+use crate::network::grpc::pb::EventPage;
+use crate::network::grpc::pb::EventsQuery;
+use crate::network::grpc::pb::EventsStatusReply;
+use crate::network::grpc::pb::NodeStatusReply;
+use crate::network::grpc::pb::ReadCommand;
+use crate::network::grpc::pb::ReadResult;
+use crate::network::grpc::pb::WriteCommand;
+use crate::network::grpc::pb::WriteResult;
+use crate::network::grpc::pb::match_engine_api_server::MatchEngineApi;
+use crate::network::read_policy::ReadPath;
+use crate::store::MatchEngineRequest;
+use crate::store::MatchEngineResponse;
+
+/// Result of one committed write as seen by an internal client.
+#[derive(Debug, Clone)]
+pub struct EngineWriteResult {
+    pub log_index: u64,
+    pub response: MatchEngineResponse,
+}
+
+/// Positional postcard mirror of `EngineWriteResult`. `MatchEngineResponse`
+/// omits empty options for JSON; postcard is positional, so every field is
+/// always present here and the events use the explicit event wire mirror.
+#[derive(Serialize, Deserialize)]
+struct WireEngineWriteResult {
+    log_index: u64,
+    value: Option<String>,
+    sequence: Option<u64>,
+    events: Vec<WireMatchEvent>,
+    events_truncated: bool,
+    error: Option<String>,
+    batch: Vec<WireEngineWriteResult>,
+}
+
+impl From<EngineWriteResult> for WireEngineWriteResult {
+    fn from(result: EngineWriteResult) -> Self {
+        Self {
+            log_index: result.log_index,
+            value: result.response.value,
+            sequence: result.response.sequence,
+            events: result
+                .response
+                .events
+                .into_iter()
+                .map(WireMatchEvent::from)
+                .collect(),
+            events_truncated: result.response.events_truncated,
+            error: result.response.error,
+            batch: result
+                .response
+                .batch
+                .into_iter()
+                .map(|response| {
+                    WireEngineWriteResult::from(EngineWriteResult {
+                        log_index: result.log_index,
+                        response,
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<WireEngineWriteResult> for EngineWriteResult {
+    fn from(result: WireEngineWriteResult) -> Self {
+        Self {
+            log_index: result.log_index,
+            response: MatchEngineResponse {
+                value: result.value,
+                sequence: result.sequence,
+                events: result.events.into_iter().map(Into::into).collect(),
+                events_truncated: result.events_truncated,
+                error: result.error,
+                batch: result
+                    .batch
+                    .into_iter()
+                    .map(|response| EngineWriteResult::from(response).response)
+                    .collect(),
+            },
+        }
+    }
+}
+
+pub fn encode_engine_write_result(result: &EngineWriteResult) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(&WireEngineWriteResult::from(result.clone()))
+}
+
+pub fn decode_engine_write_result(bytes: &[u8]) -> Result<EngineWriteResult, postcard::Error> {
+    postcard::from_bytes::<WireEngineWriteResult>(bytes).map(EngineWriteResult::from)
+}
+
+pub struct MatchEngineApiService {
+    app: Arc<MatchEngineApp>,
+}
+
+impl MatchEngineApiService {
+    pub fn new(app: Arc<MatchEngineApp>) -> Self {
+        Self { app }
+    }
+}
+
+#[tonic::async_trait]
+impl MatchEngineApi for MatchEngineApiService {
+    async fn write(&self, request: Request<WriteCommand>) -> Result<Response<WriteResult>, Status> {
+        let mut request: MatchEngineRequest = postcard::from_bytes(&request.get_ref().request)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        voters_ready(&self.app).map_err(Status::unavailable)?;
+        validate_request(&request).map_err(Status::invalid_argument)?;
+        let _admission = self.app.admission.try_enter().ok_or_else(|| {
+            Status::resource_exhausted(format!(
+                "write admission limit reached ({} concurrent requests)",
+                self.app.admission.limit()
+            ))
+        })?;
+        guard_request_symbol(&self.app, &request).map_err(Status::invalid_argument)?;
+        stamp_intake_time(&mut request);
+
+        match self.app.raft.client_write(request).await {
+            Ok(response) => {
+                let result = EngineWriteResult {
+                    log_index: response.log_id.index,
+                    response: response.data,
+                };
+                let payload = encode_engine_write_result(&result)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                Ok(Response::new(WriteResult {
+                    log_index: result.log_index,
+                    response: payload,
+                }))
+            }
+            Err(error) => Err(map_write_error(error)),
+        }
+    }
+
+    async fn read(&self, request: Request<ReadCommand>) -> Result<Response<ReadResult>, Status> {
+        let key = &request.get_ref().key;
+        validate_read_key(key).map_err(Status::invalid_argument)?;
+        let value = {
+            let inner = self.app.state_machine_store.inner().lock().await;
+            read_state_json(&inner, key)
+        };
+        Ok(Response::new(ReadResult { value }))
+    }
+
+    async fn events(&self, request: Request<EventsQuery>) -> Result<Response<EventPage>, Status> {
+        let request = request.get_ref();
+        let after = match (request.after_log_index, request.after_ordinal) {
+            (None, None) => None,
+            (Some(log_index), Some(ordinal)) => Some(EventId { log_index, ordinal }),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "after_log_index and after_ordinal must be set together",
+                ));
+            }
+        };
+        let limit = request.limit.unwrap_or(DEFAULT_EVENTS_PAGE as u32) as usize;
+        if limit == 0 || limit > MAX_EVENTS_PAGE {
+            return Err(Status::invalid_argument(format!(
+                "limit must be 1..={MAX_EVENTS_PAGE}"
+            )));
+        }
+        let wait_ms = u64::from(request.wait_ms.unwrap_or(0));
+        if wait_ms > MAX_EVENTS_WAIT_MS {
+            return Err(Status::invalid_argument(format!(
+                "wait_ms must be at most {MAX_EVENTS_WAIT_MS}"
+            )));
+        }
+
+        let ret = self
+            .app
+            .read_policy
+            .linearizer(&self.app.raft, ReadPath::Events)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let linearizer = ret.map_err(|error| Status::failed_precondition(error.to_string()))?;
+        linearizer
+            .await_ready(&self.app.raft)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let page = read_events_page(&self.app.state_machine_store, after, limit, wait_ms).await;
+        let payload =
+            encode_event_page(page).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(EventPage { payload }))
+    }
+
+    async fn events_status(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<EventsStatusReply>, Status> {
+        let inner = self.app.state_machine_store.inner().lock().await;
+        let status = EventsStatus {
+            oldest_event_id: inner.oldest_event_id(),
+            last_event_id: inner.last_event_id(),
+            retained_events: inner.retained_event_count(),
+            evictions_total: inner.events_evicted(),
+            retention_limit: inner.event_retention_limit(),
+            submission_retention_limit: inner.submission_retention_limit(),
+            submission_evictions_total: inner.submissions_evicted(),
+        };
+        drop(inner);
+        let payload =
+            postcard::to_allocvec(&status).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(EventsStatusReply { payload }))
+    }
+
+    async fn node_status(
+        &self,
+        _request: Request<Empty>,
+    ) -> Result<Response<NodeStatusReply>, Status> {
+        let metrics = self.app.raft.metrics();
+        let current = metrics.borrow_watched();
+        let leader_id = current.current_leader;
+        let leader_addr = leader_id
+            .and_then(|id| current.membership_config.membership().get_node(&id))
+            .map(|node| node.addr.clone())
+            .unwrap_or_default();
+        let healthy = current.running_state.is_ok();
+        Ok(Response::new(NodeStatusReply {
+            id: self.app.id,
+            addr: self.app.addr.clone(),
+            leader_id,
+            leader_addr,
+            term: current.current_term,
+            raft_state: format!("{:?}", current.state),
+            healthy,
+            ready: healthy && leader_id.is_some(),
+            last_log_index: current.last_log_index.unwrap_or(0),
+            last_applied_index: current.last_applied.map(|log| log.index).unwrap_or(0),
+        }))
+    }
+}
+
+fn map_write_error(
+    error: RaftError<MatchEngineTypeConfig, ClientWriteError<MatchEngineTypeConfig>>,
+) -> Status {
+    match error {
+        RaftError::APIError(
+            ClientWriteError::ForwardToLeader(forward)
+            | ClientWriteError::LogEntryDiscarded(forward),
+        ) => forward_status(forward),
+        RaftError::APIError(other) => Status::failed_precondition(other.to_string()),
+        RaftError::Fatal(fatal) => Status::unavailable(fatal.to_string()),
+    }
+}
+
+fn forward_status(forward: ForwardToLeader<MatchEngineTypeConfig>) -> Status {
+    let mut status = Status::failed_precondition("not leader");
+    if let Some(leader_id) = forward.leader_id
+        && let Ok(value) = MetadataValue::try_from(leader_id.to_string())
+    {
+        status.metadata_mut().insert("leader-id", value);
+    }
+    if let Some(node) = forward.leader_node
+        && let Ok(value) = MetadataValue::try_from(node.addr.as_str())
+    {
+        status.metadata_mut().insert("leader-addr", value);
+    }
+    status
+}

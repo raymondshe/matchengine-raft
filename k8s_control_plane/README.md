@@ -319,7 +319,9 @@ each shard with the same deterministic renderer as the manager, and reconciles t
   not pruned. PVCs are never deleted by the operator.
 - **Leader Service labels** — for a dedicated shard, the pod whose engine reports leadership gets
   `matching.io/role=leader`; all other pods have that label removed. The rendered
-  `<shard>-leader` Service selects it. If there is no leader, the label is removed.
+  `<shard>-leader` Service selects it and exposes both the HTTP API and the gRPC listener
+  (`httpPort + 1000`) used by the ledger ingestor and dispatcher. If there is no leader, the label
+  is removed.
 - **Status and routes** — probes each pod's `/health`, then writes `SymbolShard`,
   `SymbolDeployment`, `TradingSymbol` and `SymbolRoute` status through the `/status` subresource:
   phase, readiness, leader pod/address, applied index/lag, conditions and

@@ -70,6 +70,9 @@ server {
 
     # --- static SPA ---
     location / {
+        # The lab redeploys the SPA in place; keep index.html and the hashed
+        # bundles from being served stale after an image roll.
+        add_header Cache-Control "no-cache";
         try_files $uri $uri/ /index.html;
     }
 

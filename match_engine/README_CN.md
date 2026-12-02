@@ -14,7 +14,9 @@ cargo build --release
 cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 ```
 
-HTTP API 监听 `--http-addr`；Raft 节点间 RPC 使用 gRPC，端口为 HTTP 端口 + 1000。没有
+HTTP API 监听 `--http-addr`；Raft 节点间 RPC 与可信服务 `MatchEngineApi` 使用 gRPC，端口为
+HTTP 端口 + 1000。下单 BFF/clearing worker 使用 gRPC；设置 `MATCHENGINE_HTTP_WRITES=0` 可拒绝
+JSON `/write` 的订单变更（`ConfigureSymbol` 仍供 operator 使用）。没有
 `--transport` 开关。二进制处理 SIGTERM/SIGINT，并通过 `MatchEngineNode::run_until` 优雅退出；
 在容器中作为 PID 1 时这一点很重要。
 
@@ -57,6 +59,8 @@ OrbStack Linux 实验环境见 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md)
 - `RAFT_CORE_WORKERS` — 正数时 OpenRaft 运行在独立 `raft-worker` runtime。
 - `MATCHENGINE_READ_POLICY`、`MATCHENGINE_MAX_INFLIGHT_WRITES` — 对应 flag 的默认值。
 - `MATCHENGINE_ASYNC_WAL` — 启用原型异步 WAL。
+- `MATCHENGINE_HTTP_WRITES=0` — 拒绝 JSON `/write`/`/write_batch` 的订单变更，保留
+  `ConfigureSymbol`；gRPC `MatchEngineApi.Write` 仍是内部下单路径。
 
 Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profiling`（OpenRaft 运行时直方图）。
 
@@ -70,6 +74,7 @@ Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profili
 2. **网络层** ([`src/network/`](./src/network/))
    - gRPC Raft RPC：append、vote、pre-vote、快照安装和 stream append。
    - 每个对端独立的复制、心跳和快照通道。
+   - 可信服务 gRPC `MatchEngineApi`（`Write`、`Read`、`Events`、`EventsStatus`、`NodeStatus`）。
    - 应用/管理 HTTP API、内置控制台、健康与就绪探针。
 
 3. **撮合引擎** ([`src/order_book/`](./src/order_book/))

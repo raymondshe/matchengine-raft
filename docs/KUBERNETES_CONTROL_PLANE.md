@@ -353,7 +353,7 @@ For a dedicated shard named `me-eurusd-prod` in namespace `match-eu-1`:
 |---|---|
 | `StatefulSet/me-eurusd-prod` | Four engine pods; each pod runs every engine process in the shard (one container per process in containers mode). Stable ordinals, per-pod PVC, `OnDelete` updates. |
 | `Service/me-eurusd-prod-headless` | `clusterIP: None`, `publishNotReadyAddresses: true`; stable pod DNS for Raft. |
-| `Service/me-eurusd-prod-leader` | Dedicated shards only: selects the pod labelled `matching.io/role=leader`. Packed shards use each deployment's `status.leaderAddr`. |
+| `Service/me-eurusd-prod-leader` | Dedicated shards only: selects the pod labelled `matching.io/role=leader` and exposes the HTTP API plus the gRPC listener (`httpPort + 1000`). Packed shards use each deployment's `status.leaderAddr`. |
 | `Service/me-eurusd-prod-metrics` | ClusterIP for a per-pod metrics bridge; the engine's `/metrics` is JSON and cannot be scraped directly by Prometheus. |
 | `PodDisruptionBudget/me-eurusd-prod` | `minAvailable: 3` (four voters). |
 | `NetworkPolicy/me-eurusd-prod` | Allow peer Raft, gateway/manager HTTP, monitoring; deny the rest. |
@@ -572,7 +572,12 @@ spec:
     matching.io/role: leader
   ports:
     - { name: http, port: 21001, targetPort: http }
+    - { name: raft, port: 22001, targetPort: raft }
 ```
+
+The leader Service exposes both the HTTP API and the gRPC listener, so the ledger ingestor and
+dispatcher can reach the current leader without leader discovery; the gRPC listener is
+`httpPort + 1000` (`raft` here).
 
 The headless Service must publish not-ready addresses. Otherwise a pod's own DNS name does not
 resolve until it is ready, but it cannot become ready until the cluster is initialised, which
@@ -2064,8 +2069,17 @@ rejects a user outside its range with `409 user_shard` and carries `owner_id` on
 and amend cannot cross owners. The process symbol is traded by exactly one engine shard, so a target
 selects the engine, not a book.
 
+A target may also carry `ledgerAddr`/`ledgerTarget` to enable spot ledger enforcement. Both must be
+set together; the renderer rejects a half-set pair, a duplicate `(ledgerAddr, ledgerTarget)` and a
+non-spot product. The BFF reserves the worst-case freeze through the ledger gRPC API before it
+places the engine order, and the ledger ingestor settles the engine's fill/cancel events by
+sequence. A target without `ledgerAddr` keeps the engine-only path, so enforcement rolls out one
+symbol at a time. The enforced symbol must live on a **dedicated** shard: only those render a
+`<shard>-leader` Service, and that Service exposes the gRPC listener the ingestor and dispatcher
+use.
+
 The operator renders an `OrderSystem` as a shared targets ConfigMap plus one
-Deployment/Service/PDB/Ingress/HPA per user shard. Deployments use
+Deployment/Service/PDB/HPA and a base-host Ingress (with per-shard alias Ingresses). Deployments use
 `strategy: RollingUpdate` with `maxUnavailable: 0` and `maxSurge: 1`, a `preStop` drain and a
 readiness probe on `/health`. The HPA (`autoscaling/v2`) has a floor of one replica and defaults its
 ceiling to `spec.replicas`; `spec.autoscaling.minReplicas`/`maxReplicas`/`targetCpuUtilization`

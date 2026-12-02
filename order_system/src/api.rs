@@ -4,6 +4,7 @@ use actix_web::get;
 use actix_web::post;
 use actix_web::web::Data;
 use actix_web::web::Json;
+use actix_web::web::Path;
 use actix_web::web::Query;
 use serde::Deserialize;
 
@@ -16,6 +17,7 @@ use crate::state::ApiError;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
 use crate::state::MAX_STATE_ORDERS;
+use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -116,6 +118,29 @@ pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse
 }
 
 #[derive(Deserialize, Default)]
+pub struct AssetsQuery {
+    /// Target id (the `product` alias is kept for the existing WebUI/scripts).
+    #[serde(default, alias = "target")]
+    pub product: Option<String>,
+    /// The user whose ledger balances are returned. Defaults to user 0.
+    pub user_id: Option<u64>,
+}
+
+#[get("/demo/api/assets")]
+pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpResponse {
+    match app
+        .assets(
+            query.product.as_deref().unwrap_or(""),
+            query.user_id.unwrap_or(0),
+        )
+        .await
+    {
+        Ok(body) => HttpResponse::Ok().json(body),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub struct BookQuery {
     #[serde(default, alias = "target")]
     pub product: Option<String>,
@@ -189,7 +214,29 @@ pub async fn place(
         ));
     }
     match app.place(body.into_inner()).await {
-        Ok(result) => HttpResponse::Ok().json(result),
+        Ok(PlaceOutcome::Accepted(result)) => HttpResponse::Ok().json(result),
+        Ok(PlaceOutcome::Pending(pending)) => HttpResponse::Accepted()
+            .insert_header(("Retry-After", "1"))
+            .insert_header(("Location", pending.status_url.clone()))
+            .json(pending),
+        Err(error) => api_error(error),
+    }
+}
+
+/// Poll the durable ledger intent when a place returned `202`. The ledger is
+/// the authority, so this works even if the BFF that submitted the order is
+/// gone or the client reconnects to another replica.
+#[get("/demo/api/orders/{intent_id}")]
+pub async fn order_status(
+    app: Data<DemoApp>,
+    intent_id: Path<String>,
+    query: Query<ProductQuery>,
+) -> HttpResponse {
+    let Ok(intent_id) = intent_id.into_inner().parse::<u128>() else {
+        return api_error(ApiError::bad_request("invalid intent id"));
+    };
+    match app.order_status(query.target(), intent_id).await {
+        Ok(status) => HttpResponse::Ok().json(status),
         Err(error) => api_error(error),
     }
 }

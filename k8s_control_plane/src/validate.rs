@@ -1682,6 +1682,8 @@ mod tests {
                     symbol: "eurusd".to_string(),
                     label: "EUR/USD".to_string(),
                     product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),

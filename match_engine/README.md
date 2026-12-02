@@ -15,8 +15,10 @@ cargo build --release
 cargo run --release --bin matchengine-raft -- --id 1 --http-addr 127.0.0.1:21001
 ```
 
-The HTTP API listens on `--http-addr`; Raft peer RPCs use gRPC on `port + 1000`. There is no
-`--transport` switch. The binary handles SIGTERM/SIGINT and drains through
+The HTTP API listens on `--http-addr`; Raft peer RPCs and the trusted-service
+`MatchEngineApi` use gRPC on `port + 1000`. There is no `--transport` switch. The order-system and
+clearing workers use the gRPC API; set `MATCHENGINE_HTTP_WRITES=0` after migration to make the JSON
+`/write` routes unavailable. The binary handles SIGTERM/SIGINT and drains through
 `MatchEngineNode::run_until`, which matters in containers where it is PID 1.
 
 A single node must be initialised with an empty JSON array:
@@ -45,7 +47,7 @@ The runbook covers manual startup, membership changes, failure drills and recove
 | `--data-dir`, `--instance-prefix` | Durable root and node directory prefix (default `/tmp/matchengine-raft`, `matchengine`) |
 | `--id-offset` | Adds to `--id` for both the Raft node ID and data-directory suffix; migration shadows use a non-overlapping range |
 | `--read-policy local_lease\|lease\|read_index` | Leader-consistent read path; `local_lease` is the default, `read_index` forces a fresh quorum round |
-| `--max-inflight-writes N` | Per-node `/write` and `/write_batch` admission cap (default 1024, `0` disables) |
+| `--max-inflight-writes N` | Per-node write admission cap for JSON and gRPC writes (default 1024, `0` disables) |
 | `--max-wal-append-bytes N` | Splits one apply batch into byte-bounded WAL writes (default 8 MiB, `0` disables) |
 | `--snapshot-interval-ms N` | Snapshot timer; `0` disables only the timer, not the log-count policy |
 | `--match-event-log FILE` | Node-local JSONL debugging sink, not replicated |
@@ -59,6 +61,9 @@ Important environment variables:
 - `RAFT_CORE_WORKERS` — positive value runs OpenRaft on a dedicated `raft-worker` runtime.
 - `MATCHENGINE_READ_POLICY`, `MATCHENGINE_MAX_INFLIGHT_WRITES` — defaults for the flags above.
 - `MATCHENGINE_ASYNC_WAL` — enables the prototype async WAL.
+- `MATCHENGINE_HTTP_WRITES=0` — refuses order mutations on JSON `/write` and `/write_batch`; the
+  gRPC `MatchEngineApi.Write` remains the internal order-entry path. `ConfigureSymbol` stays
+  available for the operator.
 
 Cargo features: `async-wal`, `market-data-aeron` (Aeron egress; add `aeron-precompiled` on macOS
 or Linux x86_64 to use the published binaries, or omit it for a native arm64 source build) and
@@ -74,6 +79,7 @@ or Linux x86_64 to use the published binaries, or omit it for a native arm64 sou
 2. **Network layer** ([`src/network/`](./src/network/))
    - gRPC Raft RPCs for append, vote, pre-vote, snapshot install and stream append.
    - Separate replication, heartbeat and snapshot channels per peer.
+   - Trusted-service gRPC `MatchEngineApi` (`Write`, `Read`, `Events`, `EventsStatus`, `NodeStatus`).
    - Application/management HTTP APIs, embedded console, health and readiness probes.
 
 3. **Matching engine** ([`src/order_book/`](./src/order_book/))

@@ -78,6 +78,16 @@ async fn open_ledger(dir: PathBuf) -> LedgerHarness {
     }
 }
 
+fn ledger_engine_order(side: LedgerSide, price: i128, volume: i128) -> Order {
+    let side = match side {
+        LedgerSide::Buy => OrderSide::Buy,
+        LedgerSide::Sell => OrderSide::Sell,
+    };
+    let mut order = Order::new(side, Fixed::from_units(price), Fixed::from_units(volume), 0);
+    order.symbol_id = 1;
+    order
+}
+
 async fn wait_ledger_leader(raft: &LedgerRaft) {
     for _ in 0..200 {
         if raft.metrics().borrow_watched().current_leader == Some(1) {
@@ -176,6 +186,7 @@ async fn real_engine_fills_are_ingested_and_settled_once() {
                     hold_id: order_id + 1_000,
                     hold_asset,
                     hold_amount: Fixed::from_units(hold_amount),
+                    engine_order: ledger_engine_order(side, 100, 10),
                 })
                 .await
                 .unwrap()

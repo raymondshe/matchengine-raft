@@ -1,0 +1,115 @@
+//! Recovery dispatcher for ledger order intents.
+//!
+//! Runs beside the ledger leader (or points at it) and drains `PendingOutbox`
+//! records through the engine gRPC `MatchEngineApi`. The BFF's inline dispatch
+//! is the low-latency path; this binary is the crash-recovery path.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::dispatch::DispatchError;
+use matchengine_ledger::dispatch::Dispatcher;
+use matchengine_ledger::dispatch::EngineTarget;
+
+#[derive(Parser, Debug)]
+#[command(about = "Dispatch pending ledger order intents to the match engine")]
+struct Opt {
+    /// Ledger API address (point at the leader; `host:port` or `http://` URI).
+    #[arg(long, default_value = "127.0.0.1:7000")]
+    ledger_addr: String,
+    /// Repeatable `ledger_target=engine_http_addr=engine_id`.
+    #[arg(long = "engine", value_parser = parse_engine)]
+    engines: Vec<(u64, EngineTarget)>,
+    /// Pending outbox page size.
+    #[arg(long, default_value_t = 128)]
+    page_limit: u32,
+    /// Idle poll interval in milliseconds.
+    #[arg(long, default_value_t = 100)]
+    poll_ms: u64,
+}
+
+fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
+    let mut parts = value.split('=');
+    let target = parts
+        .next()
+        .ok_or_else(|| "engine must be ledger_target=addr=engine_id".to_string())?
+        .parse::<u64>()
+        .map_err(|error| format!("invalid ledger target: {error}"))?;
+    let http_addr = parts
+        .next()
+        .ok_or_else(|| "engine must be ledger_target=addr=engine_id".to_string())?
+        .to_string();
+    let engine_id = parts
+        .next()
+        .ok_or_else(|| "engine must be ledger_target=addr=engine_id".to_string())?
+        .parse::<u64>()
+        .map_err(|error| format!("invalid engine id: {error}"))?;
+    if parts.next().is_some() || http_addr.is_empty() {
+        return Err("engine must be ledger_target=addr=engine_id".to_string());
+    }
+    Ok((
+        target,
+        EngineTarget {
+            http_addr,
+            engine_id,
+        },
+    ))
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    anyhow::ensure!(
+        (1..=4096).contains(&opt.page_limit),
+        "--page-limit must be 1..=4096"
+    );
+    anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
+
+    let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
+        .await
+        .context("connect ledger API")?;
+    let targets: HashMap<u64, EngineTarget> = opt
+        .engines
+        .iter()
+        .map(|(target, config)| (*target, config.clone()))
+        .collect();
+    if targets.len() != opt.engines.len() {
+        anyhow::bail!("duplicate ledger target in --engine");
+    }
+    let mut dispatcher = Dispatcher::new(
+        ledger,
+        targets,
+        opt.page_limit,
+        Duration::from_millis(opt.poll_ms),
+    )
+    .map_err(|error: DispatchError| anyhow::anyhow!(error))?;
+
+    println!(
+        "ledger dispatcher: ledger={} targets={} poll={}ms",
+        opt.ledger_addr,
+        opt.engines.len(),
+        opt.poll_ms
+    );
+    dispatcher
+        .run_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    let stats = dispatcher.stats();
+    println!(
+        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={}",
+        stats.scanned,
+        stats.submitted,
+        stats.cancelled,
+        stats.amended,
+        stats.rejected,
+        stats.failures
+    );
+    Ok(())
+}

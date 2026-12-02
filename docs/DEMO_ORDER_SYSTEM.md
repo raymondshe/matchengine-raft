@@ -35,13 +35,27 @@ The desk has two **products with independent backends**:
 
 One engine process trades exactly one symbol, and a linear quote-margined perpetual requires
 `fee_asset_policy = quote` while the Spot EUR/USD example uses `received`. The products therefore
-cannot share an order book; each product has its own `MatchEngineClient`, symbol configuration,
+cannot share an order book; each product has its own `EngineGrpcClient`, symbol configuration,
 book, event cursor and order sequence. Starting the demo without `--perp-engine` leaves a Spot-only
 desk.
 
+> **Current transport (2026-12-02):** the BFF talks to engines over the gRPC `MatchEngineApi`
+> (`Write`, `Read`, `Events`, `EventsStatus`, `NodeStatus`) and to the ledger over `LedgerApi`.
+> The HTTP/JSON `/read`, `/metrics` and `/write` references below describe the original engine API
+> and the browser-facing demo contract; they are not the BFF's current internal transport.
+
 It is a **demo and developer tool**, not a production trading terminal. It is a separate surface
 from the operational console: the console remains read-mostly, while the demo intentionally writes
-orders. The engine processes are not modified; the demo connects to them over the public HTTP API.
+orders. The engine processes are not modified; the demo connects to them over the internal gRPC
+`MatchEngineApi`. The browser-facing BFF API remains HTTP/JSON.
+
+A spot target can also be configured with `--ledger-addr`/`ledgerAddr`: the BFF then reserves the
+freeze through gRPC `LedgerApi.PlaceIntent` before the engine write, binds the returned sequence and
+leaves ordered event application to the ledger ingestor; a definite amend rejection releases its
+delta, while a cancel stays pending until a terminal event. If the engine outcome is unknown, the BFF
+returns `202 Accepted` with a durable `intent_id` and `status_url` instead of a plain failure; poll
+`GET /demo/api/orders/{intent_id}?target=<target>` and retry only with the same `client_order_id`.
+Perpetual remains a synthetic demo overlay and is not enforced by the spot ledger.
 
 The design reuses the operational console's architecture:
 
@@ -49,7 +63,7 @@ The design reuses the operational console's architecture:
 - a separate Actix listener serving the demo assets and a thin BFF,
 - stable server-side schemas instead of exposing raw OpenRaft internals,
 - the console's theme, shell, panels, tables, chips, buttons, forms and event viewer,
-- the leader-aware `MatchEngineClient` for writes and event reads.
+- the leader-aware gRPC `EngineGrpcClient` for writes, reads and event pages.
 
 ## 2. Goals and non-goals
 
@@ -120,13 +134,22 @@ The design reuses the operational console's architecture:
   orders/stops by `owner_id` and recomputes that user's freeze, so each client sees only its own
   orders rather than the full ledger. One order-system instance therefore reads each engine at
   most once per second regardless of client count; a write invalidates the cache.
+- `GET /demo/api/assets?target=&user_id=` returns ledger balances as
+  `{ schema_version, target, user_id, enforced, ledger, source_target, balances: [{ asset, free, locked }] }`.
+  `free` is the ledger available bucket and `locked` is held for orders; the values are exact
+  decimal strings. `enforced` is true only when the selected target has `ledgerAddr`; otherwise the
+  endpoint reads the selected pair's base/quote through the first ledger-enabled target's client and
+  merges in that target's own pair (for example GBP/USD plus BTC/USDT), reporting the wallet client
+  as `source_target`. The ticket still says `ledger off` for a symbol that does not reserve funds.
+  A deployment with no ledger-enabled target returns `ledger: false` and an empty list. The terminal
+  polls it alongside the state snapshot for its wallet strip and ticket `Avbl`/`Max`.
 - The demo runs separately: it does not read the engine's state machine directly. It calls
   `POST /read` and `POST /events` over HTTP. `symbol_locked` is not a `/read` key, so the demo
   treats `orderbook_sequence > 0` as "trading has started" and disables configuration.
 - `POST /events` returns `EventsResponse { events, next_after, oldest_event_id, last_event_id,
   has_more }`; the page size is 1–1000 and the read is leader-gated. `GET /events/status` returns
   retention counters.
-- `MatchEngineClient` already implements leader discovery, forwarding, retries and typed errors for
+- `EngineGrpcClient` already implements leader-hint discovery, retries and typed errors for
   writes, events and linearizable reads.
 - The operational console is implemented in `src/network/console.rs`, with assets in
   `match_engine/web/console/{index.html,app.css,app.js}`. Its CSS is a 333-line dark theme with reusable
@@ -167,6 +190,7 @@ demo Actix listener (order_system/)
    ├── /demo/                  embedded assets
    ├── /demo/api/backends      both product backends (or perpetual: null)
    ├── /demo/api/state         active product's /read snapshot + Raft metrics
+   ├── /demo/api/assets        ledger-backed balances (asset/free/locked) for one user
    ├── /demo/api/book          active product's full /read order list, depth in the demo
    ├── /demo/api/events        active product's leader-aware event pages
    ├── /demo/api/orders        active product's leader-aware Place
@@ -175,27 +199,28 @@ demo Actix listener (order_system/)
    ├── /demo/api/freeze        local freeze/settlement estimate for a ticket
    └── /demo/api/symbol        active product's leader-aware ConfigureSymbol (before lock)
           │
-          ├── Spot backend:      MatchEngineClient (leader tracking, forwarding, retries)
-          │     │  HTTP/JSON
+          ├── Spot backend:      EngineGrpcClient (leader hints, retries)
+          │     │  gRPC MatchEngineApi
           │     ▼
           │  matchengine-raft Spot node: EUR/USD book, own sequence and event log
           │
-          └── Perpetual backend: MatchEngineClient (same client, different address)
-                │  HTTP/JSON
+          └── Perpetual backend: EngineGrpcClient (same client, different address)
+                │  gRPC MatchEngineApi
                 ▼
              matchengine-raft Perpetual node: BTC/USDT book, own sequence and event log
 ```
 
 The demo is a thin **backend-for-frontend (BFF)** in its own binary. It does not implement matching,
 ordering or event storage; it validates a small demo DTO, selects the product's backend, builds the
-existing `MatchEngineRequest`, and calls the existing public API through that backend's
-`MatchEngineClient`. State is assembled from the active backend's `POST /read` and `GET /metrics`;
+existing `MatchEngineRequest`, and calls the gRPC application API through that backend's
+`EngineGrpcClient`. State is assembled from the active backend's gRPC `Read` and `NodeStatus`;
 the engine processes are untouched.
 
 ### 5.2 Why a BFF instead of browser → `/write` directly?
 
-- Writes and `/events` must reach the leader. `MatchEngineClient` already forwards and retries;
-  duplicating that logic in JavaScript would be fragile and expose leader details to the browser.
+- Writes and `/events` must reach the leader. `EngineGrpcClient` follows the server's
+  `leader-id`/`leader-addr` metadata and retries; duplicating that logic in JavaScript would be
+  fragile and expose leader details to the browser.
 - The browser would need to double-parse `/read` JSON strings and make 6–8 requests per refresh.
 - A stable `/demo/api/state` schema decouples the UI from raw `/read` key names and OpenRaft
   response envelopes, matching the console's `NodeSnapshot` approach.
@@ -253,9 +278,9 @@ cargo run --manifest-path order_system/Cargo.toml -- \
 ```
 
 - `--addr`: demo WebUI/BFF address.
-- `--engine`: HTTP address of the Spot engine.
+- `--engine`: HTTP/member address of the Spot engine; gRPC is port + 1000.
 - `--engine-id`: the Spot node's Raft id, used for role display and client forwarding.
-- `--perp-engine`: optional HTTP address of a **different** engine for the Perpetual product; omit it
+- `--perp-engine`: optional HTTP/member address of a **different** engine for the Perpetual product; omit it
   for a Spot-only desk. `--perp-engine-id` (default 1) is that node's Raft id.
 
 Each engine needs initialization (`POST /init` with `[]`) and a leader before its product accepts
@@ -387,6 +412,15 @@ limit/stop price uses `orderbook_last_trade_price` as its reference; if there is
 trade either, the preview shows a reason instead of a number. Changing side, type, unit, price,
 volume, stop, iceberg, expiry or the fee inputs refreshes the preview.
 
+**Wallet and ticket balance.** The terminal polls `GET /demo/api/assets?target=&user_id=` alongside
+the state snapshot. `free` is the ledger available bucket and `locked` is held for orders; both are
+exact decimal strings. A target without `ledgerAddr` returns `ledger: false`, and the wallet strip
+says `ledger off` rather than showing the demo estimate as a balance. The ticket's `Avbl` line uses
+the asset the order spends (quote for a buy, base for a sell); `Max` floors to the symbol's
+`base_lot` for base-volume orders and to the quote precision for quote-volume orders, so the value
+passes the engine's tick/lot check. These are real ledger balances, unlike the freeze estimate
+below.
+
 **Rows and panel.** Open orders, parked stops and full-book rows carry an estimated freeze; clicking
 one selects it and opens the **Order economics** panel:
 
@@ -499,9 +533,11 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/app.css` | Shared theme + demo CSS |
 | `GET` | `/demo/api/backends` | Both product backends, with `perpetual: null` for Spot-only |
 | `GET` | `/demo/api/state?product=` | Active product's symbol, book, orders, stops, event window, node/leader |
+| `GET` | `/demo/api/assets?target=&user_id=` | Ledger-backed `{asset, free, locked}` balances; falls back to the first ledger-enabled target (`source_target`) while `enforced` reports the selected symbol |
 | `GET` | `/demo/api/book?product=` | Active product's complete resting book and full depth (debug, manual) |
 | `GET` | `/demo/api/events?product=` | Active product's leader-aware event page (`after_log_index`, `after_ordinal`, `limit`) |
-| `POST` | `/demo/api/orders` | Place one order; body `product` selects the backend |
+| `POST` | `/demo/api/orders` | Place one order; body `product` selects the backend; `202` with `intent_id` when the engine outcome is unknown |
+| `GET` | `/demo/api/orders/{intent_id}?target=` | Poll the durable ledger intent after a `202` |
 | `POST` | `/demo/api/freeze` | Estimate freeze/settlement for an unsubmitted ticket |
 | `POST` | `/demo/api/orders/cancel` | Cancel by product + side + price + sequence |
 | `POST` | `/demo/api/orders/amend` | Amend by product + side + price + sequence |
@@ -514,8 +550,8 @@ validated/typed requests and remain behind the write header; it is useful for de
 
 ### 7.2 State endpoint
 
-`GET /demo/api/state?depth=20&product=spot` assembles the view from the selected backend's HTTP API
-(`/read`, `/events/status`, `/metrics`) and returns:
+`GET /demo/api/state?depth=20&product=spot` assembles the view from the selected backend's gRPC reads
+(gRPC `Read`, `EventsStatus` and `NodeStatus`) and returns:
 
 ```json
 {
@@ -624,7 +660,7 @@ validated/typed requests and remain behind the write header; it is useful for de
   same `{spot, perpetual}` object without touching an engine.
 - `depth` defaults to 20 and is capped at 200.
 - `orders.items` is capped (for example 200, sorted by sequence) with `total` and `truncated`. The
-  demo fetches the full `/read orderbook_orders` list over HTTP and caps it after parsing; `stops`
+  demo fetches the full `orderbook_orders` read over gRPC and caps it after parsing; `stops`
   is likewise capped. The full-book endpoint returns the uncapped list.
 - Each `orders.items`/`stops.items` entry is
   `{ "order": Order, "product": "spot"|"perpetual", "leverage"?: 1..100, "economics": OrderEconomics|null }`.
@@ -665,9 +701,9 @@ A perpetual entry carries margin terms and no spot legs:
   not silently omit truncated orders.
 - `symbol.locked` is inferred from `orderbook_sequence > 0`: the engine has no lock read key, and
   the first accepted order is the point after which configuration is refused.
-- `node` fields come from the engine's `/metrics` and the demo's own connection settings.
-- `leader_addr` comes from the membership in `/metrics`, never from a user-supplied URL.
-- Each `/read` call is a separate HTTP request; the demo assembles an owned DTO and does not hold
+- `node` fields come from the gRPC `NodeStatus` call and the demo's own connection settings.
+- `leader_addr` comes from `NodeStatus`, never from a user-supplied URL.
+- Each gRPC `Read` call is a separate request; the demo assembles an owned DTO and does not hold
   any engine lock.
 
 ### 7.2.1 Full-book debug endpoint
@@ -704,7 +740,7 @@ debug view:
 - Full by default: every resting order, every aggregated price level and every parked stop. The
   order objects include `hidden_volume` and `display_volume` so iceberg reserves are inspectable,
   and each entry carries the same `{order, economics}` shape and `freeze` aggregate as `/state`.
-- Fetches the complete `/read orderbook_orders` and `/read orderbook_stops` lists over HTTP and
+- Fetches the complete `orderbook_orders` and `orderbook_stops` reads over gRPC and
   computes aggregated depth in the demo process. It is a debug view, not the engine's capped
   `orderbook_depth` read.
 - This endpoint is **manual-refresh only** and is never part of the 1 s state poll. The UI warns
@@ -715,7 +751,7 @@ debug view:
 ### 7.3 Events endpoint
 
 `GET /demo/api/events?product=spot&after_log_index=10&after_ordinal=2&limit=100` wraps the selected
-backend's `MatchEngineClient::events`:
+backend's `EngineGrpcClient::events`:
 
 ```json
 {

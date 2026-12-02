@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { Header } from "./components/Header";
 import { OrderBook } from "./components/OrderBook";
@@ -50,6 +51,7 @@ export function App() {
           <OrdersPanel desk={desk} />
         </section>
         <section className="col ticket-column">
+          <AssetsPanel desk={desk} userId={userId} />
           <Ticket
             desk={desk}
             userId={userId}

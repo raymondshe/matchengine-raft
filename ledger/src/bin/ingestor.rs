@@ -1,4 +1,4 @@
-//! Stateless settlement ingestor for one engine target.
+//! Stateless clearing/settlement ingestor for one engine target.
 //!
 //! It reads the engine event log in `(log_index, ordinal)` order and submits
 //! `ApplyEngineEvents` to the ledger. The ledger stores the durable cursor in
@@ -6,7 +6,6 @@
 //! a fill. Run one worker per engine target; the ledger's `UnknownSequence`
 //! rejection makes duplicate workers safe but wasteful.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -30,9 +29,10 @@ enum Transport {
 #[derive(Parser, Debug)]
 #[command(about = "Settle engine match events into the Raft ledger")]
 struct Opt {
-    /// Ledger API address (the leader, or a node that forwards).
+    /// Ledger API address (the leader, or a node that forwards; `host:port` or
+    /// an `http://` URI).
     #[arg(long, default_value = "127.0.0.1:7000")]
-    ledger_addr: SocketAddr,
+    ledger_addr: String,
     /// Match-engine HTTP address without a scheme, for example 127.0.0.1:21001.
     #[arg(long)]
     engine_addr: String,
@@ -56,6 +56,11 @@ struct Opt {
     /// Override the restored cursor, as `log_index:ordinal`.
     #[arg(long)]
     start_after: Option<String>,
+    /// When the ledger has no cursor, start at the engine's current tail
+    /// instead of replaying its retained event window. Use this when a fresh
+    /// ledger joins an engine that already has history.
+    #[arg(long)]
+    start_at_tail: bool,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -70,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     );
     anyhow::ensure!(opt.idle_wait_ms <= 1000, "--idle-wait-ms must be 0..=1000");
 
-    let ledger = LedgerClient::connect(opt.ledger_addr)
+    let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
         .await
         .context("connect ledger API")?;
 
@@ -78,47 +83,81 @@ async fn main() -> anyhow::Result<()> {
     config.page_limit = opt.page_limit;
     config.idle_wait_ms = opt.idle_wait_ms;
 
+    let start_after = opt.start_after.as_deref().map(parse_event_id).transpose()?;
+    let start_at_tail = if opt.start_at_tail && start_after.is_none() {
+        match opt.transport {
+            Transport::Grpc => GrpcEventSource::tail(&opt.engine_addr)
+                .await
+                .context("read engine events status over gRPC")?,
+            Transport::Http => engine_tail(&opt.engine_addr, opt.engine_id).await?,
+        }
+    } else {
+        None
+    };
+
     match opt.transport {
         Transport::Grpc => {
             let source = GrpcEventSource::connect(&opt.engine_addr)
                 .await
                 .context("connect engine gRPC event stream")?;
-            run(source, ledger, config, opt.start_after).await
+            run(source, ledger, config, start_after, start_at_tail).await
         }
         Transport::Http => {
             let source = MatchEngineClient::<MatchEngineTypeConfig>::new(
                 opt.engine_id,
                 opt.engine_addr.clone(),
             );
-            run(source, ledger, config, opt.start_after).await
+            run(source, ledger, config, start_after, start_at_tail).await
         }
     }
+}
+
+fn parse_event_id(value: &str) -> anyhow::Result<EventId> {
+    let (log_index, ordinal) = value
+        .split_once(':')
+        .with_context(|| format!("invalid --start-after {value:?}; expected log_index:ordinal"))?;
+    Ok(EventId {
+        log_index: log_index
+            .parse()
+            .with_context(|| format!("invalid log_index in {value:?}"))?,
+        ordinal: ordinal
+            .parse()
+            .with_context(|| format!("invalid ordinal in {value:?}"))?,
+    })
+}
+
+async fn engine_tail(engine_addr: &str, engine_id: u64) -> anyhow::Result<Option<EventId>> {
+    let client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(engine_id, engine_addr.to_string());
+    let status = client
+        .events_status()
+        .await
+        .context("read engine events status")?;
+    Ok(status.last_event_id)
 }
 
 async fn run<S: EngineEventSource>(
     source: S,
     ledger: LedgerClient,
     config: IngestConfig,
-    start_after: Option<String>,
+    start_after: Option<EventId>,
+    start_at_tail: Option<EventId>,
 ) -> anyhow::Result<()> {
     let mut ingestor = Ingestor::new(source, ledger, config)
         .await
         .context("restore ledger cursor")?;
-    if let Some(value) = start_after {
-        let (log_index, ordinal) = value.split_once(':').with_context(|| {
-            format!("invalid --start-after {value:?}; expected log_index:ordinal")
-        })?;
-        let event_id = EventId {
-            log_index: log_index
-                .parse()
-                .with_context(|| format!("invalid log_index in {value:?}"))?,
-            ordinal: ordinal
-                .parse()
-                .with_context(|| format!("invalid ordinal in {value:?}"))?,
-        };
+    if let Some(event_id) = start_after {
         ingestor.set_cursor(Some(event_id));
         println!(
             "ledger ingest cursor overridden to {}:{}",
+            event_id.log_index, event_id.ordinal
+        );
+    } else if let Some(event_id) = start_at_tail
+        && ingestor.cursor().is_none()
+    {
+        ingestor.set_cursor(Some(event_id));
+        println!(
+            "fresh ledger ingest cursor starts at engine tail {}:{}",
             event_id.log_index, event_id.ordinal
         );
     }

@@ -1462,6 +1462,15 @@ pub struct OrderSystemTarget {
     pub label: String,
     #[serde(default)]
     pub product: OrderSystemProduct,
+    /// Optional ledger API address (`host:port` or `http://` URI). When set,
+    /// spot orders reserve funds and create a durable intent before the engine
+    /// write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_addr: Option<String>,
+    /// Stable ledger target id for this engine/symbol. Required when
+    /// `ledger_addr` is set so a restarted BFF and the ingestor agree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_target: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

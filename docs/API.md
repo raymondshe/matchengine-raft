@@ -4,7 +4,9 @@
 
 The HTTP application and management endpoints speak JSON. Every handler returns a `Result`
 wrapper, so a successful call looks like `{"Ok": ...}` and a forwarded or failed call like
-`{"Err": ...}`. Raft peer RPCs use gRPC, not the HTTP JSON API.
+`{"Err": ...}`. Raft peer RPCs use gRPC, not the HTTP JSON API. Trusted services use the separate
+gRPC `MatchEngineApi` described below; the order-system and clearing workers do not call the JSON
+application routes.
 
 ### Raft gRPC API
 
@@ -21,6 +23,27 @@ OpenRaft-configured chunks (3 MiB default, 8 MiB cap), and both message directio
 64 MiB. `Unavailable` maps to
 `RPCError::Unreachable`, timeouts to `RPCError::Timeout`, and other statuses to
 `RPCError::Network`.
+
+### Match engine gRPC application API
+
+`matchengine.raft.v1.MatchEngineApi` is served on the same gRPC listener as Raft. It is the internal
+order-entry/read API for the order-system BFF and clearing workers:
+
+- `Write(bytes request)` - postcard `MatchEngineRequest`; returns `{ log_index, response }`, where
+  `response` is the postcard wire mirror of `MatchEngineResponse`.
+- `Read(string key)` - the same keys as `POST /read`; returns the JSON view string.
+- `Events(EventsQuery)` - a leader-consistent page encoded with the compact `EventsResponse`
+  postcard mirror.
+- `EventsStatus` - retained-event counters.
+- `NodeStatus` - node id/address, leader id/address, term, Raft state and health.
+- `StreamEvents` on `EventService` remains the streaming form.
+
+The service applies the same edge validation, symbol guard, intake timestamp and admission limit as
+the JSON write handlers. A follower returns `FailedPrecondition` with `leader-id`/`leader-addr`
+metadata; clients follow that hint. Set `MATCHENGINE_HTTP_WRITES=0` to disable the JSON
+`/write`/`/write_batch` order mutations in a deployment that admits only the BFF/clearing
+identities to the gRPC port; `ConfigureSymbol` remains available for the operator. The default
+remains enabled for tools, tests and the demo scripts.
 
 ### Admin APIs
 
@@ -78,6 +101,8 @@ the internal-only HTTP contract; TLS and operator authentication stay at the gat
 - `/write` and `/write_batch` share a per-node in-flight admission limit (default **1,024**
   requests). At the limit the edge returns `429 Too Many Requests`; clients should retry with
   backoff. The limit counts requests, not orders, so one 128-order batch consumes one slot.
+  `MATCHENGINE_HTTP_WRITES=0` refuses order mutations on both JSON write routes but keeps
+  `ConfigureSymbol` for provisioning; use the gRPC `MatchEngineApi` for order entry.
   Lower it to `512` for a tighter tail at roughly 1,024 concurrent clients; `--max-inflight-writes
   0` disables rejection. `GET /admission/status` reports the limit, current in-flight count, peak,
   admitted and rejected totals.

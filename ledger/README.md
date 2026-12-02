@@ -20,6 +20,14 @@ them:
 - a binary internal API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`) and a node binary.
 
+## Scale-out
+
+The v1 ledger is one Raft cell. The scale-out axis is a **user-range cell**: one Raft group per
+contiguous user range, paired with the order-system BFF shard for the same range. A fill between
+cells is two idempotent postings, each consuming a pre-trade hold, with a per-cell clearing account
+and a projector reconciliation. Do not shard the trading ledger by asset or symbol; see
+[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
+
 ## Where it fits
 
 [![Order system, clearing and match engine — ledger integration](../docs/order-clearing-engine.png)](../docs/order-clearing-engine.html)
@@ -35,8 +43,9 @@ clearing ───────────────► ledger SettleFill/Sett
 The order system should call the ledger for `PlaceIntent`/cancel/amend and read balances from it;
 clearing should submit idempotent settlement instructions. The current slice implements the order
 intent/outbox state machine, fills, engine event ingestion, batch settlement, Raft transport/API and
-snapshots; the dispatcher, clearing policy service and PostgreSQL projector are the next milestones.
-The demo order desk still computes labelled estimates and is not wired to this service yet.
+snapshots; an out-of-process recovery dispatcher is implemented, while dispatcher claim/lease, a
+clearing policy service and the PostgreSQL projector are the next milestones. The demo order desk can enable spot enforcement with
+`--ledger-addr`; without it, it keeps the labelled estimate-only path.
 
 ## Order intent lifecycle
 
@@ -73,6 +82,8 @@ the postings, so a crash cannot advance the cursor without settling the page.
   engine leader, or use the JSON `/events` source for HTTP leader discovery.
 - **CL2** runs the same worker with a ledger client, or a clearing service that submits
   `SettleBatch`; the ledger validates and posts, and clearing never writes balances directly.
+  `cargo run --bin ingestor` is the reference stateless clearing/settlement worker: it talks gRPC to
+  both the engine event stream and the ledger, and is safe to place behind a per-target lease.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, or a cursor older than
   the retained engine window stops the page and is retried. The cursor does not advance, so the fill
   cannot be lost. A reconciler/dispatcher must bind the missing order or repair the target before the
@@ -100,11 +111,24 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - Internal gRPC ledger API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`) using `bytes`/postcard payloads.
 - gRPC Raft transport: unary AppendEntries/Vote/PreVote and chunked InstallSnapshot.
-- Three-voter cluster test with leader kill and post-failover writes.
+- Three-voter cluster test with leader kill and post-failover writes, including a
+  place/fill/cancel intent lifecycle that spans the failover.
 - Forced-snapshot + purged-log learner test proving chunked snapshot install.
 - Node binary with Raft/API servers, optional CL1 engine ingestion and `--init`/`--members`
-  bootstrap.
-- `ingestor` binary for a standalone gRPC/HTTP settlement worker.
+  bootstrap. `--init` is idempotent: a restarted node keeps its durable membership instead of
+  failing on an already-initialized cluster.
+- `ingestor` binary for a standalone gRPC/HTTP settlement worker. `--start-at-tail` seeds a fresh
+  ledger's cursor at the engine's current event tail, so a new ledger can join an engine that
+  already has history instead of replaying orders it never reserved. The tail is read over the
+  selected transport (`EventsStatus` over gRPC by default), so the gRPC worker never needs the
+  engine's HTTP port.
+- `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
+  and the worker drains `PendingOutbox` through the gRPC `MatchEngineApi` with deterministic
+  `intent:<order_id>`, `cancel:<order_id>` and `amend:<order_id>` ids.
+- `ledger-cli` for boundary administration: `deposit`, `seed` (top up a user range to a target
+  balance per asset), `account` and `cursor`.
+- Ledger endpoints accept `host:port` or an `http://` URI, so a Kubernetes Service DNS name works for
+  the BFF, the ingestor and the dispatcher.
 - Sequence index, replicated engine cursor, `ApplyEngineEvents`, `SettleBatch` and
   `SettleFill`; maker/taker fees post to the fee account.
 
@@ -112,9 +136,9 @@ Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrd
 `CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch` and
 `ApplyEngineEvents`.
 
-Not implemented yet: the dispatcher worker, a separate clearing policy service, PostgreSQL
-projection/reconciliation, an asset registry, role-specific gRPC channels and streaming
-AppendEntries.
+Not implemented yet: a durable dispatcher claim/lease (the current worker relies on engine and
+ledger idempotency), a separate clearing policy service, PostgreSQL projection/reconciliation, an
+asset registry, role-specific gRPC channels and streaming AppendEntries.
 
 ## Run
 
@@ -131,20 +155,60 @@ cargo run --bin ledger -- --id 1 --init \
   --api-addr 127.0.0.1:27000 --raft-addr 127.0.0.1:27001 \
   --data-dir /tmp/matchengine-ledger
 
-# Standalone settlement worker (CL2-style; use --transport http for JSON /events):
+# Standalone clearing/settlement worker (gRPC by default):
 cargo run --bin ingestor -- \
   --ledger-addr 127.0.0.1:27000 \
   --engine-addr 127.0.0.1:21001 --engine-id 1 --target 1
+
+# Crash-recovery dispatcher (one mapping per ledger target; use the same
+# ledgerTarget that the BFF sends in PlaceIntent):
+cargo run --bin dispatcher -- \
+  --ledger-addr 127.0.0.1:27000 \
+  --engine 1=127.0.0.1:21001=1
+
+# Boundary administration. Asset codes are hashed to a stable id; `seed`
+# tops a user range up to the given balance and is safe to re-run.
+cargo run --bin ledger-cli -- --addr 127.0.0.1:27000 \
+  seed --users 0-999 --fund BTC=10 --fund USDT=1000000
+cargo run --bin ledger-cli -- --addr 127.0.0.1:27000 \
+  account --user 0 --asset BTC
 ```
+
+`ledger-cli seed` reads each account first and only deposits the shortfall, so a re-run after a
+partial seed converges instead of double-crediting. The external reference is derived from
+`(user, asset, target, current)`, which also makes a retried deposit idempotent.
+
+## Kubernetes lab deployment
+
+`k8s_control_plane/deploy/ledger.yaml` is the single-voter lab cell used by the OrbStack integration
+test: one `ledger` Deployment (API 7000, Raft 7001, `local-path` PVC), one `ingestor` pointed at the
+engine's leader Service with `--start-at-tail`, and one `dispatcher`. The image is
+`ledger/docker/k8s.Dockerfile` (build from the repository root because the crate has a path
+dependency on `match_engine`):
+
+```shell
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
+  -t matchengine-ledger:arm64-v3 .
+```
+
+The order system enables enforcement per target: the `OrderSystem` CR target carries `ledgerAddr`
+(`ledger.<namespace>.svc.cluster.local:7000`) and a stable `ledgerTarget`, and the renderer copies
+both into `targets.json`. The same `ledgerTarget` must appear in the ingestor's `--target` and the
+dispatcher's `--engine <target>=<engine-addr>=<engine-id>`.
+
+The engine shard NetworkPolicy admits `app.kubernetes.io/name: match-ledger` to the gRPC listener
+(HTTP port + 1000) for `EventService.StreamEvents` and `MatchEngineApi`, and admits
+`match-order-system` to the same listener. A v1 cell is one Raft group; the BFF shards all share it.
+
 
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and
 response. The local baseline is recorded in the implementation doc §8.4.
 
 ## Compatibility
 
-Wire and snapshot versions are both 3. The ingestion slice added engine cursors, sequence indexes
-and settlement batches, so a data directory written by the version-2 intent slice is rejected.
-Wipe the ledger `--data-dir` when moving a development node across this change. There is no mixed
+Wire and snapshot versions are both 4. The recovery slice added the complete engine order payload to
+the intent, so a data directory written by the version-3 ingestion slice is rejected. Wipe the
+ledger `--data-dir` when moving a development node across this change. There is no mixed
 wire-version cluster support yet.
 
 ## Dependency pins
@@ -159,6 +223,7 @@ against the 0.10.0 APIs.
 src/types.rs                 command/response/error/order-intent/event types
 src/state.rs                 double-entry state, sequences, cursors and canonical snapshots
 src/ingest.rs                engine event task, gRPC/HTTP sources and ledger sinks
+src/dispatch.rs              outbox recovery dispatcher and engine gRPC client
 src/wire.rs                  versioned postcard encode/decode
 src/bin/ledger.rs            node binary (Raft + API + optional CL1 ingest)
 src/store/state_machine.rs   RaftStateMachine + durable snapshot
@@ -167,8 +232,12 @@ src/network/grpc.rs          gRPC Raft transport + server
 src/api.rs                   internal gRPC ledger API
 src/client.rs                internal gRPC ledger client
 src/bin/ingestor.rs          standalone settlement ingestor
+src/bin/dispatcher.rs        standalone outbox recovery dispatcher
+src/bin/ledger-cli.rs        deposit/seed/account/cursor administration
+docker/k8s.Dockerfile        Linux image with all four binaries
 tests/single_node.rs         one-node Raft/restart/API/event tests
 tests/ingest_e2e.rs          real engine -> event stream -> ledger settlement
-tests/cluster.rs             three-voter replication/failover test
+tests/dispatch_e2e.rs        committed PlaceIntent -> engine -> BindOrder recovery
+tests/cluster.rs             three-voter replication/failover and place/fill/cancel test
 benches/wire.rs              serialization microbenchmark
 ```

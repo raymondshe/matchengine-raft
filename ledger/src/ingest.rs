@@ -29,8 +29,10 @@ use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::api::EventsRequest;
 use matchengine_raft::network::api::EventsResponse;
+use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::pb::StreamEventsRequest;
 use matchengine_raft::network::grpc::pb::event_service_client::EventServiceClient;
+use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::FeeAsset;
 use matchengine_raft::order_book::VolumeUnit;
 use tokio::time::sleep;
@@ -109,12 +111,40 @@ impl GrpcEventSource {
             .map_err(|error| IngestError::Engine(error.to_string()))?;
         Ok(Self {
             raft_addr,
-            client: EventServiceClient::new(endpoint),
+            client: EventServiceClient::new(endpoint)
+                .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_MESSAGE_SIZE),
         })
     }
 
     pub fn addr(&self) -> &str {
         &self.raft_addr
+    }
+
+    /// Reads the engine's retained-event tail over the gRPC
+    /// `MatchEngineApi.EventsStatus` RPC. Point this at the leader (for example
+    /// a `<shard>-leader` Service); a follower reports its local applied tail.
+    pub async fn tail(engine_http_addr: &str) -> Result<Option<EventId>, IngestError> {
+        let raft_addr = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
+            .map_err(IngestError::Engine)?;
+        let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
+            .map_err(|error| IngestError::Engine(error.to_string()))?
+            .timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|error| IngestError::Engine(error.to_string()))?;
+        let mut client = MatchEngineApiClient::new(endpoint)
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+        let reply = client
+            .events_status(matchengine_raft::network::grpc::pb::Empty {})
+            .await
+            .map_err(|error| IngestError::Engine(error.to_string()))?
+            .into_inner();
+        let status: matchengine_raft::network::api::EventsStatus =
+            postcard::from_bytes(&reply.payload)
+                .map_err(|error| IngestError::Engine(error.to_string()))?;
+        Ok(status.last_event_id)
     }
 }
 
@@ -657,6 +687,25 @@ mod tests {
         }
     }
 
+    fn engine_order(
+        side: OrderSide,
+        price: i128,
+        volume: i128,
+    ) -> matchengine_raft::order_book::Order {
+        let side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        let mut order = matchengine_raft::order_book::Order::new(
+            side,
+            Fixed::from_units(price),
+            Fixed::from_units(volume),
+            0,
+        );
+        order.symbol_id = 1;
+        order
+    }
+
     fn seeded_state() -> LedgerState {
         let mut state = LedgerState::default();
         let mut apply = |command| {
@@ -688,6 +737,7 @@ mod tests {
             hold_id: 1_100,
             hold_asset: QUOTE,
             hold_amount: Fixed::from_units(1_000),
+            engine_order: engine_order(OrderSide::Buy, 100, 10),
         });
         apply(LedgerCommand::PlaceIntent {
             order_id: 200,
@@ -702,6 +752,7 @@ mod tests {
             hold_id: 1_200,
             hold_asset: BASE,
             hold_amount: Fixed::from_units(10),
+            engine_order: engine_order(OrderSide::Sell, 100, 10),
         });
         apply(LedgerCommand::BindOrder {
             order_id: 100,

@@ -305,6 +305,12 @@ body {
 
 /* ---------- ticket ---------- */
 
+.ticket-column .assets-panel { flex: none; }
+.assets-panel .panel-head .chip { margin-left: auto; }
+.assets-table { font-size: 10px; }
+.assets-table th, .assets-table td { padding: 3px 10px; height: 20px; }
+.assets-table .asset-code { color: var(--text); font-weight: 600; }
+
 .ticket-panel { display: flex; flex-direction: column; }
 
 .ticket-account {
@@ -407,6 +413,24 @@ body {
   align-items: center;
   padding: 0 2px;
 }
+
+.balance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+  margin-top: -3px;
+}
+.max-button {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  font: 600 11px/1 var(--sans);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.max-button:hover:not(:disabled) { text-decoration: underline; }
+.max-button:disabled { color: var(--muted); cursor: default; }
 
 .advanced { border: 1px solid var(--border); border-radius: 4px; }
 .advanced summary {

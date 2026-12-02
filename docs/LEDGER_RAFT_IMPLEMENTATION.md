@@ -1,6 +1,6 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install); the dispatcher, clearing policy service and projector remain
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF now uses gRPC and can enforce spot intents inline; a standalone `dispatcher` drains committed intents, while dispatcher claim/lease, the clearing policy service and projector remain.
 
 **Date:** 2026-12-01
 
@@ -13,13 +13,14 @@ enum is `Clone`; batch commands carry one `Vec`), a double-entry `LedgerState` w
 apply and canonical snapshots, a `RaftStateMachine` with persistent snapshots, direct reuse of
 `matchengine_raft::store::LogStore`, a one-node Raft harness, a `bytes`/postcard gRPC ledger API, a
 gRPC Raft transport (unary AppendEntries/Vote/PreVote and chunked InstallSnapshot), a node binary, a
-three-voter leader-kill test and a late-learner snapshot-install test. It also has `PlaceIntent`
+three-voter leader-kill test, a three-voter place/fill/cancel acceptance test and a late-learner
+snapshot-install test. It also has `PlaceIntent`
 (reserve + intent + outbox in one entry), scoped idempotency, cancel/amend with delta reserve and
 confirmation, `SettleFill`/`SettleBatch` for both sides with fees, fill dedupe and a randomized
 lifecycle invariant test. The engine ingestor reads gRPC `StreamEvents` or JSON `/events` in log
 order, stores the cursor in the same Raft entry as the postings, blocks on unknown sequences or
 unavailable exact fields, and supports CL1 in-process or CL2 clearing-side submission.
-The dispatcher worker, clearing policy service, PostgreSQL projector and role-specific/streaming
+The dispatcher claim/lease, clearing policy service, PostgreSQL projector and role-specific/streaming
 transport optimizations are the next slices.
 
 ---
@@ -31,7 +32,8 @@ transport optimizations are the next slices.
 Build a standalone `ledger` service whose state machine owns accounts, holds, order intents and the
 in-ledger outbox, and whose durability, ordering and failover come from OpenRaft:
 
-- one Raft group per cell, owning all users/assets/intents in that cell;
+- one Raft group per ledger cell, owning the users/assets/intents in that cell (v1: the whole user
+  base; scale-out: one cell per user range, not per user/asset/symbol);
 - the leader is the single writer; followers apply the same log;
 - every `PlaceIntent`/`CancelIntent`/`AmendIntent`/`SettleFill` is one Raft log entry;
 - snapshots bound replay and let learners catch up;
@@ -77,9 +79,14 @@ in-ledger outbox, and whose durability, ordering and failover come from OpenRaft
         └──────────────────────────────────────────────────────────────┘
 ```
 
-The ledger Raft group is per **cell**, not per user or per symbol: a fill touches the maker and the
-taker, and a user's quote balance is shared across symbols. The group is fixed-size; HPA applies to
-the stateless API/BFF/clearing tiers and to partitioned projectors, not to the voters.
+The ledger Raft group is per **cell**. A cell is one writer/state machine and owns a user range; it
+is not one ledger per user and not one per symbol. A fill between users in the same cell is one
+atomic entry. A fill between two cells is two idempotent postings, each consuming a pre-trade hold,
+with a per-cell clearing account absorbing the counterparty; the projector reconciles the clearing
+sub-accounts to zero per asset. The v1 deployment is a single cell; the scale-out axis is a
+user-range cell (see `docs/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1 and §11.5), not asset or symbol
+sharding. The group is fixed-size; HPA applies to the stateless API/BFF/clearing tiers and to
+partitioned projectors, not to the voters.
 
 ---
 
@@ -129,7 +136,7 @@ ledger/
   benches/
     wire.rs                    # postcard vs JSON command/response microbenchmark
   tests/
-    cluster.rs                 # 1/3-voter boot, leader kill, late join, snapshot
+    cluster.rs                 # 1/3-voter boot, leader kill, late join, snapshot, place/fill/cancel
     state_machine.rs           # property/model tests
     project.rs                 # projector replay/idempotency
 ```
@@ -490,20 +497,36 @@ Rules for the hot path:
 
 ### 11.1 Flags
 
+Ledger node (`cargo run --bin ledger`):
+
 | Flag | Default | Notes |
 |---|---|---|
 | `--id` | required | Raft node id |
-| `--http-addr` | `0.0.0.0:7000` | Ledger API |
-| `--raft-addr` | `0.0.0.0:7001` | Raft gRPC (no `+1000` convention) |
-| `--data-dir` | `/var/lib/ledger` | WAL/snapshot root |
+| `--api-addr` | `127.0.0.1:7000` | Ledger API (gRPC) |
+| `--raft-addr` | `127.0.0.1:7001` | Raft gRPC (no `+1000` convention) |
+| `--data-dir` | `/tmp/matchengine-ledger` | WAL/snapshot root |
 | `--instance-prefix` | `ledger` | `<prefix>-<id>` directory |
-| `--read-policy` | `read_index` | `read_index`/`lease`/`local_lease` |
-| `--ledger-wal-fsync-ms` | `0` | `0` = every append; `N` = periodic; unset = none (lab only) |
-| `--snapshot-interval-ms` | `1800000` | timer snapshot; log-count policy also |
-| `--max-log-append-bytes` | 8 MiB | chunk a large batch under one fsync |
-| `--ledger-core-workers` | unset | dedicated OpenRaft runtime |
-| `--max-inflight` | 1024 | API admission |
-| `--tdengine`-style DB flags | — | `--database-url`, `--projector-enabled` |
+| `--init` | off | Bootstrap from `--members`; a no-op when the node is already initialized |
+| `--members` | this node | `id=raft_addr`, comma separated |
+| `--snapshot-logs` | `100000` | log-count snapshot policy |
+| `--engine-addr` | unset | CL1 ingestion source (engine HTTP address; gRPC is port + 1000) |
+| `--engine-id` / `--target` | `1` / `1` | ingestion idempotency namespace and ledger target |
+| `--ingest-page-limit` / `--ingest-idle-ms` | `500` / `250` | CL1 page size and long-poll wait |
+
+Standalone workers:
+
+| Binary | Flags |
+|---|---|
+| `ingestor` | `--ledger-addr`, `--engine-addr`, `--transport grpc\|http`, `--engine-id`, `--target`, `--page-limit`, `--idle-wait-ms`, `--start-after <log:ord>`, `--start-at-tail` |
+| `dispatcher` | `--ledger-addr`, `--engine <target>=<engine-http-addr>=<engine-id>` (repeatable), `--page-limit`, `--poll-ms` |
+| `ledger-cli` | `--addr`, then `deposit`, `seed --users <range> --fund ASSET=amount`, `account`, `cursor` |
+
+Every ledger address accepts `host:port` or an `http://` URI, so Kubernetes Service DNS names work.
+`--start-at-tail` is the safe bootstrap for a new ledger in front of an engine that already has
+history: it seeds the cursor at the current tail instead of replaying events for orders the ledger
+never reserved. The tail is read through the selected transport (`MatchEngineApi.EventsStatus` for
+gRPC, `GET /events/status` for HTTP), so the default gRPC worker only needs the engine's gRPC port.
+A replay that hits an unbound fill still blocks (never skips) by design.
 
 ### 11.2 Kubernetes
 
@@ -515,6 +538,21 @@ Rules for the hot path:
 - NetworkPolicy: API only from BFF/clearing/admin; Raft gRPC only between ledger voters; Postgres
   from the projector; engine gRPC/HTTP from the leader ingestor/dispatcher.
 - No HPA on the StatefulSet. Membership changes are explicit and operator-driven.
+
+The checked-in lab slice is `k8s_control_plane/deploy/ledger.yaml`: one `ledger` Deployment
+(`--id 1 --init`, API 7000, Raft 7001, `local-path` PVC, `Recreate`), one `ledger-ingestor`
+(`--start-at-tail`, pointed at the engine's `<shard>-leader` Service) and one `ledger-dispatcher`.
+It is deliberately outside the CRD renderer: v1 is a single cell, and the ledger is not a
+`matching.io` workload. The image is `ledger/docker/k8s.Dockerfile` (built from the repository root
+because the crate path-depends on `match_engine`).
+
+The engine side is rendered: an `OrderSystem` target carries `ledgerAddr`/`ledgerTarget`, the
+renderer emits both into `targets.json` and rejects a half-set pair, a duplicate target id or a
+non-spot product; `<shard>-leader` Services expose the gRPC listener (`httpPort + 1000`) so the
+ingestor and dispatcher reach the current leader without leader discovery; and the shard
+NetworkPolicy admits `app.kubernetes.io/name: match-ledger` and `match-order-system` to that
+listener. `ledgerTarget` must be identical in the CR target, the ingestor's `--target` and the
+dispatcher's `--engine` mapping.
 
 ---
 
@@ -560,7 +598,7 @@ the benchmark is stable.
 
 ### Slice 1 — state machine
 
-- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v3; state hash.
+- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v4; state hash.
 - Property tests for double-entry and hold invariants.
 
 ### Slice 2 — transport and cluster
@@ -573,8 +611,14 @@ the benchmark is stable.
 - Implemented: `PlaceIntent`/`CancelIntent`/`AmendIntent`, bind/reject/expire/confirm/reject,
   in-ledger outbox, `GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` and a single-node
   gRPC client.
-- Open: dispatcher worker and leader-aware client; BFF uses the ledger; feature flag per target;
-  fail closed on no quorum.
+- Implemented: the trusted-service engine gRPC API, the BFF's gRPC engine/ledger clients, a
+  feature-gated inline spot dispatcher, `PlaceIntent`/bind and cancel/amend intents; the ledger
+  ingestor applies ordered events, and a rejected amend releases its delta.
+- Implemented: a standalone `dispatcher` worker that rebuilds the engine order from the intent and
+  drains `PendingOutbox` with deterministic engine ids.
+- Implemented: the `202` unknown-outcome response and `GET /demo/api/orders/{intent_id}` status
+  polling; a fill that races a pending amend is parked and retried.
+- Open: dispatcher claim/lease and per-target network-identity enforcement.
 
 ### Slice 4 — engine ingestion and clearing
 
@@ -605,13 +649,16 @@ the benchmark is stable.
 | Large command/snapshot memory | gRPC limits, chunked snapshot, admission caps, backpressure |
 | Raft write latency | Batch commands; group commit; dedicated runtime; 3 voters baseline |
 | HPA confusion | HPA only stateless tiers; core fixed; documented in the parent design §11.5 |
-| Two ledgers for one asset | One group per cell; explicit treasury transfers for cross-cell |
+| Two ledgers for one asset | One group per cell; v1 owns the whole user base; scale-out by user-range cells, not by asset/symbol; explicit treasury transfers for cross-cell asset moves |
+| Cross-cell fill is not one atomic entry | Pre-trade holds, debit/hold-consume before credit, idempotent `(engine_id, log_index, ordinal)`, per-cell clearing accounts and projector reconciliation; internal transfers use pending/confirm |
+| A lagging cell loses engine events | Durable event bus or longer retention before many cells; per-cell cursor-lag alert |
 
 ---
 
 ## 15. Definition of done (first production slice)
 
-- 3-voter ledger group boots, elects a leader, and survives a leader kill.
+- 3-voter ledger group boots, elects a leader, survives a leader kill, and runs a place/fill/cancel
+  intent lifecycle across the failover.
 - `PlaceIntent` commits to Raft and reserves funds; a restart/replay produces the same state hash.
 - A duplicate `PlaceIntent` returns the same intent; a duplicate `SettleFill` posts once.
 - Snapshot install to a late learner passes CRC/state-hash validation.

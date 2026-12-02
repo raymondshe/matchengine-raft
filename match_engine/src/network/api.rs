@@ -73,7 +73,32 @@ pub const MAX_BATCH_REQUESTS: usize = 128;
 /// The binary sets `min_voters = 4` when WAL fsync is disabled, so a committed
 /// entry is on at least three nodes and one node's unsynced tail loss leaves at
 /// least two copies.
+/// Set `MATCHENGINE_HTTP_WRITES=0` to make the gRPC application API the only
+/// order-entry path. `ConfigureSymbol` stays available over HTTP so the
+/// Kubernetes operator can provision a symbol before the order-system clients
+/// migrate; every order mutation is refused. The default remains enabled for
+/// tools, tests and the demo scripts.
+fn ensure_http_writes_enabled(requests: &[MatchEngineRequest]) -> actix_web::Result<()> {
+    if std::env::var("MATCHENGINE_HTTP_WRITES").as_deref() != Ok("0") {
+        return Ok(());
+    }
+    if requests
+        .iter()
+        .all(|request| matches!(request, MatchEngineRequest::ConfigureSymbol { .. }))
+    {
+        return Ok(());
+    }
+    Err(actix_web::error::ErrorForbidden(
+        "HTTP order writes are disabled; use the gRPC MatchEngineApi",
+    ))
+}
+
 fn ensure_min_voters(app: &MatchEngineApp) -> actix_web::Result<()> {
+    voters_ready(app).map_err(actix_web::error::ErrorServiceUnavailable)
+}
+
+/// Shared voter-floor check for the HTTP and gRPC application APIs.
+pub(crate) fn voters_ready(app: &MatchEngineApp) -> Result<(), String> {
     if app.min_voters <= 1 {
         return Ok(());
     }
@@ -81,10 +106,10 @@ fn ensure_min_voters(app: &MatchEngineApp) -> actix_web::Result<()> {
     let current = metrics.borrow_watched();
     let voters = current.membership_config.voter_ids().count();
     if voters < app.min_voters {
-        return Err(actix_web::error::ErrorServiceUnavailable(format!(
+        return Err(format!(
             "cluster has {voters} voters; at least {} are required while WAL fsync is disabled",
             app.min_voters
-        )));
+        ));
     }
     Ok(())
 }
@@ -118,7 +143,7 @@ fn validate_client_order_id(id: &str) -> Result<(), String> {
 }
 
 /// Validates a `/read` key before it reaches the state machine.
-fn validate_read_key(key: &str) -> Result<(), String> {
+pub(crate) fn validate_read_key(key: &str) -> Result<(), String> {
     if key.is_empty() {
         return Err("read key must not be empty".to_string());
     }
@@ -172,7 +197,7 @@ fn request_key(request: &MatchEngineRequest) -> Option<&str> {
 }
 
 /// Validates one request, including a one-level batch.
-fn validate_request(request: &MatchEngineRequest) -> Result<(), String> {
+pub(crate) fn validate_request(request: &MatchEngineRequest) -> Result<(), String> {
     match request {
         MatchEngineRequest::Batch { requests } => validate_batch(requests),
         _ => request_key(request).map_or(Ok(()), validate_client_order_id),
@@ -253,7 +278,10 @@ fn validate_order_symbol(order: &Order, configured: u32) -> Result<(), String> {
 /// accept a wrong symbol: apply re-checks it. The configured id is read from a
 /// node-local atomic mirror updated under the state-machine lock, so the hot
 /// write path does not take that lock a second time.
-fn guard_request_symbol(app: &MatchEngineApp, request: &MatchEngineRequest) -> Result<(), String> {
+pub(crate) fn guard_request_symbol(
+    app: &MatchEngineApp,
+    request: &MatchEngineRequest,
+) -> Result<(), String> {
     if app.raft.metrics().borrow_watched().current_leader != Some(app.id) {
         return Ok(());
     }
@@ -361,6 +389,7 @@ pub async fn write(
 ) -> actix_web::Result<HttpResponse> {
     ensure_min_voters(&app)?;
     let mut request = req.into_inner();
+    ensure_http_writes_enabled(std::slice::from_ref(&request))?;
     validate_request(&request).map_err(actix_web::error::ErrorBadRequest)?;
     let Some(_admission) = app.admission.try_enter() else {
         return Err(actix_web::error::ErrorTooManyRequests(format!(
@@ -408,6 +437,7 @@ pub async fn write_batch(
 ) -> actix_web::Result<HttpResponse> {
     ensure_min_voters(&app)?;
     let requests = req.into_inner();
+    ensure_http_writes_enabled(&requests)?;
     validate_batch(&requests).map_err(actix_web::error::ErrorBadRequest)?;
     let mut request = MatchEngineRequest::Batch { requests };
     let Some(_admission) = app.admission.try_enter() else {
@@ -443,7 +473,7 @@ pub async fn write_batch(
 /// The timestamp travels through the log, so `apply` never reads a clock; it is
 /// what GTD validation and every market-data record use. Client-supplied values
 /// are overwritten so there is a single time source.
-fn stamp_intake_time(request: &mut MatchEngineRequest) {
+pub(crate) fn stamp_intake_time(request: &mut MatchEngineRequest) {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -858,6 +888,13 @@ where
         }
         _ => ReadState::Text(String::new()),
     }
+}
+
+pub(crate) fn read_state_json<C>(inner: &StateMachineStoreInner<C>, key: &str) -> String
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    read_state_owned(inner, key).into_json()
 }
 
 #[cfg(test)]

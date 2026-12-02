@@ -36,10 +36,12 @@ use crate::network::grpc::HTTP2_KEEPALIVE_INTERVAL;
 use crate::network::grpc::HTTP2_KEEPALIVE_TIMEOUT;
 use crate::network::grpc::HTTP2_STREAM_WINDOW;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
+use crate::network::grpc::app::MatchEngineApiService;
 use crate::network::grpc::client::GrpcNetworkFactory;
 use crate::network::grpc::events::EventStreamService;
 use crate::network::grpc::metrics::TransportMetrics;
 use crate::network::grpc::pb::event_service_server::EventServiceServer;
+use crate::network::grpc::pb::match_engine_api_server::MatchEngineApiServer;
 use crate::network::grpc::pb::raft_service_server::RaftServiceServer;
 use crate::network::grpc::server::RaftGrpcService;
 use crate::network::health;
@@ -767,6 +769,26 @@ pub async fn build_match_engine_node(
         let runtime = runtime.with_test_addr(&http_addr);
         runtime
     };
+    // Create the shared application state before both servers so the gRPC
+    // application API and the HTTP API read the same admission, read policy and
+    // console state.
+    let admission = AdmissionControl::new(storage.max_inflight_writes);
+    let app_data = Data::new(MatchEngineApp {
+        id: node_id,
+        addr: http_addr.clone(),
+        raft: raft.clone(),
+        state_machine_store: state_machine_store.clone(),
+        log_store: log_store.clone(),
+        grpc_health: grpc_health.clone(),
+        recovered,
+        min_voters: storage.min_voters,
+        read_policy: read_policy.clone(),
+        admission,
+        transport: transport_metrics.clone(),
+        console: console::ConsoleState::new(),
+    });
+    let app_service = MatchEngineApiService::new(app_data.clone().into_inner());
+
     let grpc_service = RaftGrpcService::new(
         raft.clone(),
         storage.snapshot_dir(node_id),
@@ -797,6 +819,11 @@ pub async fn build_match_engine_node(
                     .max_decoding_message_size(MAX_MESSAGE_SIZE)
                     .max_encoding_message_size(MAX_MESSAGE_SIZE),
             )
+            .add_service(
+                MatchEngineApiServer::new(app_service)
+                    .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                    .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            )
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(grpc_listener),
                 async {
@@ -814,24 +841,6 @@ pub async fn build_match_engine_node(
                 "gRPC Raft server failed: {e}"
             )));
         }
-    });
-
-    // Create an application that will store all the instances created above, this will
-    // be later used on the actix-web services.
-    let admission = AdmissionControl::new(storage.max_inflight_writes);
-    let app_data = Data::new(MatchEngineApp {
-        id: node_id,
-        addr: http_addr.clone(),
-        raft: raft.clone(),
-        state_machine_store: state_machine_store.clone(),
-        log_store: log_store.clone(),
-        grpc_health,
-        recovered,
-        min_voters: storage.min_voters,
-        read_policy,
-        admission,
-        transport: transport_metrics,
-        console: console::ConsoleState::new(),
     });
 
     // A restarted no-fsync follower can report a log tail behind the leader's

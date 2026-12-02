@@ -1,0 +1,577 @@
+//! Ledger-backed order enforcement for the spot order desk.
+//!
+//! When a target has a ledger address, the BFF reserves funds and creates the
+//! durable order intent before it calls the engine. The engine call is the
+//! idempotent saga step; a fill/lifecycle event page is applied to the ledger
+//! immediately after the write response, and the ledger settlement ingestor is
+//! the recovery path if the BFF dies between the two calls.
+
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use actix_web::http::StatusCode;
+use serde::Serialize;
+
+use matchengine_ledger::client::ClientError as LedgerClientError;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::types::LedgerCommand;
+use matchengine_ledger::types::LedgerErrorCode;
+use matchengine_ledger::types::LedgerOutcome;
+use matchengine_ledger::types::OrderIntent;
+use matchengine_ledger::types::OrderSide as LedgerSide;
+use matchengine_ledger::types::OrderView;
+use matchengine_ledger::types::asset_id;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::order_book::VolumeUnit;
+
+use crate::freeze::OrderEconomics;
+use crate::freeze::Product;
+use crate::state::ApiError;
+
+pub struct LedgerEnforcement {
+    client: LedgerClient,
+    target: u64,
+    engine_id: u64,
+    next_id: AtomicU64,
+    id_lock: Mutex<u128>,
+}
+
+pub struct LedgerIntent {
+    pub order_id: u128,
+}
+
+/// A user's ledger balance for one asset, shaped like Binance's account
+/// balance row: `asset`, `free` (ledger available) and `locked` (ledger held).
+/// `Fixed` serializes as an exact decimal string, so the terminal never rounds
+/// a balance through an `f64`.
+#[derive(Clone, Debug, Serialize)]
+pub struct AssetBalance {
+    pub asset: String,
+    pub free: Fixed,
+    pub locked: Fixed,
+}
+
+impl LedgerEnforcement {
+    /// Creates a lazy gRPC client. No connection is opened until the first RPC.
+    /// The address is `host:port` (including Kubernetes service DNS) or an
+    /// `http://` URI.
+    pub fn new(addr: &str, target: u64, engine_id: u64) -> Result<Self, ApiError> {
+        let client = LedgerClient::connect_lazy_uri(addr)
+            .map_err(|error| ApiError::decode(format!("ledger client: {error}")))?;
+        Ok(Self {
+            client,
+            target,
+            engine_id,
+            next_id: AtomicU64::new(1),
+            id_lock: Mutex::new(0),
+        })
+    }
+
+    /// Reads the user's ledger balances for the symbol's base and quote
+    /// assets. The ledger is the authority; the order-system freeze remains a
+    /// demo estimate.
+    pub async fn assets(
+        &self,
+        user: u64,
+        symbol: &SymbolConfig,
+    ) -> Result<Vec<AssetBalance>, ApiError> {
+        let (base, quote) = asset_ids(symbol);
+        let mut balances = Vec::with_capacity(2);
+        for (code, asset_id) in [
+            (symbol.base_asset.code.clone(), base),
+            (symbol.quote_asset.code.clone(), quote),
+        ] {
+            let view = self
+                .client
+                .account_shared(user, asset_id)
+                .await
+                .map_err(ledger_client_error)?;
+            balances.push(AssetBalance {
+                asset: code,
+                free: view.available,
+                locked: view.held,
+            });
+        }
+        Ok(balances)
+    }
+
+    /// Reserves the worst-case freeze and creates the submit outbox record.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_intent(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        order: &Order,
+        symbol: &SymbolConfig,
+        economics: &OrderEconomics,
+        product: Product,
+    ) -> Result<LedgerIntent, ApiError> {
+        if product != Product::Spot {
+            return Err(ApiError::bad_request(
+                "ledger enforcement currently supports spot only",
+            ));
+        }
+        if order.volume_unit != VolumeUnit::Base {
+            return Err(ApiError::bad_request(
+                "ledger enforcement currently requires base-volume orders",
+            ));
+        }
+        let (base_asset, quote_asset) = asset_ids(symbol);
+        let hold_asset = match economics.freeze.asset.as_str() {
+            code if code == symbol.base_asset.code => base_asset,
+            code if code == symbol.quote_asset.code => quote_asset,
+            _ => {
+                return Err(ApiError::bad_request(
+                    "freeze asset is not the symbol base or quote asset",
+                ));
+            }
+        };
+        let hold_amount = economics.freeze.amount;
+        if hold_amount <= Fixed::ZERO {
+            return Err(ApiError::bad_request("freeze amount must be positive"));
+        }
+        let price = if order.price > Fixed::ZERO {
+            order.price
+        } else if economics.freeze.reference_price > Fixed::ZERO {
+            economics.freeze.reference_price
+        } else {
+            return Err(ApiError::bad_request(
+                "ledger enforcement needs a positive limit or protection price",
+            ));
+        };
+        let order_id = self.new_order_id(user, client_order_id);
+        let client_key = client_key(user, self.target, client_order_id).unwrap_or(order_id);
+        let command = LedgerCommand::PlaceIntent {
+            order_id,
+            client_key,
+            user,
+            target: self.target,
+            side: ledger_side(order.side),
+            base_asset,
+            quote_asset,
+            price,
+            volume: order.volume,
+            hold_id: order_id,
+            hold_asset,
+            hold_amount,
+            engine_order: *order,
+        };
+        let response = self.submit(command).await?;
+        match response.outcome {
+            LedgerOutcome::Intent { order_id, .. } => Ok(LedgerIntent { order_id }),
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected ledger PlaceIntent response: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn bind(&self, order_id: u128, sequence: u64) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::BindOrder {
+                order_id,
+                engine_id: self.engine_id,
+                engine_sequence: sequence,
+            })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Intent { .. } => Ok(()),
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected ledger BindOrder response: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn reject(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self.submit(LedgerCommand::RejectOrder { order_id }).await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the durable intent for a status poll. The ledger is the authority
+    /// even when the BFF that submitted the order is gone. An intent from a
+    /// different target is reported as absent so a BFF cannot expose another
+    /// engine's order through its own status route.
+    pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
+        let view = self
+            .client
+            .order_shared(order_id)
+            .await
+            .map_err(ledger_client_error)?;
+        Ok(view.filter(|view| view.order.target == self.target))
+    }
+
+    pub async fn order_by_sequence(&self, sequence: u64) -> Result<OrderIntent, ApiError> {
+        let view = self
+            .client
+            .order_by_sequence_shared(self.target, sequence)
+            .await
+            .map_err(ledger_client_error)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no ledger intent for engine sequence {sequence}"),
+                )
+            })?;
+        Ok(view.order)
+    }
+
+    pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::CancelIntent { order_id })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn amend_intent(
+        &self,
+        order_id: u128,
+        new_price: Fixed,
+        new_open_volume: Fixed,
+        new_hold_amount: Fixed,
+    ) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::AmendIntent {
+                order_id,
+                new_price,
+                new_volume: new_open_volume,
+                new_hold_amount,
+            })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn confirm_amend(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::ConfirmAmend { order_id })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn reject_amend(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self.submit(LedgerCommand::RejectAmend { order_id }).await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    async fn submit(
+        &self,
+        command: LedgerCommand,
+    ) -> Result<matchengine_ledger::types::LedgerResponse, ApiError> {
+        self.client
+            .submit_shared(&command)
+            .await
+            .map_err(ledger_client_error)
+    }
+
+    fn new_order_id(&self, user: u64, client_order_id: Option<&str>) -> u128 {
+        if let Some(client_order_id) = client_order_id
+            && let Some(key) = client_key(user, self.target, Some(client_order_id))
+        {
+            return key;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.target.to_le_bytes());
+        hasher.update(&self.engine_id.to_le_bytes());
+        hasher.update(&now.to_le_bytes());
+        hasher.update(&counter.to_le_bytes());
+        if let Some(client_order_id) = client_order_id {
+            hasher.update(client_order_id.as_bytes());
+        }
+        let hash = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash.as_bytes()[..16]);
+        let id = u128::from_le_bytes(bytes).max(1);
+        let mut lock = self.id_lock.lock().expect("ledger order id lock");
+        if *lock == id {
+            *lock = lock.wrapping_add(1).max(1);
+            *lock
+        } else {
+            *lock = id;
+            id
+        }
+    }
+}
+
+fn asset_ids(symbol: &SymbolConfig) -> (u32, u32) {
+    let base = asset_id(&symbol.base_asset.code);
+    let mut quote = asset_id(&symbol.quote_asset.code);
+    if quote == base {
+        quote = quote.wrapping_add(1).max(1);
+    }
+    (base, quote)
+}
+
+fn client_key(user: u64, target: u64, client_order_id: Option<&str>) -> Option<u128> {
+    let client_order_id = client_order_id?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&user.to_le_bytes());
+    hasher.update(&target.to_le_bytes());
+    hasher.update(client_order_id.as_bytes());
+    let hash = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    Some(u128::from_le_bytes(bytes).max(1))
+}
+
+fn ledger_side(side: OrderSide) -> LedgerSide {
+    match side {
+        OrderSide::Buy => LedgerSide::Buy,
+        OrderSide::Sell => LedgerSide::Sell,
+    }
+}
+
+fn ledger_client_error(error: LedgerClientError) -> ApiError {
+    match error {
+        LedgerClientError::Status(status) => {
+            let http = match status.code() {
+                tonic::Code::InvalidArgument => StatusCode::BAD_REQUEST,
+                tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
+                tonic::Code::FailedPrecondition | tonic::Code::Unavailable => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            let kind = match http {
+                StatusCode::BAD_REQUEST => "bad_request",
+                StatusCode::TOO_MANY_REQUESTS => "admission",
+                StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+                _ => "transport",
+            };
+            let mut api = ApiError::new(http, kind, status.message());
+            if let Some(id) = status
+                .metadata()
+                .get("leader-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+            {
+                api.leader_id = Some(id);
+            }
+            if let Some(addr) = status
+                .metadata()
+                .get("leader-addr")
+                .and_then(|value| value.to_str().ok())
+            {
+                api.leader_addr = Some(addr.to_string());
+            }
+            api
+        }
+        LedgerClientError::Transport(message) => ApiError::unavailable(message),
+        other => ApiError::decode(other.to_string()),
+    }
+}
+
+fn ledger_error(code: LedgerErrorCode) -> ApiError {
+    let http = match code {
+        LedgerErrorCode::InsufficientFunds
+        | LedgerErrorCode::InsufficientHold
+        | LedgerErrorCode::InvalidAmount => StatusCode::UNPROCESSABLE_ENTITY,
+        LedgerErrorCode::DuplicateClientKey
+        | LedgerErrorCode::OrderAlreadyExists
+        | LedgerErrorCode::HoldAlreadyExists
+        | LedgerErrorCode::DuplicateExternalRef => StatusCode::CONFLICT,
+        LedgerErrorCode::OrderNotFound | LedgerErrorCode::HoldNotFound => StatusCode::NOT_FOUND,
+        LedgerErrorCode::OrderTerminal
+        | LedgerErrorCode::AmendPending
+        | LedgerErrorCode::NoPendingAmend
+        | LedgerErrorCode::InvalidState => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    ApiError::new(http, "ledger_rejected", code.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use matchengine_ledger::LedgerLogStore;
+    use matchengine_ledger::LedgerRaft;
+    use matchengine_ledger::LedgerStateMachine;
+    use matchengine_ledger::network::NoopNetworkFactory;
+    use openraft::async_runtime::WatchReceiver;
+
+    use crate::freeze::estimate_order_economics;
+    use matchengine_ledger::types::OrderState;
+
+    fn unique_dir() -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "matchengine-order-ledger-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    async fn wait_leader(raft: &LedgerRaft) {
+        for _ in 0..200 {
+            if raft.metrics().borrow_watched().current_leader == Some(1) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("ledger did not elect itself");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reserve_bind_and_cancel_use_the_ledger_grpc_api() {
+        let dir = unique_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = LedgerLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true)
+            .unwrap();
+        let state_machine = LedgerStateMachine::open(dir.join("snapshot")).unwrap();
+        let config = openraft::Config {
+            cluster_name: "order-ledger-test".to_string(),
+            election_timeout_min: 100,
+            election_timeout_max: 200,
+            heartbeat_interval: 50,
+            ..Default::default()
+        };
+        let raft = openraft::Raft::new(
+            1,
+            Arc::new(config.validate().unwrap()),
+            NoopNetworkFactory,
+            log,
+            state_machine.clone(),
+        )
+        .await
+        .unwrap();
+        raft.initialize(std::collections::BTreeMap::from([(
+            1,
+            openraft::BasicNode::new("ledger-test"),
+        )]))
+        .await
+        .unwrap();
+        wait_leader(&raft).await;
+        let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+            .await
+            .unwrap();
+
+        let mut client = LedgerClient::connect(api.addr).await.unwrap();
+        assert!(
+            client
+                .submit(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset: asset_id(&SymbolConfig::new(1, 2, 4).unwrap().quote_asset.code),
+                    amount: Fixed::from_units(1_000),
+                    external_ref: 1,
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+
+        let symbol = SymbolConfig::new(1, 2, 4).unwrap();
+        let order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        let economics = estimate_order_economics(&order, &symbol, Product::Spot, 1).unwrap();
+        let enforcement = LedgerEnforcement::new(&api.addr.to_string(), 1, 1).unwrap();
+        let intent = enforcement
+            .place_intent(
+                7,
+                Some("flow-1"),
+                &order,
+                &symbol,
+                &economics,
+                Product::Spot,
+            )
+            .await
+            .unwrap();
+        let duplicate = enforcement
+            .place_intent(
+                7,
+                Some("flow-1"),
+                &order,
+                &symbol,
+                &economics,
+                Product::Spot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(intent.order_id, duplicate.order_id);
+
+        enforcement.bind(intent.order_id, 5).await.unwrap();
+        let bound = enforcement.order_by_sequence(5).await.unwrap();
+        assert_eq!(bound.id, intent.order_id);
+        assert_eq!(bound.state, OrderState::Open);
+
+        // The status route reads the durable intent, and an intent belonging
+        // to another target is not visible through this BFF.
+        let status = enforcement.order(intent.order_id).await.unwrap().unwrap();
+        assert_eq!(status.order.state, OrderState::Open);
+        let other_target = LedgerEnforcement::new(&api.addr.to_string(), 2, 1).unwrap();
+        assert!(other_target.order(intent.order_id).await.unwrap().is_none());
+
+        enforcement.cancel_intent(intent.order_id).await.unwrap();
+        // The ingestor, not the BFF, applies the ordered terminal event.
+        let cancelled_event = matchengine_ledger::types::EngineEvent {
+            event_id: matchengine_raft::match_result::EventId {
+                log_index: 3,
+                ordinal: 0,
+            },
+            kind: matchengine_ledger::types::EngineEventKind::Cancelled,
+            order_sequence: 5,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+        };
+        assert!(
+            client
+                .submit(&LedgerCommand::ApplyEngineEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![cancelled_event],
+                })
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        let cancelled = enforcement.order_by_sequence(5).await.unwrap();
+        assert_eq!(cancelled.state, OrderState::Cancelled);
+        let status = enforcement.order(intent.order_id).await.unwrap().unwrap();
+        assert_eq!(status.order.state, OrderState::Cancelled);
+
+        api.shutdown().await;
+        raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

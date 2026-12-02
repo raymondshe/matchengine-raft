@@ -5,6 +5,7 @@
 //! manifests.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -623,12 +624,20 @@ fn leader_service(ctx: &Ctx<'_>) -> Value {
         "spec": {
             "type": "ClusterIP",
             "selector": labels_value(&selector),
-            "ports": [{
-                "name": port_name("http", deployment.spec.placement.slot),
-                "port": deployment.spec.placement.http_port,
-                "targetPort": port_name("http", deployment.spec.placement.slot),
-                "protocol": "TCP",
-            }],
+            "ports": [
+                {
+                    "name": port_name("http", deployment.spec.placement.slot),
+                    "port": deployment.spec.placement.http_port,
+                    "targetPort": port_name("http", deployment.spec.placement.slot),
+                    "protocol": "TCP",
+                },
+                {
+                    "name": port_name("raft", deployment.spec.placement.slot),
+                    "port": deployment.spec.placement.raft_port(),
+                    "targetPort": port_name("raft", deployment.spec.placement.slot),
+                    "protocol": "TCP",
+                },
+            ],
         },
     })
 }
@@ -700,7 +709,20 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
                         "app.kubernetes.io/name": "match-order-system",
                         "matching.io/cell": ctx.cell.name
                     } } }],
-                    "ports": [{ "protocol": "TCP", "port": http_first, "endPort": http_last }],
+                    "ports": [
+                        { "protocol": "TCP", "port": http_first, "endPort": http_last },
+                        // The BFF talks to MatchEngineApi/EventService over the
+                        // same gRPC listener as Raft (HTTP port + 1000).
+                        { "protocol": "TCP", "port": raft_first, "endPort": raft_last },
+                    ],
+                },
+                {
+                    // The ledger ingestor streams engine events and the
+                    // dispatcher submits recovered orders over gRPC.
+                    "from": [{ "podSelector": { "matchLabels": {
+                        "app.kubernetes.io/name": "match-ledger"
+                    } } }],
+                    "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
                 },
             ],
             "egress": [
@@ -2275,6 +2297,8 @@ struct OrderSystemTargetResolved {
     product: OrderSystemProduct,
     /// All Raft members (node id + HTTP addr) for leader discovery/failover.
     engine_members: Vec<(u64, String)>,
+    ledger_addr: Option<String>,
+    ledger_target: Option<u64>,
 }
 
 struct OrderSystemCtx<'a> {
@@ -2326,7 +2350,7 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
         .targets
         .iter()
         .map(|target| {
-            json!({
+            let mut entry = json!({
                 "id": target.id,
                 "label": target.label,
                 "engine": target.engine,
@@ -2337,7 +2361,14 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
                     .iter()
                     .map(|(node_id, addr)| json!({ "nodeId": node_id, "addr": addr }))
                     .collect::<Vec<_>>(),
-            })
+            });
+            if let Some(addr) = &target.ledger_addr {
+                entry["ledgerAddr"] = json!(addr);
+            }
+            if let Some(id) = target.ledger_target {
+                entry["ledgerTarget"] = json!(id);
+            }
+            entry
         })
         .collect();
     json!({ "targets": targets })
@@ -2644,7 +2675,60 @@ pub fn render_order_system(
         ));
     }
     let mut targets = Vec::new();
+    let mut ledger_keys = BTreeSet::new();
     for target in &system.spec.targets {
+        match (&target.ledger_addr, target.ledger_target) {
+            (Some(addr), Some(id)) => {
+                if addr.trim().is_empty() {
+                    return Err(market_data_error(
+                        "order_system_ledger",
+                        name,
+                        format!("target {} has an empty ledgerAddr", target.symbol),
+                    ));
+                }
+                if !ledger_keys.insert((addr.trim().to_string(), id)) {
+                    return Err(market_data_error(
+                        "order_system_ledger",
+                        name,
+                        format!(
+                            "target {} reuses ledgerTarget {id} for the same ledger",
+                            target.symbol
+                        ),
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!(
+                        "target {} sets ledgerAddr without ledgerTarget",
+                        target.symbol
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(market_data_error(
+                    "order_system_ledger",
+                    name,
+                    format!(
+                        "target {} sets ledgerTarget without ledgerAddr",
+                        target.symbol
+                    ),
+                ));
+            }
+            (None, None) => {}
+        }
+        if target.ledger_addr.is_some() && target.product != OrderSystemProduct::Spot {
+            return Err(market_data_error(
+                "order_system_ledger",
+                name,
+                format!(
+                    "target {} uses ledger enforcement with a non-spot product",
+                    target.symbol
+                ),
+            ));
+        }
         let symbol = catalog.symbols.get(&target.symbol).ok_or_else(|| {
             market_data_error(
                 "order_system_symbol",
@@ -2711,6 +2795,8 @@ pub fn render_order_system(
             engine_id: deployment.spec.raft_id_offset,
             product: target.product,
             engine_members,
+            ledger_addr: target.ledger_addr.clone(),
+            ledger_target: target.ledger_target,
         });
     }
     if targets.is_empty() {
@@ -3707,6 +3793,18 @@ mod tests {
         );
         assert!(policy["spec"]["ingress"][3].get("ports").is_none());
         assert!(policy["spec"]["egress"][4].get("ports").is_none());
+        // The order BFF reaches MatchEngineApi over the gRPC listener, and the
+        // ledger ingestor/dispatcher reach the same listener for events and
+        // recovered order writes.
+        assert_eq!(policy["spec"]["ingress"][4]["ports"][1]["port"], 22001);
+        assert_eq!(policy["spec"]["ingress"][4]["ports"][1]["endPort"], 22020);
+        assert_eq!(
+            policy["spec"]["ingress"][5]["from"][0]["podSelector"]["matchLabels"]
+                ["app.kubernetes.io/name"]
+                .as_str(),
+            Some("match-ledger")
+        );
+        assert_eq!(policy["spec"]["ingress"][5]["ports"][0]["port"], 22001);
     }
 
     #[test]
@@ -4464,11 +4562,15 @@ mod tests {
                         symbol: "gbpusd".to_string(),
                         label: "GBP/USD".to_string(),
                         product: Default::default(),
+                        ledger_addr: None,
+                        ledger_target: None,
                     },
                     OrderSystemTarget {
                         symbol: "btcusdt".to_string(),
                         label: "BTC/USDT".to_string(),
                         product: Default::default(),
+                        ledger_addr: Some("ledger.match-eu-1.svc.cluster.local:7000".to_string()),
+                        ledger_target: Some(11),
                     },
                 ],
                 shards: vec![
@@ -4536,6 +4638,21 @@ mod tests {
             .unwrap();
         assert!(args.iter().all(|arg| arg.as_str() != Some("--user-id-min")));
         assert!(args.iter().all(|arg| arg.as_str() != Some("--user-id-max")));
+
+        let config = object(&objects, "ConfigMap");
+        let targets: Value =
+            serde_json::from_str(config["data"]["targets.json"].as_str().unwrap()).unwrap();
+        let btc = targets["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["id"] == "btcusdt")
+            .unwrap();
+        assert_eq!(
+            "ledger.match-eu-1.svc.cluster.local:7000",
+            btc["ledgerAddr"]
+        );
+        assert_eq!(11, btc["ledgerTarget"]);
 
         // One base-host Ingress plus one alias per declared shard, all pointing
         // at the single Service.

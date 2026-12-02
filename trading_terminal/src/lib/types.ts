@@ -286,6 +286,22 @@ export interface DeskBackends {
   user_id_max?: number;
 }
 
+/** Binance-shaped balance row: `free` is ledger available, `locked` is held. */
+export interface DeskBalance {
+  asset: string;
+  free: string;
+  locked: string;
+}
+
+export interface DeskAssets {
+  target: string;
+  user_id: number;
+  enforced: boolean;
+  ledger: boolean;
+  source_target: string;
+  balances: DeskBalance[];
+}
+
 export interface DeskEvent {
   event_id: { log_index: number; ordinal: number };
   kind: string;

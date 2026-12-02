@@ -66,7 +66,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🦀 **match_engine** | Raft-replicated, deterministic matching engine: order book, WAL/snapshots, gRPC Raft, event log, market-data feed and operational console | [`match_engine/README.md`](./match_engine/README.md) |
 | ☸️ **k8s_control_plane** | CRD-backed manager, Lease-elected operator, renderer and GUI for single-symbol engine fleets | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | Standalone Aeron/NATS/JSONL consumer serving Binance-style WebSocket market data and TDengine-backed historical bars | [`market_data_system/README.md`](./market_data_system/README.md) |
-| 🧾 **order_system** | Standalone order-entry WebUI and demo freeze/settlement estimates | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine/ledger clients and optional ledger freeze enforcement | [`order_system/README.md`](./order_system/README.md) |
 | 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, gRPC `Submit`/`GetAccount`, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | Pure React/TS Binance-style spot terminal: book, tape, chart and order ticket behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
@@ -107,8 +107,10 @@ view of the engine internals, open the
 
 <p align="center"><em>Four-voter engine cluster, order-desk tier shared by user ID, and the leader-gated Aeron feed fanned out to stateless market-data instances.</em></p>
 
-Peer-to-peer Raft RPCs use gRPC on `port + 1000`. The public application and management API stays
-on the `--http-addr` listener. Raft RPCs are not part of the HTTP JSON API.
+Peer-to-peer Raft RPCs, the trusted-service `MatchEngineApi`, and the `EventService` stream use gRPC
+on `port + 1000`. The public application and management JSON API stays on the `--http-addr`
+listener. The order-system BFF and clearing workers use the gRPC API; `MATCHENGINE_HTTP_WRITES=0`
+disables the JSON order-write routes once clients have migrated.
 
 **Runtime notes.** `RAFT_CORE_WORKERS` moves RaftCore and the state-machine worker onto a dedicated
 runtime; leader-consistent reads default to `local_lease` with a `ReadIndex` fallback while `/read`
@@ -136,16 +138,17 @@ subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
 - **Snapshot policy for real workloads**: every 100,000 applied entries or 30 minutes when newer entries exist, configurable with `--snapshot-interval-ms`.
 - **Snapshot + WAL-tail recovery** that restores the latest snapshot, event window and idempotency map, then replays only newer log entries.
 - **gRPC replication** with bidirectional `stream_append`, chunked snapshot transfer, Pre-Vote elections, leadership transfer and independent per-peer channels.
+- **Trusted-service gRPC application API** for `Write`, `Read`, `Events`, `EventsStatus` and `NodeStatus`; the order system and clearing workers use it instead of the JSON write/read routes, and `MATCHENGINE_HTTP_WRITES=0` closes the HTTP order-write path.
 
 **🔌 APIs and data feeds**
 - **Durable match-event feed** at `POST /events` with cursor pagination, long-poll (`wait_ms`), retention limits, `client_order_id` idempotency, gRPC `StreamEvents` streaming and a reference MQ bridge sidecar; replay-safe retries.
 - **Deterministic market-data feed** with leader gating, shadow book, BBO, depth snapshots/deltas, lifecycle events, OHLC bars and a compact binary wire format with a reference decoder. The feature-gated **Aeron** egress publishes it on streams 2001–2007 with one exclusive publication per stream, an idle STATUS heartbeat and a stream-2010 snapshot-request path.
 - **Standalone market-data system** at [`market_data_system/`](./market_data_system/): consumes the feed over Aeron or JSONL and serves Binance-style WebSocket streams. One instance serves several symbols from a shared hub; clients hold a per-connection subscription set, switch symbols with live `UNSUBSCRIBE`/`SUBSCRIBE`, and scale horizontally without adding engine work. Late joiners request an immediate snapshot from the engine; `/ready` also expires on a missing frame/heartbeat.
 - **Flexible read consistency**: local `/read`, linearizable leader reads and follower reads. Leader-consistent paths use OpenRaft's caller-side lease cache (`local_lease`) by default, then the core lease path, then `ReadIndex` when the lease is stale; `--read-policy read_index` forces a fresh quorum round and `lease` keeps the core path. The four-node benchmark measured 11–36% higher read throughput and ~40% lower 64-reader p50/p99 than the core lease path. Lease reads require bounded clock drift (NTP/PTP); `/read-policy/status` reports hits and fallbacks.
-- **Leader-aware Rust client** that tracks and forwards requests to the current leader, with configurable timeouts, transient retry/backoff and typed API/no-leader errors; retries are at-least-once, so use `client_order_id` for idempotent write retries.
+- **Leader-aware clients**: the order desk's gRPC client follows `leader-id`/`leader-addr` metadata; the `MatchEngineClient` HTTP client remains for compatibility and tests. Retries are at-least-once, so use `client_order_id` for idempotent write retries.
 - **Operational APIs** for initialization, membership changes, metrics, event status and market-data status.
 - **Batch writes** at `POST /write_batch`: multiple requests in one Raft entry and one WAL append, with per-request sequences and continuous event ordinals.
-- **P99-aware write admission**: each node caps concurrent `/write` and `/write_batch` requests at 1,024 by default, returns `429` on overflow, and exposes current/peak/admitted/rejected counters at `/admission/status`.
+- **P99-aware write admission**: each node caps concurrent JSON and gRPC writes at 1,024 by default, returns `429`/`RESOURCE_EXHAUSTED` on overflow, and exposes current/peak/admitted/rejected counters at `/admission/status`.
 
 **🧾 Asset ledger (early implementation)**
 - **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases, transfers and order intents; user available/held buckets can never go negative and each asset sums to zero.
@@ -253,6 +256,10 @@ balances and holds:
 - **Binary internal API.** gRPC `Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`
   and `PendingOutbox` carry versioned postcard payloads; IDs are fixed-width, success responses have
   no `String`, and JSON stays at the external BFF/UI edge.
+- **Order-entry enforcement.** The order-system BFF can reserve spot funds through `PlaceIntent`,
+  dispatch through the gRPC `MatchEngineApi`, bind the engine sequence and record cancel/amend
+  intents; the ledger event ingestor applies ordered fills and a recovery dispatcher drains committed
+  intents after a BFF crash. Both clients are gRPC.
 - **Database is designed as a projection.** The journal/snapshot is the financial system of record; an async
   PostgreSQL projector is the next slice, not a prerequisite for the order path.
 - **Runnable now.** The node binary serves the Raft and API listeners and initializes a one-node or
@@ -261,9 +268,9 @@ balances and holds:
 The asset-ledger design, the full solution/alternative survey and the code-level Raft plan are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) and
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md). The ledger implements
-the intent/outbox lifecycle, engine event ingestion and fill/batch settlement; the dispatcher
-worker, a clearing policy service, the PostgreSQL projector and the order-system/BFF wiring are the
-next milestones.
+the intent/outbox lifecycle, engine event ingestion and fill/batch settlement; the order-system BFF
+enforcement and an out-of-process recovery dispatcher are in place, while dispatcher claim/lease, a
+clearing policy service and the PostgreSQL projector are the next milestones.
 
 ```shell
 cargo test --manifest-path ledger/Cargo.toml
@@ -362,7 +369,7 @@ tiers) and **order systems** (user-ID shards, Demo order desk links and an image
 
 ## 🔒 Security and deployment boundary
 
-The HTTP API and the gRPC Raft listener (HTTP port + 1000) are **plaintext and unauthenticated by
+The HTTP API and the gRPC listener (HTTP port + 1000, Raft, `MatchEngineApi` and events) are **plaintext and unauthenticated by
 design**. This is an internal matching engine, not an internet-facing gateway: run it only on
 loopback or a trusted private network, firewall both ports, and terminate TLS plus client
 authentication at the gateway in front of it. TLS/mTLS and API authentication are intentionally
@@ -465,7 +472,7 @@ reconcile/rollout counters. Installation, verification and the other views are i
 ## 📚 Documentation and testing
 
 - [Engine README](./match_engine/README.md) — build/run, engine configuration and internals.
-- [API](./docs/API.md) — HTTP application/admin routes and the gRPC Raft service.
+- [API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
 - [Storage](./docs/STORAGE.md) — WAL, snapshots, recovery and dump tools.
 - [Matching](./docs/MATCHING.md) — order types and amendment rules.
 - [Match-result delivery](./docs/MATCH_RESULTS.md) — events, cursors and idempotency.

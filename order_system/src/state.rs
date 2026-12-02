@@ -6,20 +6,15 @@ use std::time::Duration;
 use std::time::Instant;
 
 use actix_web::http::StatusCode;
-use openraft::errors::ClientWriteError;
-use openraft::raft::ClientWriteResponse;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
-use matchengine_raft::MatchEngineTypeConfig;
-use matchengine_raft::client::ClientError;
-use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
-use matchengine_raft::network::api::EventsRequest;
+use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::order_book::DepthLevel;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::MAX_FEE_RATE;
@@ -32,6 +27,7 @@ use matchengine_raft::order_book::TimeInForce;
 use matchengine_raft::order_book::VolumeUnit;
 use matchengine_raft::store::MatchEngineRequest;
 
+use crate::engine_grpc::EngineGrpcClient;
 use crate::freeze::AssetFreeze;
 use crate::freeze::FreezeEstimate;
 use crate::freeze::OrderEconomics;
@@ -41,8 +37,10 @@ use crate::freeze::estimate_ticket_economics;
 use crate::freeze::perpetual_supported;
 use crate::freeze::summarize_freezes;
 use crate::freeze::validate_leverage;
+use crate::ledger_flow::AssetBalance;
+use crate::ledger_flow::LedgerEnforcement;
+use crate::ledger_flow::LedgerIntent;
 
-type C = MatchEngineTypeConfig;
 pub const MAX_STATE_ORDERS: usize = 200;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 2;
@@ -82,20 +80,26 @@ pub struct TargetSpec {
     /// Spot cash or the demo-only perpetual margin overlay.
     #[serde(default)]
     pub product: Product,
-    /// All Raft members of the engine cluster. When present the client uses
-    /// Raft-native leader discovery: on a transport failure it queries
-    /// `GET /metrics` on these members and re-dials the current leader, so a
-    /// rolling pod reboot does not strand order entry on a dead pod.
+    /// All Raft members of the engine cluster. The gRPC client uses them for
+    /// leader discovery, so a rolling pod reboot does not strand order entry.
     #[serde(default)]
     pub engine_members: Vec<EngineMemberSpec>,
+    /// Ledger API address (`host:port` or an `http://` URI). When set, spot
+    /// orders reserve funds and create a durable intent before the engine
+    /// write. A Kubernetes service DNS name is accepted.
+    #[serde(default)]
+    pub ledger_addr: Option<String>,
+    /// Stable ledger target id. Defaults to a hash of `id`.
+    #[serde(default)]
+    pub ledger_target: Option<u64>,
 }
 
 fn default_engine_id() -> u64 {
     1
 }
 
-/// `MatchEngineClient` adds the scheme itself; accept either form in target
-/// config and normalize to `host:port`.
+/// The gRPC client derives the transport port from the HTTP/member address;
+/// accept either form in target config and normalize to `host:port`.
 fn normalize_engine_addr(addr: &str) -> String {
     let addr = addr.trim().trim_end_matches('/');
     addr.strip_prefix("http://")
@@ -124,6 +128,15 @@ struct CachedState {
     state: EngineState,
 }
 
+fn default_ledger_target(id: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
 /// One demo backend: a connection to a running engine node and the product
 /// whose own orderbook that engine serves. Different targets/symbols are
 /// separate processes/clusters, so an order sequence is only unique within a
@@ -134,7 +147,9 @@ pub struct EngineBackend {
     pub product: Product,
     pub engine_id: u64,
     pub http_addr: String,
-    client: MatchEngineClient<C>,
+    pub ledger_target: u64,
+    client: EngineGrpcClient,
+    ledger: Option<LedgerEnforcement>,
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
     /// that backend's sequence. The engine has no leverage field.
     leverages: Mutex<HashMap<u64, u32>>,
@@ -152,19 +167,23 @@ impl EngineBackend {
         // leader discovery so a dead target pod fails over to the current
         // leader instead of blocking order entry. Otherwise keep the original
         // single-target behaviour for hand-written target files.
-        let client = if target.engine_members.is_empty() {
-            MatchEngineClient::new(target.engine_id, engine.clone())
+        let ledger_target = target
+            .ledger_target
+            .unwrap_or_else(|| default_ledger_target(&target.id));
+        let ledger = if target.product == Product::Spot {
+            target.ledger_addr.map(|addr| {
+                LedgerEnforcement::new(&addr, ledger_target, target.engine_id)
+                    .expect("ledger endpoint address is valid")
+            })
         } else {
-            let mut members: Vec<(u64, String)> = target
-                .engine_members
-                .into_iter()
-                .map(|member| (member.node_id, normalize_engine_addr(&member.addr)))
-                .collect();
-            if !members.iter().any(|(id, _)| *id == target.engine_id) {
-                members.insert(0, (target.engine_id, engine.clone()));
-            }
-            MatchEngineClient::with_members(members, Default::default())
+            None
         };
+        let members: Vec<(u64, String)> = target
+            .engine_members
+            .into_iter()
+            .map(|member| (member.node_id, normalize_engine_addr(&member.addr)))
+            .collect();
+        let client = EngineGrpcClient::new(target.engine_id, engine.clone(), members);
         let label = if target.label.trim().is_empty() {
             target.id.clone()
         } else {
@@ -176,7 +195,9 @@ impl EngineBackend {
             product: target.product,
             engine_id: target.engine_id,
             http_addr: target.engine,
+            ledger_target,
             client,
+            ledger,
             leverages: Mutex::new(HashMap::new()),
             book_cache: AsyncMutex::new(None),
             state_cache: AsyncMutex::new(HashMap::new()),
@@ -190,6 +211,7 @@ impl EngineBackend {
             product: self.product,
             engine_id: self.engine_id,
             http_addr: self.http_addr.clone(),
+            ledger_target: self.ledger_target,
         }
     }
 
@@ -305,6 +327,48 @@ impl EngineBackend {
         Ok(state.for_user(user_id))
     }
 
+    /// Ledger-backed balances for the terminal wallet. A target without a
+    /// ledger returns `ledger: false`; the desk never presents its demo freeze
+    /// estimate as a real balance. Non-enforced targets skip the engine read.
+    async fn assets(&self, user_id: u64) -> Result<AssetsState, ApiError> {
+        let Some(ledger) = &self.ledger else {
+            return Ok(AssetsState {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                user_id,
+                enforced: false,
+                ledger: false,
+                source_target: self.id.clone(),
+                balances: Vec::new(),
+            });
+        };
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let balances = ledger.assets(user_id, &symbol).await?;
+        Ok(AssetsState {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            user_id,
+            enforced: true,
+            ledger: true,
+            source_target: self.id.clone(),
+            balances,
+        })
+    }
+
+    /// Reads ledger balances for an arbitrary symbol through this backend's
+    /// ledger client. The ledger is account-wide, so a non-enforced target can
+    /// still show its base/quote balances when another target owns the client.
+    async fn ledger_balances(
+        &self,
+        user_id: u64,
+        symbol: &SymbolConfig,
+    ) -> Result<Vec<AssetBalance>, ApiError> {
+        match &self.ledger {
+            Some(ledger) => ledger.assets(user_id, symbol).await,
+            None => Ok(Vec::new()),
+        }
+    }
+
     async fn fetch_state(&self, depth: usize) -> Result<EngineState, ApiError> {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         let (orders, stops) = self.read_book_cached().await?;
@@ -317,18 +381,16 @@ impl EngineBackend {
         let last_trade_price = self
             .read_optional_fixed("orderbook_last_trade_price")
             .await?;
-        let events = self.client.events_status().await.map_err(client_error)?;
-        let metrics = self.client.metrics().await.map_err(client_error)?;
+        let events = self.client.events_status().await?;
+        let status = self.client.node_status().await?;
         let market_data = self
             .read_json::<Value>("marketdata_status")
             .await
             .ok()
             .filter(|value| value.as_object().is_some_and(|object| !object.is_empty()));
 
-        let leader_id = metrics.current_leader;
-        let leader_addr = leader_id
-            .and_then(|id| metrics.membership_config.membership().get_node(&id))
-            .map(|node| node.addr.clone());
+        let leader_id = status.leader_id;
+        let leader_addr = (!status.leader_addr.is_empty()).then_some(status.leader_addr);
 
         let mut all_orders = self.desk_orders(orders.as_slice(), &symbol);
         let all_stops = self.desk_orders(stops.as_slice(), &symbol);
@@ -344,13 +406,13 @@ impl EngineBackend {
             node: NodeState {
                 id: self.engine_id,
                 http_addr: self.http_addr.clone(),
-                is_leader: metrics.current_leader == Some(self.engine_id),
+                is_leader: leader_id == Some(self.engine_id),
                 leader_id,
                 leader_addr,
-                term: metrics.current_term,
-                raft_state: format!("{:?}", metrics.state),
-                healthy: metrics.running_state.is_ok(),
-                ready: metrics.running_state.is_ok() && metrics.current_leader.is_some(),
+                term: status.term,
+                raft_state: status.raft_state,
+                healthy: status.healthy,
+                ready: status.ready,
             },
             symbol: SymbolState {
                 config: symbol,
@@ -462,17 +524,7 @@ impl EngineBackend {
         after: Option<EventId>,
         limit: usize,
     ) -> Result<EventsPage, ApiError> {
-        let request = EventsRequest {
-            after,
-            limit: Some(limit),
-            wait_ms: None,
-        };
-        let page = self
-            .client
-            .events(&request)
-            .await
-            .map_err(client_error)?
-            .map_err(|error| ApiError::unavailable(error.to_string()))?;
+        let page = self.client.events(after, limit, 0).await?;
         Ok(EventsPage {
             schema_version: SCHEMA_VERSION,
             target: self.id.clone(),
@@ -485,7 +537,10 @@ impl EngineBackend {
         })
     }
 
-    pub async fn place(&self, ticket: PlaceTicket) -> Result<OrderResult, ApiError> {
+    pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        if self.ledger.is_some() {
+            return self.place_ledger(ticket).await;
+        }
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
@@ -500,7 +555,127 @@ impl EngineBackend {
         if result.error.is_none() {
             self.remember_leverage(result.sequence, leverage);
         }
-        Ok(result)
+        Ok(PlaceOutcome::Accepted(result))
+    }
+
+    async fn place_ledger(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        let product = self.product;
+        let leverage = ticket.leverage.unwrap_or(1);
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        validate_product(&symbol, product, leverage)?;
+        let order = ticket.build_order(symbol.symbol_id)?;
+        let fallback_price = self
+            .read_optional_fixed("orderbook_last_trade_price")
+            .await?;
+        let economics =
+            estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "ledger enforcement needs a reference price and sufficient ticket data",
+                    )
+                })?;
+        let ledger = self.ledger.as_ref().expect("ledger checked");
+        let intent = ledger
+            .place_intent(
+                ticket.user_id,
+                ticket.client_order_id.as_deref(),
+                &order,
+                &symbol,
+                &economics,
+                product,
+            )
+            .await?;
+
+        let result = self
+            .write(MatchEngineRequest::Place {
+                order,
+                client_order_id: Some(format!("intent:{}", intent.order_id)),
+            })
+            .await;
+        match result {
+            Ok(result) => {
+                if result.error.is_some() {
+                    if let Some(sequence) = result.sequence {
+                        let _ = ledger.bind(intent.order_id, sequence).await;
+                    }
+                    let _ = ledger.reject(intent.order_id).await;
+                    return Ok(PlaceOutcome::Accepted(result));
+                }
+                let Some(sequence) = result.sequence else {
+                    return Ok(self.pending_order(
+                        &intent,
+                        None,
+                        "engine accepted the place without a sequence",
+                    ));
+                };
+                if let Err(error) = ledger.bind(intent.order_id, sequence).await {
+                    return Ok(self.pending_order(&intent, Some(sequence), error.message));
+                }
+                self.remember_leverage(Some(sequence), leverage);
+                Ok(PlaceOutcome::Accepted(result))
+            }
+            Err(error) => {
+                if is_definite_rejection(&error) {
+                    let _ = ledger.reject(intent.order_id).await;
+                    Err(error)
+                } else {
+                    // The intent is durable. Returning a plain failure here
+                    // would invite a retry with a new key and a second hold;
+                    // return 202 and let the client poll the intent instead.
+                    Ok(self.pending_order(&intent, None, error.message))
+                }
+            }
+        }
+    }
+
+    fn pending_order(
+        &self,
+        intent: &LedgerIntent,
+        engine_sequence: Option<u64>,
+        message: impl Into<String>,
+    ) -> PlaceOutcome {
+        PlaceOutcome::Pending(PendingOrder {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            intent_id: intent.order_id.to_string(),
+            // The ledger has not bound the sequence yet, so the durable state
+            // is still PendingSubmit even when the engine already answered.
+            state: "pending_submit".to_string(),
+            engine_sequence,
+            status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
+            message: message.into(),
+        })
+    }
+
+    pub async fn order_status(&self, intent_id: u128) -> Result<OrderStatusResponse, ApiError> {
+        let ledger = self.ledger.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ledger_not_enabled",
+                "ledger enforcement is not enabled for this target",
+            )
+        })?;
+        let view = ledger.order(intent_id).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                format!("no ledger intent for {intent_id}"),
+            )
+        })?;
+        Ok(OrderStatusResponse {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            intent_id: view.order.id.to_string(),
+            state: view.order.state.as_str().to_string(),
+            engine_sequence: view.order.engine_sequence,
+            cancel_pending: view.order.cancel_pending,
+            amend_pending: view.order.pending_amend.is_some(),
+            submit: view.submit.as_str().to_string(),
+            cancel: view.cancel.map(|state| state.as_str().to_string()),
+            amend: view.amend.map(|state| state.as_str().to_string()),
+        })
     }
 
     /// Previews the order-system freeze and settlement legs for an order
@@ -566,10 +741,19 @@ impl EngineBackend {
         self.ensure_order_owner(sequence, request.user_id).await?;
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, sequence);
         order.symbol_id = self.symbol_id().await?;
+        let mut ledger_intent = None;
+        if let Some(ledger) = &self.ledger {
+            let intent = ledger.order_by_sequence(sequence).await?;
+            ledger.cancel_intent(intent.id).await?;
+            ledger_intent = Some(intent.id);
+        }
         let result = self
             .write(MatchEngineRequest::Cancel {
                 order,
-                client_request_id: None,
+                client_request_id: Some(match ledger_intent {
+                    Some(order_id) => format!("cancel:{order_id}"),
+                    None => format!("cancel:{sequence}"),
+                }),
             })
             .await?;
         if result.error.is_none() {
@@ -584,6 +768,46 @@ impl EngineBackend {
             .await?;
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, old_sequence);
         order.symbol_id = self.symbol_id().await?;
+
+        let ledger_amend = if let Some(ledger) = &self.ledger {
+            let intent = ledger.order_by_sequence(old_sequence).await?;
+            let new_price = request.new_price.unwrap_or(intent.price);
+            let new_open = request.new_volume.unwrap_or_else(|| intent.open_volume());
+            let current_open = intent.open_volume();
+            let current_principal = match intent.side {
+                matchengine_ledger::types::OrderSide::Buy => {
+                    Fixed::notional(intent.price, current_open).unwrap_or(intent.hold_amount)
+                }
+                matchengine_ledger::types::OrderSide::Sell => current_open,
+            };
+            let principal = match intent.side {
+                matchengine_ledger::types::OrderSide::Buy => {
+                    Fixed::notional(new_price, new_open).unwrap_or(intent.hold_amount)
+                }
+                matchengine_ledger::types::OrderSide::Sell => new_open,
+            };
+            // Preserve the existing fee/price-improvement reserve ratio while
+            // allowing a reduction to release the difference.
+            let scale = if current_principal > Fixed::ZERO {
+                intent
+                    .hold_amount
+                    .checked_div(current_principal)
+                    .unwrap_or(Fixed::from_units(1))
+            } else {
+                Fixed::from_units(1)
+            };
+            let new_hold = principal
+                .checked_mul(scale)
+                .unwrap_or(principal)
+                .max(Fixed::from_units(1));
+            ledger
+                .amend_intent(intent.id, new_price, new_open, new_hold)
+                .await?;
+            Some(intent.id)
+        } else {
+            None
+        };
+
         // Do not touch the leverage tag until the engine has answered. A
         // transport/timeout failure must leave the tag on the still-resting
         // order; only a completed write can move it.
@@ -592,10 +816,38 @@ impl EngineBackend {
                 order,
                 price: request.new_price,
                 volume: request.new_volume,
-                client_request_id: None,
+                client_request_id: Some(match ledger_amend {
+                    Some(order_id) => format!("amend:{order_id}"),
+                    None => amend_request_id(old_sequence, request.new_price, request.new_volume),
+                }),
             })
             .await;
-        self.finish_amend(old_sequence, result)
+        if let (Some(ledger), Some(intent_id)) = (&self.ledger, ledger_amend) {
+            match &result {
+                Err(error) if is_definite_rejection(error) => {
+                    let _ = ledger.reject_amend(intent_id).await;
+                }
+                Ok(result) if result.error.is_some() => {
+                    let _ = ledger.reject_amend(intent_id).await;
+                }
+                _ => {}
+            }
+        }
+        let result = self.finish_amend(old_sequence, result);
+        if let (Some(ledger), Some(intent_id), Ok(result)) = (&self.ledger, ledger_amend, &result)
+            && result.error.is_none()
+        {
+            if let Err(error) = ledger.confirm_amend(intent_id).await {
+                eprintln!("ledger warning: amend confirm failed for {intent_id}: {error}");
+            }
+            if let Some(new_sequence) = result.sequence
+                && new_sequence != old_sequence
+                && let Err(error) = ledger.bind(intent_id, new_sequence).await
+            {
+                eprintln!("ledger warning: amend bind failed for {intent_id}: {error}");
+            }
+        }
+        result
     }
 
     /// Moves the demo-side leverage tag to the sequence the engine assigned on
@@ -630,11 +882,11 @@ impl EngineBackend {
     }
 
     async fn write(&self, request: MatchEngineRequest) -> Result<OrderResult, ApiError> {
-        let result = match self.client.write(&request).await {
-            Ok(Ok(response)) => Ok(order_result(response, &self.id, self.product)),
-            Ok(Err(error)) => Err(write_error(error)),
-            Err(error) => Err(client_error(error)),
-        };
+        let result = self
+            .client
+            .write(&request)
+            .await
+            .map(|response| order_result(response, &self.id, self.product));
         // Any write attempt may have changed the ledger; never serve a stale
         // cached snapshot to the desk that just submitted it.
         self.invalidate_caches().await;
@@ -656,10 +908,7 @@ impl EngineBackend {
     }
 
     async fn read_text(&self, key: &str) -> Result<String, ApiError> {
-        self.client
-            .read(&key.to_string())
-            .await
-            .map_err(client_error)
+        self.client.read(key).await
     }
 
     async fn read_json<T: DeserializeOwned>(&self, key: &str) -> Result<T, ApiError> {
@@ -763,6 +1012,55 @@ impl DemoApp {
         self.backend(target)?.book(limit).await
     }
 
+    pub async fn assets(&self, target: &str, user_id: u64) -> Result<AssetsState, ApiError> {
+        let backend = self.backend(target)?;
+        let mut state = backend.assets(user_id).await?;
+        if state.ledger {
+            return Ok(state);
+        }
+        // Binance shows the account wallet on every pair. When the selected
+        // target is not ledger-enforced, use the first enforced target's
+        // ledger client for both the selected pair (for example GBP/USD) and
+        // the wallet pair (for example BTC/USDT). `enforced` stays false so the
+        // ticket still reports that this symbol does not reserve funds.
+        let Some(wallet) = self
+            .targets
+            .iter()
+            .find(|candidate| candidate.ledger.is_some())
+        else {
+            return Ok(state);
+        };
+        let wallet_state = wallet.assets(user_id).await?;
+        if !wallet_state.ledger {
+            return Ok(state);
+        }
+        let selected_balances = match tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.read_json::<SymbolConfig>("symbol_config"),
+        )
+        .await
+        {
+            Ok(Ok(symbol)) => wallet
+                .ledger_balances(user_id, &symbol)
+                .await
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut balances = selected_balances;
+        for balance in wallet_state.balances {
+            if !balances
+                .iter()
+                .any(|existing| existing.asset == balance.asset)
+            {
+                balances.push(balance);
+            }
+        }
+        state.ledger = true;
+        state.source_target = wallet_state.source_target;
+        state.balances = balances;
+        Ok(state)
+    }
+
     pub async fn events(
         &self,
         target: &str,
@@ -772,8 +1070,16 @@ impl DemoApp {
         self.backend(target)?.events(after, limit).await
     }
 
-    pub async fn place(&self, ticket: PlaceTicket) -> Result<OrderResult, ApiError> {
+    pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
         self.backend(&ticket.target)?.place(ticket).await
+    }
+
+    pub async fn order_status(
+        &self,
+        target: &str,
+        intent_id: u128,
+    ) -> Result<OrderStatusResponse, ApiError> {
+        self.backend(target)?.order_status(intent_id).await
     }
 
     pub async fn preview_freeze(&self, ticket: PlaceTicket) -> Result<FreezePreview, ApiError> {
@@ -795,6 +1101,28 @@ impl DemoApp {
     ) -> Result<OrderResult, ApiError> {
         self.backend(target)?.configure_symbol(config).await
     }
+}
+
+fn amend_request_id(sequence: u64, price: Option<Fixed>, volume: Option<Fixed>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&sequence.to_le_bytes());
+    if let Some(price) = price {
+        hasher.update(&price.raw().to_le_bytes());
+    }
+    if let Some(volume) = volume {
+        hasher.update(&volume.raw().to_le_bytes());
+    }
+    format!("amend:{sequence}:{}", hasher.finalize().to_hex())
+}
+
+fn is_definite_rejection(error: &ApiError) -> bool {
+    matches!(
+        error.status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::CONFLICT
+            | StatusCode::NOT_FOUND
+            | StatusCode::UNPROCESSABLE_ENTITY
+    )
 }
 
 fn validate_product(
@@ -873,16 +1201,16 @@ fn depth_from_orders(orders: &[Order], side: OrderSide, levels: usize) -> Vec<De
     depth
 }
 
-fn order_result(response: ClientWriteResponse<C>, target: &str, product: Product) -> OrderResult {
+fn order_result(response: EngineWriteResult, target: &str, product: Product) -> OrderResult {
     OrderResult {
         schema_version: SCHEMA_VERSION,
         target: target.to_string(),
         product,
-        sequence: response.data.sequence,
-        log_index: response.log_id.index,
-        events: response.data.events.to_vec(),
-        events_truncated: response.data.events_truncated,
-        error: response.data.error,
+        sequence: response.response.sequence,
+        log_index: response.log_index,
+        events: response.response.events.to_vec(),
+        events_truncated: response.response.events_truncated,
+        error: response.response.error,
     }
 }
 
@@ -917,7 +1245,7 @@ impl ApiError {
         Self::new(StatusCode::BAD_GATEWAY, "decode", message)
     }
 
-    fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             kind,
@@ -935,38 +1263,6 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
-
-fn client_error(error: ClientError<C>) -> ApiError {
-    let status = match &error {
-        ClientError::NoLeader => StatusCode::SERVICE_UNAVAILABLE,
-        ClientError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-        ClientError::Api { status, .. } => {
-            StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY)
-        }
-        ClientError::Rpc(_) | ClientError::Decode(_) => StatusCode::BAD_GATEWAY,
-    };
-    let kind = match &error {
-        ClientError::NoLeader => "no_leader",
-        ClientError::Timeout => "timeout",
-        ClientError::Api { .. } => "bad_request",
-        ClientError::Rpc(_) | ClientError::Decode(_) => "transport",
-    };
-    ApiError::new(status, kind, error.to_string())
-}
-
-fn write_error(error: ClientWriteError<C>) -> ApiError {
-    let forward = match &error {
-        ClientWriteError::ForwardToLeader(forward)
-        | ClientWriteError::LogEntryDiscarded(forward) => Some(forward),
-        _ => None,
-    };
-    let mut api = ApiError::conflict("write_rejected", error.to_string());
-    if let Some(forward) = forward {
-        api.leader_id = forward.leader_id;
-        api.leader_addr = forward.leader_node.as_ref().map(|node| node.addr.clone());
-    }
-    api
-}
 
 fn parse_tif(tif: &str, expiry_ms: Option<u64>) -> Result<TimeInForce, ApiError> {
     match tif.to_ascii_uppercase().as_str() {
@@ -1054,6 +1350,27 @@ pub struct StateResponse {
     pub market_data: MarketDataState,
 }
 
+/// The terminal's ledger-backed balance view for one user and target. A
+/// target without `ledgerAddr` returns `ledger: false` and an empty list, so
+/// the UI can say that enforcement is off instead of showing stale numbers.
+#[derive(Serialize)]
+pub struct AssetsState {
+    pub schema_version: u8,
+    pub target: String,
+    pub user_id: u64,
+    /// True when the selected target itself is ledger-enforced; the ticket
+    /// uses this for `Avbl`/`Max`/`ledger off`.
+    pub enforced: bool,
+    /// True when the response carries ledger balances, either from this target
+    /// or from the account-wide fallback below.
+    pub ledger: bool,
+    /// Backend whose symbol supplied the asset set. It differs from `target`
+    /// when the wallet shows the account-wide ledger while another symbol is
+    /// selected (for example BTC/USDT balances on GBP/USD).
+    pub source_target: String,
+    pub balances: Vec<AssetBalance>,
+}
+
 /// One configured engine backend and the product whose orderbook it serves.
 #[derive(Serialize, Clone)]
 pub struct BackendInfo {
@@ -1062,6 +1379,7 @@ pub struct BackendInfo {
     pub product: Product,
     pub engine_id: u64,
     pub http_addr: String,
+    pub ledger_target: u64,
 }
 
 /// Both demo backends. `perpetual` is `null` when the demo was started without
@@ -1182,6 +1500,41 @@ pub struct EventsPage {
     pub has_more: bool,
 }
 
+/// A place either reached the engine (`Accepted`) or has a durable ledger
+/// intent whose engine outcome is not yet known (`Pending`). The latter is
+/// returned as HTTP 202 and must be polled rather than retried with a new key.
+pub enum PlaceOutcome {
+    Accepted(OrderResult),
+    Pending(PendingOrder),
+}
+
+#[derive(Serialize)]
+pub struct PendingOrder {
+    pub schema_version: u8,
+    pub target: String,
+    pub product: Product,
+    pub intent_id: String,
+    pub state: String,
+    pub engine_sequence: Option<u64>,
+    pub status_url: String,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+pub struct OrderStatusResponse {
+    pub schema_version: u8,
+    pub target: String,
+    pub product: Product,
+    pub intent_id: String,
+    pub state: String,
+    pub engine_sequence: Option<u64>,
+    pub cancel_pending: bool,
+    pub amend_pending: bool,
+    pub submit: String,
+    pub cancel: Option<String>,
+    pub amend: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct OrderResult {
     pub schema_version: u8,
@@ -1296,6 +1649,31 @@ mod tests {
             engine_id,
             product,
             engine_members: Vec::new(),
+            ledger_addr: None,
+            ledger_target: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_place_response_points_at_the_durable_intent() {
+        let mut spec = target("btcusdt", Product::Spot, 1, "127.0.0.1:21001");
+        spec.ledger_addr = Some("127.0.0.1:27000".to_string());
+        spec.ledger_target = Some(11);
+        let backend = EngineBackend::new(spec);
+        let outcome = backend.pending_order(
+            &LedgerIntent { order_id: 42 },
+            Some(7),
+            "engine outcome unknown",
+        );
+        match outcome {
+            PlaceOutcome::Pending(pending) => {
+                assert_eq!(pending.intent_id, "42");
+                assert_eq!(pending.state, "pending_submit");
+                assert_eq!(pending.engine_sequence, Some(7));
+                assert_eq!(pending.status_url, "/demo/api/orders/42?target=btcusdt");
+                assert_eq!(pending.message, "engine outcome unknown");
+            }
+            PlaceOutcome::Accepted(_) => panic!("expected a pending outcome"),
         }
     }
 
@@ -1313,13 +1691,11 @@ mod tests {
             },
         ];
         let backend = EngineBackend::new(target);
-        assert_eq!(2, backend.client.members.len());
-        assert_eq!("engine-0:21001", backend.client.members[0].1);
-        assert_eq!("engine-1:21001", backend.client.members[1].1);
-        assert_eq!(
-            (0, "engine-0:21001".to_string()),
-            *backend.client.leader.lock().unwrap()
-        );
+        let members = backend.client.members();
+        assert_eq!(2, members.len());
+        assert_eq!("engine-0:21001", members[0].1);
+        assert_eq!("engine-1:21001", members[1].1);
+        assert_eq!((0, "engine-0:21001".to_string()), backend.client.leader());
     }
 
     fn order(side: OrderSide, price: i128, volume: i128, sequence: u64) -> Order {

@@ -47,6 +47,72 @@ service EventService {
   rpc StreamEvents(StreamEventsRequest) returns (stream StreamEventsPage);
 }
 
+// Internal application API for order-system, clearing and other trusted
+// services. Bulk payloads are versionless `postcard` values in `bytes`
+// fields; protobuf is only the gRPC envelope.
+service MatchEngineApi {
+  // Submit one Place/Cancel/Amend/PurgeExpired/ConfigureSymbol/Batch request.
+  rpc Write(WriteCommand) returns (WriteResult);
+  // Local state-machine read by key (the same keys as POST /read).
+  rpc Read(ReadCommand) returns (ReadResult);
+  // Linearizable event page.
+  rpc Events(EventsQuery) returns (EventPage);
+  // Event-log retention counters.
+  rpc EventsStatus(Empty) returns (EventsStatusReply);
+  // Leadership and runtime status for discovery and the order desk.
+  rpc NodeStatus(Empty) returns (NodeStatusReply);
+}
+
+message WriteCommand {
+  bytes request = 1;
+}
+
+message WriteResult {
+  uint64 log_index = 1;
+  // postcard-encoded `MatchEngineResponse`.
+  bytes response = 2;
+}
+
+message ReadCommand {
+  string key = 1;
+}
+
+message ReadResult {
+  string value = 1;
+}
+
+message EventsQuery {
+  optional uint64 after_log_index = 1;
+  optional uint32 after_ordinal = 2;
+  optional uint32 limit = 3;
+  optional uint32 wait_ms = 4;
+}
+
+message EventPage {
+  // postcard-encoded `EventsResponse`.
+  bytes payload = 1;
+}
+
+message EventsStatusReply {
+  // postcard-encoded `EventsStatus`.
+  bytes payload = 1;
+}
+
+message Empty {}
+
+message NodeStatusReply {
+  uint64 id = 1;
+  string addr = 2;
+  optional uint64 leader_id = 3;
+  string leader_addr = 4;
+  uint64 term = 5;
+  string raft_state = 6;
+  bool healthy = 7;
+  bool ready = 8;
+  uint64 last_log_index = 9;
+  uint64 last_applied_index = 10;
+}
+
 message StreamEventsRequest {
   // Cursor: events strictly after this id. Omit both fields to start at the
   // oldest retained event.

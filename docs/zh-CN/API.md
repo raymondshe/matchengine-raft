@@ -3,7 +3,8 @@
 ## HTTP 与 gRPC 接口
 
 HTTP 应用与管理端点使用 JSON。每个处理器返回 `Result` 包装，因此成功调用形如 `{"Ok": ...}`，
-转发或失败调用形如 `{"Err": ...}`。Raft 节点间 RPC 使用 gRPC，不经过 HTTP JSON API。
+转发或失败调用形如 `{"Err": ...}`。Raft 节点间 RPC 与可信服务 `MatchEngineApi` 使用 gRPC，
+不经过 HTTP JSON API；下单 BFF 与 clearing worker 使用 gRPC 数据路径。
 
 ### Raft gRPC API
 
@@ -19,6 +20,24 @@ Raft 节点间 RPC 仅由 `--http-addr` 端口 + 1000 上的 gRPC 提供；HTTP 
 配置的分块大小传输（默认 3 MiB，上限 8 MiB），双向消息上限均为 64 MiB；`Unavailable` 映射为
 `RPCError::Unreachable`，超时映射为
 `RPCError::Timeout`，其他状态映射为 `RPCError::Network`。
+
+### 撮合引擎 gRPC 应用 API
+
+`matchengine.raft.v1.MatchEngineApi` 与 Raft 共用 gRPC 监听器，是下单 BFF/clearing worker 的内部
+订单读写 API：
+
+- `Write(bytes request)`：postcard `MatchEngineRequest`，返回 `{ log_index, response }`，`response`
+  是 `MatchEngineResponse` 的 postcard 线格式镜像。
+- `Read(string key)`：与 `POST /read` 相同的 key，返回 JSON 视图字符串。
+- `Events(EventsQuery)`：leader 一致的事件页，使用紧凑的 `EventsResponse` postcard 镜像。
+- `EventsStatus`：事件窗口与淘汰计数。
+- `NodeStatus`：节点/leader 地址、term、Raft 状态与健康标记。
+- `EventService.StreamEvents` 仍是流式形式。
+
+该服务复用 JSON 写处理器的边缘校验、symbol guard、intake timestamp 和准入限制。follower 返回
+`FailedPrecondition`，metadata 带 `leader-id`/`leader-addr`；客户端据此切换 leader。设置
+`MATCHENGINE_HTTP_WRITES=0` 可拒绝 JSON `/write`/`/write_batch` 的订单变更（`ConfigureSymbol`
+仍供 operator 使用）。
 
 ### 管理 API
 
@@ -88,7 +107,7 @@ lease 不会超过实际领导权，否则设置 `--read-policy read_index`。lo
 应保证幂等：从 `(log_index, ordinal)` 恢复并按 `event_id` 去重；local-lease read 不改变这两个
 契约。状态端点按读路径报告 `lease_attempts`、`lease_hits`、`lease_fallbacks`、
 `lease_failures`、`read_index_attempts` 和 `read_index_failures`。
-- gRPC `EventService.StreamEvents` - 在 gRPC 监听器上按同一游标流式推送 JSON 事件页，支持 `wait_ms` 和 `max_pages`
+- gRPC `EventService.StreamEvents` - 在 gRPC 监听器上按同一游标流式推送 postcard 事件页，支持 `wait_ms` 和 `max_pages`
 - `GET /events/status` - 保留事件窗口、淘汰计数和保留上限
 
 `/write` 背后的 Rust 类型：

@@ -31,6 +31,7 @@ const state = {
   eventLoading: new Set(),
   stateTimer: null,
   eventTimer: null,
+  intentPoll: 0,
 };
 
 // Each product has its own engine, symbol, book, order set, event window and
@@ -1319,6 +1320,11 @@ function showResult(result, bad = false) {
   if (bad) {
     setText("result-title", "Rejected");
     setText("result-text", result);
+  } else if (result.intent_id) {
+    const product = result.product ? `${productName(result.product)} · ` : "";
+    setText("result-title", `${product}Pending · intent ${result.intent_id}`);
+    setText("result-text", `${result.message || "engine outcome not confirmed"} · poll ${result.status_url}`);
+    banner.classList.remove("bad-result");
   } else {
     const rejected = (result.events || []).find((event) => event.kind === "rejected");
     const product = result.product ? `${productName(result.product)} · ` : "";
@@ -1331,6 +1337,57 @@ function showResult(result, bad = false) {
   clear(body);
   for (const event of result.events || []) body.appendChild(eventRow(event, true));
   if (!(result.events || []).length) emptyRow(body, 6, "No events returned");
+}
+
+function showIntentStatus(status) {
+  const banner = $("ticket-result");
+  banner.hidden = false;
+  const stateName = status.state || "unknown";
+  const bad = ["rejected", "cancelled", "expired"].includes(stateName);
+  banner.classList.toggle("bad-result", bad);
+  const product = status.product ? `${productName(status.product)} · ` : "";
+  setText("result-title", `${product}${stateName} · intent ${status.intent_id}`);
+  const detail = [
+    status.engine_sequence != null ? `sequence ${status.engine_sequence}` : "no engine sequence",
+    status.cancel_pending ? "cancel pending" : null,
+    status.amend_pending ? "amend pending" : null,
+    `submit ${status.submit}`,
+  ].filter(Boolean).join(" · ");
+  setText("result-text", detail);
+  const body = $("result-events-body");
+  clear(body);
+  emptyRow(body, 6, "Ledger intent state; applied engine events appear in the events panel");
+}
+
+// A place that returned 202 has a durable hold but an unknown engine outcome.
+// Poll the ledger intent instead of resubmitting with a new client key.
+async function pollIntent(pending) {
+  const token = ++state.intentPoll;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (state.intentPoll !== token) return;
+    let status;
+    try {
+      status = await fetchJSON(pending.status_url);
+    } catch (error) {
+      setText("result-text", `${pending.message || "engine outcome not confirmed"} · ${error.message}`);
+      continue;
+    }
+    if (state.intentPoll !== token) return;
+    showIntentStatus(status);
+    if (status.state !== "pending_submit") {
+      try {
+        await refreshState();
+        await refreshEvents(false);
+      } catch {
+        // The intent status is the authoritative outcome for this submission.
+      }
+      return;
+    }
+  }
+  if (state.intentPoll === token) {
+    setText("result-text", `${pending.message || "engine outcome not confirmed"} · still pending; reopen the ticket to resume polling`);
+  }
 }
 
 function renderUserShard() {
@@ -1469,10 +1526,14 @@ async function submitTicket(event) {
     return;
   }
 
+  // Invalidate any status poll from an earlier submission before replacing
+  // the result banner.
+  state.intentPoll += 1;
   $("ticket-submit").disabled = true;
   try {
     const result = await postJSON("/demo/api/orders", body);
     showResult(result);
+    if (result.intent_id) pollIntent(result);
     $("ticket-client-id").value = clientId();
     if (product === state.product) {
       await refreshState();

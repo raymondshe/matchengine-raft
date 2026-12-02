@@ -61,7 +61,7 @@ const EVENT_STREAM_CHANNEL_SIZE: usize = 8;
 /// sinks stay compact. postcard is positional and cannot skip fields, so the
 /// stream uses this explicit mirror where every field is always present.
 #[derive(Serialize, Deserialize)]
-struct WireMatchEvent {
+pub(crate) struct WireMatchEvent {
     event_id: EventId,
     kind: MatchEventKind,
     order_sequence: u64,

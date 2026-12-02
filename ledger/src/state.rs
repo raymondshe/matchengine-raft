@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
@@ -280,6 +281,7 @@ impl LedgerState {
                 hold_id,
                 hold_asset,
                 hold_amount,
+                engine_order,
             } => self.place_intent(
                 *order_id,
                 *client_key,
@@ -293,6 +295,7 @@ impl LedgerState {
                 *hold_id,
                 *hold_asset,
                 *hold_amount,
+                *engine_order,
                 seq,
             ),
             LedgerCommand::CancelIntent { order_id } => self.cancel_intent(*order_id, seq),
@@ -376,6 +379,7 @@ impl LedgerState {
         hold_id: HoldId,
         hold_asset: AssetId,
         hold_amount: Fixed,
+        engine_order: Order,
         seq: u64,
     ) -> Result<LedgerOutcome, LedgerErrorCode> {
         if let Some(existing_id) = self.client_orders.get(&(user, target, client_key)).copied() {
@@ -476,6 +480,7 @@ impl LedgerState {
             engine_id: None,
             engine_sequence: None,
             pending_amend: None,
+            engine_order,
             created_seq: seq,
             updated_seq: seq,
         };
@@ -1884,6 +1889,16 @@ mod tests {
     const BASE: AssetId = 1;
     const QUOTE: AssetId = 2;
 
+    fn engine_order(side: OrderSide, price: i128, volume: i128) -> Order {
+        let side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        let mut order = Order::new(side, Fixed::from_units(price), Fixed::from_units(volume), 0);
+        order.symbol_id = 1;
+        order
+    }
+
     fn deposit(state: &mut LedgerState, user: UserId, asset: AssetId, units: i128, ext: u128) {
         let response = state.apply(&LedgerCommand::Deposit {
             user,
@@ -1917,6 +1932,7 @@ mod tests {
             hold_id: order + 1_000,
             hold_asset: QUOTE,
             hold_amount: Fixed::from_units(hold),
+            engine_order: engine_order(OrderSide::Buy, price, volume),
         })
     }
 
@@ -1941,6 +1957,7 @@ mod tests {
             hold_id: order + 1_000,
             hold_asset: BASE,
             hold_amount: Fixed::from_units(volume),
+            engine_order: engine_order(OrderSide::Sell, price, volume),
         })
     }
 

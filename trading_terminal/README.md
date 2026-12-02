@@ -23,7 +23,7 @@ the wire contracts:
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade`, `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
-| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/events` (cursor-follow), `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
+| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
 
 The browser never talks to the matching engine directly; the order path is
 terminal → nginx → order-system BFF → engine. The BFF's same-origin
@@ -59,7 +59,30 @@ reinvented:
 
 New in the terminal: the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
-on the spread, and amend via a form instead of `window.prompt`.
+on the spread, amend via a form instead of `window.prompt`, and the
+ledger-backed wallet strip and ticket `Max` described below.
+
+### Wallet and ticket balances
+
+The terminal polls `GET /demo/api/assets` with the selected `user_id` alongside
+the 1 s desk state. The BFF reads the ledger's `GetAccount` for the selected
+pair's base and quote assets through the first ledger-enabled target's client,
+and merges in that target's own pair, so the wallet shows the selected pair
+(for example GBP/USD) alongside the enforced target's assets (BTC/USDT).
+`enforced` stays false for a symbol without `ledgerAddr`, so the ticket says
+`ledger off` and does not offer `Max`; the wallet balances are still real ledger
+accounts. Rows are Binance-style `Total / Free / Locked` (`free` = ledger
+available, `locked` = held for orders).
+
+The ticket adds the Binance `Avbl` line for the asset the order spends (quote
+for a buy, base for a sell) and a `Max` button. `Max` floors to the symbol's
+`base_lot` for base-volume orders (and to the quote asset precision for
+quote-volume orders), so the value always passes the engine's tick/lot check.
+On a symbol that is not ledger-enforced, such as GBP/USD, the wallet still
+shows the selected pair plus the enforced pair while the ticket shows
+`ledger off`.
+
+![Trading terminal on GBP/USD showing GBP, USD, BTC and USDT balances](../docs/trading-terminal-wallet.png)
 
 ### Chart data path
 
@@ -94,11 +117,11 @@ npm run build        # dist/
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v5 .
+docker build -t matchengine-trading-terminal:arm64-v8 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v5","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v8","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

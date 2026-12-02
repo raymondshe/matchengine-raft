@@ -6773,8 +6773,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>Current code</h3>
         </div>
         <ul>
-          <li>The order desk still calls engine /write directly and estimates freezes in freeze.rs.</li>
-          <li>The ledger implements intent/outbox, engine ingestion and batch settlement; BFF wiring, dispatcher and projector are not implemented.</li>
+          <li>The order desk uses gRPC MatchEngineApi; with ledgerAddr it reserves spot funds via PlaceIntent, binds the sequence and records cancel/amend intents.</li>
+          <li>The ledger ingestor applies ordered fills and a dispatcher drains committed intents; dispatcher claim/lease, clearing policy, projector and network-identity enforcement are next.</li>
         </ul>
       </div>
 

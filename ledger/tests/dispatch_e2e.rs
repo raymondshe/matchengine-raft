@@ -1,0 +1,213 @@
+//! Recovery dispatcher: a committed PlaceIntent is submitted to the engine and bound.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use matchengine_ledger::LedgerCommand;
+use matchengine_ledger::LedgerLogStore;
+use matchengine_ledger::LedgerRaft;
+use matchengine_ledger::LedgerStateMachine;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::dispatch::Dispatcher;
+use matchengine_ledger::dispatch::EngineTarget;
+use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_ledger::types::OrderState;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::StorageConfig;
+use matchengine_raft::build_match_engine_node;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::default_raft_config;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::SymbolConfig;
+use openraft::async_runtime::WatchReceiver;
+
+const ENGINE_ADDR: &str = "127.0.0.1:21991";
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let counter = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "matchengine-ledger-dispatch-{label}-{}-{nanos}-{counter}",
+        std::process::id()
+    ))
+}
+
+async fn wait_ledger_leader(raft: &LedgerRaft) {
+    for _ in 0..200 {
+        if raft.metrics().borrow_watched().current_leader == Some(1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("ledger did not elect itself");
+}
+
+async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
+    for _ in 0..200 {
+        if let Ok(metrics) = client.metrics().await
+            && metrics.current_leader == Some(1)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("engine did not elect itself");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_place_intent_is_dispatched_and_bound_once() {
+    let ledger_dir = unique_dir("ledger");
+    let engine_dir = unique_dir("engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-dispatch-e2e".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        1,
+        ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("dispatch-e2e"),
+    )
+    .await
+    .unwrap();
+    let engine_client = MatchEngineClient::<MatchEngineTypeConfig>::new(1, ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(SymbolConfig::new(1, 2, 4).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut engine_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    engine_order.symbol_id = 1;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 42,
+                client_key: 43,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id: 44,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(ledger.pending_outbox(10).await.unwrap().len(), 1);
+
+    let mut dispatcher = Dispatcher::new(
+        ledger,
+        HashMap::from([(
+            1,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        )]),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let scanned = dispatcher.run_once().await.unwrap();
+    assert_eq!(scanned, 1);
+    assert_eq!(dispatcher.stats().submitted, 1);
+
+    // The dispatcher owns the ledger client; inspect the engine and reopen the
+    // ledger API for the bound state.
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].sequence, 0);
+
+    let mut check = LedgerClient::connect(api.addr).await.unwrap();
+    let view = check.order(42).await.unwrap().unwrap();
+    assert_eq!(view.order.state, OrderState::Open);
+    assert_eq!(view.order.engine_sequence, Some(0));
+    assert!(check.pending_outbox(10).await.unwrap().is_empty());
+
+    // A second dispatcher pass is a no-op and does not create a second order.
+    let scanned = dispatcher.run_once().await.unwrap();
+    assert_eq!(scanned, 0);
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(orders.len(), 1);
+
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir);
+    let _ = std::fs::remove_dir_all(ledger_dir);
+}

@@ -41,9 +41,12 @@ The recommended design is a **single-writer, event-sourced, double-entry ledger 
    asset. A fill consumes the held amount; a cancel releases it. The full chart of accounts is
    double-entry and every asset's postings sum to zero.
 5. **One ledger core owns all users and assets in a cell.** A fill is one atomic event touching the
-   maker and the taker, often in different user shards. Per-user in-memory shards would need 2PC or
-   a saga across those shards; a single writer makes the trade atomic without distributed
-   transactions. This is the same reason LMAX runs all business logic on one thread [1].
+   maker and the taker. A single writer makes the trade atomic without distributed transactions;
+   this is the same reason LMAX runs all business logic on one thread [1]. The v1 cell owns the
+   whole user base. When one writer saturates, the scale-out axis is a **user-range cell** (D7), not
+   one ledger per user and not a ledger per asset or symbol: a fill between two cells is two
+   idempotent postings, each consuming a pre-trade hold, with a per-cell clearing account absorbing
+   the counterparty. §5.4.1 records the trade-offs and the conditions.
 6. **HA is Raft from the start.** The ledger is an OpenRaft group (3 or 5 voters per cell) that
    replicates the command log and runs the same state machine on every replica; the leader is the
    single writer. This reuses the MatchEngine's OpenRaft type-config, log store, gRPC transport,
@@ -54,8 +57,8 @@ The clearing service is a **ledger client, not a second ledger**: it consumes fi
 settlement policy and submits idempotent instructions (`SettleFill`, adjustments, validated
 releases) through the ledger API. It can be stateless and HPA-scaled per engine target. HPA also
 covers the BFF, ledger API and admin tiers; the single-writer/raft core is fixed by design, and
-§11.5 documents how to scale it vertically or by cell/asset domain rather than by replicating the
-writer.
+§11.5 documents how to scale it vertically or by **user-range cell** rather than by replicating the
+writer; asset-domain cells are reserved for genuinely disjoint regulatory or custody boundaries.
 
 **The place-order API is transactional at the ledger boundary, not across services.** `PlaceIntent`
 reserves funds, creates the durable order intent and writes the submit-outbox record in one ledger
@@ -100,7 +103,7 @@ rediscovered. §7 onward specifies the recommended design in enough detail to im
 | Order-system BFF | Stateless Actix process; forwards to one or more engine targets; estimates freeze and settlement legs from `SymbolConfig` and order fields; serves the demo UI | No enforcement, no durable balance state, no overspend protection |
 | `freeze.rs` | Pure estimate of the §6.6 freeze and maker/taker settlement legs; supports `Received`, `Quote`, `Base` and a demo linear perpetual | The policy is already specified; the missing piece is an authoritative ledger that applies it |
 | Event feed | `/write` response events, `POST /events` cursor pages, gRPC `StreamEvents`; `events_bridge` reference sidecar; bounded retention | A ledger can consume fills and lifecycle events, but must handle gaps and duplicates |
-| Deployment | One stateless order-system Deployment/Ingress; user-range shards are no longer enforced; gateway/state-tier work is deferred | The ledger cannot live in a BFF pod; it needs a shared authority with a stable identity |
+| Deployment | Stateless order-system Deployment/Ingress (one per user range in CRD mode); the process itself serves any user; gateway/state-tier work is deferred | The ledger cannot live in a BFF pod; it needs a shared authority with a stable identity |
 
 ### 2.2 Why the estimate is not enough
 
@@ -287,12 +290,16 @@ The survey in §5 is not just a list; several patterns recur across independent 
 | Immutable double-entry log; balances derived | Monzo `EntrySet` [8], Formance [9][10], TigerBeetle [6] | Append-only journal + postings; balances are projections |
 | Idempotency keys on every mutating request | Stripe [14], TigerBeetle transfer `id` [7], the engine's `client_order_id` | Every ledger command has a key; duplicate payload mismatch is rejected |
 | DB as a read model/projection, not the write path | LMAX CQRS description [1], Monzo balance definitions [8], high-volume ledger designs [22] | Async PostgreSQL projector; DB rebuildable |
-| Cross-user atomicity forces a central authority | exchange-core's risk/accounting module [3], central balance service in exchange designs | One ledger core per cell, not per-user shards |
+| Cross-user atomicity forces a central authority | exchange-core's risk/accounting module [3], central balance service in exchange designs | One writer per cell; a cell owns a user range. Cross-cell fills use pre-trade holds plus per-cell clearing accounts, not per-fill 2PC (see §5.4.1) |
 | Reconciliation is a first-class subsystem | Monzo [8], exchange custody practice, TigerBeetle audit model [6] | Internal + engine + DB + custody reconciliation, halt on critical breaks |
 
 The key negative finding is equally consistent: systems that shard balances by user or symbol and
 then rely on asynchronous events or compensation either accept temporary imbalance or add a
-coordinator. Neither is acceptable for spendable balances; that is why D1/D2 are rejected.
+coordinator. That is why D1/D2 — one shard per user, with 2PC or a compensating saga — are rejected.
+The narrower **user-range cell** (D7, §5.4.1) is different: pre-trade holds make each side's debit
+self-funding, and the clearing account is an accounting position, not a spendable user balance.
+Internal transfers between users are the remaining cross-cell operation and need an explicit
+transfer workflow.
 
 ---
 
@@ -393,18 +400,79 @@ choice. The requirement to avoid a DB transaction on the order path favors the l
 | ID | Solution | How it works | Strengths | Weaknesses | Verdict |
 |---|---|---|---|---|---|
 | D1 | Per-user in-memory shards + 2PC | Each user's balance is owned by a shard; a fill runs 2PC across maker/taker shards | Parallel writes per user | 2PC coordinator, locks, failure windows; a partial commit can create/destroy money; complex | Reject |
-| D2 | Per-user shards + saga/outbox | Each side applies independently; a saga compensates failures | No 2PC; scalable | Temporary imbalance; compensation can fail; a user can withdraw before the counterparty debit lands; eventual consistency for money | Reject |
+| D2 | Per-user shards + saga/outbox (no holds) | Each side applies independently; a saga compensates failures | No 2PC; scalable | Without pre-trade holds, temporary imbalance is spendable; compensation can fail; a user can withdraw before the counterparty debit lands | Reject |
 | D3 | Per-asset shards + coordinator | One shard per asset; a trade spans base and quote shards | Asset parallelism | Every trade is cross-shard; coordinator/2PC; hot USDT shard | Reject for v1 |
 | D4 | Per-symbol shards + global balance service | One ledger per symbol; a global service coordinates shared assets | Matches the engine's per-symbol topology | Shared quote balance is the hard part; global service is a bottleneck; cross-symbol holds | Reject as the primary model |
 | D5 | Per-account actors + global sequencer | Actors own accounts; a sequencer orders transfers | Natural OO model | Cross-account transfer still needs a coordinator; actor persistence/replay; queue overhead | Viable implementation detail inside a single writer, not a topology |
-| D6 | One ledger core per cell | One writer owns all users/assets in a cell; reads scale separately | Atomic maker/taker settlement; one balance per user; simple invariants; LMAX precedent [1] | Single writer throughput ceiling; one cell's failure domain; needs HA | **Recommended** |
+| D6 | One ledger core per cell | One writer owns all users/assets in a cell; v1 is one cell; reads scale separately | Atomic maker/taker settlement; one balance per user; simple invariants; LMAX precedent [1] | Single writer throughput ceiling; one cell's failure domain; needs HA | **Recommended v1** |
+| D7 | User-range cells + holds + clearing accounts | Split the user base into contiguous ranges; each range is a D6 cell. A cross-cell fill is two idempotent hold-consuming postings against per-cell clearing accounts | Spreads the hot quote asset and hot users; per-range failure isolation; no per-fill 2PC | Cross-cell fills are not one atomic entry; needs event routing, per-cell clearing accounts, reconciliation and more Raft groups/ops | **Recommended scale-out**, only after measuring one cell |
 
 **Why one writer is not a bottleneck at this scale.** LMAX processes all trades for all customers on
 one thread and reports 6M orders/s on commodity hardware [1]. Our ledger command is much simpler
 than matching: a few map updates and 4–8 postings. A single Rust writer can comfortably handle the
-order-system's volume; the journal fsync/group commit, not the in-memory apply, is the limit. If a
-future cell exceeds it, partition by **disjoint asset domains** (not by user or symbol) and make
-cross-domain transfers explicit treasury operations.
+order-system's volume; the journal fsync/group commit, not the in-memory apply, is the limit. When a
+future cell exceeds it, the scale-out axis is a **user-range cell** (D7), not a ledger per asset or
+symbol. Asset-domain cells are reserved for genuinely disjoint assets or regulatory boundaries, not
+for throughput on a shared quote asset.
+
+#### 5.4.1 Scale-out axis: user range, not asset or symbol
+
+Here a **ledger cell** means one Raft group and one writer. It is narrower than a control-plane
+`Cell`, which can contain several ledger cells (for example, one per user range).
+
+The decision follows from the invariant that must be protected atomically. For a trading ledger it
+is **per-user solvency across assets**, not per-asset conservation or per-symbol settlement:
+
+| Axis | Atomic unit | Cross-shard on a fill | Hot spot | User portfolio | Fit with this system |
+|---|---|---|---|---|---|
+| **By user range (D7)** | one user's available/held balances | no atomic cross-shard entry — two local hold consumptions, each posted against a per-cell clearing account | a hot user, isolatable by moving that user to a dedicated cell | one cell | good: the control plane already renders one BFF Deployment per user range (`OrderSystem.spec.shards`); pair it with one ledger cell per range. The BFF is stateless, so the cell or a thin router enforces the range |
+| By asset | one asset's total supply and postings | yes — every trade touches base and quote | the quote asset (USD/USDT) becomes a global shard | scattered | poor for the trading ledger; good for the custody/treasury ledger |
+| By symbol | one symbol's fills and positions | yes — the shared quote balance must be funded or coordinated across symbols | the quote asset again | scattered | matches the engine topology, not the balance topology; good for derivative positions/margin, not spot balances |
+
+**Why user range wins.** A user's quote balance funds every symbol, so the user is the natural unit
+for admission and holds. A fill is economically a transfer between maker and taker, but mechanically
+it is two independent postings: each side consumes a hold that was committed before the order was
+submitted, and credits the received asset. Neither side needs the other side's account to be in the
+same Raft group. The only shared account is a per-cell, per-asset **clearing account**; it can be
+negative temporarily, but it is collateralized by the other side's hold and is reconciled by the
+projector, not spent by a user.
+
+**Why not asset.** A per-asset ledger makes every trade a base/quote cross-shard transaction and
+puts the hottest account — the quote asset — in one shard. "Disjoint asset domains" do not fix this:
+if the domain owns the quote asset, the domain is the bottleneck; if the quote asset is split, there
+are two USD ledgers and a double-spend problem. Per-asset sharding belongs to the custody/treasury
+ledger (chain integration, total supply, wallet operations), which can be a separate service
+reconciled against the trading ledger.
+
+**Why not symbol.** A per-symbol ledger lets a user pass several local balance checks and
+collectively overspend the shared quote asset; a global balance service reintroduces the
+cross-symbol coordination. The engine is already per-symbol — that is the matching shard, not the
+balance shard. Per-symbol positions/margin for derivatives are a separate layer with a central
+collateral account; spot balances stay account-sharded.
+
+**The cross-cell fill contract.** User-range cells are safe only with the hold discipline this
+design already has: (1) the hold is committed in `PlaceIntent` before the outbox submits the order
+to the engine; (2) a hold is released only on a terminal engine event, never on a client cancel
+request; (3) each posting is idempotent by `(engine_id, log_index, ordinal)`; (4) each cell books its
+side against a per-cell clearing account and the projector checks `Σ user balances + clearing = 0`
+per asset; (5) a cell that is down catches up from the engine log, and its users cannot spend the
+held funds in the meantime. Internal transfers between users are the only true cross-cell transfer;
+use a pending/confirm workflow or a treasury account, off the fill path.
+
+**Operational prerequisites.** Each cell's ingestor consumes every engine target and filters by a
+local `sequence -> order` index (a fill can name the local order in either `order_sequence` or
+`counterparty_sequence`). At a few cells, direct gRPC `StreamEvents` is fine; at many cells, put a
+durable bus (NATS JetStream/Kafka) in front of the engine, or add an engine event snapshot/replay
+path, because the engine's event window is bounded and a cell that lags past it cannot catch up. Use
+a stored `user_id -> cell` mapping, not a pure hash, so a hot user can be moved to a dedicated cell
+and ranges can be split without rehashing everyone. §6.2 records the rejected per-user variants;
+§11.5 gives the deployment sequence and the "what would change the answer" cases.
+
+**Industry pattern.** Public exchange/broker designs consistently shard the matching engine by
+symbol and the balance ledger by account or user ID, with every shard consuming the event stream and
+filtering. Clearing houses shard by clearing member/account, with the symbol as a position
+dimension. Custody/treasury is the layer that shards by asset. The exact internal choices are not
+public, but the split — matching by symbol, ledger by account — is the common pattern.
 
 ### 5.5 Hold/freeze models (orthogonal to storage)
 
@@ -511,13 +579,13 @@ are also decided in this document, so no plausible combination is left implicit:
 | Durability | None, periodic snapshot, WAL, WAL + standby, Raft, Kafka/NATS, external ledger | **Raft log + snapshot; one-node Raft for dev** |
 | Hold model | Two-bucket, pending transfer, reservation record, authorize/capture, UTXO, negative balance, net position | **Two-bucket + explicit hold record** |
 | DB synchronization | Async projector, transactional outbox, CDC, dual write, periodic snapshot, no DB | **Async projector + outbox** |
-| Partitioning | Global, per-user, per-asset, per-symbol, per-cell, per-region | **Per cell**; no user/asset/symbol sharding in v1 |
+| Partitioning | Global, per-user, per-asset, per-symbol, per-cell, per-region | **Per cell**; v1 is one cell. Scale-out key is the **user range** (D7), not one ledger per user and not per asset/symbol. Asset-domain cells only for disjoint regulatory/custody boundaries |
 | HA | Single node, active/passive standby, Raft, active/active, multi-region | **3/5-voter Raft; one-node Raft for dev; no active/active** |
 | Deployment | In-process, sidecar, separate service, shared library, DB function | **Separate service** |
 | Read consistency | Read through writer, per-user snapshot, DB read, stale cache | **Per-user snapshot with `seq`; DB for history only** |
 | Settlement timing | Real-time per fill, batch/net settlement, end-of-day | **Real-time per fill**; net settlement only as a downstream report |
 | Asset model | Account balance, UTXO/note, position | **Account balance** for spot; positions later for margin |
-| Tenancy | One ledger per cell, one per tenant, shared ledger with tenant IDs | **Per cell**; tenants are user IDs within it |
+| Tenancy | One ledger per cell, one per tenant, shared ledger with tenant IDs | **Per cell**; a cell owns a user range; tenants are user IDs within it |
 
 If a future requirement changes one of these axes (for example, a second region or a second asset
 domain), the catalogue shows which alternatives become relevant instead of starting from a blank page.
@@ -526,7 +594,8 @@ domain), the catalogue shows which alternatives become relevant instead of start
 
 | Decision | Choice | Why |
 |---|---|---|
-| Authority | **D6 single ledger core per cell, implemented as a Raft group** | Atomic maker/taker; shared balances; one audit log |
+| Authority | **D6 single ledger core per cell, implemented as a Raft group; v1 is one cell** | Atomic maker/taker within a cell; shared balances; one audit log |
+| Scale-out key | **D7 user-range cell** | Spreads the hot quote asset and hot users; matches the BFF user-range shards; holds make cross-cell fills safe |
 | Durability | **B3 Raft log + state-machine snapshot** | Quorum durability, no split brain, leader failover |
 | Reuse | **MatchEngine OpenRaft patterns** | Type config, log store, gRPC transport, read policy, client, cluster tests |
 | Holds | **E1 available/held + E3 hold records** | Partial fills, cancel, audit; familiar exchange semantics |
@@ -534,9 +603,9 @@ domain), the catalogue shows which alternatives become relevant instead of start
 | Deployment | **G3 separate ledger service** | Single authority; independent HA/scaling |
 | Clearing | **Ledger client with a settlement/read API** | Clearing owns policy; the ledger owns balances/postings |
 | Place transaction | **`PlaceIntent`: reserve + intent + outbox in one ledger command; engine submit is an idempotent saga step** | No distributed ACID; no lost hold, no duplicate order |
-| K8s scaling | **HPA stateless tiers; fixed 3/5-voter core; partitioned projector** | Raft membership is not an HPA target; see §11.5 |
+| K8s scaling | **HPA stateless tiers; fixed 3/5-voter core per cell; add cells by user range; partitioned projector** | Raft membership is not an HPA target; see §11.5 |
 | Not now | C1 TigerBeetle, C2 Formance, B4 Kafka/NATS | Revisit if build-vs-buy or a durable bus becomes a requirement |
-| Rejected | A1–A6, B5–B7, C3/C4, D1–D5, F3–F6, G1/G2/G4/G5, H1–H6 | DB on hot path, data loss, split brain, or cross-shard money |
+| Rejected | A1–A6, B5–B7, C3/C4, D1/D2 per-user shards with 2PC/saga, D3–D5, F3–F6, G1/G2/G4/G5, H1–H6 | DB on hot path, data loss, split brain, or per-fill cross-shard money |
 
 The next section explains why the most tempting rejected alternatives are rejected.
 
@@ -557,7 +626,7 @@ Because the requirement is explicitly to keep the order path in memory. A DB tra
 A DB is an excellent **projection and reporting** store. It is a poor **matching-adjacent** store for
 this workload.
 
-### 6.2 Why not per-user shards?
+### 6.2 Why not one ledger per user (and what is different about user-range cells)?
 
 A fill is one event with a maker and a taker:
 
@@ -570,17 +639,45 @@ MatchEvent {
 }
 ```
 
-If the maker and taker are owned by different user shards, the two balance updates must be atomic.
-Options are 2PC (coordinator, locks, failure windows) or a saga (temporary imbalance, compensation).
-Both are more complex than one writer, and both can produce a state where one side has moved and the
-other has not. A single writer makes the event atomic by construction.
+If **every user** (or a very small user group) had its own ledger, the two balance updates would
+need 2PC or a compensating saga on every fill. That is D1/D2, and it is rejected: 2PC adds a
+coordinator, locks and failure windows; a saga without pre-trade holds can leave a spendable
+imbalance or let a user withdraw before the counterparty debit lands.
 
-### 6.3 Why not per-symbol ledgers?
+The **user-range cell** (D7) is a narrower design that avoids both problems:
 
-A user's quote balance is shared across symbols. If each symbol has its own ledger, a user can place
-orders on five symbols that each pass a local balance check and collectively overspend the shared
-quote asset. A global balance service reintroduces the cross-symbol coordination problem. One
-ledger per cell owns all symbols and assets, so the balance check is global.
+- A cell owns a large contiguous user range, not one user. Fills between users in the same cell are
+  still one atomic entry.
+- Each side's obligation is held in its own cell before the order is submitted (`PlaceIntent` +
+  outbox). At fill time the taker's cell consumes the taker's hold and the maker's cell consumes the
+  maker's hold. Each posting is self-funding; there is no cross-cell debit/credit pair to commit
+  atomically.
+- Each cell books its side against a per-cell, per-asset **clearing account**. The clearing account
+  is the counterparty; it can be negative temporarily, but it is collateralized by the other side's
+  hold. The projector sums the per-cell clearing sub-accounts and reconciles `Σ user balances +
+  clearing = 0` per asset. It is not a spendable user balance.
+- The only true cross-cell transfer is an internal transfer between two users (or a treasury move).
+  That needs a pending/confirm workflow or a treasury account; it is rare and off the fill path.
+
+The remaining conditions are operational, not a reason to reject the model: a cell needs a local
+`sequence -> order` index to filter the engine event stream, a durable event bus or sufficient
+retention so a lagging cell can catch up, and a stored user→cell mapping so a hot user can be moved
+without rehashing everyone. §5.4.1 and §11.5 give the full contract.
+
+### 6.3 Why not per-asset or per-symbol ledgers?
+
+A user's quote balance is shared across symbols, and a trade touches both the base and the quote
+asset. A per-symbol ledger lets a user pass five local balance checks and collectively overspend the
+shared quote asset; a per-asset ledger makes every trade a cross-shard base/quote transaction and
+puts the hot quote asset (USD/USDT) in one global shard. A global balance service reintroduces the
+cross-symbol coordination problem. One ledger cell owns all symbols and assets for its user range,
+so the balance check is local and global for those users.
+
+The engine is already per-symbol; that is the matching shard, not the balance shard. Per-symbol
+positions/margin for derivatives are a separate layer with a central collateral account; spot
+balances stay account-sharded. Per-asset ledgers are appropriate for the custody/treasury ledger
+(chain integration, total supply, wallet operations), not for the trading ledger; the two can be
+separate services reconciled against each other.
 
 ### 6.4 Why not put balances in the engine?
 
@@ -668,22 +765,25 @@ quorum) by design. §11.5 defines the HPA contract and the scale-out options.
 
 ### 7.3 One ledger per cell
 
-A **cell** is the deployment/control-plane unit that already groups symbols, engines and market data
-(`k8s_control_plane` `Cell`). Put one ledger authority in each cell. All users and assets traded in
-that cell are in its ledger. Cross-cell transfers are explicit treasury operations, not a shared
-balance.
+A control-plane **cell** is the deployment unit that already groups symbols, engines and market data
+(`k8s_control_plane` `Cell`). Put one ledger authority in each such cell by default. That ledger
+authority is itself one **ledger cell** (one Raft group); in v1 it owns the whole user base. When one
+writer saturates, split the user base into several **user-range ledger cells** (D7) rather than
+creating a ledger per user, asset or symbol.
 
-Why per cell, not per user or per symbol:
+Why one writer per cell:
 
-- maker/taker atomicity;
-- shared quote balance across symbols;
+- fills between users in the same cell are atomic by construction;
+- the shared quote balance across symbols is checked in one place;
 - one place for fees/treasury/reconciliation;
 - one journal to back up;
 - one leader election/failover domain.
 
-The cell's ledger **is** a Raft group (3 or 5 voters) and is scaled for reads with stateless BFF
-replicas and ledger API replicas; followers apply the log, and leader-consistent reads use the
-read policy described in §13.3.
+A cross-cell fill is not one atomic entry. It is two idempotent postings, each consuming a
+pre-trade hold, with a per-cell clearing account absorbing the counterparty; §5.4.1 defines the
+safety contract. A cell's ledger **is** a Raft group (3 or 5 voters) and is scaled for reads with
+stateless BFF replicas and ledger API replicas; followers apply the log, and leader-consistent
+reads use the read policy described in §13.3.
 
 ### 7.4 Why a separate service, not a library in the BFF
 
@@ -730,7 +830,7 @@ The design is intentionally implementable in this repository without changing th
 | Ledger state machine, postings, holds | New crate `ledger/` (or `order_system/src/ledger/` first) | Pure library, no I/O; property tests and replay tests |
 | WAL/snapshot | `ledger/src/journal.rs` / `snapshot.rs` | Same durability discipline as `match_engine/src/store/log_store.rs`; do not reuse the Raft-specific types |
 | Ledger binary/API | `ledger/src/bin/match-ledger.rs` | `POST /v1/commands`, `GET /v1/accounts/{user}`, `GET /v1/holds`, health/metrics |
-| BFF integration | `order_system/src/state.rs` | Replace direct `/write` calls with `PlaceIntent`/`CancelIntent`/`AmendIntent` + dispatcher; keep the engine client for the dispatcher; move the demo `leverages` metadata into the ledger order record so it survives a BFF replica change |
+| BFF integration | `order_system/src/state.rs` | Implemented for spot with `ledgerAddr`: `PlaceIntent`/bind and cancel/amend intents plus an inline dispatcher over gRPC `MatchEngineApi`; the ledger ingestor applies ordered events, and a `dispatcher` worker recovers committed intents. The `202` unknown-outcome response and `GET /demo/api/orders/{intent_id}` status polling are implemented; a durable dispatcher claim/lease remains |
 | Hold policy | Extract from `order_system/src/freeze.rs` into a pure `HoldPolicy` | Preview and enforcement must share one function |
 | Event ingestor | `ledger/src/ingest.rs` | `StreamEvents`/bridge cursor, ordered apply, dedupe |
 | Order intent/outbox | `ledger/src/intent.rs` | Atomic reserve + intent + outbox; state machine |
@@ -1592,7 +1692,7 @@ therefore tiered, and each tier has an explicit scaling mechanism.
 | Clearing service | Deployment | **Yes** (min 2, max = active targets + spare) | CPU / per-target event lag | Per-target lease; duplicates safe via ledger idempotency |
 | Order dispatcher | Inline + Deployment | **Yes** | Pending-outbox lag | Per-intent lease; duplicates safe via client id |
 | Ledger API / query | Deployment | **Yes** (min 2, max 10–20) | CPU / RPS / p99 | Stateless; forwards commands/reads to the core |
-| Ledger core | StatefulSet | **No** | CPU, fsync latency, queue depth (alert only) | Single writer or fixed Raft 3/5; vertical scale |
+| Ledger core | StatefulSet | **No** | CPU, fsync latency, queue depth (alert only) | Single writer or fixed Raft 3/5; vertical scale; add a user-range cell (D7) when saturated |
 | Projector | In-process task (phase 1) or Deployment | **No in-process; limited when extracted** | Projection lag | One active consumer per stream/partition; HPA only across disjoint seq partitions |
 | Reconciler | CronJob / singleton | **No** | schedule | One per cell; idempotent |
 | PostgreSQL | Operator / StatefulSet | **No** | storage/CPU | Vertical scale, read replicas, managed service |
@@ -1603,7 +1703,7 @@ therefore tiered, and each tier has an explicit scaling mechanism.
 1. **Never HPA the ledger core's replica count as a throughput lever.** A Deployment with
    `replicas: 1` and HPA max 1 is not autoscaling; a Raft group's membership is a consensus
    configuration change, not a CPU response. Use a bigger node, faster NVMe, group-commit tuning, or
-   a separate ledger group/cell when one writer saturates.
+   a separate user-range cell (D7) when one writer saturates.
 2. **HPA the API tier, not the state tier.** The ledger API replicas are stateless; adding one adds
    read/command-ingress capacity but not write serialization capacity.
 3. **Projector HPA is partition-scoped.** Multiple projector replicas must consume **disjoint**
@@ -1697,14 +1797,45 @@ HPA will not fix a saturated writer. The supported scale-out order is:
 1. **Batch more:** increase group-commit batch size/window; the apply is cheap, the fsync dominates.
 2. **Vertical:** more CPU per writer, faster NVMe, isolate the writer core.
 3. **Read scale:** add ledger API replicas; follower/lease reads if the Raft mode supports them.
-4. **Split the authority:** create a new ledger group for a **disjoint set of assets/cells**, not a
-   second writer for the same assets. Cross-group transfers become explicit treasury operations.
-5. **Do not** shard the same asset by user or symbol. That reintroduces the cross-user/cross-symbol
-   split this design exists to avoid.
+4. **Split by user range (D7):** create a new cell for a contiguous user range. Each cell is a
+   normal 3/5-voter Raft group with its own writer, journal and projector. A fill between two cells
+   is two idempotent postings, each consuming a pre-trade hold, with a per-cell clearing account;
+   the projector reconciles the clearing sub-accounts to zero per asset. This spreads the hot quote
+   asset because each user's quote balance is independent.
+5. **Do not** split by asset or symbol for throughput. A per-asset ledger makes every trade a
+   base/quote cross-shard transaction and puts the hot quote asset in one shard; a per-symbol ledger
+   fragments the shared quote balance and needs funding transfers or a global balance service.
+   Asset-domain cells are reserved for genuinely disjoint assets or regulatory boundaries, with
+   explicit treasury transfers.
 
-If the business requires a single global asset (e.g. USDT) at a scale beyond one writer, the honest
-answer is a bigger writer or a partitioned ledger with a cross-partition transfer protocol; HPA
-alone cannot provide it.
+**Cell key and routing.** Use a stored `user_id -> cell` mapping, not a pure hash, so a hot user can
+be moved to a dedicated cell and ranges can be split without rehashing everyone. Pair each cell with
+the order-system BFF shard that owns the same user range; the control plane already renders one BFF
+Deployment per range (`OrderSystem.spec.shards`), and the ledger adds the matching range config and
+one Raft group per cell. The BFF is stateless and can serve any user, so the ledger cell (or a thin
+router in front of it) is the component that enforces the range. The common path needs no global
+router: the BFF knows the user and sends `PlaceIntent` to that user's cell.
+
+**Cross-cell fill contract.** (1) The hold is committed in `PlaceIntent` before the outbox submits
+the order to the engine. (2) A hold is released only on a terminal engine event, never on a client
+cancel request. (3) Each posting is idempotent by `(engine_id, log_index, ordinal)`. (4) Each cell
+books its side against a per-cell clearing account; the projector checks `Σ user balances + clearing
+= 0` per asset. (5) A cell that is down catches up from the engine log, and its users cannot spend
+the held funds in the meantime. Internal transfers between users are the only true cross-cell
+transfer; use a pending/confirm workflow or a treasury account, off the fill path.
+
+**Event routing and retention.** Each cell's ingestor consumes every engine target and filters by a
+local `sequence -> order` index (a fill can name the local order in either `order_sequence` or
+`counterparty_sequence`). At a few cells, direct gRPC `StreamEvents` is fine. At many cells, put a
+durable bus (NATS JetStream/Kafka) in front of the engine, or add an engine event snapshot/replay
+path: the engine's event window is bounded, and a cell that lags past it cannot catch up. This is
+the main operational prerequisite for running many cells.
+
+**What would change the answer.** A single-asset custody/stablecoin ledger is naturally per asset.
+A derivatives venue may shard positions/margin per symbol with a central collateral account, while
+keeping spot balances account-sharded. A regulatory requirement for separate books per asset domain
+is a legal boundary, not a throughput shard. A requirement that maker and taker see a fill
+atomically in the same instant favors a single writer per cell and vertical scaling.
 
 ### 11.6 High-performance internal RPC and serialization
 
@@ -2095,7 +2226,9 @@ approval and a reason.
 
 1. **Cell vs global ledger:** one ledger per cell, or one global ledger for all cells? Cross-cell
    assets (USDT) and user movement need an explicit treasury transfer model. Recommendation: per cell
-   for v1, global only if a user can trade the same asset in multiple cells.
+   for v1; a user-range cell (D7) keeps a user's assets in one ledger. A control-plane cell boundary
+   is a separate decision; use a global ledger only if a user must trade the same asset in multiple
+   cells.
 2. **DB choice:** PostgreSQL is the default for the projection. Is there an existing managed
    Postgres, or should the control plane render one? ClickHouse can be added later for analytics;
    TDengine is not suitable for balances.

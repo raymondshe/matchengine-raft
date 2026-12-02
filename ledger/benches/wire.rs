@@ -12,6 +12,7 @@ use matchengine_ledger::types::OrderSide;
 use matchengine_ledger::wire::decode_command;
 use matchengine_ledger::wire::encode_command;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
 
 const ITERS: u64 = 2_000_000;
 
@@ -35,6 +36,16 @@ fn main() {
         hold_id: 0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111,
         hold_asset: 7,
         hold_amount: Fixed::from_units(3_750),
+        engine_order: {
+            let mut order = Order::new(
+                matchengine_raft::order_book::OrderSide::Buy,
+                Fixed::from_units(1_250),
+                Fixed::from_units(3),
+                0,
+            );
+            order.symbol_id = 1;
+            order
+        },
     };
     let fill = LedgerCommand::SettleFill {
         event: (1, 1_000_000, 0),

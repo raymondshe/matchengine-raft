@@ -62,7 +62,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 🦀 **match_engine** | Raft 复制、确定性撮合：订单簿、WAL/快照、gRPC Raft、事件日志、行情 feed 和运维控制台 | [`match_engine/README_CN.md`](./match_engine/README_CN.md) |
 | ☸️ **k8s_control_plane** | 面向单 symbol 引擎集群的 CRD 管理器、Lease 选举 operator、渲染器和 GUI | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | 独立的 Aeron/NATS/JSONL 消费端，提供 Binance 风格 WebSocket 行情和 TDengine 历史 K 线 | [`market_data_system/README.md`](./market_data_system/README.md) |
-| 🧾 **order_system** | 独立下单 WebUI，以及演示用冻结/结算估算 | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **order_system** | 无状态下单 BFF/WebUI，使用 gRPC 引擎/账本客户端，可选账本冻结强制执行 | [`order_system/README.md`](./order_system/README.md) |
 | 🧾 **ledger** | Raft 复制的内存资产账本：复式账户、冻结、gRPC `Submit`/`GetAccount`、快照与节点二进制 | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | 纯 React/TS 的 Binance 风格现货终端：订单簿、成交、K 线和下单票据，经 nginx 部署 | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
@@ -103,6 +103,10 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 Raft 节点间 RPC 使用 gRPC，端口为 HTTP 端口 + 1000；公共应用和管理 API 仍在 `--http-addr` 上，
 Raft RPC 不属于 HTTP JSON API。
 
+Peer-to-peer Raft RPC、可信服务 `MatchEngineApi` 与 `EventService` 流都使用 gRPC（HTTP 端口 + 1000）；
+公开 JSON 应用/管理 API 仍在 `--http-addr`。下单 BFF 与 clearing worker 使用 gRPC；
+`MATCHENGINE_HTTP_WRITES=0` 可关闭 JSON 下单写路由。
+
 设置 `RAFT_CORE_WORKERS` 为正数可让 OpenRaft 的 RaftCore 和状态机 worker 运行在独立的
 `raft-worker` 多线程 runtime 上，与 HTTP、gRPC 和行情任务隔离；未设置或 `0` 时仍使用共享 runtime。
 
@@ -135,16 +139,17 @@ publication；JSONL sink 仍可用于调试。
 - **面向真实负载的快照策略**：每 100,000 条 apply，或有新条目时每 30 分钟一次，可用 `--snapshot-interval-ms` 调整。
 - **快照 + WAL 尾部恢复**：恢复最新快照、事件窗口与幂等 map，仅重放更新的日志条目。
 - **gRPC 复制**：双向 `stream_append`、分块快照传输、Pre-Vote 选举、领导权转移和每 peer 独立通道。
+- **可信服务 gRPC 应用 API**：`Write`、`Read`、`Events`、`EventsStatus` 和 `NodeStatus`；下单系统与 clearing worker 使用 gRPC 而不是 JSON 写/读路由，`MATCHENGINE_HTTP_WRITES=0` 可关闭 HTTP 下单路径。
 
 **🔌 API 与行情**
 - **持久撮合事件 feed**：`POST /events` 支持游标分页、长轮询（`wait_ms`）、保留上限、`client_order_id` 幂等、gRPC `StreamEvents` 流和参考 MQ bridge sidecar；重试安全。
 - **确定性行情 feed**：leader 门控、shadow book、BBO、深度快照/增量、生命周期事件、OHLC K 线和紧凑二进制 wire 格式（含参考解码器）。feature 门控的 **Aeron** 出口在 2001–2007 流发布，每流一个独占 publication，带空闲 STATUS 心跳和 stream-2010 快照请求通道。
 - **独立行情系统** [`market_data_system/`](./market_data_system/)：经 Aeron/JSONL 消费 feed，提供 Binance 风格 WebSocket。单实例通过共享 hub 服务多个 symbol；连接维护订阅集合，用实时 `UNSUBSCRIBE`/`SUBSCRIBE` 切换 symbol，可水平扩展而不增加引擎负担。迟到订阅者向引擎请求即时快照；`/ready` 也会因缺少帧/心跳而超时。
 - **灵活读一致性**：本地 `/read`、线性一致 leader 读和 follower 读。leader 一致路径默认使用 OpenRaft 调用侧 lease 缓存（`local_lease`），再走核心 lease 路径，lease 过期时回退 `ReadIndex`；`--read-policy read_index` 强制新的 quorum 往返，`lease` 保留核心路径。四节点实测相较核心 lease 路径，读吞吐高 11–36%，64 读者 p50/p99 低约 40%。lease read 要求时钟漂移有界（NTP/PTP）；`/read-policy/status` 报告命中与回退。
-- **leader 感知 Rust 客户端**：跟踪并转发请求到当前 leader，超时/瞬时重试/退避可配置，错误类型区分 API 与无 leader；重试为 at-least-once，幂等写入请使用 `client_order_id`。
+- **leader 感知客户端**：下单 BFF 的 gRPC 客户端跟随 `leader-id`/`leader-addr` 元数据并重试；`MatchEngineClient` 仍保留 HTTP 兼容路径。重试为 at-least-once，幂等写入请使用 `client_order_id`。
 - **运维 API**：初始化、成员变更、metrics、事件状态与行情状态。
 - **批量写入** `POST /write_batch`：多个请求合并为一个 Raft entry 和一次 WAL append，每个请求独立 sequence，事件 ordinal 连续。
-- **关注 P99 的写入准入**：每节点默认限制 1,024 个并发 `/write` 与 `/write_batch`，超出返回 `429`，并在 `/admission/status` 暴露当前/峰值/准入/拒绝计数。
+- **关注 P99 的写入准入**：每节点默认限制 1,024 个并发 JSON 与 gRPC 写入，超出返回 `429`/`RESOURCE_EXHAUSTED`，并在 `/admission/status` 暴露当前/峰值/准入/拒绝计数。
 
 **🧾 资产账本（早期实现）**
 - **内存复式状态**：存款、取款、冻结、释放、转账与订单 intent；用户 available/held 不允许为负，每种资产合计为零。
@@ -235,6 +240,7 @@ README 中。
 - **订单 intent 与 outbox**：`PlaceIntent` 在一个 Raft entry 内冻结最坏情况资金、创建订单 intent 并写入提交 outbox。`CancelIntent`/`AmendIntent`、绑定/拒绝/过期与 `SettleFill` 完成生命周期；成交同时结算 maker/taker、手续费与部分成交，并按 `(engine_id, log_index, ordinal)` 去重。
 - **引擎事件消费与批量结算**：结算 ingestor 按 `(log_index, ordinal)` 读取引擎 `StreamEvents`，把精确成交转换为紧凑事件，每页提交一个原子 `ApplyEngineEvents`。cursor 与记账同 entry 持久化；未知 sequence 或溢出字段会阻塞该页而不是跳过。clearing 可提交带 settlement id 的 `SettleBatch`。
 - **二进制内部 API**：gRPC `Submit`、`GetAccount`、`GetOrder`、`GetOrderBySequence`、`GetCursor` 和 `PendingOutbox` 携带带版本的 postcard payload；ID 定宽、成功响应无 `String`，JSON 只保留在外部 BFF/UI 边界。
+- **下单强制执行**：下单 BFF 可为现货调用 `PlaceIntent` 冻结资金，经 gRPC `MatchEngineApi` 派发并绑定引擎 sequence；撤单/改单记录 intent，改单被拒释放其 delta，账本事件 ingestor 按序应用事件；BFF 崩溃后由 dispatcher 恢复已提交 intent。两个客户端均为 gRPC。
 - **数据库设计为投影**：journal/snapshot 是财务事实来源；异步 PostgreSQL projector 是下一阶段，不是下单路径的前置条件。
 - **现在可运行**：节点二进制同时提供 Raft 与 API 监听，并支持单节点/多投票成员初始化。
 
@@ -324,7 +330,7 @@ manager GUI 的**撮合引擎**视图：在线 `fx-eu-01` shard 托管 `eurusd` 
 
 ## 🔒 安全与部署边界
 
-HTTP API 和 gRPC Raft 监听器（HTTP 端口 + 1000）按设计是**明文且无认证**的。这是内部撮合引擎，
+HTTP API 和 gRPC 监听器（HTTP 端口 + 1000，含 Raft、`MatchEngineApi` 与事件流）按设计是**明文且无认证**的。这是内部撮合引擎，
 不是面向公网的网关：只应运行在回环或可信私有网络，防火墙保护两个端口，并在前面的网关终止 TLS
 和客户端认证。TLS/mTLS 和 API 认证刻意不在本进程实现，因为对内部接口只会增加延迟。
 
@@ -406,7 +412,7 @@ payload/purge、async WAL 或 thin LTO，它们都没有超过默认配置。详
 ## 📚 文档与测试
 
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。
-- [API](./docs/zh-CN/API.md) — HTTP 应用/管理路由和 gRPC Raft 服务。
+- [API](./docs/zh-CN/API.md) — HTTP 应用/管理路由、gRPC Raft 服务与 `MatchEngineApi`。
 - [存储](./docs/zh-CN/STORAGE.md) — WAL、快照、恢复和转储工具。
 - [撮合](./docs/MATCHING.md) — 订单类型和改单规则。
 - [事件交付](./docs/MATCH_RESULTS.md) — 事件、游标和幂等。

@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -13,6 +14,7 @@ use crate::api::pb::OutboxRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
+use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
 use crate::types::LedgerResponse;
@@ -68,16 +70,40 @@ pub struct LedgerClient {
 
 impl LedgerClient {
     pub async fn connect(addr: SocketAddr) -> Result<Self, ClientError> {
-        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
-            .map_err(|error| ClientError::Transport(error.to_string()))?;
+        Self::connect_uri(&addr.to_string()).await
+    }
+
+    /// Connects to a ledger endpoint expressed as `host:port` or an
+    /// `http(s)://` URI. Unlike [`Self::connect`], this accepts Kubernetes
+    /// service DNS names.
+    pub async fn connect_uri(uri: &str) -> Result<Self, ClientError> {
+        let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
         let channel = endpoint
             .connect()
             .await
             .map_err(|error| ClientError::Transport(error.to_string()))?;
-        Ok(Self {
-            inner: LedgerApiClient::new(channel),
+        Ok(Self::from_channel(channel))
+    }
+
+    /// Creates a lazy channel. The first RPC opens the connection; callers can
+    /// build a client from synchronous startup code.
+    pub fn connect_lazy(addr: SocketAddr) -> Result<Self, ClientError> {
+        Self::connect_lazy_uri(&addr.to_string())
+    }
+
+    /// Lazy variant of [`Self::connect_uri`].
+    pub fn connect_lazy_uri(uri: &str) -> Result<Self, ClientError> {
+        let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
+        Ok(Self::from_channel(endpoint.connect_lazy()))
+    }
+
+    fn from_channel(channel: Channel) -> Self {
+        Self {
+            inner: LedgerApiClient::new(channel)
+                .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_MESSAGE_SIZE),
             encode_buffer: Vec::with_capacity(64),
-        })
+        }
     }
 
     pub async fn submit(&mut self, command: &LedgerCommand) -> Result<LedgerResponse, ClientError> {
@@ -91,11 +117,29 @@ impl LedgerClient {
         decode_response(&response.into_inner().response).map_err(ClientError::Wire)
     }
 
+    /// Submits a command through a cloned tonic client. Unlike [`Self::submit`],
+    /// this takes `&self`, so one BFF can issue concurrent requests without a
+    /// process-wide mutex. The small command buffer is allocated per call.
+    pub async fn submit_shared(
+        &self,
+        command: &LedgerCommand,
+    ) -> Result<LedgerResponse, ClientError> {
+        let mut buffer = Vec::with_capacity(64);
+        encode_command(command, &mut buffer)?;
+        let mut inner = self.inner.clone();
+        let response = inner.submit(SubmitRequest { command: buffer }).await?;
+        decode_response(&response.into_inner().response).map_err(ClientError::Wire)
+    }
+
     pub async fn account(&mut self, user: u64, asset: u32) -> Result<AccountView, ClientError> {
-        let response = self
-            .inner
-            .get_account(AccountRequest { user, asset })
-            .await?;
+        self.account_shared(user, asset).await
+    }
+
+    /// Shared-client variant for concurrent balance reads. The BFF polls the
+    /// terminal's base/quote balances without taking a process-wide mutex.
+    pub async fn account_shared(&self, user: u64, asset: u32) -> Result<AccountView, ClientError> {
+        let mut inner = self.inner.clone();
+        let response = inner.get_account(AccountRequest { user, asset }).await?;
         decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
     }
 
@@ -104,8 +148,17 @@ impl LedgerClient {
         target: u64,
         sequence: u64,
     ) -> Result<Option<OrderView>, ClientError> {
-        let response = self
-            .inner
+        self.order_by_sequence_shared(target, sequence).await
+    }
+
+    /// Shared-client variant for concurrent BFF reads.
+    pub async fn order_by_sequence_shared(
+        &self,
+        target: u64,
+        sequence: u64,
+    ) -> Result<Option<OrderView>, ClientError> {
+        let mut inner = self.inner.clone();
+        let response = inner
             .get_order_by_sequence(SequenceRequest { target, sequence })
             .await?;
         decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
@@ -127,13 +180,15 @@ impl LedgerClient {
     }
 
     pub async fn order(&mut self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
-        encode_value(&order_id, &mut self.encode_buffer)?;
-        let response = self
-            .inner
-            .get_order(OrderRequest {
-                order_id: self.encode_buffer.clone(),
-            })
-            .await?;
+        self.order_shared(order_id).await
+    }
+
+    /// Shared-client variant for concurrent BFF status reads.
+    pub async fn order_shared(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
+        let mut buffer = Vec::with_capacity(16);
+        encode_value(&order_id, &mut buffer)?;
+        let mut inner = self.inner.clone();
+        let response = inner.get_order(OrderRequest { order_id: buffer }).await?;
         decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
     }
 
@@ -156,6 +211,16 @@ impl LedgerClient {
             .map(ToOwned::to_owned);
         (id, addr)
     }
+}
+
+fn endpoint(uri: &str) -> Result<Endpoint, ClientError> {
+    let uri = uri.trim();
+    let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        uri.to_string()
+    } else {
+        format!("http://{uri}")
+    };
+    Endpoint::from_shared(uri).map_err(|error| ClientError::Transport(error.to_string()))
 }
 
 /// Re-exported for callers that build commands from a wire payload.

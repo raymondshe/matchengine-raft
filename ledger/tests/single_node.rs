@@ -16,6 +16,7 @@ use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::Outcome;
 use matchengine_ledger::network::NoopNetworkFactory;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
 
@@ -67,6 +68,16 @@ async fn wait_for_leader(raft: &LedgerRaft) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("ledger did not elect itself");
+}
+
+fn engine_order(side: matchengine_ledger::types::OrderSide, price: i128, volume: i128) -> Order {
+    let side = match side {
+        matchengine_ledger::types::OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+        matchengine_ledger::types::OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+    };
+    let mut order = Order::new(side, Fixed::from_units(price), Fixed::from_units(volume), 0);
+    order.symbol_id = 1;
+    order
 }
 
 async fn write(raft: &LedgerRaft, command: LedgerCommand) -> matchengine_ledger::Response {
@@ -284,6 +295,7 @@ async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
         hold_id: 6_000,
         hold_asset: 2,
         hold_amount: Fixed::from_units(1_000),
+        engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 10),
     };
     let buy_response = client.submit(&buy).await.unwrap();
     assert!(matches!(
@@ -310,6 +322,7 @@ async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
         hold_id: 6_001,
         hold_asset: 1,
         hold_amount: Fixed::from_units(10),
+        engine_order: engine_order(matchengine_ledger::types::OrderSide::Sell, 100, 10),
     };
     assert!(client.submit(&sell).await.unwrap().is_ok());
 
@@ -458,6 +471,7 @@ async fn grpc_ingests_engine_events_and_restores_the_cursor() {
                     hold_id: order_id + 1_000,
                     hold_asset,
                     hold_amount: Fixed::from_units(hold_amount),
+                    engine_order: engine_order(side, 100, 10),
                 })
                 .await
                 .unwrap()

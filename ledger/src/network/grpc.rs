@@ -60,7 +60,7 @@ use pb::ledger_raft_service_client::LedgerRaftServiceClient;
 use pb::ledger_raft_service_server::LedgerRaftService;
 use pb::ledger_raft_service_server::LedgerRaftServiceServer;
 
-const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SNAPSHOT_CHUNK_SIZE: usize = 256 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 

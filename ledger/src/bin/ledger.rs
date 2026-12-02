@@ -85,9 +85,14 @@ async fn main() -> anyhow::Result<()> {
 
     let config = openraft::Config {
         cluster_name: "ledger".to_string(),
-        election_timeout_min: 300,
-        election_timeout_max: 600,
-        heartbeat_interval: 100,
+        // Same production profile as the engine: a 500 ms heartbeat with a
+        // 500 ms minimum gap and 1.5-3 s elections. openraft requires
+        // `heartbeat_interval + heartbeat_min_interval + tick <
+        // election_timeout_min`, so the short 300 ms election window used by
+        // the unit tests cannot carry `heartbeat_min_interval`.
+        election_timeout_min: 1500,
+        election_timeout_max: 3000,
+        heartbeat_interval: 500,
         heartbeat_min_interval: Some(500),
         enable_pre_vote: Some(true),
         snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(opt.snapshot_logs),
@@ -134,13 +139,21 @@ async fn main() -> anyhow::Result<()> {
                 members.insert(id, BasicNode::new(addr.to_string()));
             }
         }
-        raft.initialize(members)
+        if raft
+            .is_initialized()
             .await
-            .context("initialize ledger cluster")?;
-        println!(
-            "ledger initialized with {} voters",
-            opt.members.len().max(1)
-        );
+            .context("read ledger raft state")?
+        {
+            println!("ledger already initialized; keeping the durable membership");
+        } else {
+            raft.initialize(members)
+                .await
+                .context("initialize ledger cluster")?;
+            println!(
+                "ledger initialized with {} voters",
+                opt.members.len().max(1)
+            );
+        }
     }
 
     anyhow::ensure!(

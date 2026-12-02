@@ -20,6 +20,7 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY ledger ./ledger
 COPY order_system ./order_system
 
 RUN cargo build --release --locked \

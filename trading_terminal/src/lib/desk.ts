@@ -6,6 +6,7 @@
 // happy (Origin host == proxied Host).
 
 import type {
+  DeskAssets,
   DeskBackends,
   DeskEventPage,
   DeskState,
@@ -64,6 +65,13 @@ export function getState(target: string, depth = 20, userId?: number): Promise<D
   const user = userId === undefined ? "" : `&user_id=${encodeURIComponent(String(userId))}`;
   return fetchJSON<DeskState>(
     `/demo/api/state?depth=${depth}&target=${encodeURIComponent(target)}${user}`,
+  );
+}
+
+/** Ledger-backed balances for the terminal wallet and ticket `Avbl` line. */
+export function getAssets(target: string, userId: number): Promise<DeskAssets> {
+  return fetchJSON<DeskAssets>(
+    `/demo/api/assets?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
   );
 }
 

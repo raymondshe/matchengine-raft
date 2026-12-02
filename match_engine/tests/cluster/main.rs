@@ -13,6 +13,7 @@ mod test_failure;
 mod test_feature_matrix;
 mod test_fee_assets;
 mod test_fees;
+mod test_grpc_app;
 mod test_health;
 mod test_late_join;
 mod test_leadership;
