@@ -1933,6 +1933,239 @@ fn tempdir() -> TempDir {
     TempDir(path)
 }
 
+/// Submission records for live orders survive the general dedupe window, so a
+/// late dispatcher retry still resolves to the original engine sequence.
+#[tokio::test]
+async fn live_submission_records_are_pinned_and_dead_ones_evicted() {
+    use crate::match_result::MemorySink;
+    use crate::order_book::Order;
+    use crate::order_book::OrderSide;
+    use crate::order_book::TimeInForce;
+    use openraft::Entry;
+    use openraft::EntryPayload;
+    use openraft::alias::EntryOf;
+
+    fn entry(
+        index: u64,
+        payload: EntryPayloadOf<MatchEngineTypeConfig>,
+    ) -> EntryOf<MatchEngineTypeConfig> {
+        Entry {
+            log_id: log_id(1, index),
+            payload,
+        }
+    }
+
+    fn place(index: u64, order: Order, client_id: &str) -> EntryResponder<MatchEngineTypeConfig> {
+        (
+            entry(
+                index,
+                EntryPayload::Normal(MatchEngineRequest::place_with_client_id(order, client_id)),
+            ),
+            None,
+        )
+    }
+
+    let dir = tempdir();
+    let mut store = StateMachineStore::<MatchEngineTypeConfig>::open_with_limits(
+        dir.path(),
+        Arc::new(MemorySink::new()),
+        None,
+        1,
+        2,
+    )
+    .await
+    .unwrap();
+
+    let mut dead1 = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    dead1.tif = TimeInForce::Ioc;
+    let live = Order::new(OrderSide::Buy, 100.0, 1.0, 0);
+    let mut dead2 = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    dead2.tif = TimeInForce::Ioc;
+    store
+        .apply(futures::stream::iter(vec![
+            Ok(place(1, dead1, "dead1")),
+            Ok(place(2, live, "live")),
+            Ok(place(3, dead2, "dead2")),
+        ]))
+        .await
+        .unwrap();
+
+    let content = store.to_content().await;
+    assert_eq!(2, content.submissions.len());
+    assert_eq!(1, content.submissions_evicted);
+    let keys: Vec<&str> = content
+        .submissions
+        .iter()
+        .map(|record| record.client_order_id.as_ref())
+        .collect();
+    assert!(keys.contains(&"live"));
+    assert!(!keys.contains(&"dead1"), "the oldest dead record evicted");
+
+    // A retry with the retained live key must not place a second order.
+    let mut duplicate = Order::new(OrderSide::Sell, 50.0, 1.0, 0);
+    duplicate.tif = TimeInForce::Ioc;
+    store
+        .apply(futures::stream::iter(vec![Ok(place(4, duplicate, "live"))]))
+        .await
+        .unwrap();
+    let content = store.to_content().await;
+    assert_eq!(1, content.orders.len(), "the live order was not duplicated");
+    assert_eq!(3, content.sequence, "the duplicate consumed no sequence");
+
+    // A newer dead record evicts the previous dead one, not the live order.
+    let mut dead3 = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    dead3.tif = TimeInForce::Ioc;
+    store
+        .apply(futures::stream::iter(vec![Ok(place(5, dead3, "dead3"))]))
+        .await
+        .unwrap();
+    let content = store.to_content().await;
+    let keys: Vec<&str> = content
+        .submissions
+        .iter()
+        .map(|record| record.client_order_id.as_ref())
+        .collect();
+    assert!(keys.contains(&"live"));
+    assert!(!keys.contains(&"dead2"));
+    assert_eq!(2, content.submissions_evicted);
+    let live_sequence = content.orders[0].sequence;
+    let next_sequence = content.sequence;
+
+    {
+        let inner = store.inner().lock().await;
+        assert_eq!(
+            Some(live_sequence),
+            inner.submission("live").map(|record| record.order_sequence)
+        );
+        assert!(inner.submission("dead1").is_none());
+    }
+
+    // An evicted dead key is a new submission and gets a new sequence.
+    let mut retry = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    retry.tif = TimeInForce::Ioc;
+    store
+        .apply(futures::stream::iter(vec![Ok(place(6, retry, "dead1"))]))
+        .await
+        .unwrap();
+    let content = store.to_content().await;
+    assert_eq!(next_sequence + 1, content.sequence);
+    let retried = content
+        .submissions
+        .iter()
+        .find(|record| record.client_order_id.as_ref() == "dead1")
+        .expect("the retried key is a new retained submission");
+    assert_eq!(next_sequence, retried.order_sequence);
+    assert!(
+        content
+            .submissions
+            .iter()
+            .any(|record| record.client_order_id.as_ref() == "live")
+    );
+}
+
+/// Terminal submission records stay lookupable exactly while their entry is
+/// still in the retained event window; once the event is gone, the record can
+/// follow the normal bounded eviction path.
+#[tokio::test]
+async fn terminal_submission_records_track_event_retention() {
+    use crate::match_result::MemorySink;
+    use crate::order_book::Order;
+    use crate::order_book::OrderSide;
+    use crate::order_book::TimeInForce;
+    use openraft::Entry;
+    use openraft::EntryPayload;
+    use openraft::alias::EntryOf;
+
+    fn entry(
+        index: u64,
+        payload: EntryPayloadOf<MatchEngineTypeConfig>,
+    ) -> EntryOf<MatchEngineTypeConfig> {
+        Entry {
+            log_id: log_id(1, index),
+            payload,
+        }
+    }
+
+    fn keyed(index: u64, order: Order, client_id: &str) -> EntryResponder<MatchEngineTypeConfig> {
+        (
+            entry(
+                index,
+                EntryPayload::Normal(MatchEngineRequest::place_with_client_id(order, client_id)),
+            ),
+            None,
+        )
+    }
+
+    fn unkeyed(index: u64, order: Order) -> EntryResponder<MatchEngineTypeConfig> {
+        (
+            entry(
+                index,
+                EntryPayload::Normal(MatchEngineRequest::place(order)),
+            ),
+            None,
+        )
+    }
+
+    let dir = tempdir();
+    let mut store = StateMachineStore::<MatchEngineTypeConfig>::open_with_limits(
+        dir.path(),
+        Arc::new(MemorySink::new()),
+        None,
+        8,
+        1,
+    )
+    .await
+    .unwrap();
+
+    let mut dead1 = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    dead1.tif = TimeInForce::Ioc;
+    let live = Order::new(OrderSide::Buy, 100.0, 1.0, 0);
+    let mut dead2 = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    dead2.tif = TimeInForce::Ioc;
+    store
+        .apply(futures::stream::iter(vec![
+            Ok(keyed(1, dead1, "dead1")),
+            Ok(keyed(2, live, "live")),
+            Ok(keyed(3, dead2, "dead2")),
+        ]))
+        .await
+        .unwrap();
+    let content = store.to_content().await;
+    let keys: Vec<&str> = content
+        .submissions
+        .iter()
+        .map(|record| record.client_order_id.as_ref())
+        .collect();
+    assert!(
+        keys.contains(&"dead1") && keys.contains(&"dead2"),
+        "terminal records are retained while their events are retained"
+    );
+    assert!(keys.contains(&"live"));
+
+    // Push the oldest retained event past both terminal submissions.
+    let mut entries = Vec::new();
+    for index in 4..12 {
+        let mut order = Order::new(OrderSide::Buy, 100.0 - index as f64, 1.0, 0);
+        order.tif = TimeInForce::Ioc;
+        entries.push(Ok(unkeyed(index, order)));
+    }
+    let mut trigger = Order::new(OrderSide::Buy, 1.0, 1.0, 0);
+    trigger.tif = TimeInForce::Ioc;
+    entries.push(Ok(keyed(12, trigger, "trigger")));
+    store.apply(futures::stream::iter(entries)).await.unwrap();
+
+    let content = store.to_content().await;
+    let keys: Vec<&str> = content
+        .submissions
+        .iter()
+        .map(|record| record.client_order_id.as_ref())
+        .collect();
+    assert!(!keys.contains(&"dead1"));
+    assert!(!keys.contains(&"dead2"));
+    assert!(keys.contains(&"live"), "the live order stays pinned");
+    assert!(keys.contains(&"trigger"));
+}
+
 /// Events are replicated, bounded, paged and deduplicated by client id.
 #[tokio::test]
 async fn event_log_retains_pages_and_dedupes_submissions() {
@@ -2010,8 +2243,12 @@ async fn event_log_retains_pages_and_dedupes_submissions() {
     let content = store.to_content().await;
     assert_eq!(3, content.events.len(), "window is capped");
     assert_eq!(1, content.events_evicted);
-    assert_eq!(3, content.submissions.len(), "submission map is capped");
-    assert_eq!(1, content.submissions_evicted);
+    assert_eq!(
+        4,
+        content.submissions.len(),
+        "live submission records are pinned"
+    );
+    assert_eq!(0, content.submissions_evicted);
 
     let inner = store.inner().lock().await;
     assert_eq!(
@@ -2037,11 +2274,13 @@ async fn event_log_retains_pages_and_dedupes_submissions() {
     assert!(!has_more2);
     assert_eq!(MatchEventKind::Rested, page2[0].kind);
 
-    // An evicted client id is no longer deduplicated; it is a new submission.
+    // A live client id remains deduplicated even after the event window moved.
     drop(inner);
     let entries = futures::stream::iter(vec![Ok(place(6, OrderSide::Buy, 96.0, "a"))]);
     store.apply(entries).await.unwrap();
-    assert_eq!(5, store.to_content().await.orders.len());
+    let content = store.to_content().await;
+    assert_eq!(4, content.orders.len(), "the live id was not duplicated");
+    assert_eq!(4, content.sequence, "the duplicate consumed no sequence");
 }
 
 #[tokio::test]
@@ -2095,6 +2334,15 @@ async fn event_log_and_dedupe_survive_a_snapshot() {
     assert_eq!(1, content.sequence);
     assert_eq!(1, content.events.len());
     assert_eq!(1, content.submissions.len());
+    assert!(
+        reopened
+            .inner()
+            .lock()
+            .await
+            .submission("snapshot-id")
+            .is_some(),
+        "the submission lookup survives a snapshot restart"
+    );
 
     // The retry is still a duplicate after restarting from the snapshot.
     let mut store = reopened;

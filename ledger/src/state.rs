@@ -228,6 +228,8 @@ pub struct LedgerStats {
     /// This is the same clock the dispatcher uses to quarantine a record that
     /// may outlive the engine submission-dedupe window.
     pub outbox_oldest_lag_seqs: u64,
+    /// Replicated close-only target gates.
+    pub targets_close_only: usize,
     /// Active advisory dispatcher claims in this process.
     pub outbox_leases: usize,
 }
@@ -265,6 +267,7 @@ impl LedgerState {
             outbox_pending,
             outbox_quarantined,
             outbox_oldest_lag_seqs: oldest_pending.map_or(0, |seq| self.seq.saturating_sub(seq)),
+            targets_close_only: self.target_status.len(),
             outbox_leases: self.outbox_leases.len(),
         }
     }
@@ -1620,14 +1623,23 @@ impl LedgerState {
                 // the ingestor consumes the replicated event. In that case the
                 // previous mapping is already gone; resolve the same intent by
                 // its new sequence and apply the event idempotently.
+                // An amend for an order the ledger never bound carries no
+                // ledger-side postings; like Rested/Cancelled/Expired, ignore
+                // it so a legacy engine order cannot stall the whole target.
+                // A later fill for an unbound sequence still blocks.
                 let order_id = match self.sequence_order(target, previous_sequence) {
-                    Ok(order_id) => order_id,
-                    Err(LedgerErrorCode::UnknownSequence)
-                        if event.order_sequence != previous_sequence =>
-                    {
-                        self.sequence_order(target, event.order_sequence)?
+                    Ok(order_id) => Some(order_id),
+                    Err(LedgerErrorCode::UnknownSequence) => {
+                        match self.sequence_order(target, event.order_sequence) {
+                            Ok(order_id) => Some(order_id),
+                            Err(LedgerErrorCode::UnknownSequence) => None,
+                            Err(error) => return Err(error),
+                        }
                     }
                     Err(error) => return Err(error),
+                };
+                let Some(order_id) = order_id else {
+                    return Ok(());
                 };
                 let order = *self
                     .orders
@@ -3380,6 +3392,68 @@ mod tests {
         assert_eq!(order.price, Fixed::from_units(101));
         assert_eq!(order.engine_sequence, Some(11));
         assert_eq!(order.hold_amount, Fixed::from_units(1_010));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn unbound_amend_is_ignored_but_fill_still_blocks() {
+        let mut state = LedgerState::default();
+        let amended = EngineEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Amended,
+            order_sequence: 999,
+            counterparty_sequence: None,
+            previous_sequence: Some(998),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![amended]);
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 1,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+
+        let fill = EngineEvent {
+            event_id: EventId {
+                log_index: 2,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Fill,
+            order_sequence: 999,
+            counterparty_sequence: Some(997),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        };
+        let response = apply_events(&mut state, vec![fill]);
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::UnknownSequence
+            }
+        );
         state.validate().unwrap();
     }
 

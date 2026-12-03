@@ -146,11 +146,24 @@ discovery in `match-control` so each replica is a stable target. A single
 Service-DNS target would load-balance scrapes between leader and standby and
 make the counters appear to jump.
 
+### Ledger scrape
+
+The `LedgerService` renderer adds `prometheus.io/scrape=true`,
+`prometheus.io/port=<statusPort>` and `prometheus.io/path=/metrics` to every voter pod. The
+`match-ledger` Prometheus job discovers pods labelled `app.kubernetes.io/name=match-ledger` and
+scrapes the status listener directly (text exposition, no JSON bridge). Metrics include
+`ledger_targets_close_only`, `ledger_outbox_pending`, `ledger_outbox_quarantined`,
+`ledger_outbox_oldest_lag_seqs`, `ledger_outbox_leases`, `ledger_seq` and the Raft counters.
+Scraping all three voters is intentional: each exposes the same replicated state and a per-pod
+label makes a stale member visible.
+
 ### Alerts and dashboard
 
 `prometheus-rules` ConfigMap defines `BridgeScrapeFailed`, `MarketDataGap`,
 `MarketDataSymbolNotReady`, `OperatorLeaderless`, `OperatorReconcileFailures`,
-`OperatorSlowReconcile` and `EngineLeaderMissing`. HPA health itself has no
+`OperatorSlowReconcile`, `EngineLeaderMissing`, `LedgerNoLeader`, `LedgerTargetCloseOnly`,
+`LedgerOutboxQuarantined` and `LedgerOutboxLag`. `LedgerTargetCloseOnly` aggregates across voters
+so a replicated close-only gate produces one alert, not one per replica. HPA health itself has no
 Prometheus rule here: it is checked directly with `kubectl get hpa` because
 `metrics-server` does not expose HPA status as Prometheus samples in this lab.
 

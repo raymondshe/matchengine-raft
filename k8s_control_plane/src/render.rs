@@ -3111,6 +3111,11 @@ fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
             "template": {
                 "metadata": {
                     "labels": template_labels,
+                    "annotations": {
+                        "prometheus.io/scrape": "true",
+                        "prometheus.io/port": status.to_string(),
+                        "prometheus.io/path": "/metrics",
+                    },
                 },
                 "spec": {
                     "automountServiceAccountToken": false,

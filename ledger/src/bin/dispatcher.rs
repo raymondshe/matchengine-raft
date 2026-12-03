@@ -39,6 +39,11 @@ struct Opt {
     /// sequences behind the current applied sequence. 0 disables the guard.
     #[arg(long, default_value_t = 100_000)]
     quarantine_after_seqs: u64,
+    /// Compare each target's ledger cursor with the engine event window every
+    /// this many milliseconds and close a target that fell behind. 0 disables
+    /// the monitor.
+    #[arg(long, default_value_t = 5_000)]
+    retention_interval_ms: u64,
     /// Advisory outbox lease in milliseconds. It must outlive one engine
     /// dispatch attempt (three 5s RPC attempts) so another replica does not
     /// duplicate work while this one is still waiting.
@@ -94,6 +99,10 @@ async fn main() -> anyhow::Result<()> {
         "--lease-ms must be 1..=300000"
     );
     anyhow::ensure!(opt.grace_ms <= 60_000, "--grace-ms must be at most 60000");
+    anyhow::ensure!(
+        opt.retention_interval_ms <= 300_000,
+        "--retention-interval-ms must be at most 300000"
+    );
     anyhow::ensure!(opt.worker_id != Some(0), "--worker-id must be non-zero");
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
@@ -117,17 +126,19 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|error: DispatchError| anyhow::anyhow!(error))?
     .with_lease(worker_id, opt.lease_ms)
     .with_grace(opt.grace_ms)
-    .with_quarantine_after(opt.quarantine_after_seqs);
+    .with_quarantine_after(opt.quarantine_after_seqs)
+    .with_retention_interval(Duration::from_millis(opt.retention_interval_ms));
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms quarantine_after={}seqs",
+        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms quarantine_after={}seqs retention_interval={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
         dispatcher.worker_id(),
         opt.lease_ms,
         opt.grace_ms,
-        opt.quarantine_after_seqs
+        opt.quarantine_after_seqs,
+        opt.retention_interval_ms
     );
     dispatcher
         .run_until(async {
@@ -136,13 +147,15 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} quarantined={} failures={}",
+        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} recovered={} quarantined={} retention_closed={} failures={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
         stats.amended,
         stats.rejected,
+        stats.recovered,
         stats.quarantined,
+        stats.retention_closed,
         stats.failures
     );
     Ok(())

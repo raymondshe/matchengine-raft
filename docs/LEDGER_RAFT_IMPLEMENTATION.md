@@ -499,14 +499,19 @@ Rules for the hot path:
 - Only the leader proposes `SettleFill`; followers apply through Raft.
 - The cursor is part of `LedgerState`, updated in the same applied command as the settlement.
 - Dedupe by `(engine_id, log_index, ordinal)`; park out-of-order events; gap → `reconciling`.
-- A fill for an unknown order sequence is parked/quarantined, never guessed.
-- A cursor older than the engine's retained window is fatal and never skipped. The worker also
+- A fill for an unknown order sequence is parked/quarantined, never guessed. Unbound lifecycle
+  events (`Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired`, `Amended`) carry no postings
+  and are ignored, so a legacy engine order cannot stall the target.
+- A cursor older than the engine's retained window is fatal and never skipped. Any fatal page
+  error (expired cursor, unknown fill, overflow, invalid event or unexpected ledger response) also
   writes a replicated `SetTargetStatus { close_only: true }` gate in the same retry cycle; new
   `PlaceIntent`/`AmendIntent` commands then fail with `target_closed`, while `CancelIntent` still
-  works. The gate is retried every 30 s if an operator reopens it before the cursor is restored.
+  works. The gate is retried every 30 s if an operator reopens it before the cause is repaired.
   `ledger-cli close-target/open-target` and the console `target-status` action are the operator
-  path. The gate only fires while an ingestor is running: a down ingestor is a lag-alert problem,
-  not a gate problem.
+  path. The dispatcher also runs a retention monitor: every `--retention-interval-ms` (default 5 s)
+  it compares each ledger cursor with the target engine's `EventsStatus.oldest_event_id` and writes
+  the same close-only gate when the cursor is older, covering a stopped ingestor. Prometheus
+  scrapes `ledger_targets_close_only`, `ledger_outbox_*` and the ledger alert rules.
 
 ### 9.2 Dispatch
 
@@ -526,11 +531,15 @@ Rules for the hot path:
   crossing, `amend_would_cross`). The dispatcher rejects the submit/amend instead of binding or
   confirming it; the response `error` field alone is not sufficient.
 - Unknown result → retry with backoff; never release on timeout.
-- A Pending record that is at least `--quarantine-after-seqs` (default 100,000) ledger sequences
-  behind the applied head is not retried. The dispatcher writes `QuarantineOutbox`, the order
-  becomes `Unknown`, the hold stays reserved and the outbox row is `quarantined`. This keeps a
-  retry inside the engine's 262,144-entry submission-dedupe window even when other targets keep
-  advancing the ledger. A premature quarantine is fail-safe but manual: inspect the engine book,
+- A Pending Submit that is at least `--quarantine-after-seqs` (default 100,000) ledger sequences
+  behind the applied head first asks the engine for `submission:<intent-key>`. A retained record
+  is bound to its original sequence without another engine write; lookup errors stay retryable.
+  Only a definite miss is quarantined: the dispatcher writes `QuarantineOutbox`, the order becomes
+  `Unknown`, the hold stays reserved and the outbox row is `quarantined`. The engine pins
+  submission records for live orders, so this resolves the common crash-between-write-and-bind
+  case even after the general window moved on. Terminal records are retained while their entry is
+  still in the event window, so the lookup stays valid exactly as long as the terminal event can be
+  replayed. A premature quarantine is fail-safe but manual: inspect the engine book,
   then `rebind` the intent to the engine sequence if it exists, or `cancel-intent` to release the
   hold if it does not. The console shows the quarantined row; `/metrics` exposes
   `ledger_outbox_pending`, `ledger_outbox_quarantined` and `ledger_outbox_oldest_lag_seqs`.
@@ -802,7 +811,7 @@ the benchmark is stable.
 | Command/log compatibility | Versioned command envelope; no mixed-version log replay; coordinate breaking changes with a cluster migration |
 | Snapshot incompatibility | Versioned `MRLGSNAP`; reject older unsupported versions; staged validation |
 | Leader-local projector loses progress | `projected_seq` in DB; new leader/learner replays from it; idempotent `(seq, entry_no)` |
-| Engine dedupe window eviction | Prompt dispatch; stale-outbox quarantine at 100k ledger sequences with a retained hold; durable/time-based engine dedupe follow-up |
+| Engine dedupe window eviction | Prompt dispatch; live-order submission records pinned; stale submissions auto-bound by lookup; stale-outbox quarantine at 100k ledger sequences with a retained hold; terminal records still bounded |
 | Large command/snapshot memory | gRPC limits, chunked snapshot, admission caps, backpressure |
 | Raft write latency | Batch commands; group commit; dedicated runtime; 3 voters baseline |
 | HPA confusion | HPA only stateless tiers; core fixed; documented in the parent design §11.5 |

@@ -541,7 +541,7 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
     }
 
     /// Records a successful (or rejected) `Place` for idempotent retries.
-    fn record_submission(
+    pub(crate) fn record_submission(
         &mut self,
         client_order_id: &str,
         order_sequence: u64,
@@ -563,22 +563,53 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
     }
 
     fn trim_submissions(&mut self) {
-        while self.submission_order.len() > self.max_submissions {
-            let Some(old) = self.submission_order.pop_front() else {
-                break;
-            };
-            let still_current = self
-                .submissions
-                .get(&old.client_order_id)
-                .is_some_and(|current| {
-                    current.order_sequence == old.order_sequence
-                        && current.log_index == old.log_index
-                });
-            if still_current {
-                self.submissions.remove(&old.client_order_id);
-            }
-            self.submissions_evicted += 1;
+        // A record for an order that is still in the book or parked stops is
+        // the only durable link between the client idempotency key and the
+        // engine sequence. Never evict those: a dispatcher retry after the
+        // general window has moved on must still resolve to the same order.
+        // The small slack keeps the book scan off the hot path until the map
+        // is meaningfully over its configured budget.
+        let slack = self.max_submissions / 8;
+        if self.submission_order.len() <= self.max_submissions.saturating_add(slack) {
+            return;
         }
+        let live: std::collections::HashSet<u64> = self
+            .orderbook
+            .bids
+            .values()
+            .chain(self.orderbook.asks.values())
+            .chain(self.orderbook.stops.values())
+            .map(|order| order.sequence)
+            .collect();
+        // Keep terminal records while their entry is still in the retained
+        // event window: that is exactly the window in which a recovery worker
+        // can still replay the terminal event into the ledger.
+        let oldest_event_log = self.events.front().map(|event| event.event_id.log_index);
+        let mut drop_dead = self
+            .submission_order
+            .len()
+            .saturating_sub(self.max_submissions);
+        let mut retained = VecDeque::with_capacity(self.submission_order.len());
+        while let Some(old) = self.submission_order.pop_front() {
+            let event_retained = oldest_event_log.is_some_and(|oldest| old.log_index >= oldest);
+            if drop_dead > 0 && !event_retained && !live.contains(&old.order_sequence) {
+                let still_current =
+                    self.submissions
+                        .get(&old.client_order_id)
+                        .is_some_and(|current| {
+                            current.order_sequence == old.order_sequence
+                                && current.log_index == old.log_index
+                        });
+                if still_current {
+                    self.submissions.remove(&old.client_order_id);
+                }
+                self.submissions_evicted += 1;
+                drop_dead -= 1;
+            } else {
+                retained.push_back(old);
+            }
+        }
+        self.submission_order = retained;
     }
 
     /// Events retained for the entry that produced `record`, capped at the
@@ -669,6 +700,18 @@ impl<C: RaftTypeConfig> StateMachineStoreInner<C> {
 
     pub fn submissions_evicted(&self) -> u64 {
         self.submissions_evicted
+    }
+
+    /// Returns the retained idempotency record for a client order id.
+    ///
+    /// Records for live orders are pinned (see [`Self::trim_submissions`]), so
+    /// a dispatcher can recover the original engine sequence after the general
+    /// submission window has moved on. `None` means the id is not retained;
+    /// it does not prove the engine never saw it.
+    pub fn submission(&self, client_order_id: &str) -> Option<SubmissionRecord> {
+        self.submissions
+            .get(client_order_id)
+            .map(|record| (**record).clone())
     }
 
     pub fn event_retention_limit(&self) -> usize {

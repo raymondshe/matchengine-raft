@@ -61,10 +61,13 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
    post-only crossing, amend_would_cross); the dispatcher rejects the submit/amend instead of
    binding or confirming it, matching the inline BFF. A new record is deferred for `--grace-ms`
    (default 2 s) and the dispatcher re-reads the order's outbox state before dispatching; completed
-   outbox history is capped at 4,096. A record that falls `--quarantine-after-seqs` (default
-   100,000) behind the applied head is not retried: `QuarantineOutbox` marks it `quarantined` and
-   the order `Unknown`, retaining the hold until an operator rebinds the engine sequence or cancels
-   the intent. This keeps a retry inside the engine's 262,144-entry submission-dedupe window.
+   outbox history is capped at 4,096. A Submit that falls `--quarantine-after-seqs` (default
+   100,000) behind the applied head first looks up `submission:<intent-key>` on the engine; a
+   retained record is bound to its original sequence without another write. A definite miss is
+   quarantined: `QuarantineOutbox` marks it `quarantined` and the order `Unknown`, retaining the
+   hold until an operator rebinds or cancels it. The engine pins submission records for live
+   orders and keeps terminal records while their entry is still in the event window, so this
+   resolves the common crash-between-write-and-bind case.
    An amend binds the identity carried by the engine's
    `Amended` event: a same-price volume reduction keeps the resting sequence, while a price move
    re-inserts under a new one. The amend request's own `sequence` is never an order identity;
@@ -102,7 +105,8 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. An expired cursor also writes the replicated close-only gate for that target, so new
+  lost. Any fatal page error (expired cursor, unknown fill, overflow, invalid event, or an
+  unexpected ledger response) also writes the replicated close-only gate for that target, so new
   places/amends fail with `target_closed` while cancels continue; `ledger-cli open-target` reopens
   it only after reconciliation. A reconciler/dispatcher must bind the missing order, fund the
   account, or repair the target before the stream resumes.
@@ -110,9 +114,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
   leave earlier postings applied. The copy-on-write overlay is the performance follow-up.
-- **Lifecycle vs fills.** A `Rested`, `Triggered` or `Rejected` event for an order the ledger has not
-  bound is ignored (the dispatcher/outbox owns that intent). A fill, `Cancelled`, `Expired` or
-  `Amended` event for an unknown sequence blocks; it is never silently applied.
+- **Lifecycle vs fills.** A `Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired` or `Amended`
+  event for an order the ledger has not bound is ignored because it carries no ledger postings (the
+  dispatcher/outbox owns a matching intent). A fill for an unknown sequence still blocks; it is
+  never silently applied.
 
 ## Current slice
 
@@ -150,10 +155,16 @@ the postings, so a crash cannot advance the cursor without settling the page.
   draining them through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`,
   `cancel:<order_id>` and `amend:<order_id>` ids. The lease is process-local and not replicated;
   another replica can reclaim after expiry, and the deterministic ids keep a retry idempotent.
-  `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration and
-  `--quarantine-after-seqs` sets the stale-outbox threshold (0 disables it).
+  `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration,
+  `--quarantine-after-seqs` sets the stale-outbox threshold (0 disables it) and
+  `--retention-interval-ms` (default 5 s; 0 disables) closes a target whose ledger cursor is older
+  than the engine's retained event window even if the ingestor is stopped.
 - `ledger-cli` for boundary administration: `deposit`, `seed` (top up a user range to a target
-  balance per asset), `account`, `cursor`, `close-target` and `open-target`.
+  balance per asset), `account`, `cursor`, `close-target`, `open-target` and `resync`.
+  `resync --archive <events_bridge.jsonl> --target <t> --engine-id <e>` replays the durable
+  archive from the replicated cursor (or `--after log_index:ordinal`), skips duplicate lines and
+  validates every event through the live-ingestor conversion. Use `--dry-run` first; the target
+  remains close-only until an operator opens it after reconciliation.
 - Leader-aware `LedgerClient`: writes follow a follower's `ForwardToLeader` hint, re-dial the
   leader's API address and cache it. The API server maps the leader's Raft host to the cell's
   uniform API port, so a multi-voter API Service works without a leader-only selector. Reads can
@@ -386,7 +397,7 @@ src/api.rs                   internal gRPC ledger API
 src/client.rs                internal gRPC ledger client
 src/bin/ingestor.rs          standalone settlement ingestor
 src/bin/dispatcher.rs        standalone outbox recovery dispatcher
-src/bin/ledger-cli.rs        deposit/seed/account/cursor administration
+src/bin/ledger-cli.rs        deposit/seed/account/cursor/resync administration
 docker/k8s.Dockerfile        Linux image with all four binaries
 tests/single_node.rs         one-node Raft/restart/API/event tests
 tests/ingest_e2e.rs          real engine -> event stream -> ledger settlement

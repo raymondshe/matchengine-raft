@@ -410,6 +410,29 @@ where
         self.cursor = cursor;
     }
 
+    /// Publishes the close-only gate for a fatal page error. Transport and
+    /// ledger-availability errors are not fatal data errors and do not call
+    /// this. Re-publishing is throttled so a retry loop does not add a Raft
+    /// entry on every backoff tick.
+    async fn mark_close_only(&mut self, reason: &str) {
+        let recheck = self
+            .close_only_marked_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if !recheck {
+            return;
+        }
+        match self.ledger.set_close_only(self.config.target, reason).await {
+            Ok(()) => self.close_only_marked_at = Some(Instant::now()),
+            Err(mark_error) => {
+                warn!(
+                    target = self.config.target,
+                    %mark_error,
+                    "failed to publish close-only gate for a stalled ingest"
+                );
+            }
+        }
+    }
+
     /// Fetches and applies at most one page.
     pub async fn run_once(&mut self) -> Result<IngestReport, IngestError> {
         let after = self.cursor;
@@ -430,25 +453,7 @@ where
         {
             self.stats.failures = self.stats.failures.saturating_add(1);
             let error = IngestError::CursorExpired { cursor, oldest };
-            let recheck = self
-                .close_only_marked_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
-            if recheck {
-                match self
-                    .ledger
-                    .set_close_only(self.config.target, &error.to_string())
-                    .await
-                {
-                    Ok(()) => self.close_only_marked_at = Some(Instant::now()),
-                    Err(mark_error) => {
-                        warn!(
-                            target = self.config.target,
-                            %mark_error,
-                            "failed to publish close-only gate for an expired cursor"
-                        );
-                    }
-                }
-            }
+            self.mark_close_only(&error.to_string()).await;
             return Err(error);
         }
         self.close_only_marked_at = None;
@@ -474,6 +479,7 @@ where
                 Ok(event) => events.push(event),
                 Err(error) => {
                     self.stats.failures = self.stats.failures.saturating_add(1);
+                    self.mark_close_only(&error.to_string()).await;
                     return Err(error);
                 }
             }
@@ -503,13 +509,15 @@ where
             } => (applied, skipped, cursor),
             crate::types::LedgerOutcome::Rejected { code } => {
                 self.stats.failures = self.stats.failures.saturating_add(1);
-                return Err(IngestError::Rejected(code));
+                let error = IngestError::Rejected(code);
+                self.mark_close_only(&error.to_string()).await;
+                return Err(error);
             }
             other => {
                 self.stats.failures = self.stats.failures.saturating_add(1);
-                return Err(IngestError::Ledger(format!(
-                    "unexpected ledger response: {other:?}"
-                )));
+                let error = IngestError::Ledger(format!("unexpected ledger response: {other:?}"));
+                self.mark_close_only(&error.to_string()).await;
+                return Err(error);
             }
         };
 
@@ -956,6 +964,14 @@ mod tests {
             ingestor.ledger.state.order(100).unwrap().filled_volume,
             Fixed::ZERO
         );
+        let status = ingestor
+            .ledger
+            .state
+            .target_status()
+            .get(&1)
+            .expect("fatal ingest errors close the target");
+        assert!(status.close_only);
+        assert!(status.reason.contains("notional_overflow"));
     }
 
     #[tokio::test]
@@ -980,6 +996,14 @@ mod tests {
             ingestor.ledger.state.held(7, QUOTE),
             Fixed::from_units(1_000)
         );
+        let status = ingestor
+            .ledger
+            .state
+            .target_status()
+            .get(&1)
+            .expect("fatal ingest errors close the target");
+        assert!(status.close_only);
+        assert!(status.reason.contains("unknown_sequence"));
     }
 
     #[tokio::test]

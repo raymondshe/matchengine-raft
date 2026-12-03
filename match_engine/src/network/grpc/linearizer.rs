@@ -57,11 +57,13 @@ async fn leader_client(raft_addr: &str) -> Result<Client, Status> {
 /// fetches the leader's linearizer over gRPC, reconstructs it, and waits for the
 /// local state machine to catch up. No linearizer is cached across writes.
 pub async fn ensure_ready(app: &MatchEngineApp, path: ReadPath) -> Result<(), Status> {
-    let mut last_status = Status::unavailable("no leader available");
+    // A just-started follower can learn the leader before it applies the
+    // membership entry. Treat that as a short retryable window instead of
+    // failing a legitimate follower read; a leader change is handled the same
+    // way.
+    let deadline = std::time::Instant::now() + Duration::from_millis(200);
 
-    // A leadership change between reading metrics and the remote call is
-    // expected; retry once against the refreshed view.
-    for _ in 0..2 {
+    loop {
         let metrics = app.raft.metrics().borrow_watched().clone();
         if metrics.current_leader == Some(app.id) {
             let ret = app
@@ -78,26 +80,34 @@ pub async fn ensure_ready(app: &MatchEngineApp, path: ReadPath) -> Result<(), St
         }
 
         let Some(leader_id) = metrics.current_leader else {
-            last_status = Status::unavailable("no leader available");
+            if std::time::Instant::now() >= deadline {
+                return Err(Status::unavailable("no leader available"));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
         let Some(node) = metrics.membership_config.membership().get_node(&leader_id) else {
-            last_status =
-                Status::unavailable(format!("leader node {leader_id} is not in the membership"));
+            if std::time::Instant::now() >= deadline {
+                return Err(Status::unavailable(format!(
+                    "leader node {leader_id} is not in the membership"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
         let leader_raft_addr = raft_addr_from_http(&node.addr).map_err(Status::internal)?;
         match fetch_and_wait(app, &leader_raft_addr).await {
             Ok(()) => return Ok(()),
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
-                last_status = status;
+                if std::time::Instant::now() >= deadline {
+                    return Err(status);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             }
             Err(status) => return Err(status),
         }
     }
-
-    Err(last_status)
 }
 
 async fn fetch_and_wait(app: &MatchEngineApp, leader_raft_addr: &str) -> Result<(), Status> {

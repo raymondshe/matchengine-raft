@@ -204,6 +204,7 @@ fn metrics_text(
          ledger_outbox_pending {outbox_pending}\n\
          ledger_outbox_quarantined {outbox_quarantined}\n\
          ledger_outbox_oldest_lag_seqs {outbox_oldest_lag_seqs}\n\
+         ledger_targets_close_only {targets_close_only}\n\
          ledger_outbox_leases {outbox_leases}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
@@ -215,6 +216,7 @@ fn metrics_text(
         outbox_pending = stats.outbox_pending,
         outbox_quarantined = stats.outbox_quarantined,
         outbox_oldest_lag_seqs = stats.outbox_oldest_lag_seqs,
+        targets_close_only = stats.targets_close_only,
         outbox_leases = stats.outbox_leases,
     )
 }

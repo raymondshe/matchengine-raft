@@ -329,6 +329,148 @@ async fn grpc_api_submits_commands_and_queries_accounts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ledger_cli_resync_replays_a_bridge_archive() {
+    use matchengine_raft::match_result::EventId;
+    use matchengine_raft::match_result::MatchEvent;
+    use matchengine_raft::match_result::MatchEventKind;
+    use matchengine_raft::order_book::MatchErrors;
+    use matchengine_raft::order_book::OrderSide;
+    use matchengine_raft::order_book::VolumeUnit;
+
+    fn rested(log_index: u64, sequence: u64) -> MatchEvent {
+        MatchEvent {
+            event_id: EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: MatchEventKind::Rested,
+            order_sequence: sequence,
+            side: OrderSide::Buy,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            quote_volume: Fixed::ZERO,
+            volume_unit: VolumeUnit::Base,
+            taker_fee_asset: None,
+            maker_fee_asset: None,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+            error: MatchErrors::NONE,
+            reason: None,
+        }
+    }
+
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let mut client = matchengine_ledger::client::LedgerClient::connect(api.addr)
+        .await
+        .unwrap();
+
+    let archive = dir.join("bridge.jsonl");
+    let lines = [rested(1, 10), rested(2, 11)]
+        .iter()
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&archive, format!("{lines}\n")).unwrap();
+
+    // Dry-run validates the archive without moving the cursor.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ledger-cli"))
+        .args([
+            "--addr",
+            &api.addr.to_string(),
+            "resync",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--target",
+            "1",
+            "--engine-id",
+            "1",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "resync dry-run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(None, client.cursor(1, 1).await.unwrap());
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ledger-cli"))
+        .args([
+            "--addr",
+            &api.addr.to_string(),
+            "resync",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--target",
+            "1",
+            "--engine-id",
+            "1",
+            "--batch",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "resync failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        Some(EventId {
+            log_index: 2,
+            ordinal: 0
+        }),
+        client.cursor(1, 1).await.unwrap()
+    );
+
+    // Replaying the same archive is a no-op: the reader starts at the ledger
+    // cursor and submits nothing.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ledger-cli"))
+        .args([
+            "--addr",
+            &api.addr.to_string(),
+            "resync",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--target",
+            "1",
+            "--engine-id",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "second resync failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        Some(EventId {
+            log_index: 2,
+            ordinal: 0
+        }),
+        client.cursor(1, 1).await.unwrap()
+    );
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grpc_intent_lifecycle_settles_a_fill_and_survives_snapshot_restart() {
     let dir = unique_dir();
     let harness = open(dir.clone()).await;

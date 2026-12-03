@@ -485,6 +485,28 @@ fn grpc_follower_reads_and_event_streams_anchor_on_the_leader() {
             .unwrap();
 
         let follower = (1..=3u64).find(|id| *id != leader).unwrap();
+        // The test only waits for some node to see a leader. Wait for the
+        // chosen follower to apply the initialized membership too; otherwise
+        // this exercises the startup window rather than the follower-read path.
+        let follower_node = &nodes[(follower - 1) as usize];
+        let ready_deadline = Instant::now() + crate::common::wait_secs(5);
+        loop {
+            let metrics = follower_node.raft.metrics().borrow_watched().clone();
+            if metrics.current_leader == Some(leader)
+                && metrics
+                    .membership_config
+                    .membership()
+                    .get_node(&leader)
+                    .is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "follower {follower} never applied leader {leader}'s membership"
+            );
+            C::sleep(Duration::from_millis(20)).await;
+        }
         let follower_addr = addrs[(follower - 1) as usize].clone();
         let follower_grpc = matchengine_raft::network::raft_addr_from_http(&follower_addr).unwrap();
         let endpoint =

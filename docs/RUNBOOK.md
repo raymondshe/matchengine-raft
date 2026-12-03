@@ -1447,9 +1447,13 @@ ingress controller.
 
 ### Cursor expiry, close-only and quarantined outbox
 
-An ingestor whose cursor is older than the engine's retained event window stops without advancing
-and writes a replicated close-only gate for its target. New `PlaceIntent`/`AmendIntent` calls then
-fail with `ledger_rejected: target_closed`; cancels still work. Check the gate and the gap:
+An ingestor that hits a fatal page error (expired cursor, unknown fill, overflow, invalid event or
+unexpected ledger response) stops without advancing and writes a replicated close-only gate for its
+target. The dispatcher independently checks each cursor against the engine window every
+`--retention-interval-ms` (default 5 s), so a stopped ingestor does not leave the target open. New
+`PlaceIntent`/`AmendIntent` calls then fail with `ledger_rejected: target_closed`; cancels still
+work. Unbound lifecycle events (`Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired`,
+`Amended`) are ignored; only a fill for an unbound sequence blocks. Check the gate and the gap:
 
 ```sh
 kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
@@ -1470,18 +1474,58 @@ kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
 ```
 
-A dispatcher Pending record that falls more than `--quarantine-after-seqs` (default 100,000)
-sequences behind is quarantined, not retried. The order shows `state: unknown` and its submit/cancel/
-amend outbox state `quarantined` in the console; its hold stays reserved. Inspect the engine book
-for the deterministic engine client key, then either `rebind` the intent to the engine sequence or
-`cancel-intent` to release the hold. Quarantine is a fail-closed boundary for an evicted engine
-dedupe key, not an automatic resync.
+A dispatcher Pending Submit that falls more than `--quarantine-after-seqs` (default 100,000)
+sequences behind first asks the engine for its retained `submission:<intent-key>` record. If the
+engine still has it, the dispatcher binds the original sequence automatically. Only a definite miss
+is quarantined; the order then shows `state: unknown` and its outbox state `quarantined`, with the
+hold reserved. Inspect the engine book, then either `rebind` the intent to the engine sequence or
+`cancel-intent` to release the hold. Quarantine is a fail-closed boundary for a terminal record
+that outlived the engine's bounded submission window, not an automatic resync.
 
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
 must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
 `POST /demo/api/orders` means the intent is committed but the engine outcome is unknown; poll the
 `Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
 `partially_filled`, `filled` or `cancelled`.
+
+### Event archive and ledger resync
+
+The `events_bridge` archive is the out-of-band repair source for a cursor that has outlived the
+engine's retained event window. Build the image and apply the per-target reference manifest:
+
+```sh
+docker build --platform linux/arm64 \
+  -f match_engine/docker/events_bridge.Dockerfile \
+  -t matchengine-events-bridge:arm64-v1 .
+kubectl apply -f k8s_control_plane/deploy/event-archive-eurusd.yaml
+kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=match-events-archive
+kubectl -n match-eu-1 exec event-archive-eurusd-<pod> -- sh -c 'ls -l /archive'
+```
+
+The bridge follows the engine leader, fsyncs the JSONL, then advances `--cursor` atomically. Keep
+the PVC. One process per engine target is intentional: copy the manifest and change the name,
+`--engine`, `--engine-id`, output and cursor paths. The archive is at-least-once and deduped by
+`event_id`; a crash may replay one page.
+
+After a `CursorExpired`/close-only incident, copy the archive into a ledger pod, dry-run it, apply
+it, and verify the cursor before reopening:
+
+```sh
+kubectl -n match-eu-1 cp event-archive-eurusd-<pod>:/archive/eurusd.jsonl /tmp/eurusd.jsonl
+kubectl -n match-eu-1 cp /tmp/eurusd.jsonl ledger-ha-0:/tmp/eurusd.jsonl
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  resync --archive /tmp/eurusd.jsonl --target 12 --engine-id 0 --dry-run
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  resync --archive /tmp/eurusd.jsonl --target 12 --engine-id 0
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  cursor --target 12 --engine-id 0
+```
+
+The resync starts at the ledger cursor by default, skips duplicates and events at/before it, and
+validates every event exactly like the live ingestor. It stops on the first rejected page. Do not
+open the target until the cursor, accounts and engine book reconcile. If the archive itself has a
+gap (the bridge was down longer than the engine window), the archive cannot repair it; use another
+surviving archive or an operator reconciliation.
 
 ### Recover a ledger cell from OOM
 

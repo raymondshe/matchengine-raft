@@ -21,16 +21,25 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `GetOrderBySequence`, `GetCursor` and `PendingOutbox` are local queries. The standalone `ingestor`
   binary is the stateless clearing/settlement worker and reads gRPC `StreamEvents` by default (JSON
   `/events` is a fallback); `--start-at-tail` reads `EventsStatus` over the selected transport, so
-  the default gRPC worker only needs the engine's gRPC port. An expired cursor stops the page and
-  writes the replicated close-only target gate (`SetTargetStatus`); new places/amends then fail with
-  `target_closed` while cancels continue. `dispatcher` is the outbox recovery
+  the default gRPC worker only needs the engine's gRPC port. A fatal page error (expired cursor,
+  unknown fill, overflow, invalid event or unexpected ledger response) stops the page and writes
+  the replicated close-only target gate (`SetTargetStatus`); new places/amends then fail with
+  `target_closed` while cancels continue. Unbound lifecycle events are ignored; a fill for an
+  unbound sequence still blocks. `dispatcher` is the outbox recovery
   worker and shares deterministic engine cancel/amend keys with the inline BFF dispatcher, so a
   duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
-  quarantined (`QuarantineOutbox`) with the order `Unknown` and the hold retained. The ingestor
-  ignores a stale rejection for a terminal order
+  quarantined (`QuarantineOutbox`) with the order `Unknown` and the hold retained. The dispatcher
+  also compares each ledger cursor with the engine's retained window every
+  `--retention-interval-ms` and closes a stale target even when the ingestor is stopped. The
+  ingestor ignores a stale rejection for a terminal order
   and keeps a live order open when the engine rejects a cancel/amend. `ledger-cli` is the
-  boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `close-target`, `open-target`, `init`,
-  `add-learner`, `change-membership`, `transfer-leader`, and `account --min-seq`). Ledger addresses are `host:port` or
+  boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `close-target`, `open-target`,
+  `resync`, `init`, `add-learner`, `change-membership`, `transfer-leader`, and
+  `account --min-seq`). `resync --archive <events_bridge.jsonl>` replays the durable archive from
+  the replicated cursor (or `--after log_index:ordinal`), dedupes lines and validates every event
+  through the live-ingestor conversion. The archive sidecar image is
+  `match_engine/docker/events_bridge.Dockerfile`; `k8s_control_plane/deploy/event-archive-eurusd.yaml`
+  is the per-target PVC/Deployment/NetworkPolicy reference. Ledger addresses are `host:port` or
   `http://` URIs, so Service DNS names work. The ledger binary can run CL1
   ingestion with `--engine-addr`. The Raft transport uses a bidirectional `AppendStream` with
   role-specific replication/heartbeat/snapshot channels, HTTP/2 windows/keepalive and a bounded
@@ -262,9 +271,10 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
 - A process/cluster trades exactly one symbol. Replicated `StateMachineData.symbol_config` + `symbol_locked` (snapshot v11) hold its precision; `MatchEngineRequest::ConfigureSymbol` updates it through Raft before trading, locks it after the first accepted order, and queues a market-data reset snapshot when the node is publishing. `apply` rejects `Place`/`Amend` values with more decimals than configured and rejects orders with a different `symbol_id`; on the leader, `/write` and `/write_batch` reject a wrong-symbol request earlier, with `400` before the Raft proposal. `/read symbol_config` and `/read symbol_id` expose it. Multi-symbol means one process/cluster per symbol, not multiple books in one process.
 - `/read` keys are resolved by `read_state` in `src/network/api.rs`: `orderbook_orders`,
   `orderbook_stops`, `orderbook_last_trade_price`, `orderbook_depth` (`orderbook_depth:N` for N
-  levels, capped at 200), `orderbook_spread`, `marketdata_status`, and `orderbook_sequence`
-  (misspelled variant `orderbook_sequance` also accepted). Any other key returns an empty string;
-  there is no KV store.
+  levels, capped at 200), `orderbook_spread`, `marketdata_status`, `orderbook_sequence`
+  (misspelled variant `orderbook_sequance` also accepted) and `submission:<client_order_id>`
+  (retained submission record or `null`; live-order records are pinned). Any other key returns an
+  empty string; there is no KV store.
 
 ## Docs vs code
 

@@ -879,6 +879,13 @@ where
             ReadState::Text(serde_json::to_string(&inner.symbol_config()).unwrap_or_default())
         }
         "symbol_id" => ReadState::Text(inner.symbol_config().symbol_id.to_string()),
+        _ if key.starts_with("submission:") => {
+            let client_order_id = key.strip_prefix("submission:").unwrap_or_default();
+            ReadState::Text(
+                serde_json::to_string(&inner.submission(client_order_id))
+                    .unwrap_or_else(|_| "null".to_string()),
+            )
+        }
         _ if key.starts_with("orderbook_depth:") => {
             let levels = key
                 .trim_start_matches("orderbook_depth:")
@@ -945,6 +952,17 @@ mod tests {
         let full: serde_json::Value =
             serde_json::from_str(&read_state(&inner, "orderbook_depth")).unwrap();
         assert_eq!(2, full["bids"].as_array().unwrap().len());
+    }
+
+    #[test]
+    fn read_submission_returns_the_retained_engine_sequence() {
+        let mut inner = StateMachineStoreInner::<MatchEngineTypeConfig>::default();
+        assert_eq!("null", read_state(&inner, "submission:intent:1"));
+        inner.record_submission("intent:1", 7, 2, 0, 1);
+        let value: serde_json::Value =
+            serde_json::from_str(&read_state(&inner, "submission:intent:1")).unwrap();
+        assert_eq!(7, value["order_sequence"]);
+        assert_eq!(2, value["log_index"]);
     }
 
     #[test]

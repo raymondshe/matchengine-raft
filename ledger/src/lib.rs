@@ -8,6 +8,7 @@
 //! policy service and the PostgreSQL projector are added in later slices.
 
 pub mod api;
+pub mod archive;
 pub mod client;
 mod console;
 pub mod dispatch;

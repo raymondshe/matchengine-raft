@@ -18,13 +18,17 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::network::api::EventsStatus;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::network::grpc::app::decode_engine_write_result;
+use matchengine_raft::network::grpc::pb::Empty;
+use matchengine_raft::network::grpc::pb::ReadCommand;
 use matchengine_raft::network::grpc::pb::WriteCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::store::MatchEngineRequest;
+use serde::Deserialize;
 use tokio::time::sleep;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
@@ -42,6 +46,19 @@ use crate::types::engine_cancel_key;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEASE_MS: u64 = 30_000;
+const RETENTION_REMARK: Duration = Duration::from_secs(30);
+
+/// The subset of the engine's retained submission record the dispatcher needs.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub(crate) struct EngineSubmission {
+    pub(crate) order_sequence: u64,
+    #[serde(default)]
+    pub(crate) log_index: u64,
+}
+
+fn engine_intent_key(order_id: u128) -> String {
+    format!("intent:{order_id}")
+}
 
 /// Stable-ish default worker id for a dispatcher process. The hostname makes
 /// replicas distinct; the pid keeps two local processes apart across restarts.
@@ -198,6 +215,118 @@ impl TargetClient {
             self.grpc_addr
         )))
     }
+
+    pub(crate) fn engine_id(&self) -> u64 {
+        self.target.engine_id
+    }
+
+    fn status_client(
+        &self,
+        grpc_addr: &str,
+    ) -> Result<MatchEngineApiClient<Channel>, DispatchError> {
+        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .map_err(|error| DispatchError::Config(error.to_string()))?
+            .timeout(RPC_TIMEOUT)
+            .connect_timeout(RPC_TIMEOUT);
+        Ok(MatchEngineApiClient::new(endpoint.connect_lazy())
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE))
+    }
+
+    /// Reads the engine leader's retained-event window over gRPC. The
+    /// dispatcher uses this to fail closed when an ingestor is down and its
+    /// cursor falls out of the window before the ingestor can observe it.
+    pub(crate) async fn events_status(&mut self) -> Result<EventsStatus, DispatchError> {
+        // The configured target may be a follower pod. Anchor the window on the
+        // reported leader; fall back to the local node when no hint is available.
+        let mut bootstrap = self.client.clone();
+        let leader_grpc =
+            match tokio::time::timeout(RPC_TIMEOUT, bootstrap.node_status(Empty {})).await {
+                Ok(Ok(reply)) => {
+                    let addr = reply.into_inner().leader_addr;
+                    if addr.is_empty() {
+                        None
+                    } else {
+                        raft_addr_from_http(&addr).ok()
+                    }
+                }
+                _ => None,
+            };
+        let mut client = match leader_grpc {
+            Some(addr) => self.status_client(&addr)?,
+            None => self.client.clone(),
+        };
+        let reply = tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {}))
+            .await
+            .map_err(|_| DispatchError::Unknown("engine events status timed out".to_string()))?
+            .map_err(|status| DispatchError::Unknown(format!("engine events status: {status}")))?
+            .into_inner();
+        postcard::from_bytes(&reply.payload)
+            .map_err(|error| DispatchError::Unknown(format!("decode events status: {error}")))
+    }
+
+    /// Looks up the engine's retained submission record for a client id.
+    ///
+    /// `Ok(None)` means the engine does not currently retain the key; it does
+    /// not prove the engine never accepted it, so the caller must still fail
+    /// closed. Errors are retryable uncertainty and must not be treated as
+    /// `None`.
+    pub(crate) async fn lookup_submission(
+        &mut self,
+        client_order_id: &str,
+    ) -> Result<Option<EngineSubmission>, DispatchError> {
+        let key = format!("submission:{client_order_id}");
+        for _ in 0..3 {
+            let mut client = self.client.clone();
+            let result = tokio::time::timeout(
+                RPC_TIMEOUT,
+                client.read_linearizable(ReadCommand {
+                    key: key.clone(),
+                    min_applied_index: None,
+                }),
+            )
+            .await;
+            match result {
+                Ok(Ok(response)) => {
+                    let value = response.into_inner().value;
+                    if value.is_empty() || value == "null" {
+                        return Ok(None);
+                    }
+                    return serde_json::from_str(&value).map(Some).map_err(|error| {
+                        DispatchError::Unknown(format!(
+                            "decode retained submission for {client_order_id}: {error}"
+                        ))
+                    });
+                }
+                Ok(Err(status)) => {
+                    if let Some(addr) = leader_addr(&status) {
+                        self.set_http_addr(addr)?;
+                        continue;
+                    }
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::DeadlineExceeded
+                    ) {
+                        continue;
+                    }
+                    return Err(DispatchError::Unknown(format!(
+                        "engine submission lookup: {status}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(DispatchError::Unknown(
+                        "engine submission lookup timed out".to_string(),
+                    ));
+                }
+            }
+        }
+        Err(DispatchError::Unknown(format!(
+            "engine target {} did not answer the submission lookup",
+            self.grpc_addr
+        )))
+    }
 }
 
 fn leader_addr(status: &tonic::Status) -> Option<String> {
@@ -215,7 +344,9 @@ pub struct DispatchStats {
     pub cancelled: u64,
     pub amended: u64,
     pub rejected: u64,
+    pub recovered: u64,
     pub quarantined: u64,
+    pub retention_closed: u64,
     pub failures: u64,
 }
 
@@ -235,6 +366,14 @@ pub struct Dispatcher {
     /// behind the current applied sequence. 0 disables the guard. This keeps a
     /// stuck intent inside the engine's 262,144-entry submission dedupe window.
     quarantine_after_seqs: u64,
+    /// How often to compare each target's ledger cursor with the engine's
+    /// retained-event window. Zero disables the monitor.
+    retention_interval: Duration,
+    last_retention_check: Option<Instant>,
+    /// Last close-only publication per target, so a still-stale target does
+    /// not add a Raft entry on every poll. The gate is re-published after
+    /// `RETENTION_REMARK` in case an operator reopened it early.
+    retention_marks: HashMap<u64, Instant>,
     seen: HashMap<(u128, OutboxKind), Instant>,
     deferred: Vec<(Instant, OutboxRecord)>,
     last_attempt: HashMap<(u128, OutboxKind), Instant>,
@@ -261,6 +400,9 @@ impl Dispatcher {
             lease_ms: DEFAULT_LEASE_MS,
             grace: Duration::from_millis(2_000),
             quarantine_after_seqs: 100_000,
+            retention_interval: Duration::from_secs(5),
+            last_retention_check: None,
+            retention_marks: HashMap::new(),
             seen: HashMap::new(),
             deferred: Vec::new(),
             last_attempt: HashMap::new(),
@@ -290,12 +432,112 @@ impl Dispatcher {
         self
     }
 
+    /// Sets the cursor-vs-event-window monitor interval; zero disables it.
+    pub fn with_retention_interval(mut self, interval: Duration) -> Self {
+        self.retention_interval = interval;
+        self
+    }
+
     pub fn worker_id(&self) -> u64 {
         self.worker_id
     }
 
     pub fn stats(&self) -> DispatchStats {
         self.stats
+    }
+
+    fn retention_due(&self) -> bool {
+        !self.retention_interval.is_zero()
+            && self
+                .last_retention_check
+                .is_none_or(|last| last.elapsed() >= self.retention_interval)
+    }
+
+    /// Compares each target's replicated cursor with the engine's retained
+    /// event window and closes a target that has fallen behind. This is the
+    /// backup for a stopped ingestor: even if no worker observes `CursorExpired`,
+    /// new places and amends stop once the oldest retained event is newer than
+    /// the cursor.
+    pub async fn check_retention_once(&mut self) {
+        self.last_retention_check = Some(Instant::now());
+        let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
+        for target_id in targets {
+            let Some(mut target) = self.targets.remove(&target_id) else {
+                continue;
+            };
+            let engine_id = target.engine_id();
+            let status = target.events_status().await;
+            self.targets.insert(target_id, target);
+            let status = match status {
+                Ok(status) => status,
+                Err(error) => {
+                    warn!(
+                        target = target_id,
+                        ?error,
+                        "retention monitor could not read the engine window"
+                    );
+                    continue;
+                }
+            };
+            let Some(oldest) = status.oldest_event_id else {
+                continue;
+            };
+            let cursor = match self.ledger.cursor(target_id, engine_id).await {
+                Ok(cursor) => cursor,
+                Err(error) => {
+                    warn!(
+                        target = target_id,
+                        ?error,
+                        "retention monitor could not read the ledger cursor"
+                    );
+                    continue;
+                }
+            };
+            let Some(cursor) = cursor else {
+                continue;
+            };
+            if oldest <= cursor {
+                continue;
+            }
+            if self
+                .retention_marks
+                .get(&target_id)
+                .is_some_and(|last| last.elapsed() < RETENTION_REMARK)
+            {
+                continue;
+            }
+            let reason = format!(
+                "cursor {}:{} is older than retained engine event {}:{}",
+                cursor.log_index, cursor.ordinal, oldest.log_index, oldest.ordinal
+            );
+            match self
+                .ledger
+                .submit(&LedgerCommand::SetTargetStatus {
+                    target: target_id,
+                    close_only: true,
+                    reason,
+                })
+                .await
+            {
+                Ok(response) if response.is_ok() => {
+                    self.retention_marks.insert(target_id, Instant::now());
+                    self.stats.retention_closed = self.stats.retention_closed.saturating_add(1);
+                    tracing::info!(
+                        target = target_id,
+                        cursor = cursor.log_index,
+                        oldest = oldest.log_index,
+                        "retention monitor closed a stale target"
+                    );
+                }
+                Ok(response) => {
+                    warn!(target = target_id, ?response.outcome, "retention monitor close rejected");
+                }
+                Err(error) => {
+                    warn!(target = target_id, ?error, "retention monitor close failed");
+                }
+            }
+        }
     }
 
     /// Claims one page of pending outbox records and dispatches them.
@@ -412,24 +654,69 @@ impl Dispatcher {
         if intent.state.is_terminal() {
             return Ok(());
         }
-        if self.quarantine_after_seqs > 0 {
-            let current = self.ledger.last_seq();
-            if record.seq.saturating_add(self.quarantine_after_seqs) <= current {
-                let reason = format!(
-                    "outbox seq {} is at least {} behind ledger seq {}; engine dedupe window may evict the intent",
-                    record.seq, self.quarantine_after_seqs, current
-                );
-                let _ = self
-                    .ledger
-                    .submit(&LedgerCommand::QuarantineOutbox {
-                        order_id: record.order_id,
-                        kind: record.kind,
-                        reason,
-                    })
+        let current = self.ledger.last_seq();
+        let stale = self.quarantine_after_seqs > 0
+            && record.seq.saturating_add(self.quarantine_after_seqs) <= current;
+        if stale {
+            // A stale Submit may still have a retained engine record. Ask the
+            // engine for the original sequence before declaring the outcome
+            // unknown: binding it is safe and avoids a manual rebind. A lookup
+            // error is retryable uncertainty and must not quarantine the row.
+            if record.kind == OutboxKind::Submit {
+                let mut target = self.targets.remove(&intent.target).ok_or_else(|| {
+                    DispatchError::Config(format!(
+                        "no engine mapping for ledger target {}",
+                        intent.target
+                    ))
+                })?;
+                let engine_id = target.engine_id();
+                let lookup = target
+                    .lookup_submission(&engine_intent_key(record.order_id))
                     .await;
-                self.stats.quarantined = self.stats.quarantined.saturating_add(1);
-                return Ok(());
+                self.targets.insert(intent.target, target);
+                match lookup {
+                    Ok(Some(submission)) => {
+                        let response = self
+                            .ledger
+                            .submit(&LedgerCommand::BindOrder {
+                                order_id: record.order_id,
+                                engine_id,
+                                engine_sequence: submission.order_sequence,
+                            })
+                            .await
+                            .map_err(ledger_error)?;
+                        if response.is_ok() {
+                            self.stats.recovered = self.stats.recovered.saturating_add(1);
+                            tracing::info!(
+                                order = record.order_id,
+                                sequence = submission.order_sequence,
+                                "recovered a stale engine submission"
+                            );
+                            return Ok(());
+                        }
+                        return Err(DispatchError::Ledger(format!(
+                            "engine submission {}:{} found but bind rejected: {:?}",
+                            submission.log_index, submission.order_sequence, response.outcome
+                        )));
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
             }
+            let reason = format!(
+                "outbox seq {} is at least {} behind ledger seq {}; engine submission lookup did not resolve the intent",
+                record.seq, self.quarantine_after_seqs, current
+            );
+            let _ = self
+                .ledger
+                .submit(&LedgerCommand::QuarantineOutbox {
+                    order_id: record.order_id,
+                    kind: record.kind,
+                    reason,
+                })
+                .await;
+            self.stats.quarantined = self.stats.quarantined.saturating_add(1);
+            return Ok(());
         }
         let mut target = self.targets.remove(&intent.target).ok_or_else(|| {
             DispatchError::Config(format!(
@@ -453,7 +740,7 @@ impl Dispatcher {
     ) -> Result<(), DispatchError> {
         let request = MatchEngineRequest::Place {
             order: intent.engine_order,
-            client_order_id: Some(format!("intent:{}", intent.id)),
+            client_order_id: Some(engine_intent_key(intent.id)),
         };
         match target.write(&request).await {
             Ok(result) => {
@@ -596,6 +883,9 @@ impl Dispatcher {
     {
         tokio::pin!(shutdown);
         loop {
+            if self.retention_due() {
+                self.check_retention_once().await;
+            }
             tokio::select! {
                 () = &mut shutdown => break,
                 result = self.run_once() => match result {

@@ -5,15 +5,18 @@
 //! deposits, reading one account and inspecting the replicated cursor. It
 //! talks to the same internal gRPC API as the other services.
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
 use clap::Parser;
 use clap::Subcommand;
+use matchengine_ledger::archive::ArchiveReader;
 use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::asset_id;
+use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 
 #[derive(Parser, Debug)]
@@ -67,6 +70,25 @@ enum Command {
         target: u64,
         #[arg(long, default_value_t = 0)]
         engine_id: u64,
+    },
+    /// Replay the events_bridge JSONL archive into the ledger from its current
+    /// cursor (or an explicit `--after`). Stops on the first rejected page.
+    Resync {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        target: u64,
+        #[arg(long, default_value_t = 0)]
+        engine_id: u64,
+        /// Start after this `log_index:ordinal` instead of the ledger cursor.
+        #[arg(long)]
+        after: Option<String>,
+        /// Events per ledger command, 1..=1024.
+        #[arg(long, default_value_t = 1000)]
+        batch: usize,
+        /// Validate and count without submitting.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Initialize a fresh cluster from explicit `id=raft_addr` members.
     Init {
@@ -252,8 +274,75 @@ async fn main() -> anyhow::Result<()> {
                 ),
             }
         }
+        Command::Resync {
+            archive,
+            target,
+            engine_id,
+            after,
+            batch,
+            dry_run,
+        } => {
+            anyhow::ensure!((1..=1024).contains(&batch), "--batch must be 1..=1024");
+            let cursor = client.cursor(target, engine_id).await?;
+            let start = match after {
+                Some(value) => Some(parse_event_id(&value)?),
+                None => cursor,
+            };
+            let mut reader = ArchiveReader::open(&archive, start)
+                .with_context(|| format!("open event archive {}", archive.display()))?;
+            let mut total = 0u64;
+            loop {
+                let events = reader.next_batch(batch)?;
+                if events.is_empty() {
+                    break;
+                }
+                total = total.saturating_add(events.len() as u64);
+                if dry_run {
+                    continue;
+                }
+                let response = client
+                    .submit(&LedgerCommand::ApplyEngineEvents {
+                        target,
+                        engine_id,
+                        events,
+                    })
+                    .await?;
+                anyhow::ensure!(
+                    response.is_ok(),
+                    "resync page rejected at target {target}: {:?}",
+                    response.outcome
+                );
+            }
+            let last = reader.last_event_id().or(start);
+            match (dry_run, last) {
+                (true, Some(last)) => println!(
+                    "resync dry-run: events={total} next={}:{} (nothing submitted)",
+                    last.log_index, last.ordinal
+                ),
+                (true, None) => println!("resync dry-run: no events found"),
+                (false, Some(last)) => println!(
+                    "resynced events={total} cursor={}:{}; target remains close-only until `open-target`",
+                    last.log_index, last.ordinal
+                ),
+                (false, None) => println!("resync: no events found"),
+            }
+        }
     }
     Ok(())
+}
+
+fn parse_event_id(value: &str) -> anyhow::Result<EventId> {
+    let (log_index, ordinal) = value
+        .split_once(':')
+        .with_context(|| format!("invalid event cursor {value:?}; expected log_index:ordinal"))?;
+    Ok(EventId {
+        log_index: log_index
+            .parse()
+            .with_context(|| format!("invalid log_index in {value:?}"))?,
+        ordinal: ordinal
+            .parse()
+            .with_context(|| format!("invalid ordinal in {value:?}"))?,
+    })
 }
 
 fn parse_asset(value: &str) -> u32 {

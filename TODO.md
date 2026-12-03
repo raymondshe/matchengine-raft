@@ -51,8 +51,8 @@ lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane re
 validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab runs engine `k8s-nats-arm64-v10`, ledger `arm64-v27`, BFF `arm64-v30` and
-control plane `operator-v121`; all six desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
+ledger restart. The lab runs engine `k8s-nats-arm64-v11`, ledger `arm64-v29`, BFF `arm64-v30` and
+control plane `operator-v122`; all six desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
 nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
 claim/lease, ledger follower reads and engine follower reads/event streams implemented. The
 current state machine is still in-memory with full-state snapshots; #43 tracks the durable
@@ -63,11 +63,11 @@ per-target clearing leases/HPA and the database-failover drill.
 Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 
-**Working order.** The queue below is lab-first: data-integrity/correctness, ledger and production
-gates, WebSocket performance/DoS, security depth, then evidence/rollout. Blocked production gates
-and docs/optional work are last. `Rank`, `Class` and `Lab` make the order and the OrbStack validation
-route explicit; stable IDs are unchanged. Immediate top 10:
-**#1, #45, #43, #38, #40, #37, #39, #19, #18, #13**.
+**Working order.** The queue is the current top 10 round-sized pieces, lab-first: P0 security,
+then active retention/resync/alerts work, then immediate storage and projection. The full piece
+backlog is below the table; after each round, promote the next pieces and re-rank. Parent IDs stay
+stable (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece
+closes. The next pieces after the top 10 are listed immediately under the table.
 
 Priority key: **P0** = known correctness/security defect, do next; **P1** = production safety,
 correctness and operability; **P2** = evidence/verification, scale, observability and important
@@ -83,58 +83,142 @@ gates: they stay in the queue but do not count as progress in this lab.
 
 ## Ranked queue (authoritative)
 
-This is the single active queue. IDs are stable for history and tracker references; `Rank` is the
-current OrbStack-first work order. #1 remains rank 1 as the only P0 security gate; after it the
-order is functional correctness/data integrity, ledger and production gates, WebSocket
-performance/DoS, security depth, evidence/rollout, blocked production gates, then docs/optional.
-Completed implementation is retained in History; audit IDs remain in the notes so every active
-finding stays traceable without maintaining a second roadmap. The 2026-12-03 priority pass added
-#44 (dispatcher rejection parity) after the order-system benchmark exposed that recovery path; it
-is now fixed and recorded in History. The same review added #45 for the ingestor/dispatcher
-retention boundaries. The stop-the-world drill (#20) was promoted to P1 after two manual wire/release
-rollouts. The 2026-12-03 remaining-work review moved #2/#15/#42 to P2 (only HA evidence,
-panels/alerts and measurement remain), moved #43 up for storage/OOM risk and #20/#11 up after the
-manual v27/v30 rollout, and kept #37/#39 at P1 but behind #38/#43 because only hardening/HA
-remains. `Status` describes the remaining work; completed portions are in History.
+This is the current top-10 execution queue. Each row is one round-sized piece; the full piece
+backlog is in the breakdown below. `Status` describes the remaining work; completed portions are
+in History. The 2026-12-03 review moved #2/#15/#42 to P2 (HA evidence, panels/alerts and measurement
+only), promoted #43/#20/#11 after the storage and manual-rollout work, and kept #37/#39 at P1 but
+behind #38/#43 because only hardening/HA remains. `#45a/#45b` are done and recorded in History;
+`#45c` is the next retention piece.
 
-| Rank | ID | Pri | Class | Item | Status | Lab | Notes / sources |
-|---:|---:|---|---|---|---|---|---|
-| 1 | 1 | P0 | Security | Production authentication, authorization and credential isolation | open | partial | CODE_REVIEW S1–S5/S7/S13/S14; MDS-I09/I21/I25. OIDC or mTLS, per-route permission bits, test/live `409` isolation, console-proxy auth, nonce CSRF, destructive approvals, session-bound `user_id`, Secret-backed TDengine/Grafana/NATS credentials, TLS and route allow-lists. The service is currently internal/plaintext by design; that is not a production security boundary. |
-| 2 | 45 | P1 | Func/Data | Exactly-once retention boundaries for ingestor and dispatcher | open | partial | Beyond the current fail-closed gate/quarantine: automatic event resync or archive and a down-ingestor cursor-lag alarm; durable engine client-order-id lookup so `Unknown` resolves without manual rebind; consumer-offset retention or an external event archive; ledger backup/engine replay/reconciliation; crash/eviction tests. Refs: `docs/LEDGER_RAFT_IMPLEMENTATION.md` §9.1/§9.2; History 2026-12-03. |
-| 3 | 43 | P1 | Architecture/Storage | Ledger durable storage and partitioning for large user/asset counts | open | partial | Remaining: choose a RocksDB-backed state machine or TiKV/TiDB as the system of record; add retention/open-order caps, 20k/periodic snapshots, snapshot clone reduction, console allocation-bounded reads and terminal-order retention with a snapshot migration; run the 1M-account/hold restart/soak. Design: `docs/LEDGER_SCALING.md`. |
-| 4 | 38 | P1 | Ops/Data | Ledger PostgreSQL projection, reconciliation and recovery | open | partial | Design §8.4/§14/§15. Projector batch + checkpoint + outbox, schema/migrations, rebuild from journal, lag/backpressure, engine open-order/hold reconciliation, custody checks and backup/restore drill; verify the DB remains a projection, not the authority. |
-| 5 | 40 | P1 | Security | Ledger authorization, withdrawals and admin controls | open | partial | Design §16; overlaps #1. Scoped mTLS/auth for submit/settle/read/admin, `user_id` from session, withdrawal holds/approvals/allowlists, dual-control adjustments, hash-chained audit and no direct DB writes. |
-| 6 | 37 | P1 | Func/Sec | Order-system and clearing enforcement integration | open | yes | Remaining: durable/replicated `ClaimOutbox` lease and per-target clearing lease/HPA; network identity/mTLS (#1/#40); live 202-timeout and `Σ user + clearing = 0` probes; lab `MATCHENGINE_HTTP_WRITES=0`; ingestor initial `EventsStatus` backoff and reconnect-on-`failed_precondition`; rerun the three-voter leader-kill matrix on ledger v27/BFF v30. `orderbook_orders` read is #42. Design §7.5/§8.6/§9.7; History 2026-12-02/03. |
-| 7 | 39 | P1 | Ops | Ledger Raft production hardening and Kubernetes workload | open | partial | Remaining: per-target ingestor lease/HPA (ingestor is a singleton); clearing-tier HPA; DB failover (blocked on #38); decide the Raft `read_index`/lease read-policy throughput work. Implementation §7/§11/§13; History 2026-12-02/03. |
-| 8 | 19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
-| 9 | 18 | P2 | Perf/Sec | Capacity, soak and security assurance | open | yes | MDS-I27; `docs/MARKET_DATA_FANOUT_STRESS_2026-11-30.md`; soak P3. Separate load generator, fixed aggregate-delivery sweep, 4,096 × 1,024 tier, large/combined-frame byte budget, real NATS/Aeron ingestion, TLS/auth and multi-host runs. Fix local soak source lifetime/read deadline first; add the Linux pinned `ws_fanout` run left open by U15. |
-| 10 | 13 | P1 | Functional | Profile A feed hardening | open | partial | Aeron image-registration race, single-node multi-subscriber behavior, readiness-gated source startup or source generation, and the 5–30 s watchdog without restart loops. |
-| 11 | 7 | P1 | Security | Supply-chain and namespace hardening | open | partial | MDS-S02; CODE_REVIEW S9/S10/S15. Pin Actions/base images, `contents: read`, advisory/SBOM job, restricted/default-deny namespaces, TDengine policy and namespace-scoped bridge/backup RBAC. |
-| 12 | 14 | P1 | Security | Defence in depth | open | yes | MDS-S01 plus remaining console/desk hardening: manager CSP, correlation IDs, `/events` long-poll admission, URL/redirect policy and nonce CSRF where not covered by #1. |
-| 13 | 20 | P1 | Functional | Stop-the-world incompatible-upgrade drill | open | yes | Remaining: automate the backup/drain/stop/apply/restart/verify/re-enable sequence; use the next wire or snapshot change as the first dry run. |
-| 14 | 11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
-| 15 | 2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
-| 16 | 8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; production identity/mTLS is #1. A 3-pod lab is feasible; the current cell is single-node. |
-| 17 | 15 | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. Metric emission/Prometheus exposure are in History. |
-| 18 | 42 | P2 | Perf/Func | Engine and ledger leader read offload and follower reads | open | yes | Remaining: measure `/metrics`, `/read-policy/status` and per-pod CPU under the 1 Hz state-poll load; add a dedicated follower-read benchmark row. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader; stop tuning if apply/WAL dominates. Design/History: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). |
-| 19 | 41 | P2 | Perf | Ledger RPC and apply-path performance | open | yes | Remaining: copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`; batched `PlaceIntent`/`SubmitBatch`; batch cancel; zero-copy codec/buffer pool/dedicated runtime; 1M-account soak and gRPC p50/p99. Tuning evidence: `docs/ORDER_SYSTEM_BENCH.md`; History 2026-12-03. |
-| 20 | 23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
-| 21 | 33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
-| 22 | 17 | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
-| 23 | 31 | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
-| 24 | 26 | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
-| 25 | 24 | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
-| 26 | 25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
-| 27 | 9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Remaining: real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are in History. |
-| 28 | 10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Remaining: second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is in History. |
-| 29 | 12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
-| 30 | 21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
-| 31 | 27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
-| 32 | 28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
-| 33 | 29 | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
-| 34 | 30 | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. |
-| 35 | 32 | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
-| 36 | 34 | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
+| Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
+|---:|---:|---:|---|---|---|---|---|---|
+| 1 | #1a | #1 | P0 | Security | Internal identity/TLS for engine HTTP/gRPC, ledger API/Raft, BFF and market data; certificate issuance and rotation | open | partial | Done when unauthenticated peers are rejected in the lab and a rotation drill stays healthy. CODE_REVIEW S1/S2. |
+| 2 | #1b | #1 | P0 | Security | Per-route permission bits, session-bound `user_id`, and test/live `409` isolation | open | partial | Done when every mutating route checks a scoped permission and cross-cell/test-live requests fail closed. CODE_REVIEW S1/S3/S4. |
+| 3 | #1c | #1 | P0 | Security | Console/desk CSP, nonce CSRF, redirect/URL policy, long-poll admission and console-proxy auth | open | partial | Overlaps #14; done when the abuse probes pass. MDS-S01. |
+| 4 | #1d | #1 | P0 | Security | Secret management and transport TLS for TDengine, Grafana, NATS and backup credentials | open | partial | Done when no manifest contains a literal credential and a rotation drill succeeds. CODE_REVIEW S13/S14. |
+| 5 | #1e | #1 | P0 | Security | Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine | open | partial | Done when the audit chain verifies and approval/denial paths are tested. CODE_REVIEW S5/S7. |
+| 6 | #45c | #45 | P1 | Func/Data | Engine/ledger reconciliation report: open orders, stops, non-terminal intents and holds | open | partial | Done when a seeded mismatch produces a deterministic diff and a clean book produces none. |
+| 7 | #43a | #43 | P1 | Architecture/Storage | Terminal-order retention cap with a snapshot-version migration | open | partial | Immediate storage slice; done when open/terminal counts are bounded and restart preserves state. `docs/LEDGER_SCALING.md`. |
+| 8 | #38a | #38 | P1 | Ops/Data | PostgreSQL projector schema/migrations plus batch and checkpoint | open | partial | Done when committed ledger batches project exactly once. Design §8.4/§14. |
+| 9 | #40a | #40 | P1 | Security | Scoped mTLS/auth and permission bits for ledger submit/settle/read/admin | open | partial | Done when every ledger API rejects an unpermitted caller. Design §16. |
+| 10 | #37a | #37 | P1 | Func/Sec | Durable/replicated outbox claim lease | open | yes | Done when a leader change cannot duplicate a claimed record. Design §9.2. |
+
+Next pieces after the top 10: **#39a, #19, #18a, #13a, #41a, #7a, #14a, #20a, #45d, #45f**.
+Re-rank after each round; the full backlog is below.
+
+### Unsplit backlog (already round-sized)
+
+| ID | Pri | Class | Item | Status | Lab | Notes / sources |
+|---|---|---|---|---|---|---|
+| #19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
+| #11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
+| #2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
+| #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; production identity/mTLS is #1. A 3-pod lab is feasible; the current cell is single-node. |
+| #15 | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. Metric emission/Prometheus exposure are in History. |
+| #42 | P2 | Perf/Func | Engine and ledger leader read offload and follower reads | open | yes | Remaining: measure `/metrics`, `/read-policy/status` and per-pod CPU under the 1 Hz state-poll load; add a dedicated follower-read benchmark row. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader; stop tuning if apply/WAL dominates. Design/History: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). |
+| #23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
+| #33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
+| #17 | P2 | Functional | Archive importer, reconciler and gap-gated reads | open | yes | `docs/HISTORICAL_BARS.md` P2: checksummed import, source reconciliation, audited revisions and `409` over known holes. |
+| #31 | P2 | Func/Sec | Archive/replay durability and trade-ID bounds | open | yes | MDS-S03/S04. Object/PVC retention and checksums, replay through the assembler, archive fsync/rotation semantics and collision-free public trade IDs. |
+| #26 | P2 | Evidence | Raft acceptance evidence and scenario fidelity | open | yes | `docs/RAFT_EDGE_CASE_TEST_MATRIX.md` §6: isolated runs, `--test-threads=4`, ten-repeat P1 runs and recovery p50/p99. Decide whether E02 needs a live partition, E06 a real binary and E20 a process grid. |
+| #24 | P2 | Performance | CRD scale and soak | open | yes | Thousands of symbols/CRs, status churn, API-server/etcd size, informer memory and workqueue latency. |
+| #25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
+| #9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Remaining: real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are in History. |
+| #10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Remaining: second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is in History. |
+| #12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
+| #21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
+| #27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
+| #28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
+| #29 | P3 | Security | Lab-only hardening | open | yes | Root/iptables removal and ingress-nginx Secret scope; keep out of production overlays. |
+| #30 | P3 | Optional | Engine optional work | open | partial | Remaining: wire negotiation, config exposure, benchmarks/callbacks, transport experiments, backpressure, async-WAL productionization, binary/ITCH/compressed payloads and genuinely required product extensions. |
+| #32 | P3 | Optional | Optional Aeron profiles | blocked on benchmark | no | Only if NATS misses the latency target and multi-node CNI/VPC tests pass. |
+| #34 | P3 | Deferred | Bar quote volume and wire v8 (U9 residual) | deferred by decision | yes | `BarRecord` has no `quote_volume`; the service derives kline `q` from trades. The wire is already v7, so adding `q` is a v8 break requiring a coordinated engine/service rollout. Revisit when a native consumer needs `q` or at the next wire break. Source: `MARKET_DATA_PLAN` U9; 2026-12-01 plan review. |
+
+### Round-sized work breakdown
+
+Large parents are split into pieces that can close in one working round. The ranked table remains
+the portfolio and priority view; these pieces are the execution units, and a parent closes when
+every piece closes. `#45a/#45b` are done; `#45c` is next. Items left whole are single
+investigations/verifications or P3 optional umbrellas.
+
+**#1 — production authentication and authorization (P0)**
+- **#1a (open)** — Internal identity/TLS for engine HTTP/gRPC, ledger API/Raft, BFF and market-data services, including certificate issuance and rotation. Done when a lab run rejects unauthenticated peers and a rotation drill keeps traffic healthy.
+- **#1b (open)** — Per-route permission bits, session-bound `user_id`, and test/live isolation (`409`). Done when every mutating route checks a scoped permission and cross-cell/test-live requests fail closed.
+- **#1c (open, overlaps #14)** — Console/desk browser hardening: CSP, nonce CSRF, redirect/URL policy, long-poll admission and console-proxy auth. Done when the abuse probes pass.
+- **#1d (open)** — Secret management and transport TLS for TDengine, Grafana, NATS and backup credentials. Done when no manifest contains a literal credential and a rotation drill succeeds.
+- **#1e (open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
+
+**#45 — retention boundaries and recovery (P1)**
+- **#45a (done)** — External archive resync: events_bridge JSONL reader, `ledger-cli resync`, bridge Dockerfile, per-target PVC/Deployment/NetworkPolicy manifest and runbook. `event-archive-eurusd` is deployed and caught up to `53,952:0`; ledger `v29` carries `resync`. The forced-gap e2e uses a real engine with a three-event window, evicts the first event after the ledger cursor, and advances the cursor through the archive. Fleet archive copies/continuity are #45f.
+- **#45b (done)** — Close-only/quarantine/outbox-lag metrics, ledger scrape annotations, Prometheus job and alert rules. Live: operator `v122` annotated the voters, Prometheus scrapes all three `match-ledger` targets, `LedgerTargetCloseOnly` fired on a real target-13 ingest stall and resolved after catch-up/reopen. Quarantine/lag rules are loaded and evaluated. See History 2026-12-03.
+- **#45c (open)** — Engine/ledger reconciliation report: compare engine open orders/stops with ledger non-terminal intents and holds; report orphan engine orders, stale intents and hold/volume mismatches. Done when a seeded mismatch produces a deterministic diff and a clean book produces none.
+- **#45d (open)** — Ledger backup/verify/restore drill: snapshot trigger/export or PVC snapshot, checksum, restore into a scratch cell, compare accounts/orders/cursors. Done when a restore matches the source state hash.
+- **#45e (open)** — Crash/eviction matrix: engine submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync. Done when each case asserts no duplicate/skip and a clean cursor.
+- **#45f (open)** — Fleet archive coverage and continuity: one archive per engine target, cursor/line-growth monitoring, and an alert when a bridge falls outside the engine window. Done when all six desks report a tail and a bridge restart resumes without a gap.
+
+**#43 — ledger scale and storage (P1)**
+- **#43a (open, immediate)** — Terminal-order retention cap with a snapshot-version migration. Done when open/terminal counts are bounded and restart preserves state.
+- **#43b (open)** — Allocation-bounded console and read paths for large books. Done when a large-book console read has a fixed allocation cap.
+- **#43c (open)** — Storage-engine decision spike: RocksDB state machine versus TiKV/TiDB system of record. Done when a design/benchmark note records a go/no-go.
+- **#43d (open)** — 1M-account/hold restart and soak benchmark. Done when p50/p99, memory and recovery time are recorded.
+- **#43e (open)** — User-range partitioning and shadow-cell migration plan. Done when a cutover/rollback drill is documented and exercised.
+
+**#38 — PostgreSQL projection and reconciliation (P1)**
+- **#38a (open)** — Schema/migrations plus projector batch and checkpoint. Done when committed ledger batches project exactly once.
+- **#38b (open)** — Rebuild from journal plus outbox/idempotency. Done when a full rebuild reproduces the ledger view.
+- **#38c (open)** — Projector lag/backpressure/health metrics and alerts. Done when lag is visible and a stalled projector alerts.
+- **#38d (open)** — Engine open-order/hold and custody reconciliation. Done when a seeded mismatch is reported.
+- **#38e (open)** — Backup/restore drill for the projection database. Done when a restore matches the ledger checkpoint.
+
+**#40 — ledger authorization and withdrawals (P1)**
+- **#40a (open)** — Scoped mTLS/auth and permission bits for submit/settle/read/admin. Done when every ledger API rejects an unpermitted caller.
+- **#40b (open)** — Withdrawal holds, approvals and allowlists. Done when an approved withdrawal debits once and a denied one leaves balances unchanged.
+- **#40c (open)** — Dual-control adjustments and hash-chained audit. Done when the chain verifies and a single-actor adjustment is refused.
+
+**#37 — order-system/clearing hardening (P1)**
+- **#37a (open)** — Durable/replicated outbox claim lease. Done when a leader change cannot duplicate a claimed record.
+- **#37b (open)** — Per-target clearing lease and HPA. Done when two replicas share a target safely and scale without duplicate engine calls.
+- **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
+- **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on ledger v27/BFF v30.
+
+**#39 — ledger Raft/Kubernetes hardening (P1)**
+- **#39a (open)** — Per-target ingestor lease/HPA. Done when the ingestor can scale without duplicate cursor work.
+- **#39b (open)** — Clearing-tier HPA. Done when the stateless clearing tier scales on CPU without changing settlement semantics.
+- **#39c (blocked on #38)** — Database-failover drill. Done when a projector DB failover preserves the checkpoint.
+- **#39d (open)** — Raft `read_index`/lease read-policy decision and benchmark. Done when the policy is chosen from measured data.
+
+**#13 — Profile A feed hardening (P1)**
+- **#13a (open)** — Aeron image-registration race. Done when concurrent registration is deterministic in the lab.
+- **#13b (open)** — Single-node multi-subscriber behavior. Done when two subscribers on one node receive identical frames.
+- **#13c (open)** — Readiness-gated source startup or source generation. Done when a source restart cannot publish stale frames.
+- **#13d (open)** — 5–30 s watchdog without restart loops. Done when a stalled feed alerts/restarts exactly once.
+
+**#18 — capacity and soak assurance (P2)**
+- **#18a (open)** — Load generator plus local soak source/read-deadline fix. Done when a local soak runs without source lifetime errors.
+- **#18b (open)** — 4,096 × 1,024 aggregate tier and large/combined-frame byte budget. Done when the aggregate-cap result and byte limits are recorded.
+- **#18c (open)** — Real NATS/Aeron ingestion under load. Done when both transports pass the same fan-out shape.
+- **#18d (open)** — Multi-host, TLS/auth capacity run. Done when one run covers multiple hosts with authentication enabled.
+
+**#41 — ledger performance (P2)**
+- **#41a (open)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Done when batch apply no longer clones the full state.
+- **#41b (open)** — Batched `PlaceIntent`/`SubmitBatch` and batch cancel. Done when batch entry keeps one Raft entry per batch.
+- **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
+- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`.
+
+**#7 — supply-chain and namespace hardening (P1)**
+- **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
+- **#7b (open)** — Restricted/default-deny namespaces and TDengine policy. Done when an unlisted namespace cannot reach the services.
+- **#7c (open)** — Namespace-scoped bridge/backup RBAC. Done when bridge/backup tokens cannot read unrelated namespaces.
+
+**#14 — defence in depth (P1)**
+- **#14a (open)** — Manager CSP and correlation IDs. Done when the CSP is enforced and requests are traceable end to end.
+- **#14b (open)** — `/events` long-poll admission. Done when excess long-polls are rejected without stalling normal pages.
+- **#14c (open)** — URL/redirect policy and nonce CSRF. Done when open redirects and cross-origin actions are refused.
+
+**#20 — incompatible-upgrade drill (P1)**
+- **#20a (open)** — Automation for backup/drain/stop/apply/restart/verify/re-enable. Done when one command runs the sequence.
+- **#20b (open)** — Ledger change-window dry run. Done when the ledger cell survives the automated drill.
+- **#20c (open)** — Engine change-window dry run. Done when one shard survives the automated drill.
 
 ### First OrbStack passes
 
@@ -186,6 +270,68 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   are in History.
 
 ## History
+
+- **2026-12-03 — OrbStack engine `v11` roll.**
+  Built `matchengine-raft:k8s-nats-arm64-v11` with `market-data-nats` and rolled `fx-eu-01`,
+  `fx-sup-01` and `me-btcusdt` one pod at a time (`fx-eu-02` remains Reserved). All nine engine
+  pods are Ready on v11; the six desks report healthy engine state, ledger `v29` cursors are
+  preserved (`12:53,952`, `13:6,728,197`), outbox pending/quarantine/lag are zero, and the eurusd
+  archive remains live. v11 carries live-order submission pinning/terminal event-window retention,
+  the `submission:<client_order_id>` read key and the follower-linearizer membership retry.
+
+- **2026-12-03 — Retention metrics/alerts and fatal-ingest close-only (#45b).**
+  Added `ledger_targets_close_only` to the ledger metrics and Prometheus scrape annotations to the
+  `LedgerService` renderer/static manifests. Added a pod-discovered `match-ledger` scrape job and
+  `LedgerNoLeader`/`LedgerTargetCloseOnly`/`LedgerOutboxQuarantined`/`LedgerOutboxLag` alert rules.
+  Rolled operator `operator-v122` (annotations) and ledger `arm64-v29`, restored Prometheus, and
+  verified all three `match-ledger` targets up. Live drill: closing EUR/USD fired
+  `LedgerTargetCloseOnly` and reopening resolved it. The drill also exposed a real target-13 stall
+  on an unbound legacy `Amended` event: v29 now ignores unbound lifecycle events (fills still
+  block), and any fatal page error closes the target. Target 13 caught up to engine tail
+  `6,728,197:0`, was reopened, and the alert resolved; outbox pending/lag returned to zero.
+
+- **2026-12-03 — Durable event archive and `ledger-cli resync` (#45a).**
+  Added `ledger/src/archive.rs`, a JSONL reader for the `events_bridge` archive that skips the
+  ledger cursor and duplicate lines and converts through the live-ingestor validation. Added
+  `ledger-cli resync --archive ... --target ... --engine-id ... [--after] [--batch] [--dry-run]`,
+  which submits `ApplyEngineEvents` pages and stops on the first rejection. Added
+  `match_engine/docker/events_bridge.Dockerfile` and
+  `k8s_control_plane/deploy/event-archive-eurusd.yaml` (PVC, `Recreate` Deployment, additive engine
+  NetworkPolicy) plus runbook/README instructions. Tests: archive cursor/dedup/batch reader and a
+  real ledger API resync through the CLI binary, and a forced-gap e2e: a real engine with a
+  three-event window evicts the first archived event after the ledger applied it, then
+  `ledger-cli resync` advances the cursor through the JSONL archive. Lab: deployed
+  `event-archive-eurusd` (2 Gi PVC, one Running replica) and it caught up to eurusd `53,952:0`
+  (15.9 MB JSONL); ledger `v29` carries `resync` and a dry-run parsed the live archive without
+  moving the cursor. Fleet archive copies/continuity are tracked as #45f.
+
+- **2026-12-03 — Queue reorganized into top-10 round-sized pieces.**
+  Large parents `#1/#7/#13/#14/#18/#20/#37/#38/#39/#40/#41/#43/#45` were split into
+  `#<parent><letter>` pieces with explicit completion criteria. The ranked queue now shows only the
+  current top 10 pieces; already-round-sized items sit in the unsplit backlog and the full piece
+  breakdown follows. `#45a` (archive resync) and `#45b` (retention metrics/alerts) are done;
+  `#45c` is next. Re-rank after each round and close a parent only when all its pieces close.
+
+- **2026-12-03 — Dispatcher retention monitor (#45).**
+  The dispatcher now compares each target's replicated ledger cursor with the engine's
+  `EventsStatus.oldest_event_id` every `--retention-interval-ms` (default 5 s; 0 disables) and
+  submits a replicated close-only gate when the cursor is older. It re-publishes after 30 s if an
+  operator reopens the target before the cursor is repaired. This covers a stopped ingestor that
+  cannot observe `CursorExpired`. A real-engine/ledger e2e forces cursor `0:0`, asserts the target
+  becomes close-only, and keeps the existing place/cancel/recovery paths green. Ledger suite 44
+  lib + integration tests, fmt/clippy clean.
+
+- **2026-12-03 — Engine submission retention and dispatcher auto-recovery (#45).**
+  The engine now pins `SubmissionRecord`s for orders still resting in the book or parked as stops;
+  only dead records are evicted once the map exceeds `MAX_SUBMISSIONS` plus 1/8 slack. Added
+  `/read submission:<client_order_id>` returning the retained record or `null`. Before quarantining
+  a stale Submit, the dispatcher performs a linearizable engine lookup and binds the original
+  sequence without a second engine write; lookup errors remain retryable, and only a definite miss
+  quarantines. Terminal records are also retained while their entry is still in the event window,
+  so the lookup remains valid exactly while the terminal event can still be replayed; after that
+  they follow the normal bounded eviction path. Tests: live-vs-dead eviction, terminal
+  event-window retention and the new read key; a real-engine dispatch e2e recovers a stale Submit
+  with exactly one engine order; engine 241 lib + 120 integration and the full ledger suite pass.
 
 - **2026-12-03 — Active queue compacted; completed portions moved to History.**
   The ranked table now lists only remaining work. Completed detail already lives in the existing

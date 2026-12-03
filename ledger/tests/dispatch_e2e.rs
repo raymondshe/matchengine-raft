@@ -18,12 +18,16 @@ use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::dispatch::Dispatcher;
 use matchengine_ledger::dispatch::EngineTarget;
 use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_ledger::types::EngineEvent;
+use matchengine_ledger::types::EngineEventKind;
+use matchengine_ledger::types::FeeLeg;
 use matchengine_ledger::types::OrderState;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
 use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::default_raft_config;
+use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
@@ -417,6 +421,153 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
         check.account(7, 2).await.unwrap().held,
         Fixed::from_units(100)
     );
+
+    // A stale Submit whose engine record is still retained is recovered by
+    // lookup instead of being quarantined. The dispatcher must bind the
+    // original sequence and must not write a second engine order.
+    let mut recovered_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(80),
+        Fixed::from_units(1),
+        0,
+    );
+    recovered_order.symbol_id = 1;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 60,
+                client_key: 62,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(80),
+                volume: Fixed::from_units(1),
+                hold_id: 63,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(80),
+                engine_order: recovered_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let direct = engine_client
+        .write(&MatchEngineRequest::Place {
+            order: recovered_order,
+            client_order_id: Some("intent:60".to_string()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let direct_sequence = direct.data.sequence.expect("direct placement sequence");
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1),
+                external_ref: 3,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let mut recovery = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        HashMap::from([(
+            1,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        )]),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(505, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1);
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert_eq!(recovery.stats().recovered, 1);
+    assert_eq!(recovery.stats().submitted, 0);
+    assert_eq!(recovery.stats().quarantined, 0);
+
+    let recovered = check.order(60).await.unwrap().unwrap();
+    assert_eq!(recovered.order.state, OrderState::Open);
+    assert_eq!(recovered.order.engine_sequence, Some(direct_sequence));
+    assert!(check.pending_outbox(10).await.unwrap().is_empty());
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        1,
+        orders
+            .iter()
+            .filter(|order| order.sequence == direct_sequence)
+            .count(),
+        "lookup recovery must not place a duplicate engine order"
+    );
+
+    // The retention monitor is the backup for a stopped ingestor: a cursor
+    // older than the engine's retained window closes the target even though no
+    // worker observed `CursorExpired`.
+    let applied = check
+        .submit(&LedgerCommand::ApplyEngineEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![EngineEvent {
+                event_id: EventId {
+                    log_index: 0,
+                    ordinal: 0,
+                },
+                kind: EngineEventKind::Rested,
+                order_sequence: 999,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                price: Fixed::from_units(80),
+                volume: Fixed::from_units(1),
+                notional: Fixed::ZERO,
+                taker_fee: Fixed::ZERO,
+                taker_fee_leg: FeeLeg::Quote,
+                maker_fee: Fixed::ZERO,
+                maker_fee_leg: FeeLeg::Quote,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(applied.is_ok(), "{applied}");
+
+    let mut monitor = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        HashMap::from([(
+            1,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        )]),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(606, 5_000)
+    .with_retention_interval(Duration::from_millis(1));
+    monitor.check_retention_once().await;
+    assert_eq!(monitor.stats().retention_closed, 1);
+    let state = state_machine.state().await;
+    let status = state
+        .target_status()
+        .get(&1)
+        .expect("monitor closes the stale target");
+    assert!(status.close_only);
+    assert!(status.reason.contains("older than retained engine event"));
 
     engine.shutdown().await.unwrap();
     api.shutdown().await;

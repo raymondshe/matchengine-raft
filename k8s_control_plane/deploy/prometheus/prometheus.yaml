@@ -73,6 +73,24 @@ data:
             target_label: pod
           - source_labels: [__meta_kubernetes_pod_node_name]
             target_label: node
+      - job_name: match-ledger
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-eu-1]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-ledger
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -136,6 +154,37 @@ data:
               severity: warning
             annotations:
               summary: "Engine shard {{ $labels.shard }} slot {{ $labels.slot }} has no leader"
+          - alert: LedgerNoLeader
+            expr: max(ledger_raft_has_leader) == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Ledger cell has no Raft leader"
+          - alert: LedgerTargetCloseOnly
+            expr: max(ledger_targets_close_only) > 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "A ledger target is close-only"
+              description: "A cursor is outside the engine event window or an operator closed the target; new places/amends are rejected."
+          - alert: LedgerOutboxQuarantined
+            expr: max(ledger_outbox_quarantined) > 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Ledger outbox has quarantined records"
+              description: "A stale engine submission could not be resolved; reconcile with rebind or cancel-intent."
+          - alert: LedgerOutboxLag
+            expr: max(ledger_outbox_oldest_lag_seqs) > 50000
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Oldest ledger outbox record is far behind"
+              description: "The oldest Pending record is >50k ledger sequences behind and may reach the engine dedupe boundary."
 ---
 apiVersion: apps/v1
 kind: Deployment

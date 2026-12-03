@@ -209,6 +209,10 @@ spec:
         app.kubernetes.io/name: match-ledger
         app.kubernetes.io/instance: ledger-ha
         matching.io/ledger: ledger-ha
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "7102"
+        prometheus.io/path: /metrics
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30

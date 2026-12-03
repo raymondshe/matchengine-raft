@@ -200,6 +200,9 @@ order book:
   alias)
 - `symbol_config` - this process/cluster's replicated symbol and precision configuration
 - `symbol_id` - the one symbol this process/cluster trades
+- `submission:<client_order_id>` - the retained idempotency record for a keyed placement, or
+  `null`. Records for orders still resting or parked are pinned; terminal records follow the
+  bounded submission window. The ledger dispatcher uses this to recover a stale Submit.
 
 Prices and quantities are stored internally as exact 18-scale fixed-point integers. JSON accepts
 either decimal strings or legacy numbers; match events, `/read` and the market-data feed emit

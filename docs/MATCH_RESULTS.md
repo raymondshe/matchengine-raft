@@ -444,6 +444,42 @@ cargo run --bin events_bridge -- \
   --out /tmp/events.jsonl --cursor /tmp/events.cursor
 ```
 
+For a durable archive, `match_engine/docker/events_bridge.Dockerfile` packages the bridge and
+`k8s_control_plane/deploy/event-archive-eurusd.yaml` is the reference per-target Deployment/PVC
+(one process per engine target; `Recreate`, `fsGroup: 10001`, a 2 Gi PVC, and an additive engine
+NetworkPolicy for the archive label). The bridge fsyncs the JSONL and then checkpoints the cursor,
+so a crash replays at most one page; the PVC must be retained. If the bridge itself falls behind
+the retained window it exits with code 2 and cannot repair its own gap; the operator must use the
+other surviving archive or reconcile out of band.
+
+```shell
+docker build --platform linux/arm64 \
+  -f match_engine/docker/events_bridge.Dockerfile \
+  -t matchengine-events-bridge:arm64-v1 .
+kubectl apply -f k8s_control_plane/deploy/event-archive-eurusd.yaml
+```
+
+Replay an archive into the ledger after a cursor-expiry incident:
+
+```shell
+# Copy the durable JSONL out of the archive PVC and into a ledger pod.
+kubectl -n match-eu-1 cp event-archive-eurusd-<pod>:/archive/eurusd.jsonl /tmp/eurusd.jsonl
+kubectl -n match-eu-1 cp /tmp/eurusd.jsonl ledger-ha-0:/tmp/eurusd.jsonl
+# Validate first, then apply; the target stays close-only until an operator opens it.
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  resync --archive /tmp/eurusd.jsonl --target 12 --engine-id 0 --dry-run
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  resync --archive /tmp/eurusd.jsonl --target 12 --engine-id 0
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli --addr 127.0.0.1:7100 \
+  cursor --target 12 --engine-id 0
+```
+
+`ledger-cli resync` starts at the replicated ledger cursor unless `--after log_index:ordinal` is
+supplied, skips events at or before that cursor and duplicate bridge lines, converts each event
+through the same validation as the live ingestor, and submits `ApplyEngineEvents` pages. It stops
+on the first rejected page; the cursor advances only for applied pages. Open the target only after
+the cursor, balances and book have been reconciled.
+
 An MQ bridge is just another consumer: it runs outside `apply` and uses the same cursor as any
 other consumer.
 
@@ -470,9 +506,15 @@ Returning events does not by itself make retries safe. Two independent dedupe la
   `MAX_SUBMISSIONS` constant (independent of `--max-events`, because dedupe affects matching).
   Keeping the key on the request (not `Order`) preserves `Order: Copy` in the matching loop.
   The edge validates the key before proposing: 1–128 bytes from `[A-Za-z0-9._:-]`, with empty
-  strings rejected (omit the field to disable idempotency). The map is bounded: once a record is
-  evicted, a retry with that key is a new order; `GET /events/status` exposes
-  `submission_evictions_total`. Idempotency is bounded, not permanent.
+  strings rejected (omit the field to disable idempotency). Records for orders still resting in
+  the book or parked as stops are pinned and are not evicted while that order is live; a terminal
+  record is retained while its entry is still in the retained event window, because that is the
+  window in which the terminal event can still be replayed into the ledger. Dead records are
+  evicted once the map exceeds `MAX_SUBMISSIONS` plus 1/8 slack and their event is gone. `/read
+  submission:<client_order_id>` returns the retained record (or `null`), so a recovery worker can
+  bind a late placement to its original sequence. `GET /events/status` exposes
+  `submission_evictions_total`. Idempotency is durable for live orders and the shared event
+  window, not permanent.
 - **Consumption:** dedupe on `event_id` as above.
 
 Without the first layer, an HTTP timeout after commit produces two orders that genuinely trade
