@@ -427,7 +427,7 @@ We keep the Binance control protocol but enforce two server-side profiles:
 | Profile | Endpoint | Symbol scope | Stream cap | Delivery |
 |---|---|---|---:|---|
 | **Fast** | `/ws/<symbol>@<stream>` | exactly one symbol, fixed by the path | 32 | exact; no display conflation; intended for API/algo clients |
-| **Terminal** | `/ws` + `SUBSCRIBE`, or `/stream?streams=...` | multi-symbol | 1024 | conflates `bookTicker` and partial depth to `--terminal-conflation-ms` (default 100 ms); sequenced streams stay exact |
+| **Terminal** | `/ws` + `SUBSCRIBE`, or `/stream?streams=...` | multi-symbol | 1024 | conflates `bookTicker` and partial depth to `--terminal-conflation-ms` (default 100 ms); the newest held value is flushed at the deadline or budget refill; sequenced streams stay exact |
 
 Set `--fast-only` on a shard-local deployment to disable the terminal routes: `/ws` and
 `/stream?streams=...` return `404` (`{"code":"fast_only"}`), while
@@ -438,9 +438,12 @@ subscribe to several shard feeds at once by repeating `--aeron-channel` and
 A fast connection rejects a `SUBSCRIBE` for a different symbol with Binance
 error code `2`; use `/stream` for multi-symbol. Terminal clients should prefer
 the conflatable streams for large symbol sets; a slow terminal consumer still
-gets close code `1013` rather than stalling the fast feed. All connections share
-one hub and one process, so every pod serves every configured symbol and one
-terminal socket can observe all of them.
+gets close code `1013` rather than stalling the fast feed. The
+`terminal_conflated` and `terminal_throttled` counters count latest-value frames
+deferred by the conflation window or budget, not frames lost: the newest value
+is flushed at the deadline or budget refill. All connections share one hub and
+one process, so every pod serves every configured symbol and one terminal socket
+can observe all of them.
 
 The control protocol also follows Binance's request-id rules (64-bit integer,
 alphanumeric string up to 36 characters, or `null`), echoes the id unchanged,
@@ -572,6 +575,7 @@ the chart header):
 | `--fast-max-streams` | `32` | fast single-symbol connection |
 | `--fast-only` | off | disable `/ws` and `/stream`; serve only `/ws/<symbol>@<stream>` |
 | `--terminal-conflation-ms` | `100` | terminal conflation for latest-value streams; `0` disables |
+| `--terminal-max-frames-per-second` | `2000` | per-connection budget for conflatable terminal frames; held values flush at refill; `0` disables |
 | `--queue` | `1024` | per-connection sequenced queue |
 | `--ping-secs` / `--pong-timeout-secs` | `180` / `600` | connection hygiene |
 | `--connection-lifetime-secs` | `86400` | forced reconnect |
@@ -623,8 +627,16 @@ archive record-then-replay:
 one holds both symbols on a single connection, the other switches
 `UNSUBSCRIBE`/`SUBSCRIBE` and verifies `LIST_SUBSCRIPTIONS` and the
 per-connection metrics; `tests/archive.rs` records a channel source and re-reads
-the same messages through `jsonl_source`. The `aeron` feature adds an
-embedded-driver test that publishes engine wire frames over IPC and asserts they
+the same messages through `jsonl_source`. The terminal final-value regressions
+(`terminal_conflates_latest_value_streams_but_fast_does_not`,
+`terminal_frame_budget_flushes_the_newest_pending_value`) prove a held BBO is
+flushed after a quiet conflation window or budget refill,
+`terminal_budget_flushes_pending_streams_without_starvation` checks two streams
+sharing a one-frame budget, and
+`concurrent_subscribes_keep_the_depth_boundary_during_feed_updates` checks the
+snapshot/diff boundary while the feed is moving. The history suite also asserts
+that `/klines` reuses and coalesces catalog probes. The `aeron` feature adds an
+embedded driver test that publishes engine wire frames over IPC and asserts they
 reach the WebSocket client, plus a stream-2010 request round-trip; the engine has
 matching `market_data::aeron` tests for publish/receive, the idle heartbeat and
 the stream-2010 subscription behind `--features market-data-aeron,aeron-precompiled`.

@@ -110,6 +110,12 @@ remaining higher-rate misses are consistent with latest-value `try_recv`
 coalescing under scheduling pressure. No client close codes or transport errors
 were observed; `ws_fanout` does not sample the server's broadcast-lag counter.
 
+**2026-12-03 follow-up:** the terminal forwarder no longer drops a conflated or
+budget-denied latest value. It holds the newest payload and flushes it at the
+conflation deadline or the next frame-budget refill (see #19 and the MDS-I13
+regression tests), so a quiet market cannot leave a terminal stale. These runs
+predate that change; the delivered/offered counts above remain historical.
+
 ## Four-stream steady soak
 
 The in-process `ws_soak --mode local --clients 1024 --streams 4 --duration 30

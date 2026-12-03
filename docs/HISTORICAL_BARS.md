@@ -96,10 +96,13 @@ Eight decisions carry the design:
    contract stays Binance-dense.
 
 4. **TDengine is the system of record.** There is no custom segment format, no SQLite catalog, no
-   manifest, no open-day checkpoint and no reader cache. The writer upserts bars into TDengine;
-   every reader queries TDengine. That removes the entire shared-object-store tier and the
-   bootstrap gap that came with it: a reader that starts at 14:00 reads today's morning from the
-   same table the writer has been filling since midnight.
+   manifest and no reader-side bar cache. The writer upserts bars into TDengine; every reader
+   queries TDengine for the page it serves. The `/klines` and `/bars` handlers reuse only a
+   short-lived metadata snapshot (newest row per interval for 500 ms for source selection, an
+   empty miss for 50 ms, verified retention for 60 s) so repeated catalog probes do not cost an
+   extra round trip per request; default-range `last_ts` remains a fresh point lookup. That removes the entire
+   shared-object-store tier and the bootstrap gap that came with it: a reader that starts at 14:00
+   reads today's morning from the same table the writer has been filling since midnight.
 
 5. **Exact decimals end to end.** The engine uses scale-18 `Fixed` (`i128`); TDengine stores
    `DECIMAL(38,18)` exactly; the write path emits canonical 18-decimal literals; the read path
@@ -1275,6 +1278,15 @@ GET /klines?symbol&interval&startTime&endTime&limit
   returns `[]`.
 - The connection pool is per process. Readers use read-only queries; the writer uses the same pool
   for upserts. A reader never writes.
+- Independent read probes are pipelined (`bar_state` + source selection, gaps + range coverage +
+  retention, page + previous close). Every read-query future holds one `--max-history-queries`
+  slot, so pipelining does not widen the TDengine admission bound; `read_state`'s legacy fallback
+  runs its two sequential statements under the same slot. `HistoryCatalog` reuses the newest bar
+  per `(symbol, interval)` for 500 ms for rollup-source selection and the verified database `KEEP`
+  for 60 s, with a per-key lock coalescing concurrent source-probe misses. Empty latest-bar
+  results are cached for only 50 ms so a symbol's first source becomes visible promptly.
+  Default-range `last_ts` is a fresh point lookup, not a cached row, so a bar written after the
+  source probe cannot disappear from the next page. The page query itself is never cached.
 
 The `CAST` columns are the exactness boundary (§7.2); no other read path decodes a decimal.
 

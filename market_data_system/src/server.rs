@@ -30,6 +30,7 @@ use crate::feed::SharedState;
 use crate::feed::Stats;
 use crate::feed::SymbolRuntime;
 use crate::history::FIVE_MIN_MS;
+use crate::history::HistoryCatalog;
 use crate::history::HistoryRuntime;
 use crate::history::HistoryStatus;
 use crate::history::MIN_MS;
@@ -42,6 +43,7 @@ use crate::history::runtime;
 use crate::history::state;
 use crate::history::tdengine::HistoryStore;
 use crate::history::tdengine::tdengine_interval;
+use crate::history::with_query_slot;
 use crate::protocol;
 use crate::session;
 use crate::session::ConnectionGuard;
@@ -75,11 +77,17 @@ pub struct AppState {
     pub stop: watch::Sender<bool>,
     /// Present only with `--history`; serves `GET /klines` from TDengine.
     pub history: Option<Arc<HistoryStore>>,
+    /// Short-lived metadata snapshots shared by the history read handlers.
+    pub history_catalog: Option<Arc<HistoryCatalog>>,
     /// Writer-local durability progress. Read-only deployments leave this empty
     /// and derive lag from the durable frontier versus the feed watermark.
     pub history_status: Option<HistoryStatus>,
     /// Admission bound for concurrent TDengine query handlers.
     pub history_queries: Arc<tokio::sync::Semaphore>,
+    /// Bound for in-flight TDengine queries. Pipelined handlers hold one slot
+    /// per SQL call so the configured bound applies to queries, not just
+    /// requests.
+    pub history_query_slots: Arc<tokio::sync::Semaphore>,
     /// Liveness of the feed, history and HTTP tasks.
     pub task_health: Arc<TaskHealth>,
 }
@@ -262,6 +270,18 @@ pub async fn start_with_snapshot_requesters(
     }
     let history_tx = history.as_ref().map(|runtime| runtime.tx.clone());
     let history_status = history.as_ref().map(|runtime| runtime.status.clone());
+    let history_queries = Arc::new(tokio::sync::Semaphore::new(
+        config.max_history_queries.max(1),
+    ));
+    let history_query_slots = Arc::new(tokio::sync::Semaphore::new(
+        config.max_history_queries.max(1),
+    ));
+    let history_catalog = history_store.as_ref().map(|store| {
+        Arc::new(HistoryCatalog::new(
+            store.clone(),
+            history_query_slots.clone(),
+        ))
+    });
 
     let mut symbols = HashMap::new();
     let mut feeds = Vec::with_capacity(sources.len());
@@ -297,9 +317,6 @@ pub async fn start_with_snapshot_requesters(
         );
     }
 
-    let history_queries = Arc::new(tokio::sync::Semaphore::new(
-        config.max_history_queries.max(1),
-    ));
     let state = AppState {
         config: Arc::new(config),
         symbols: Arc::new(symbols),
@@ -307,8 +324,10 @@ pub async fn start_with_snapshot_requesters(
         stats,
         stop: stop_tx.clone(),
         history: history_store,
+        history_catalog,
         history_status,
         history_queries,
+        history_query_slots,
         task_health: task_health.clone(),
     };
     let server = HttpServer::new(move || {
@@ -674,7 +693,7 @@ fn parse_history_interval(label: &str) -> Result<u64, &'static str> {
 }
 
 async fn global_rollup_source(
-    store: &HistoryStore,
+    catalog: &HistoryCatalog,
     target_ms: u64,
     symbol: &str,
 ) -> io::Result<u64> {
@@ -684,31 +703,32 @@ async fn global_rollup_source(
     if query::rollup_source_interval(target_ms) != FIVE_MIN_MS {
         return Ok(MIN_MS);
     }
-    match store.has_bars(FIVE_MIN_MS, symbol).await? {
-        true => {
-            let five = store.latest_bar(FIVE_MIN_MS, symbol).await?;
-            let minute = store.latest_bar(MIN_MS, symbol).await?;
-            Ok(match (five, minute) {
-                (Some(five), Some(minute)) if minute.seq > five.seq => MIN_MS,
-                (Some(_), _) => FIVE_MIN_MS,
-                (None, _) => MIN_MS,
-            })
-        }
-        false => Ok(MIN_MS),
-    }
+    // The newest row answers both "does the 5m table have data?" and "which
+    // source is newer?", so probe both frontiers concurrently instead of
+    // running has_bars and then two sequential latest-bar queries.
+    let (five, minute) = tokio::join!(
+        catalog.latest_bar(FIVE_MIN_MS, symbol),
+        catalog.latest_bar(MIN_MS, symbol),
+    );
+    Ok(match (five?, minute?) {
+        (Some(five), Some(minute)) if minute.seq > five.seq => MIN_MS,
+        (Some(_), _) => FIVE_MIN_MS,
+        (None, _) => MIN_MS,
+    })
 }
 
 /// Selects one rollup source for the whole bounded request. A 5m table with
 /// only an old prefix must not hide newer 1m children, and an empty successful
 /// probe remains distinct from a failed query.
 async fn range_rollup_source(
+    slots: &Arc<tokio::sync::Semaphore>,
     store: &HistoryStore,
     target_ms: u64,
     symbol: &str,
     from_us: u64,
     to_us: u64,
 ) -> io::Result<u64> {
-    query::rollup_source_for_range(store, target_ms, symbol, from_us, to_us).await
+    query::rollup_source_for_range(slots, store, target_ms, symbol, from_us, to_us).await
 }
 
 fn retention_gone_response(keep_days: u64) -> HttpResponse {
@@ -721,7 +741,7 @@ fn retention_gone_response(keep_days: u64) -> HttpResponse {
 /// Classifies only wholly expired ranges. A range wholly before the first
 /// stored event keeps the documented pre-listing empty response.
 async fn retention_gone(
-    store: &HistoryStore,
+    catalog: &HistoryCatalog,
     durable: &state::BarState,
     start_ms: u64,
     end_exclusive_ms: u64,
@@ -729,7 +749,7 @@ async fn retention_gone(
     if end_exclusive_ms <= start_ms {
         return Ok(None);
     }
-    let retention = store.verified_retention().await?;
+    let retention = catalog.retention().await?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -767,6 +787,10 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     let Some(store) = state.history.as_ref() else {
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
     };
+    let Some(catalog) = state.history_catalog.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    let slots = &state.history_query_slots;
     let Ok(_permit) = state.history_queries.clone().try_acquire_owned() else {
         return HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "1"))
@@ -778,7 +802,21 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
         .as_ref()
         .map(HistoryStatus::snapshot)
         .unwrap_or_default();
-    let durable = match state::read_state(store, &spec.symbol).await {
+    // The durable catalog and the rollup-source probe are independent; run
+    // them together instead of paying two serial TDengine round trips. An
+    // explicit range uses range_rollup_source, so skip the global probe.
+    let has_range = params.start_time.is_some() || params.end_time.is_some();
+    let (durable, default_source) = tokio::join!(
+        with_query_slot(slots, state::read_state(store, &spec.symbol)),
+        async {
+            if has_range {
+                Ok(MIN_MS)
+            } else {
+                global_rollup_source(catalog, interval_ms, &spec.symbol).await
+            }
+        },
+    );
+    let durable = match durable {
         Ok(value) => value.unwrap_or_default(),
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "kline state read failed");
@@ -788,7 +826,7 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     let sealed_through_ms =
         effective_sealed_through(durable.sealed_through_us, progress.get(&spec.symbol)) / 1_000;
     let revision = durable.revision;
-    let default_source = match global_rollup_source(store, interval_ms, &spec.symbol).await {
+    let default_source = match default_source {
         Ok(source) => source,
         Err(error) => {
             tracing::error!(%error, "historical source probe failed");
@@ -822,7 +860,7 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             let end = align(end);
             (end.saturating_sub(interval_ms * (limit as u64 - 1)), end)
         }
-        (None, None) => match store.last_ts(default_source, &spec.symbol).await {
+        (None, None) => match catalog.last_ts(default_source, &spec.symbol).await {
             Ok(Some(last_us)) => {
                 let end = align(last_us / 1_000);
                 (end.saturating_sub(interval_ms * (limit as u64 - 1)), end)
@@ -848,33 +886,42 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
     }
     let from_us = start_ms.saturating_mul(1_000);
     let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
-    let gaps = match open_gaps(store, &spec.symbol, interval_ms, from_us, to_us).await {
+    // Gap, source-coverage and retention checks are independent: pipeline
+    // them so the slowest one bounds the request instead of their sum.
+    let (gaps, source_interval, retention) = tokio::join!(
+        with_query_slot(
+            slots,
+            open_gaps(store, &spec.symbol, interval_ms, from_us, to_us)
+        ),
+        async {
+            if has_range {
+                range_rollup_source(slots, store, interval_ms, &spec.symbol, from_us, to_us).await
+            } else {
+                Ok(default_source)
+            }
+        },
+        retention_gone(
+            catalog,
+            &durable,
+            start_ms,
+            end_ms.saturating_add(interval_ms),
+        ),
+    );
+    let gaps = match gaps {
         Ok(gaps) => gaps,
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
-    let source_interval = if params.start_time.is_some() || params.end_time.is_some() {
-        match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
-            Ok(source) => source,
-            Err(error) => {
-                tracing::error!(%error, "historical range-coverage probe failed");
-                return HttpResponse::ServiceUnavailable()
-                    .json(json!({"error": "store unavailable"}));
-            }
+    let source_interval = match source_interval {
+        Ok(source) => source,
+        Err(error) => {
+            tracing::error!(%error, "historical range-coverage probe failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
-    } else {
-        default_source
     };
-    match retention_gone(
-        store,
-        &durable,
-        start_ms,
-        end_ms.saturating_add(interval_ms),
-    )
-    .await
-    {
+    match retention {
         Ok(Some(response)) => return response,
         Ok(None) => {}
         Err(error) => {
@@ -882,31 +929,33 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     }
-    let rows = {
-        let result = if is_materialized(interval_ms) {
+    // The page query and the previous-close carry-in are also independent.
+    let rows = with_query_slot(slots, async {
+        if is_materialized(interval_ms) {
             store.bars(interval_ms, &spec.symbol, from_us, to_us).await
         } else {
             store
                 .rollup(interval_ms, source_interval, &spec.symbol, from_us, to_us)
                 .await
-        };
-        match result {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::error!(%error, interval_ms, "historical kline query failed");
-                return HttpResponse::ServiceUnavailable()
-                    .json(json!({"error": "store unavailable"}));
-            }
         }
-    };
-    let initial_close = match store
-        .previous_close(
+    });
+    let initial_close = with_query_slot(
+        slots,
+        store.previous_close(
             source_interval,
             &spec.symbol,
             start_ms.saturating_mul(1_000),
-        )
-        .await
-    {
+        ),
+    );
+    let (rows, initial_close) = tokio::join!(rows, initial_close);
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::error!(%error, interval_ms, "historical kline query failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
+    let initial_close = match initial_close {
         Ok(close) => close,
         Err(error) => {
             tracing::error!(%error, "historical previous-close lookup failed");
@@ -1034,6 +1083,10 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     let Some(store) = state.history.as_ref() else {
         return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
     };
+    let Some(catalog) = state.history_catalog.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    let slots = &state.history_query_slots;
     let Ok(_permit) = state.history_queries.clone().try_acquire_owned() else {
         return HttpResponse::TooManyRequests()
             .insert_header(("Retry-After", "1"))
@@ -1045,7 +1098,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         .as_ref()
         .map(HistoryStatus::snapshot)
         .unwrap_or_default();
-    let durable = match state::read_state(store, &spec.symbol).await {
+    let durable = match with_query_slot(slots, state::read_state(store, &spec.symbol)).await {
         Ok(value) => value.unwrap_or_default(),
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "bar state read failed");
@@ -1081,7 +1134,12 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         );
         let to_us = sealed_through_us.saturating_add(interval_ms.saturating_mul(1_000));
         let overlap_us = from_us.saturating_sub(interval_ms.saturating_mul(1_000));
-        let gaps = match open_gaps(store, &spec.symbol, interval_ms, overlap_us, to_us).await {
+        let gaps = match with_query_slot(
+            slots,
+            open_gaps(store, &spec.symbol, interval_ms, overlap_us, to_us),
+        )
+        .await
+        {
             Ok(gaps) => gaps,
             Err(error) => {
                 tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
@@ -1093,7 +1151,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
             return gap_conflict(&gaps);
         }
         match retention_gone(
-            store,
+            catalog,
             &durable,
             from_us.saturating_div(1_000),
             to_us.saturating_add(999).saturating_div(1_000),
@@ -1108,9 +1166,11 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
                     .json(json!({"error": "store unavailable"}));
             }
         }
-        let rows = match store
-            .bars_since(interval_ms, &spec.symbol, from_us, to_us, since, limit)
-            .await
+        let rows = match with_query_slot(
+            slots,
+            store.bars_since(interval_ms, &spec.symbol, from_us, to_us, since, limit),
+        )
+        .await
         {
             Ok(rows) => rows,
             Err(error) => {
@@ -1140,11 +1200,21 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         return response.json(result_bars);
     }
 
-    let default_source = match global_rollup_source(store, interval_ms, &spec.symbol).await {
-        Ok(source) => source,
-        Err(error) => {
-            tracing::error!(%error, "historical source probe failed");
-            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+    let explicit_range = params.start_time_us.is_some()
+        || params.end_time_us.is_some()
+        || params.start_time.is_some()
+        || params.end_time.is_some();
+    let default_source = if explicit_range {
+        // The bounded range probe below chooses the source.
+        MIN_MS
+    } else {
+        match global_rollup_source(catalog, interval_ms, &spec.symbol).await {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::error!(%error, "historical source probe failed");
+                return HttpResponse::ServiceUnavailable()
+                    .json(json!({"error": "store unavailable"}));
+            }
         }
     };
     let width_us = interval_ms.saturating_mul(1_000).max(1);
@@ -1201,7 +1271,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
                 end,
             )
         }
-        (None, None, None, None) => match store.last_ts(default_source, &spec.symbol).await {
+        (None, None, None, None) => match catalog.last_ts(default_source, &spec.symbol).await {
             Ok(Some(last_us)) => {
                 let end = align(last_us);
                 (
@@ -1241,7 +1311,12 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     }
     let from_us = start_us;
     let to_us = end_us.saturating_add(width_us);
-    let gaps = match open_gaps(store, &spec.symbol, interval_ms, from_us, to_us).await {
+    let gaps = match with_query_slot(
+        slots,
+        open_gaps(store, &spec.symbol, interval_ms, from_us, to_us),
+    )
+    .await
+    {
         Ok(gaps) => gaps,
         Err(error) => {
             tracing::error!(%error, symbol = %spec.symbol, "bar_gaps read failed");
@@ -1251,12 +1326,8 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
     if !gaps.is_empty() {
         return gap_conflict(&gaps);
     }
-    let explicit_range = params.start_time_us.is_some()
-        || params.end_time_us.is_some()
-        || params.start_time.is_some()
-        || params.end_time.is_some();
     let source_interval = if explicit_range {
-        match range_rollup_source(store, interval_ms, &spec.symbol, from_us, to_us).await {
+        match range_rollup_source(slots, store, interval_ms, &spec.symbol, from_us, to_us).await {
             Ok(source) => source,
             Err(error) => {
                 tracing::error!(%error, "historical range-coverage probe failed");
@@ -1268,7 +1339,7 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
         default_source
     };
     match retention_gone(
-        store,
+        catalog,
         &durable,
         from_us.saturating_div(1_000),
         to_us.saturating_add(999).saturating_div(1_000),
@@ -1282,23 +1353,27 @@ async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpRespo
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     }
-    let rows = if source_interval == interval_ms {
-        store.bars(interval_ms, &spec.symbol, from_us, to_us).await
-    } else {
-        store
-            .rollup(interval_ms, source_interval, &spec.symbol, from_us, to_us)
-            .await
-    };
-    let rows = match rows {
+    let rows = with_query_slot(slots, async {
+        if source_interval == interval_ms {
+            store.bars(interval_ms, &spec.symbol, from_us, to_us).await
+        } else {
+            store
+                .rollup(interval_ms, source_interval, &spec.symbol, from_us, to_us)
+                .await
+        }
+    });
+    let rows = match rows.await {
         Ok(rows) => rows,
         Err(error) => {
             tracing::error!(%error, interval_ms, "native bar query failed");
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };
-    let initial_close = match store
-        .previous_close(source_interval, &spec.symbol, start_us)
-        .await
+    let initial_close = match with_query_slot(
+        slots,
+        store.previous_close(source_interval, &spec.symbol, start_us),
+    )
+    .await
     {
         Ok(close) => close,
         Err(error) => {

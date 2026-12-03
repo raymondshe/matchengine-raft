@@ -542,10 +542,15 @@ async fn forward(mut rx: broadcast::Receiver<Bytes>, out: mpsc::Sender<Outbound>
 
 The forwarder is where the §9 policy lives: `LatestValue` streams are conflated by draining to the
 newest frame before one `try_send` (a burst collapses to one queue slot); `Sequenced` streams never
-skip. Every frame reserves bytes against the per-connection and process queue budgets; queue-count
-or byte overflow enqueues a policy `1013` close instead of silently dropping the session.
+skip. A frame denied by the conflation window or the shared per-connection frame budget is not
+dropped: the forwarder holds the newest payload and a timer flushes it at the conflation deadline or
+the next budget refill. A newer frame replaces the held payload but keeps the earliest deadline, and
+a monotonic pending sequence makes the oldest waiting stream win a refilled budget. Every frame
+reserves bytes against the per-connection and process queue budgets; queue-count or byte overflow
+enqueues a policy `1013` close instead of silently dropping the session.
 `SUBSCRIBE` also pushes the stream's cached snapshot (§4.6) straight onto `out_tx`, under the same
-byte budget.
+byte budget. Snapshot inputs are cloned under the shared-state lock and JSON-encoded after it is
+released; raw frames are written as `ByteString` over the broadcast `Bytes` without a copy.
 
 ### 4.11 What runs where — the actix worker trap
 
@@ -912,7 +917,7 @@ Three layers, each with its own policy:
 |---|---|---|
 | Aeron transport | multicast flow control (Max strategy) + term retention (1–4 MiB per stream) | a briefly slow instance recovers via retransmit; an instance that falls beyond retention gets a loss signal → gap path |
 | Aeron thread → assembler | bounded handoff queue (8192), `try_send` | drop + count + gap flag; depth re-syncs from the next periodic snapshot; latest-value streams continue |
-| assembler → session | `broadcast` per stream key (1024) + per-session `mpsc` (1024) + per-connection/global byte budgets | `LatestValue` streams conflated by drain-to-latest; `Sequenced` streams never skip; `Lagged`/count/byte overflow → `resync` (depth) or close `1013` |
+| assembler → session | `broadcast` per stream key (1024) + per-session `mpsc` (1024) + per-connection/global byte budgets | `LatestValue` streams conflated by drain-to-latest; a held newest value is flushed at the deadline or budget refill; `Sequenced` streams never skip; `Lagged`/count/byte overflow → `resync` (depth) or close `1013` |
 
 Message classes:
 

@@ -45,6 +45,7 @@ pub struct KlineWindow {
 /// coverage. Callers must separately reject known open gaps and wholly expired
 /// ranges before densifying missing windows.
 pub async fn rollup_source_for_range(
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
     store: &HistoryStore,
     interval_ms: u64,
     symbol: &str,
@@ -63,21 +64,22 @@ pub async fn rollup_source_for_range(
     if preferred != FIVE_MIN_MS {
         return Ok(MIN_MS);
     }
-    if !store
-        .has_bars_in_range(FIVE_MIN_MS, symbol, from_us, to_us)
-        .await?
-    {
-        return Ok(MIN_MS);
-    }
-    let preferred = store
-        .latest_bar_in_range(FIVE_MIN_MS, symbol, from_us, to_us)
-        .await?;
-    let fallback = store
-        .latest_bar_in_range(MIN_MS, symbol, from_us, to_us)
-        .await?;
+    // One probe per source is enough: an empty 5m range also means "no 5m
+    // rows", and the two newest-row reads can run concurrently. This replaces
+    // a has_bars_in_range query followed by two serial latest-bar queries.
+    let (preferred, fallback) = tokio::join!(
+        super::with_query_slot(
+            slots,
+            store.latest_bar_in_range(FIVE_MIN_MS, symbol, from_us, to_us)
+        ),
+        super::with_query_slot(
+            slots,
+            store.latest_bar_in_range(MIN_MS, symbol, from_us, to_us)
+        ),
+    );
     Ok(choose_range_rollup_source(
-        preferred.as_ref(),
-        fallback.as_ref(),
+        preferred?.as_ref(),
+        fallback?.as_ref(),
     ))
 }
 

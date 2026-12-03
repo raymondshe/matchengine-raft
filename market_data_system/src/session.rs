@@ -20,6 +20,8 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
+use matchengine_raft::market_data::BarRecord;
+use matchengine_raft::market_data::BboRecord;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::OrderSide;
 
@@ -99,18 +101,33 @@ impl FrameBudget {
         }
     }
 
-    /// Returns false when this second's budget is exhausted.
+    /// Attempts to admit one frame now. Returns false when the current
+    /// one-second window is exhausted.
     pub fn allow(&self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    fn allow_at(&self, now: Instant) -> bool {
         if self.limit == 0 {
             return true;
         }
         let mut window = self.window.lock().expect("frame budget lock");
-        let now = Instant::now();
-        if now.duration_since(window.0) >= Duration::from_secs(1) {
+        if now.saturating_duration_since(window.0) >= Duration::from_secs(1) {
             *window = (now, 0);
         }
         window.1 = window.1.saturating_add(1);
         window.1 <= self.limit
+    }
+
+    /// Earliest instant at which a frame denied by [`Self::allow_at`] can be
+    /// retried. The next call either resets the current window or opens the
+    /// following one.
+    fn retry_at(&self, now: Instant) -> Instant {
+        let window = self.window.lock().expect("frame budget lock");
+        if now.saturating_duration_since(window.0) >= Duration::from_secs(1) {
+            return now;
+        }
+        window.0 + Duration::from_secs(1)
     }
 }
 
@@ -412,7 +429,10 @@ pub async fn run(
             out = out_rx.recv() => match out {
                 Some(Outbound::Frame(frame)) => {
                     ctx.queue_budget.release(frame.len() as u64);
-                    let text = String::from_utf8(frame.to_vec()).expect("JSON payload is UTF-8");
+                    // `Bytes` is already UTF-8 JSON; validate it without copying
+                    // so every connection reuses the broadcast payload.
+                    let text = bytestring::ByteString::try_from(frame)
+                        .expect("JSON payload is UTF-8");
                     match tokio::time::timeout(write_timeout, session.text(text)).await {
                         Ok(Ok(())) => {}
                         _ => {
@@ -620,13 +640,23 @@ fn subscribe(
 
     // A late joiner with no cached/stale depth asks the engine for an immediate
     // snapshot on stream 2010 instead of waiting for the periodic broadcast.
-    let needs_snapshot = {
+    // Collect the compact snapshot inputs under one state lock, then encode
+    // them after releasing it: JSON encoding can be large (up to 1,000 bars)
+    // and must not block the feed or other subscribers for this symbol.
+    let (needs_snapshot, snapshot) = {
         let state = runtime.shared.lock().expect("state lock");
-        match spec.kind {
+        let needs_snapshot = match spec.kind {
             StreamKind::DepthDiff(_) | StreamKind::DepthPartial { .. } => !state.ready(),
             StreamKind::BookTicker => state.bbo.is_none(),
             _ => false,
-        }
+        };
+        let snapshot = snapshot_input(
+            &state,
+            spec.kind,
+            ctx.config.snapshot_levels,
+            ctx.config.history.snapshot_bars,
+        );
+        (needs_snapshot, snapshot)
     };
     if needs_snapshot && let Some(requester) = &runtime.snapshot_requester {
         let depth = ctx.config.snapshot_levels.clamp(1, usize::from(u16::MAX)) as u16;
@@ -637,16 +667,7 @@ fn subscribe(
 
     // Push the cached snapshot(s) for stateful streams. Kline subscriptions get
     // the recent bar history so a freshly loaded chart is not blank.
-    let snapshots = {
-        let state = runtime.shared.lock().expect("state lock");
-        snapshot_payload(
-            &runtime.spec,
-            &state,
-            spec.kind,
-            ctx.config.snapshot_levels,
-            ctx.config.history.snapshot_bars,
-        )
-    };
+    let snapshots = render_snapshot(&runtime.spec, snapshot);
     for payload in snapshots {
         // Best-effort: a long history never fails the subscription, it just
         // stops seeding once the session queue/byte budget is full and live
@@ -708,6 +729,14 @@ impl Drop for SubscriptionGuard {
     }
 }
 
+struct PendingValue {
+    payload: Bytes,
+    deadline: Instant,
+    /// Creation order of this held value. Older pending values win a
+    /// refilled budget so one busy stream cannot starve the others.
+    sequence: u64,
+}
+
 #[allow(clippy::too_many_arguments)]
 struct SubMeta {
     _guard: SubscriptionGuard,
@@ -715,6 +744,32 @@ struct SubMeta {
     conflation: Option<Duration>,
     last_sent: Option<Instant>,
     budget: Option<Arc<FrameBudget>>,
+    /// Newest latest-value frame held back by conflation or the frame budget.
+    /// A newer frame replaces the payload but keeps the earliest deadline, so
+    /// the terminal sees the final value at the deadline instead of losing it.
+    pending: Option<PendingValue>,
+}
+
+impl SubMeta {
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|pending| pending.deadline)
+    }
+
+    fn hold(&mut self, payload: Bytes, deadline: Instant, sequence: u64) {
+        match &mut self.pending {
+            Some(pending) => {
+                pending.payload = payload;
+                pending.deadline = pending.deadline.min(deadline);
+            }
+            None => {
+                self.pending = Some(PendingValue {
+                    payload,
+                    deadline,
+                    sequence,
+                });
+            }
+        }
+    }
 }
 
 /// One forward task per connection. It multiplexes every subscribed broadcast
@@ -730,7 +785,14 @@ async fn forward_mux(
 ) {
     let mut meta: HashMap<String, SubMeta> = HashMap::new();
     let mut streams = tokio_stream::StreamMap::new();
+    // Earliest pending deadline. Kept at or before the true minimum: an early
+    // wake is harmless, a late one would delay the final value.
+    let mut next_wake: Option<Instant> = None;
+    let mut pending_seq: u64 = 0;
     loop {
+        if next_wake.is_none() {
+            next_wake = meta.values().filter_map(SubMeta::next_deadline).min();
+        }
         tokio::select! {
             command = commands.recv() => match command {
                 Some(ForwardCommand::Add {
@@ -750,6 +812,7 @@ async fn forward_mux(
                             conflation,
                             last_sent: None,
                             budget,
+                            pending: None,
                         },
                     );
                 }
@@ -764,45 +827,45 @@ async fn forward_mux(
                     let Some(entry) = meta.get_mut(&key) else {
                         continue;
                     };
-                    if entry.latest_value && let Some(interval) = entry.conflation {
-                        let now = Instant::now();
-                        if entry
-                            .last_sent
-                            .is_some_and(|last| now.duration_since(last) < interval)
+                    let now = Instant::now();
+                    if entry.latest_value {
+                        if let Some(interval) = entry.conflation
+                            && let Some(deadline) = entry.last_sent.map(|last| last + interval)
+                            && deadline > now
                         {
                             stats.terminal_conflated.fetch_add(1, Ordering::Relaxed);
+                            pending_seq = pending_seq.wrapping_add(1);
+                            entry.hold(payload, deadline, pending_seq);
+                            next_wake =
+                                Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
                             continue;
                         }
+                        if let Some(budget) = &entry.budget
+                            && !budget.allow_at(now)
+                        {
+                            stats.terminal_throttled.fetch_add(1, Ordering::Relaxed);
+                            let deadline = budget.retry_at(now);
+                            pending_seq = pending_seq.wrapping_add(1);
+                            entry.hold(payload, deadline, pending_seq);
+                            next_wake =
+                                Some(next_wake.map_or(deadline, |wake| wake.min(deadline)));
+                            continue;
+                        }
+                        // A fresh value supersedes any value held earlier.
                         entry.last_sent = Some(now);
+                        entry.pending = None;
                     }
-                    if entry.latest_value
-                        && let Some(budget) = &entry.budget
-                        && !budget.allow()
+                    if !emit_frame(
+                        &out,
+                        combined,
+                        &key,
+                        payload,
+                        &stats,
+                        &queue_budget,
+                        queue_capacity,
+                    )
+                    .await
                     {
-                        stats.terminal_throttled.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let framed_at = Instant::now();
-                    let frame = frame_bytes(combined, &key, payload);
-                    stats
-                        .encode_ns_total
-                        .fetch_add(framed_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
-                    let used = queue_capacity.saturating_sub(out.capacity()) as u64;
-                    stats.queue_depth.store(used, Ordering::Relaxed);
-                    stats.queue_peak.fetch_max(used, Ordering::Relaxed);
-                    let bytes = frame.len() as u64;
-                    if !queue_budget.try_reserve(bytes) {
-                        stats.slow_closes.fetch_add(1, Ordering::Relaxed);
-                        stats.close_code_1013.fetch_add(1, Ordering::Relaxed);
-                        send_close(&out, "queue byte limit").await;
-                        return;
-                    }
-                    if out.try_send(Outbound::Frame(frame)).is_err() {
-                        queue_budget.release(bytes);
-                        stats.slow_closes.fetch_add(1, Ordering::Relaxed);
-                        stats.close_code_1013.fetch_add(1, Ordering::Relaxed);
-                        send_close(&out, "slow consumer").await;
                         return;
                     }
                 }
@@ -819,8 +882,101 @@ async fn forward_mux(
                 }
                 None => {}
             },
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                next_wake.unwrap_or_else(Instant::now),
+            )), if next_wake.is_some() => {
+                let now = Instant::now();
+                let mut due: Vec<(Instant, u64, String)> = meta
+                    .iter()
+                    .filter_map(|(key, entry)| {
+                        entry.pending.as_ref().and_then(|pending| {
+                            (pending.deadline <= now).then(|| {
+                                (pending.deadline, pending.sequence, key.clone())
+                            })
+                        })
+                    })
+                    .collect();
+                // Oldest held value first, so a shared budget cannot starve a
+                // stream that has been waiting while others were flushed.
+                due.sort_unstable();
+                for (_, _, key) in due {
+                    let Some(entry) = meta.get_mut(&key) else {
+                        continue;
+                    };
+                    let Some(pending) = entry.pending.as_ref() else {
+                        continue;
+                    };
+                    if pending.deadline > now {
+                        continue;
+                    }
+                    // Conflation is already satisfied; only the shared
+                    // per-connection budget can still hold the value back.
+                    if let Some(budget) = &entry.budget
+                        && !budget.allow_at(now)
+                    {
+                        stats.terminal_throttled.fetch_add(1, Ordering::Relaxed);
+                        let deadline = budget.retry_at(now);
+                        if let Some(pending) = entry.pending.as_mut() {
+                            pending.deadline = deadline;
+                        }
+                        continue;
+                    }
+                    let pending = entry.pending.take().expect("pending checked");
+                    entry.last_sent = Some(now);
+                    if !emit_frame(
+                        &out,
+                        combined,
+                        &key,
+                        pending.payload,
+                        &stats,
+                        &queue_budget,
+                        queue_capacity,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+                next_wake = meta.values().filter_map(SubMeta::next_deadline).min();
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_frame(
+    out: &mpsc::Sender<Outbound>,
+    combined: bool,
+    key: &str,
+    payload: Bytes,
+    stats: &Stats,
+    queue_budget: &QueueBudget,
+    queue_capacity: usize,
+) -> bool {
+    let framed_at = Instant::now();
+    let frame = frame_bytes(combined, key, payload);
+    stats
+        .encode_ns_total
+        .fetch_add(framed_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
+    let used = queue_capacity.saturating_sub(out.capacity()) as u64;
+    stats.queue_depth.store(used, Ordering::Relaxed);
+    stats.queue_peak.fetch_max(used, Ordering::Relaxed);
+    let bytes = frame.len() as u64;
+    if !queue_budget.try_reserve(bytes) {
+        stats.slow_closes.fetch_add(1, Ordering::Relaxed);
+        stats.close_code_1013.fetch_add(1, Ordering::Relaxed);
+        send_close(out, "queue byte limit").await;
+        return false;
+    }
+    if out.try_send(Outbound::Frame(frame)).is_err() {
+        queue_budget.release(bytes);
+        stats.slow_closes.fetch_add(1, Ordering::Relaxed);
+        stats.close_code_1013.fetch_add(1, Ordering::Relaxed);
+        send_close(out, "slow consumer").await;
+        return false;
+    }
+    true
 }
 
 fn frame_bytes(combined: bool, key: &str, payload: Bytes) -> Bytes {
@@ -849,46 +1005,70 @@ fn wrap(key: &str, payload: &[u8]) -> Bytes {
     Bytes::from(buffer)
 }
 
-/// Frames to push when a stream is subscribed: at most one for depth/BBO, one
-/// per retained bar for klines, none for pure event streams.
-fn snapshot_payload(
-    symbol: &SymbolSpec,
+/// Compact, owned snapshot inputs captured under the shared-state lock.
+///
+/// Building these values only clones levels/records; JSON encoding happens in
+/// [`render_snapshot`] after the lock is released.
+enum SnapshotBatch {
+    Resync(&'static str),
+    BookTicker {
+        bbo: BboRecord,
+        update_id: u64,
+    },
+    DepthDiff {
+        last_update_id: u64,
+        bids: Vec<(Fixed, Fixed, u32)>,
+        asks: Vec<(Fixed, Fixed, u32)>,
+        ts_ms: u64,
+    },
+    DepthPartial {
+        last_update_id: u64,
+        bids: Vec<(Fixed, Fixed, u32)>,
+        asks: Vec<(Fixed, Fixed, u32)>,
+    },
+    Klines(Vec<KlineSnapshot>),
+    Empty,
+}
+
+struct KlineSnapshot {
+    bar: BarRecord,
+    quote: Fixed,
+    closed: bool,
+    rev: u32,
+}
+
+/// Captures the frames a new subscription needs while holding `state` briefly.
+/// At most one frame for depth/BBO, one per retained bar for klines, none for
+/// pure event streams.
+fn snapshot_input(
     state: &SharedState,
     kind: StreamKind,
     snapshot_levels: usize,
     history_snapshot_bars: usize,
-) -> Vec<Vec<u8>> {
+) -> SnapshotBatch {
     if state.depth_stale && !matches!(kind, StreamKind::BookTicker) {
-        return vec![protocol::resync_payload(symbol, "awaiting_snapshot", 0)];
+        return SnapshotBatch::Resync("awaiting_snapshot");
     }
     match kind {
         StreamKind::BookTicker => state
             .bbo
-            .as_ref()
-            .map(|bbo| protocol::book_ticker_payload(symbol, bbo, state.bbo_update_id))
-            .into_iter()
-            .collect(),
-        StreamKind::DepthDiff(_) => {
-            let bids = state.depth.top(OrderSide::Buy, snapshot_levels);
-            let asks = state.depth.top(OrderSide::Sell, snapshot_levels);
-            vec![protocol::depth_snapshot_payload(
-                symbol,
-                state.last_update_id,
-                &bids,
-                &asks,
-                state.last_ts_ms,
-            )]
-        }
-        StreamKind::DepthPartial { levels, .. } => {
-            let bids = state.depth.top(OrderSide::Buy, levels);
-            let asks = state.depth.top(OrderSide::Sell, levels);
-            vec![protocol::depth_partial_payload(
-                symbol,
-                state.last_update_id,
-                &bids,
-                &asks,
-            )]
-        }
+            .clone()
+            .map(|bbo| SnapshotBatch::BookTicker {
+                bbo,
+                update_id: state.bbo_update_id,
+            })
+            .unwrap_or(SnapshotBatch::Empty),
+        StreamKind::DepthDiff(_) => SnapshotBatch::DepthDiff {
+            last_update_id: state.last_update_id,
+            bids: state.depth.top(OrderSide::Buy, snapshot_levels),
+            asks: state.depth.top(OrderSide::Sell, snapshot_levels),
+            ts_ms: state.last_ts_ms,
+        },
+        StreamKind::DepthPartial { levels, .. } => SnapshotBatch::DepthPartial {
+            last_update_id: state.last_update_id,
+            bids: state.depth.top(OrderSide::Buy, levels),
+            asks: state.depth.top(OrderSide::Sell, levels),
+        },
         StreamKind::Kline { interval_ms } => state
             .bar_history
             .get(&interval_ms)
@@ -898,38 +1078,80 @@ fn snapshot_payload(
                 // only lower the replay depth.
                 let cap = history_snapshot_bars.clamp(1, MAX_HISTORY_SNAPSHOT_BARS);
                 let start = history.len().saturating_sub(cap);
-                history[start..]
-                    .iter()
-                    .map(|(bar, closed)| {
-                        let quote = state
-                            .bar_quote
-                            .get(&(bar.interval_ms, bar.window_start_ms))
-                            .copied()
-                            .unwrap_or(Fixed::ZERO);
-                        let rev = state
-                            .bar_rev
-                            .get(&(bar.interval_ms, bar.window_start_ms))
-                            .copied()
-                            .unwrap_or(0);
-                        // A replayed kline is labelled with the bar's own last
-                        // trade time, never with the last frame the service saw
-                        // (a reset snapshot or heartbeat must not leak in).
-                        protocol::kline_payload(
-                            symbol,
-                            bar,
-                            quote,
-                            bar.last_ts_ms,
-                            *closed,
-                            bar.bar_seq,
-                            rev,
-                        )
-                    })
-                    .collect()
+                SnapshotBatch::Klines(
+                    history[start..]
+                        .iter()
+                        .map(|(bar, closed)| KlineSnapshot {
+                            bar: bar.clone(),
+                            quote: state
+                                .bar_quote
+                                .get(&(bar.interval_ms, bar.window_start_ms))
+                                .copied()
+                                .unwrap_or(Fixed::ZERO),
+                            rev: state
+                                .bar_rev
+                                .get(&(bar.interval_ms, bar.window_start_ms))
+                                .copied()
+                                .unwrap_or(0),
+                            closed: *closed,
+                        })
+                        .collect(),
+                )
             })
-            .unwrap_or_default(),
+            .unwrap_or(SnapshotBatch::Empty),
         StreamKind::Trade | StreamKind::Sweep | StreamKind::Status | StreamKind::Lifecycle => {
-            Vec::new()
+            SnapshotBatch::Empty
         }
+    }
+}
+
+/// Encodes captured snapshot inputs after the shared-state lock is released.
+fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
+    match batch {
+        SnapshotBatch::Resync(reason) => vec![protocol::resync_payload(symbol, reason, 0)],
+        SnapshotBatch::BookTicker { bbo, update_id } => {
+            vec![protocol::book_ticker_payload(symbol, &bbo, update_id)]
+        }
+        SnapshotBatch::DepthDiff {
+            last_update_id,
+            bids,
+            asks,
+            ts_ms,
+        } => vec![protocol::depth_snapshot_payload(
+            symbol,
+            last_update_id,
+            &bids,
+            &asks,
+            ts_ms,
+        )],
+        SnapshotBatch::DepthPartial {
+            last_update_id,
+            bids,
+            asks,
+        } => vec![protocol::depth_partial_payload(
+            symbol,
+            last_update_id,
+            &bids,
+            &asks,
+        )],
+        SnapshotBatch::Klines(bars) => bars
+            .into_iter()
+            .map(|snapshot| {
+                // A replayed kline is labelled with the bar's own last trade
+                // time, never with the last frame the service saw (a reset
+                // snapshot or heartbeat must not leak in).
+                protocol::kline_payload(
+                    symbol,
+                    &snapshot.bar,
+                    snapshot.quote,
+                    snapshot.bar.last_ts_ms,
+                    snapshot.closed,
+                    snapshot.bar.bar_seq,
+                    snapshot.rev,
+                )
+            })
+            .collect(),
+        SnapshotBatch::Empty => Vec::new(),
     }
 }
 

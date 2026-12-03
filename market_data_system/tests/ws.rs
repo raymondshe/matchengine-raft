@@ -458,6 +458,73 @@ async fn empty_depth_messages_advance_contiguity_without_a_frame() {
     running.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_subscribes_keep_the_depth_boundary_during_feed_updates() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(256);
+    tx.send(Ok(snapshot(0))).await.unwrap();
+    let running = start_single(config, source).await;
+    wait_ready(&running.addr).await;
+
+    let feeder = tokio::spawn(async move {
+        let mut seq = 0u64;
+        loop {
+            seq = seq.wrapping_add(1);
+            let price = if seq.is_multiple_of(2) {
+                "1.084"
+            } else {
+                "1.085"
+            };
+            let volume = (seq % 5 + 1).to_string();
+            if tx.send(Ok(delta(seq, price, &volume))).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let addr = running.addr.clone();
+        clients.push(tokio::spawn(async move {
+            let (mut ws, _) =
+                tokio_tungstenite::connect_async(format!("ws://{addr}/ws/eurusd@depth@100ms"))
+                    .await
+                    .expect("connect");
+            let snapshot = loop {
+                let frame = next_json(&mut ws).await;
+                if frame["e"] == "depthSnapshot" {
+                    break frame;
+                }
+            };
+            let boundary = snapshot["lastUpdateId"].as_u64().expect("lastUpdateId");
+            // The snapshot is captured after the receiver is registered, so the
+            // first diff that advances the book may be a duplicate of the
+            // snapshot (dropped by U/u) but it must never start after it.
+            let update = loop {
+                let frame = next_json(&mut ws).await;
+                if frame["e"] == "depthUpdate" && frame["u"].as_u64().unwrap_or(0) > boundary {
+                    break frame;
+                }
+            };
+            let first = update["U"].as_u64().expect("U");
+            assert!(
+                first <= boundary + 1,
+                "diff starts after the snapshot boundary: snapshot={snapshot} update={update}"
+            );
+            assert!(update["u"].as_u64().unwrap() > boundary);
+        }));
+    }
+    for client in clients {
+        tokio::time::timeout(Duration::from_secs(10), client)
+            .await
+            .expect("client timed out")
+            .expect("client failed");
+    }
+    feeder.abort();
+    running.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn combined_streams_wrap_payloads() {
     let config = Config::for_test("127.0.0.1:0");
@@ -836,16 +903,15 @@ async fn terminal_conflates_latest_value_streams_but_fast_does_not() {
     assert_eq!(3, first["data"]["u"], "{first}");
 
     tx.send(Ok(bbo(3))).await.unwrap();
-    let dropped = tokio::time::timeout(Duration::from_millis(200), terminal.next()).await;
+    let early = tokio::time::timeout(Duration::from_millis(200), terminal.next()).await;
     assert!(
-        dropped.is_err(),
-        "terminal profile should conflate the second bookTicker"
+        early.is_err(),
+        "terminal profile should hold the second bookTicker until its window"
     );
-
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
-    tx.send(Ok(bbo(4))).await.unwrap();
-    let next = next_json(&mut terminal).await;
-    assert_eq!(5, next["data"]["u"], "{next}");
+    // With no further feed traffic the held newest value must still arrive at
+    // the conflation deadline. It is bbo(3), not the older bbo(2).
+    let pending = next_json(&mut terminal).await;
+    assert_eq!(4, pending["data"]["u"], "{pending}");
 
     let (_, metrics) = http_get(&running.addr, "/metrics").await;
     let metrics: Value = serde_json::from_str(&metrics).unwrap();
@@ -865,6 +931,101 @@ async fn terminal_conflates_latest_value_streams_but_fast_does_not() {
     assert_eq!(6, next_json(&mut fast).await["u"]);
     tx.send(Ok(bbo(6))).await.unwrap();
     assert_eq!(7, next_json(&mut fast).await["u"]);
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_frame_budget_flushes_the_newest_pending_value() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    // Isolate the per-second budget from conflation.
+    config.terminal_conflation_ms = 0;
+    config.terminal_max_frames_per_second = 1;
+    let (tx, source) = channel_source(16);
+    let running = start_single(config, source).await;
+
+    let (mut terminal, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/stream?streams=eurusd@bookTicker",
+        running.addr
+    ))
+    .await
+    .expect("connect");
+    wait_for_streams(&running.addr, 1).await;
+
+    // The first frame consumes the only slot in this one-second window.
+    tx.send(Ok(bbo(1))).await.unwrap();
+    let first = next_json(&mut terminal).await;
+    assert_eq!(2, first["data"]["u"], "{first}");
+
+    // Neither later value fits the current window. The forwarder must hold the
+    // newest one and flush it when the budget refills, rather than dropping it.
+    tx.send(Ok(bbo(2))).await.unwrap();
+    tx.send(Ok(bbo(3))).await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), terminal.next()).await;
+    assert!(
+        early.is_err(),
+        "frame budget must hold the newest value briefly"
+    );
+    let pending = next_json(&mut terminal).await;
+    assert_eq!(4, pending["data"]["u"], "{pending}");
+
+    let (_, metrics) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&metrics).unwrap();
+    assert!(metrics["terminal_throttled"].as_u64().unwrap() >= 1);
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_budget_flushes_pending_streams_without_starvation() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.terminal_conflation_ms = 0;
+    config.terminal_max_frames_per_second = 1;
+    config.symbols.push(SymbolSpec {
+        symbol: "btcusdt".to_string(),
+        symbol_id: 1,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    });
+    let (eur_tx, eur_source) = channel_source(16);
+    let (btc_tx, btc_source) = channel_source(16);
+    let running = start(
+        config.clone(),
+        vec![
+            (config.symbols[0].clone(), eur_source),
+            (config.symbols[1].clone(), btc_source),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect");
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["eurusd@bookTicker","btcusdt@bookTicker"],"id":1}"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(1, wait_result(&mut ws, 1).await["id"]);
+
+    // One shared slot in this window; the other stream must be held and then
+    // flushed at the next window rather than starved or dropped.
+    eur_tx.send(Ok(bbo(1))).await.unwrap();
+    let mut btc = bbo(2);
+    btc.symbol_id = 1;
+    btc_tx.send(Ok(btc)).await.unwrap();
+
+    let first = next_json(&mut ws).await;
+    let second = next_json(&mut ws).await;
+    let seen = [
+        first["u"].as_u64().expect("first u"),
+        second["u"].as_u64().expect("second u"),
+    ];
+    assert!(
+        seen.contains(&2) && seen.contains(&3),
+        "both streams must arrive once: {first} {second}"
+    );
 
     running.shutdown().await;
 }

@@ -7,6 +7,7 @@
 //! Nothing here touches the engine's replicated state.
 
 pub mod builder;
+pub mod catalog;
 pub mod decimal;
 pub mod lease;
 pub mod query;
@@ -16,12 +17,28 @@ pub mod spool;
 pub mod state;
 pub mod tdengine;
 
+pub use catalog::HistoryCatalog;
 pub use decimal::BarRowValidationError;
 pub use runtime::HistoryRuntime;
 pub use runtime::HistoryStatus;
 pub use runtime::HistorySymbolStatus;
 
 use matchengine_raft::order_book::Fixed;
+
+/// Runs one TDengine read query under the process-wide history-query bound.
+///
+/// The read handlers pipeline independent probes; holding one slot per SQL
+/// call keeps the configured admission limit on queries, not just on requests.
+pub(crate) async fn with_query_slot<T>(
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    future: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    let _permit = slots
+        .acquire()
+        .await
+        .map_err(|_| std::io::Error::other("history query admission closed"))?;
+    future.await
+}
 
 /// Per-symbol serialization for the live writer and the REST tail.
 ///
@@ -213,6 +230,12 @@ pub fn rollup_source_interval(interval_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::MergeLocks;
+    use super::with_query_slot;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
 
     #[test]
     fn merge_locks_are_shared_per_symbol() {
@@ -222,5 +245,31 @@ mod tests {
         let other = locks.lock("eur-usd");
         assert!(std::sync::Arc::ptr_eq(&first, &same));
         assert!(!std::sync::Arc::ptr_eq(&first, &other));
+    }
+
+    #[tokio::test]
+    async fn query_slots_bound_pipelined_queries() {
+        let slots = Arc::new(Semaphore::new(1));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let slots = slots.clone();
+            let active = active.clone();
+            let peak = peak.clone();
+            tasks.push(async move {
+                with_query_slot(&slots, async {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            });
+        }
+        let results = futures_util::future::join_all(tasks).await;
+        assert!(results.into_iter().all(|result| result.is_ok()));
+        assert_eq!(1, peak.load(Ordering::SeqCst));
     }
 }

@@ -10,6 +10,8 @@
 - **Status:** findings that have been fixed have been removed from this report. The remaining
   items are either deferred design-level hardening (tracked as P1 in `TODO.md`) or
   documentation-only follow-ups.
+- **Latest addendum:** Part III (2026-12-04) reviews the #19 WebSocket/history read-path change.
+  No blocking findings remain.
 
 ## Coverage (original review)
 
@@ -73,7 +75,7 @@ stores the visible tranche in `Order.volume` and the iceberg reserve in `hidden_
 
 | Dimension | Original findings | Outstanding | Fixed/removed |
 |---|---:|---:|---:|
-| Performance | 10 | 4 | 6 |
+| Performance | 10 | 3 | 7 |
 | Security | 23 | 19 | 4 |
 
 "Critical/High" security findings assume the manifests are deployed **as shipped**, with
@@ -86,14 +88,11 @@ overlay unless noted otherwise.
 
 ### Low
 
-- **`market_data_system/src/session.rs:474-498`** — combined-mode framing re-copies each
-  payload per subscriber (`wrap` allocates a `Vec` for every forward task). The stream wrapper
-  is identical for all subscribers of a key, so it can be precomputed once; existing
-  `ws_fanout` numbers (110–186k frames/s) show this is an optimization, not a blocker.
-- **`market_data_system/src/server.rs:406-495`** — a `/klines` request issues up to three
-  sequential TDengine queries (`has_bars`, `last_ts`, `previous_close`, then `bars`/`rollup`).
-  Cache `last_ts`/`has_bars` briefly or pipeline to cut tail latency. (The unbounded time-range
-  issue was fixed by clamping the requested span.)
+- **`market_data_system/src/session.rs`** — combined-mode framing allocates one contiguous
+  envelope per subscriber (`wrap`), which WebSocket text framing requires; the former extra
+  `to_vec`/`String` copy in the writer is gone (frames are written as `ByteString` over the shared
+  `Bytes`). Existing `ws_fanout` numbers (110–186k frames/s) show the remaining envelope is an
+  optimization, not a blocker.
 - **`k8s_control_plane/src/api.rs:55-125`** — `store.snapshot()` clones the catalog per request
   and `render_*` rebuilds full manifest lists for detail views; fine at current scale, but not
   O(1) in CR count.
@@ -173,7 +172,7 @@ session, require TLS, and gate `ConfigureSymbol` behind an admin credential.
 | S7 | Lab observability Grafana default credentials | `prometheus/grafana.yaml:38-41` sets `GF_SECURITY_ADMIN_PASSWORD=admin` on an unauthenticated plaintext Ingress. The `--web.enable-lifecycle` flag in `prometheus.yaml` was removed in the fix pass. Generate a Secret and add auth/TLS or exclude Grafana from the production overlay. |
 | S9 | Supply-chain pinning | Actions are tag-pinned (`actions/checkout@v5`, `dtolnay/rust-toolchain@stable`, `Swatinem/rust-cache@v2`) and Dockerfiles use mutable base tags. Pin to SHAs/digests and add `permissions: contents: read` (only `fuzz.yml` sets it today). No `pull_request_target`, no untrusted event interpolation, no CI secrets — good. |
 | S10 | Namespace Pod Security / default-deny | Only `match-control` has PSA labels (`manager.yaml:15-18`); `match-eu-1` does not. Rendered per-shard policies exist, but lab TDengine has no NetworkPolicy and `loki.yaml:237-241` uses a lab `hostPath`. Production overlay enforces `restricted` only in `match-control`. Label workload namespaces restricted and add default-deny + a TDengine policy. |
-| S12 | WebSocket amplification | Defaults are 256 connections × 1,024 streams (~262k receivers) with a global connection cap, so one client can deny service to others. Add per-IP quotas and a lower terminal `max_streams`. |
+| S12 | WebSocket amplification | Defaults are 256 connections and 1,024 streams per terminal connection, bounded by a process-wide 16,384-receiver budget. One client can still consume that global budget (or a large share of it) and deny other clients; per-IP quotas and a lower terminal `max_streams` are still missing. |
 | S13 | Unauthenticated read surfaces | `GET /api/v1/{audit,catalog,backup-status,images}` and `/shards/{name}/manifests` expose topology, images and operator actions; part of S1's exposure. Fix with the same auth layer. |
 | S14 | History DSN credentials in CRD | `MarketDataHistory.url` is a plain string rendered into `--tdengine-url`; if it embeds `user:password`, the secret is readable by every CR reader and lands in bundled catalogs/backups. Known P1 ("Secret-backed DSN"). Move credentials to a Secret ref. |
 | S15 | Overbroad RBAC | `prometheus/bridge.yaml:19-25` uses a ClusterRole for services/endpoints/pods though it scrapes one namespace; `rbac.yaml` lets `match-backup` create pods cluster-wide (needed for checksum jobs but over-scoped). Prefer namespace Roles and restrict pod creation to the target namespace. |
@@ -204,8 +203,140 @@ and generated patches are gitignored, examples are placeholders, and no GitHub t
 keys were found. React and the static consoles use escaping/CSP, and there is no CORS layer.
 `npm audit` is clean; no Rust advisory scan was available.
 
+The Part I/II fixes remain applied in the working tree and were verified with all crate tests,
+Clippy/fmt, the terminal build and a Kustomize build; no commit was made for that pass.
+
 ---
 
-Fixed findings have been removed from this report. The source fixes are applied in the working
-tree and were verified with all crate tests, Clippy/fmt, the terminal build and a Kustomize
-build; no commit was made.
+# Part III — Review of the #19 WebSocket/history read-path change (2026-12-04)
+
+- **Scope:** the uncommitted #19 change in `market_data_system` (`session.rs`,
+  `history/catalog.rs`, `history/query.rs`, `server.rs`, tests and docs).
+- **Method:** full diff read; async/locking, timer, budget, error-path and SQL-semantics review;
+  `cargo test` (103 lib + 32 history + 30 WebSocket tests), `cargo clippy --all-targets -- -D
+  warnings`, `cargo fmt --all -- --check`, a 16-client/400-update `ws_fanout` terminal-mode smoke
+  run, and a second independent review pass.
+- **Verdict:** no blocking findings remain for the #19 scope. Two important regressions and two
+  low defects were found during review and fixed; six low trade-offs are accepted and documented
+  below.
+
+## Fixed during this review
+
+**R1 (important) · Pipelined `/klines` and `/bars` could exceed the history query admission bound.**
+The existing semaphore admitted at most `--max-history-queries` *handlers*, and each handler used to
+have at most one SQL query in flight. After pipelining, one handler can have up to four probes in
+flight (`bar_state` + source, gaps + range source + retention, page + previous close), so the
+documented "at most N concurrent TDengine queries" guarantee no longer held. Fixed by adding a
+second `history_query_slots` semaphore and wrapping every read-query future — including
+`HistoryCatalog` probes, `read_state` (whose legacy fallback can issue two sequential statements
+under one slot), and the two range-source reads — in `with_query_slot`. Read-query concurrency is
+now bounded by the same setting; `history::tests::query_slots_bound_pipelined_queries` proves one
+slot per helper call, and all history and WebSocket tests pass with the gate.
+
+**R2 (important) · Default-range `last_ts` was served from the 500 ms source cache.**
+`HistoryCatalog::last_ts` reused the cached newest row, so a default-range (no `startTime`/`endTime`)
+`/klines` or `/bars` request could anchor on the previous window for up to 500 ms after a new bar
+was written, while `X-Bar-Sealed-Through` was already fresh. That could omit the newest bar from a
+"most recent N" page. Fixed: `last_ts` is now a fresh, query-gated one-column point lookup; the
+500 ms/50 ms newest-row cache is used only for rollup-source selection.
+`default_range_last_ts_is_fresh_after_the_source_cache_is_warm` warms the cache, inserts a newer 1m
+bar, and asserts the immediately following default-range page includes it.
+
+**R3 (low) · Explicit-range requests probed the global rollup source and discarded it.** `/klines`
+and `/bars` now skip `global_rollup_source` when a start/end range is present, because
+`range_rollup_source` selects the source for that page.
+`rollup_range_probe_errors_return_503_instead_of_falling_back` asserts the global newest-bar query
+is absent.
+
+**R4 (low) · Empty newest-bar results used the positive 500 ms TTL.** On a new symbol,
+`/klines`/`/bars` could keep returning an empty page for 500 ms after the first bar appeared. Empty
+results now use a 50 ms TTL while hits keep 500 ms;
+`catalog_empty_latest_expires_before_the_positive_ttl` covers the transition, and the per-key lock
+still coalesces a burst.
+
+## Accepted low trade-offs
+
+**R5 · Verified `KEEP` is cached for 60 s.** If an operator changes KEEP, `/klines` can classify a
+range against the previous boundary for up to 60 s: a newly expired range may return empty/dense
+instead of `410`, or a still-retained range may return `410` after an increase. KEEP is a
+migration-time setting, so this is accepted; the alternative is a retention query per request.
+
+**R6 · Cold-cache retention is not single-flight.** Two concurrent cold requests can each issue the
+retention query. Per-key single-flight is intentionally limited to newest-bar probes; holding a lock
+or a query slot across a slow/failed retention query would serialize error paths. The query gate
+still bounds total concurrency.
+
+**R7 · Pipelined joins wait for all siblings.** If one probe fails fast while another is slow, the
+error is returned only after the slow probe finishes (bounded by the 10 s TDengine client timeout).
+The normal path and the all-slow worst case improve; per-failure cancellation was not added because
+it would make error and log attribution nondeterministic.
+
+**R8 · Held latest values are outside the queue-byte counters.** A pending latest frame is not
+reserved against `QueueBudget` until it is emitted, so `queue_bytes`/`queue_peak` do not include
+held bytes. The held set is one frame per latest-value subscription, bounded by the 16,384-receiver
+budget and the per-connection stream cap, and the payload is the shared broadcast `Bytes`; this is
+a metrics/admission gap rather than unbounded growth. Counting it would require transferring a
+reservation across replacement and flush; deferred.
+
+**R9 · `terminal_conflated`/`terminal_throttled` now mean deferred, not dropped.** Both counters
+increment when a latest value is held, and the value is later delivered. Dashboards that read them
+as loss counters will overstate drops. The README documents the new meaning; renaming them is a
+future metrics break.
+
+**R10 · A held frame can race an `UNSUBSCRIBE` acknowledgement.** `Remove` is queued through the
+forwarder while the control ack is sent directly, so a pending frame due at the same instant can
+arrive after the ack. A full `ForwardCommand` queue can also leave a removed subscription alive
+until the session closes (pre-existing). Both are narrow; clients should tolerate in-flight frames.
+
+These accepted items and the remaining test gaps are tracked as **#19a** in `TODO.md`.
+
+## Test adjustments
+
+The catalog test was split: a deterministic `with_ttl` test now proves a newest-bar cache hit, while
+the integration test keeps only the coalescing and retention assertions that do not depend on
+finishing inside the 500 ms TTL. The default-range freshness regression has its own test. Two paths
+still have no dedicated timing test — a fresh admitted value superseding a held one, and an
+`UNSUBSCRIBE` racing a due pending frame — and the pre-existing 1 s conflation test still assumes
+its two sends are less than 1 s apart; that risk is unchanged by #19.
+
+## Report refresh
+
+Part II's **S12** was re-checked against the current configuration and updated: the process-wide
+16,384-receiver budget replaces the old 262k-receiver figure, but the one-client amplification
+finding remains (no per-IP quota; 1,024 terminal streams per connection). No other Part I/II item
+was re-scoped by the #19 diff.
+
+## Checked and sound
+
+- **Pending latest-value state:** one slot per subscription; a newer value replaces the payload but
+  keeps the earliest deadline; a monotonic sequence makes the oldest held stream win a refilled
+  budget; the timer is a `sleep_until` branch gated by `next_wake`. No lost-wakeup path was found.
+  A removal can leave one early wake, which simply recomputes the minimum.
+- **Budget accounting:** conflation does not consume the shared budget; a denied frame is held and
+  retried at `window_start + 1 s` and is never silently dropped.
+  `terminal_budget_flushes_pending_streams_without_starvation` covers two streams sharing a
+  one-frame window.
+- **Fast vs terminal:** `latest_value` remains `bookTicker`/partial depth, conflation remains
+  terminal-only, and the fast tests still receive every update.
+- **Snapshot boundary:** the receiver is registered before the state lock, inputs are cloned under
+  the lock, and encoding runs after it.
+  `concurrent_subscribes_keep_the_depth_boundary_during_feed_updates` checks eight subscribers
+  against a moving delta stream.
+- **Locking:** standard-library mutexes protect only short map/vector operations; the per-key
+  `tokio::sync::Mutex` is held across one SQL query; the handler gate and query gate are acquired in
+  one direction only, and no code waits for the handler gate while holding a query slot.
+- **SQL/input safety:** symbol/table identifiers and range values use the existing validated paths;
+  the catalog adds no request-controlled SQL.
+- **Zero-copy:** raw frames are `ByteString` over the shared `Bytes`; combined frames still allocate
+  the one contiguous envelope a WebSocket text frame requires, but no longer pay a second write
+  copy.
+
+## Verification
+
+- `cargo test` in `market_data_system`: 103 lib, 32 history and 30 WebSocket tests; all test
+  binaries pass.
+- `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all -- --check`: pass.
+- `ws_fanout --clients 16 --updates 400 --rate 2000` terminal/default: 48 frames delivered, 0
+  errors, 0 EOFs, 0 closes; the final-value flush did not block.
+
+No blocking findings remain for #19.

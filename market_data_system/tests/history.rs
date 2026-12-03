@@ -22,6 +22,7 @@ use matchengine_marketdata::channel_source;
 use matchengine_marketdata::config::HistoryConfig;
 use matchengine_marketdata::history::BarRow;
 use matchengine_marketdata::history::FIVE_MIN_MS;
+use matchengine_marketdata::history::HistoryCatalog;
 use matchengine_marketdata::history::HistoryTrade;
 use matchengine_marketdata::history::MIN_MS;
 use matchengine_marketdata::history::SEC_MS;
@@ -448,15 +449,17 @@ impl MockHistory {
                     }
                     let sql = String::from_utf8_lossy(&buffer[header_end..header_end + length])
                         .to_string();
+                    let range_probe = (sql.starts_with("SELECT 1 FROM bars_")
+                        && sql.contains("ts >= "))
+                        || (sql.starts_with("SELECT ts, CAST(")
+                            && sql.contains("ORDER BY seq DESC")
+                            && sql.contains("LIMIT 1"));
                     let body = {
                         let mut guard = state.lock().unwrap();
                         guard.statements.push(sql.clone());
                         let response = if fail_all.load(Ordering::SeqCst) {
                             serde_json::json!({"code": 1, "desc": "injected query failure", "data": []})
-                        } else if sql.starts_with("SELECT 1 FROM bars_")
-                            && sql.contains("ts >= ")
-                            && fail_range_probe.load(Ordering::SeqCst)
-                        {
+                        } else if range_probe && fail_range_probe.load(Ordering::SeqCst) {
                             serde_json::json!({"code": 1, "desc": "injected range probe failure", "data": []})
                         } else if sql.starts_with("INSERT INTO bars_1m_")
                             && fail_minute.load(Ordering::SeqCst)
@@ -2086,6 +2089,11 @@ async fn native_ranges_align_to_windows_and_honour_include_open() {
     assert_eq!(2, body.len());
     assert_eq!(base * 1_000, body[0]["t_us"]);
     assert_eq!((base + 1_000) * 1_000, body[1]["t_us"]);
+    // The explicit range uses the range probe; no global newest-bar probe.
+    assert!(!mock.snapshot().statements.iter().any(|statement| {
+        statement.starts_with("SELECT ts, CAST(open AS VARCHAR)")
+            && statement.contains("ORDER BY ts DESC LIMIT 1")
+    }));
 
     // End-only ranges keep the last `limit` windows, ending at the aligned end.
     let end_only = format!(
@@ -2248,6 +2256,220 @@ async fn empty_spool_restart_holds_finality_until_missing_intervals_replay() {
 }
 
 #[tokio::test]
+async fn catalog_empty_latest_expires_before_the_positive_ttl() {
+    let base = 1_735_689_600_000;
+    let mock = MockHistory::start(&[]).await;
+    let config = mock_config(&mock, spool_dir());
+    let catalog = HistoryCatalog::with_ttl(
+        Arc::new(HistoryStore::new(&config.history).unwrap()),
+        Arc::new(tokio::sync::Semaphore::new(8)),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    assert!(
+        catalog
+            .latest_bar(SEC_MS, "eurusd")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A miss is cached only for the short empty TTL, so a symbol's first bar
+    // becomes visible promptly instead of waiting out the 500 ms positive TTL.
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(1, base, "1", "1"));
+    row.sealed = true;
+    mock.state
+        .lock()
+        .unwrap()
+        .bars
+        .insert((SEC_MS, "eurusd".to_string(), row.ts_us), row);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        catalog
+            .latest_bar(SEC_MS, "eurusd")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn default_range_last_ts_is_fresh_after_the_source_cache_is_warm() {
+    let base = 1_735_689_600_000;
+    let mut minute = BarRow::new(base * 1_000);
+    minute.apply_trade(&history_trade(1, base, "1", "1"));
+    minute.seq = 1;
+    minute.sealed = true;
+    let mut five = BarRow::new(base * 1_000);
+    five.apply_trade(&history_trade(2, base, "1", "1"));
+    five.seq = 2;
+    five.sealed = true;
+    let mock = MockHistory::start(&[(MIN_MS, minute), (FIVE_MIN_MS, five)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 300_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 2,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    // Warm the 1m/5m newest-row source cache.
+    let warm = get_response(&addr, "/klines?symbol=eurusd&interval=30m&limit=1")
+        .await
+        .unwrap();
+    assert_eq!(200, warm.status);
+
+    let mut next = BarRow::new((base + 60_000) * 1_000);
+    next.apply_trade(&history_trade(3, base + 60_000, "1", "1"));
+    next.seq = 3;
+    next.sealed = true;
+    mock.state
+        .lock()
+        .unwrap()
+        .bars
+        .insert((MIN_MS, "eurusd".to_string(), next.ts_us), next);
+    mock.state
+        .lock()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()
+        .sealed_through_us = (base + 360_000) * 1_000;
+
+    // A default-range page must anchor on the fresh newest row, not the cached
+    // source probe filled by the 30m request.
+    let page = get_response(&addr, "/klines?symbol=eurusd&interval=1m&limit=2")
+        .await
+        .unwrap();
+    assert_eq!(200, page.status);
+    let rows = page.body.as_array().unwrap();
+    assert_eq!(2, rows.len(), "{rows:?}");
+    assert_eq!(
+        base + 60_000,
+        rows[1][0].as_u64().unwrap(),
+        "the newest bar was hidden by a stale source probe: {rows:?}"
+    );
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn catalog_coalesces_latest_bar_probes_and_reuses_retention() {
+    let base = 1_735_689_600_000;
+    let mut minute = BarRow::new(base * 1_000);
+    minute.apply_trade(&history_trade(1, base, "1", "1"));
+    minute.seq = 1;
+    minute.sealed = true;
+    let mut five = BarRow::new(base * 1_000);
+    five.apply_trade(&history_trade(2, base, "1", "1"));
+    five.seq = 2;
+    five.sealed = true;
+    let mock = MockHistory::start(&[(MIN_MS, minute), (FIVE_MIN_MS, five)]).await;
+    mock.state.lock().unwrap().state = Some(BarState {
+        sealed_through_us: (base + 1_800_000) * 1_000,
+        first_ts_us: base * 1_000,
+        last_log: 2,
+        ..BarState::default()
+    });
+    let dir = spool_dir();
+    let mut config = mock_config(&mock, dir.clone());
+    config.history.read_only = true;
+    let (_source_tx, source) = channel_source(8);
+    let service = start(config, vec![(mock_spec(), source)]).await.unwrap();
+    let path = "/klines?symbol=eurusd&interval=30m&limit=1";
+
+    // Two concurrent requests share one newest-row probe per source (per-key
+    // coalescing). Retention may be queried once per cold-cache racer, but the
+    // later request must reuse it.
+    let (first, second) = tokio::join!(
+        get_response(&service.addr, path),
+        get_response(&service.addr, path),
+    );
+    assert_eq!(200, first.unwrap().status);
+    assert_eq!(200, second.unwrap().status);
+
+    let statements = mock.snapshot().statements;
+    let latest = |statements: &[String], table: &str| {
+        statements
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT ts, CAST(open AS VARCHAR)")
+                    && sql.contains("ORDER BY ts DESC LIMIT 1")
+                    && sql.contains(table)
+            })
+            .count()
+    };
+    assert_eq!(1, latest(&statements, "bars_5m_"), "{statements:?}");
+    assert_eq!(1, latest(&statements, "bars_1m_"), "{statements:?}");
+    let retention = |statements: &[String]| {
+        statements
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT CAST(`keep` AS VARCHAR)"))
+            .count()
+    };
+    let after_pair = retention(&statements);
+    assert!(after_pair >= 1, "{statements:?}");
+
+    // A later request inside the retention TTL does not repeat the KEEP probe.
+    let third = get_response(&service.addr, path).await.unwrap();
+    assert_eq!(200, third.status);
+    let after = mock.snapshot().statements;
+    assert_eq!(after_pair, retention(&after), "{after:?}");
+
+    service.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn catalog_reuses_a_newest_bar_within_the_ttl() {
+    let base = 1_735_689_600_000;
+    let mut row = BarRow::new(base * 1_000);
+    row.apply_trade(&history_trade(1, base, "1", "1"));
+    row.sealed = true;
+    let mock = MockHistory::start(&[(SEC_MS, row)]).await;
+    let config = mock_config(&mock, spool_dir());
+    let catalog = HistoryCatalog::with_ttl(
+        Arc::new(HistoryStore::new(&config.history).unwrap()),
+        Arc::new(tokio::sync::Semaphore::new(8)),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    assert!(
+        catalog
+            .latest_bar(SEC_MS, "eurusd")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let count = || {
+        mock.snapshot()
+            .statements
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT ts, CAST(open AS VARCHAR)")
+                    && sql.contains("ORDER BY ts DESC LIMIT 1")
+            })
+            .count()
+    };
+    let before = count();
+    assert!(
+        catalog
+            .latest_bar(SEC_MS, "eurusd")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(before, count(), "a hit inside the TTL must not re-query");
+}
+
+#[tokio::test]
 async fn rollup_range_probe_errors_return_503_instead_of_falling_back() {
     let base = 1_735_689_600_000;
     let mut row = BarRow::new(base * 1_000);
@@ -2271,8 +2493,16 @@ async fn rollup_range_probe_errors_return_503_instead_of_falling_back() {
     let response = get_response(&service.addr, &path).await.unwrap();
     assert_eq!(response.status, 503);
     assert_eq!(response.body["error"], "store unavailable");
-    assert!(mock.snapshot().statements.iter().any(|statement| {
-        statement.starts_with("SELECT 1 FROM bars_5m_") && statement.contains("ts >= ")
+    let statements = mock.snapshot().statements;
+    assert!(statements.iter().any(|statement| {
+        statement.starts_with("SELECT ts, CAST(")
+            && statement.contains("FROM bars_5m_")
+            && statement.contains("ORDER BY seq DESC")
+    }));
+    // An explicit range uses the range probe; the global newest-bar probe is
+    // skipped instead of being issued and discarded.
+    assert!(!statements.iter().any(|statement| {
+        statement.starts_with("SELECT ts, CAST(") && statement.contains("ORDER BY ts DESC LIMIT 1")
     }));
 
     service.shutdown().await;

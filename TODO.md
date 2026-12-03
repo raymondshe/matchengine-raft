@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-03. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-04. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -20,7 +20,10 @@ All 20 Raft edge cases E01–E20 are implemented; the remaining matrix work is a
 not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02/I18 and
 MDS-SQL03/05/08/09 were remediated; later 2026-12-01 batches closed the fence/recovery,
 historical-provenance/query, feed-identity/supervision and WebSocket-resource findings detailed in
-History. Remaining audit findings stay in the active queue. A 4,096-client one-stream exact
+History, and the 2026-12-03 #19 pass closed the final-value flush, snapshot-copy/lock and
+`/klines` catalog hot paths. The 2026-12-04 review of #19 fixed the pipelined-query admission bound
+and default-range freshness; its accepted low residuals are #19a. Remaining audit findings stay in
+the active queue. A 4,096-client one-stream exact
 fan-out run passed; the 4,096 × 1,024 aggregate is intentionally capped by the 16,384-receiver
 budget and remains a #18 capacity item. A 2026-12-01 review of `docs/MARKET_DATA_PLAN.md` against
 the code found completeness/evidence gaps: U9's sparse first-fill bars and per-entry depth deltas
@@ -103,14 +106,15 @@ behind #38/#43 because only hardening/HA remains. `#45a/#45b` are done and recor
 | 9 | #40a | #40 | P1 | Security | Scoped mTLS/auth and permission bits for ledger submit/settle/read/admin | open | partial | Done when every ledger API rejects an unpermitted caller. Design §16. |
 | 10 | #37a | #37 | P1 | Func/Sec | Durable/replicated outbox claim lease | open | yes | Done when a leader change cannot duplicate a claimed record. Design §9.2. |
 
-Next pieces after the top 10: **#39a, #19, #18a, #13a, #41a, #7a, #14a, #20a, #45d, #45f**.
+Next pieces after the top 10: **#39a, #18a, #13a, #41a, #7a, #14a, #20a, #45d, #45f**.
 Re-rank after each round; the full backlog is below.
 
 ### Unsplit backlog (already round-sized)
 
 | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---|---|---|---|---|---|---|
-| #19 | P2 | Perf/Func | WebSocket performance and final-update correctness | open | yes | MDS-I13/I16. Delayed latest-value flush, zero-copy framing where supported, snapshot encoding outside the shared lock, `/klines` query coalescing/pipelining and catalog snapshot reuse. |
+| #19 | P2 | Perf/Func | WebSocket performance and final-update correctness | done | yes | MDS-I13/I16. 2026-12-03: held latest values flush at the conflation deadline or budget refill, raw writes are zero-copy over shared `Bytes`, snapshots encode outside the shared lock, and `/klines` pipelines probes plus reuses a short-lived `HistoryCatalog`. 2026-12-04 review (`docs/CODE_REVIEW.md` Part III) fixed the query-admission bound and default-range freshness; low residuals are #19a. |
+| #19a | P3 | Perf/Ops | Market-data WebSocket/history review residuals | open | yes | CODE_REVIEW Part III R5-R10: pending latest bytes outside queue-byte accounting, `terminal_conflated`/`terminal_throttled` deferred-vs-dropped semantics, unsubscribe/pending race, retention KEEP cache/single-flight, pipelined join error latency, plus the remaining timing tests. |
 | #11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
 | #2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
 | #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; production identity/mTLS is #1. A 3-pod lab is feasible; the current cell is single-node. |
@@ -220,6 +224,18 @@ investigations/verifications or P3 optional umbrellas.
 - **#20b (open)** — Ledger change-window dry run. Done when the ledger cell survives the automated drill.
 - **#20c (open)** — Engine change-window dry run. Done when one shard survives the automated drill.
 
+**#19 — market-data WebSocket/history residuals (P3)**
+- **#19a (open)** — Close the accepted low findings from the 2026-12-04 review. Each is independent:
+  count held latest-value bytes in `QueueBudget`/`queue_bytes` (or document the gap as final);
+  rename or document `terminal_conflated`/`terminal_throttled` as deferred rather than dropped;
+  close the `UNSUBSCRIBE`/pending-frame and full-`ForwardCommand` races; decide whether the 60 s
+  `KEEP` cache needs a shorter TTL and whether cold retention should be single-flight; consider
+  `try_join!` for the page/previous-close pair to cancel a slow sibling on an early failure; add
+  timing tests for a fresh admitted value superseding a held one and for unsubscribe-with-pending,
+  and remove the pre-existing 1 s timing assumption from
+  `terminal_conflates_latest_value_streams_but_fast_does_not` if practical. Done when the chosen
+  items are implemented or explicitly closed in `docs/CODE_REVIEW.md`.
+
 ### First OrbStack passes
 
 #1 is the only P0 production gate, but it is the largest item and only partly reproducible in the
@@ -270,6 +286,35 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   are in History.
 
 ## History
+
+- **2026-12-04 — #19 review fixes and residual follow-ups.**
+  The review in `docs/CODE_REVIEW.md` Part III found two important regressions in the #19 work and
+  fixed them: pipelined `/klines`/`/bars` could exceed the `--max-history-queries` query
+  admission bound (now every read-query future holds a `history_query_slots` permit), and
+  default-range `last_ts` reused the 500 ms source cache, which could hide the newest bar while
+  `X-Bar-Sealed-Through` was already fresh (now a fresh point lookup). It also fixed the unused
+  global source probe on explicit ranges and the 500 ms empty-miss cache; the reuse test was split
+  so cache reuse is deterministic. Accepted low residuals are tracked in #19a: held latest bytes
+  outside queue-byte accounting, deferred-vs-dropped metric semantics, the unsubscribe/pending
+  race, retention KEEP/single-flight choices, pipelined join error latency, and the remaining
+  timing tests.
+  Market-data 103 lib + 32 history + 30 WS tests, clippy and fmt pass.
+
+- **2026-12-03 — WebSocket final-value flush and history read-path coalescing (#19).**
+  The terminal forwarder now holds one pending latest-value frame per subscription and flushes the
+  newest payload at the conflation deadline or the next per-connection frame-budget refill instead
+  of dropping it; a monotonic pending sequence prevents budget starvation across streams. Raw
+  frames are written as `bytestring::ByteString` over the shared `Bytes` (no write copy), and
+  subscribe-time depth/BBO/kline inputs are cloned under `SharedState` and JSON-encoded after the
+  lock is released. `/klines` pipelines independent TDengine probes and reuses a short-lived
+  `HistoryCatalog` snapshot (newest bar per interval, 500 ms, for source selection; empty miss,
+  50 ms; verified retention, 60 s) with per-key single-flight for source probes; default-range
+  `last_ts` remains a fresh point lookup so a newly written bar is not hidden. The range source
+  probe lost its redundant `has_bars` call, and every read-query future takes a
+  `--max-history-queries` slot so pipelining does not widen the TDengine bound. Regression tests
+  cover the quiet-window flush, the budget-refill flush, two streams sharing a one-frame budget,
+  concurrent subscribe/diff boundary, catalog coalescing/reuse/empty-miss expiry, and default-range
+  freshness after a warm source probe.
 
 - **2026-12-03 — OrbStack engine `v11` roll.**
   Built `matchengine-raft:k8s-nats-arm64-v11` with `market-data-nats` and rolled `fx-eu-01`,
