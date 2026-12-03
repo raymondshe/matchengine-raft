@@ -391,6 +391,12 @@ pub enum LedgerCommand {
         asset: AssetId,
         amount: Fixed,
     },
+    /// Bind several engine sequences in one Raft entry. Used by the
+    /// order-system batch endpoint; each bind is idempotent.
+    BindOrders {
+        engine_id: u64,
+        binds: Vec<(OrderId, u64)>,
+    },
 }
 
 /// Compact error code. The message is intentionally not in the replicated
@@ -582,6 +588,9 @@ impl std::fmt::Display for LedgerCommand {
                 from, to, asset, ..
             } => {
                 write!(f, "transfer(from={from},to={to},asset={asset})")
+            }
+            Self::BindOrders { binds, .. } => {
+                write!(f, "bind_orders(count={})", binds.len())
             }
         }
     }

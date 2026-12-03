@@ -416,6 +416,9 @@ impl LedgerState {
                 engine_id,
                 engine_sequence,
             } => self.bind_order(*order_id, *engine_id, *engine_sequence, seq),
+            LedgerCommand::BindOrders { engine_id, binds } => {
+                self.bind_orders(*engine_id, binds, seq)
+            }
             LedgerCommand::RejectOrder { order_id } => {
                 self.finish_order(*order_id, OrderState::Rejected, seq)
             }
@@ -798,6 +801,69 @@ impl LedgerState {
         let outcome = self.intent_outcome(&order);
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         Ok(outcome)
+    }
+
+    /// Apply a batch of binds in one Raft entry. Everything is validated
+    /// against the pre-batch state first, so a conflict cannot leave half the
+    /// batch bound.
+    fn bind_orders(
+        &mut self,
+        engine_id: u64,
+        binds: &[(OrderId, u64)],
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if binds.is_empty() {
+            return Err(LedgerErrorCode::EmptyBatch);
+        }
+        let mut orders = FxHashSet::default();
+        let mut sequences = FxHashSet::default();
+        for &(order_id, engine_sequence) in binds {
+            let order = *self
+                .orders
+                .get(&order_id)
+                .ok_or(LedgerErrorCode::OrderNotFound)?;
+            if !orders.insert(order_id) {
+                return Err(LedgerErrorCode::OrderAlreadyExists);
+            }
+            if !sequences.insert(engine_sequence) {
+                return Err(LedgerErrorCode::SequenceAlreadyBound);
+            }
+            if let Some(existing) = order.engine_sequence
+                && existing == engine_sequence
+                && order.engine_id == Some(engine_id)
+            {
+                continue;
+            }
+            if order.state.is_terminal() && order.engine_sequence.is_some() {
+                return Err(LedgerErrorCode::OrderTerminal);
+            }
+            if let Some(mapped) = self
+                .sequence_orders
+                .get(&(order.target, engine_sequence))
+                .copied()
+                && mapped != order_id
+            {
+                return Err(LedgerErrorCode::SequenceAlreadyBound);
+            }
+        }
+        let mut last = None;
+        for &(order_id, engine_sequence) in binds {
+            let already_bound = self.orders.get(&order_id).is_some_and(|order| {
+                order.engine_sequence == Some(engine_sequence) && order.engine_id == Some(engine_id)
+            });
+            if already_bound {
+                self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
+            } else {
+                self.bind_order(order_id, engine_id, engine_sequence, seq)?;
+            }
+            last = Some(order_id);
+        }
+        let order_id = last.ok_or(LedgerErrorCode::OrderNotFound)?;
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        Ok(self.intent_outcome(&order))
     }
 
     fn confirm_amend(
@@ -1589,6 +1655,32 @@ impl LedgerState {
         if state != OutboxState::Pending {
             self.outbox_leases.remove(&(order_id, kind));
         }
+        if state == OutboxState::Done {
+            self.prune_done_outbox();
+        }
+    }
+
+    /// Keep a bounded terminal-outbox history for the console. Pending/Dead
+    /// records are never pruned; the hot-path clone and snapshot shrink with
+    /// the number of completed submits/cancels/amends.
+    fn prune_done_outbox(&mut self) {
+        if self.outbox.len() <= MAX_DONE_OUTBOX * 2 {
+            return;
+        }
+        let mut done: Vec<(u64, (OrderId, OutboxKind))> = self
+            .outbox
+            .iter()
+            .filter(|(_, record)| record.state == OutboxState::Done)
+            .map(|(key, record)| (record.seq, *key))
+            .collect();
+        if done.len() <= MAX_DONE_OUTBOX {
+            return;
+        }
+        done.sort_unstable_by_key(|(seq, _)| *seq);
+        let remove = done.len() - MAX_DONE_OUTBOX;
+        for (_, key) in done.into_iter().take(remove) {
+            self.outbox.remove(&key);
+        }
     }
 
     fn intent_outcome(&self, order: &OrderIntent) -> LedgerOutcome {
@@ -2074,6 +2166,9 @@ fn fill_payload_hash(
 
 const MAX_SETTLE_BATCH: usize = 1024;
 const MAX_ENGINE_EVENTS: usize = 1024;
+/// Completed outbox records kept for the console. Pending/Dead records are
+/// never pruned.
+const MAX_DONE_OUTBOX: usize = 4096;
 
 fn fee_asset(order: &OrderIntent, leg: FeeLeg) -> AssetId {
     match leg {
@@ -2228,6 +2323,34 @@ mod tests {
             LedgerOutcome::Intent { state, .. } => state,
             _ => panic!("expected intent outcome, got {response}"),
         }
+    }
+
+    #[test]
+    fn bind_orders_binds_a_batch_and_rejects_a_conflict_atomically() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        place_buy(&mut state, 101, 901, 7, 100, 1, 100);
+        let bound = state.apply(&LedgerCommand::BindOrders {
+            engine_id: 1,
+            binds: vec![(100, 7), (101, 8)],
+        });
+        assert!(bound.is_ok(), "{bound}");
+        assert_eq!(state.order(100).unwrap().engine_sequence, Some(7));
+        assert_eq!(state.order(101).unwrap().engine_sequence, Some(8));
+        assert_eq!(state.order_view(100).unwrap().submit, OutboxState::Done);
+        state.validate().unwrap();
+
+        place_buy(&mut state, 102, 902, 7, 100, 1, 100);
+        place_buy(&mut state, 103, 903, 7, 100, 1, 100);
+        let conflict = state.apply(&LedgerCommand::BindOrders {
+            engine_id: 1,
+            binds: vec![(102, 9), (103, 7)],
+        });
+        assert!(!conflict.is_ok(), "{conflict}");
+        assert_eq!(state.order(102).unwrap().engine_sequence, None);
+        assert_eq!(state.order(103).unwrap().engine_sequence, None);
+        state.validate().unwrap();
     }
 
     #[test]

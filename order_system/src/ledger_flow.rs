@@ -191,8 +191,48 @@ impl LedgerEnforcement {
         }
     }
 
+    /// Binds a batch of engine sequences in one ledger Raft entry.
+    pub async fn bind_orders(&self, binds: &[(u128, u64)]) -> Result<(), ApiError> {
+        if binds.is_empty() {
+            return Ok(());
+        }
+        let response = self
+            .submit(LedgerCommand::BindOrders {
+                engine_id: self.engine_id,
+                binds: binds.to_vec(),
+            })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Intent { .. } => Ok(()),
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected ledger BindOrders response: {other:?}"
+            ))),
+        }
+    }
+
     pub async fn reject(&self, order_id: u128) -> Result<(), ApiError> {
         let response = self.submit(LedgerCommand::RejectOrder { order_id }).await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Finishes a no-fill order that the engine cancelled before the ledger
+    /// bind. Called instead of `bind` so the ingestor cannot ignore the
+    /// terminal event as an unbound sequence.
+    pub async fn cancel_order(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self.submit(LedgerCommand::CancelOrder { order_id }).await?;
+        match response.outcome {
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Expiry counterpart of [`Self::cancel_order`].
+    pub async fn expire_order(&self, order_id: u128) -> Result<(), ApiError> {
+        let response = self.submit(LedgerCommand::ExpireOrder { order_id }).await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
@@ -528,6 +568,28 @@ mod tests {
         let bound = enforcement.order_by_sequence(5).await.unwrap();
         assert_eq!(bound.id, intent.order_id);
         assert_eq!(bound.state, OrderState::Open);
+
+        // Batch binding uses one ledger command; an already-bound entry is
+        // idempotent and a new entry lands in the same Raft entry.
+        let second = enforcement
+            .place_intent(
+                7,
+                Some("flow-2"),
+                &order,
+                &symbol,
+                &economics,
+                Product::Spot,
+            )
+            .await
+            .unwrap();
+        enforcement
+            .bind_orders(&[(intent.order_id, 5), (second.order_id, 6)])
+            .await
+            .unwrap();
+        assert_eq!(
+            enforcement.order_by_sequence(6).await.unwrap().id,
+            second.order_id
+        );
 
         // The status route reads the durable intent, and an intent belonging
         // to another target is not visible through this BFF.

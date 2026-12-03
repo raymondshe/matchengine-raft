@@ -36,6 +36,7 @@ use crate::types::LedgerCommand;
 use crate::types::OrderIntent;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
+use crate::types::OutboxState;
 use crate::types::engine_amend_key;
 use crate::types::engine_cancel_key;
 
@@ -200,6 +201,13 @@ pub struct Dispatcher {
     idle: Duration,
     worker_id: u64,
     lease_ms: u64,
+    /// Wait before a newly seen Submit/Cancel/Amend record is dispatched.
+    /// The BFF normally completes the inline engine call and the ledger
+    /// bind/confirm within this window; the engine dedupe key makes a late
+    /// duplicate safe, but the extra Raft entry is expensive.
+    grace: Duration,
+    seen: HashMap<(u128, OutboxKind), Instant>,
+    deferred: Vec<(Instant, OutboxRecord)>,
     last_attempt: HashMap<(u128, OutboxKind), Instant>,
     stats: DispatchStats,
 }
@@ -222,6 +230,9 @@ impl Dispatcher {
             idle,
             worker_id: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
+            grace: Duration::from_millis(2_000),
+            seen: HashMap::new(),
+            deferred: Vec::new(),
             last_attempt: HashMap::new(),
             stats: DispatchStats::default(),
         })
@@ -233,6 +244,13 @@ impl Dispatcher {
     pub fn with_lease(mut self, worker_id: u64, lease_ms: u64) -> Self {
         self.worker_id = worker_id.max(1);
         self.lease_ms = lease_ms.max(1);
+        self
+    }
+
+    /// Sets how long a newly observed outbox record is left to the inline BFF
+    /// before this worker may dispatch it.
+    pub fn with_grace(mut self, grace_ms: u64) -> Self {
+        self.grace = Duration::from_millis(grace_ms);
         self
     }
 
@@ -275,25 +293,63 @@ impl Dispatcher {
             Err(error) => return Err(ledger_error(error)),
         };
         let scanned = records.len();
-        for record in records {
-            let key = (record.order_id, record.kind);
-            if let Some(last) = self.last_attempt.get(&key)
-                && last.elapsed() < Duration::from_secs(1)
-            {
-                continue;
+        let now = Instant::now();
+        let mut dispatched = 0usize;
+        let mut due = Vec::new();
+        self.deferred.retain(|(at, record)| {
+            if *at <= now {
+                due.push(*record);
+                false
+            } else {
+                true
             }
-            self.last_attempt.insert(key, Instant::now());
-            if let Err(error) = self.dispatch(record).await {
-                self.stats.failures = self.stats.failures.saturating_add(1);
-                warn!(
-                    ?error,
-                    order = record.order_id,
-                    "ledger outbox dispatch failed"
-                );
+        });
+        for record in due {
+            if self.dispatch_one(record).await {
+                dispatched = dispatched.saturating_add(1);
             }
         }
+        for record in records {
+            let key = (record.order_id, record.kind);
+            let first = *self.seen.entry(key).or_insert(now);
+            if now.duration_since(first) < self.grace {
+                // The inline BFF usually binds/confirms within this window.
+                // Keep the claimed record and retry it after the grace instead
+                // of issuing a duplicate engine request now.
+                if !self.deferred.iter().any(|(_, pending)| {
+                    pending.order_id == record.order_id && pending.kind == record.kind
+                }) {
+                    self.deferred.push((first + self.grace, record));
+                }
+                continue;
+            }
+            if self.dispatch_one(record).await {
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        self.seen
+            .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(300));
         self.stats.scanned = self.stats.scanned.saturating_add(scanned as u64);
-        Ok(scanned)
+        Ok(dispatched)
+    }
+
+    async fn dispatch_one(&mut self, record: OutboxRecord) -> bool {
+        let key = (record.order_id, record.kind);
+        if let Some(last) = self.last_attempt.get(&key)
+            && last.elapsed() < Duration::from_secs(1)
+        {
+            return false;
+        }
+        self.last_attempt.insert(key, Instant::now());
+        if let Err(error) = self.dispatch(record).await {
+            self.stats.failures = self.stats.failures.saturating_add(1);
+            warn!(
+                ?error,
+                order = record.order_id,
+                "ledger outbox dispatch failed"
+            );
+        }
+        true
     }
 
     async fn dispatch(&mut self, record: OutboxRecord) -> Result<(), DispatchError> {
@@ -305,6 +361,17 @@ impl Dispatcher {
         else {
             return Ok(());
         };
+        // The inline BFF may have bound, confirmed or cancelled this record
+        // while it sat in our deferred queue. Only the record that is still
+        // pending is ours to dispatch.
+        let pending = match record.kind {
+            OutboxKind::Submit => view.submit == OutboxState::Pending,
+            OutboxKind::Cancel => view.cancel == Some(OutboxState::Pending),
+            OutboxKind::Amend => view.amend == Some(OutboxState::Pending),
+        };
+        if !pending {
+            return Ok(());
+        }
         let intent = view.order;
         if intent.state.is_terminal() {
             return Ok(());

@@ -11,6 +11,7 @@ actix-web = "4.18.1"
 anyhow = "1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 env_logger = "0.11.11"
+futures = "0.3"
 matchengine-raft = { path = "../match_engine" }
 matchengine-ledger = { path = "../ledger" }
 blake3 = "1"

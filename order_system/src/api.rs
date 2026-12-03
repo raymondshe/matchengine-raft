@@ -17,6 +17,7 @@ use crate::state::ApiError;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
 use crate::state::MAX_STATE_ORDERS;
+use crate::state::PlaceBatchTicket;
 use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 
@@ -219,6 +220,23 @@ pub async fn place(
             .insert_header(("Retry-After", "1"))
             .insert_header(("Location", pending.status_url.clone()))
             .json(pending),
+        Err(error) => api_error(error),
+    }
+}
+
+#[post("/demo/api/orders/batch")]
+pub async fn place_batch(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    body: Json<PlaceBatchTicket>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    match app.place_batch(body.into_inner()).await {
+        Ok(result) => HttpResponse::Ok().json(result),
         Err(error) => api_error(error),
     }
 }

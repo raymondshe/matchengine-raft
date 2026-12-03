@@ -1371,7 +1371,7 @@ Build the image from the repository root (the crate path-depends on `match_engin
 on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v23 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v24 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
 kubectl -n match-eu-1 get ledgerservice ledger-ha
@@ -1498,7 +1498,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v23 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v24 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

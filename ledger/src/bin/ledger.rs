@@ -46,6 +46,10 @@ struct Opt {
     /// Snapshot after this many applied logs.
     #[arg(long, default_value_t = 100_000)]
     snapshot_logs: u64,
+    /// Fsync the ledger WAL on every append. Set `false` only for a
+    /// deliberately non-durable lab run; the default keeps crash durability.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    wal_sync: bool,
     /// Optional CL1 engine event source, for example 127.0.0.1:21001.
     #[arg(long)]
     engine_addr: Option<String>,
@@ -56,7 +60,7 @@ struct Opt {
     #[arg(long, default_value_t = 1)]
     target: u64,
     /// Engine event page size (1..=1000).
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 1000)]
     ingest_page_limit: usize,
     /// Idle wait per engine event request in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]
@@ -80,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
     let log = LedgerLogStore::open_with_segment_size_and_sync(
         node_dir.join("log"),
         64 * 1024 * 1024,
-        true,
+        opt.wal_sync,
     )
     .with_context(|| format!("open WAL in {}", node_dir.display()))?;
     let state_machine = LedgerStateMachine::open(node_dir.join("snapshot"))

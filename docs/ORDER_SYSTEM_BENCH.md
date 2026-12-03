@@ -1,0 +1,294 @@
+# Order-system placement benchmark — 2026-12-03
+
+This is the pre-tuning baseline for order entry through the ledger-enforced
+order-system BFF. It measures end-to-end placement latency and throughput for
+every order shape the demo ticket exposes, plus amend, cancel and the fill path.
+
+## Environment and method
+
+- OrbStack lab on Apple Silicon. Three-voter engine shard `fx-eu-01` (EUR/USD)
+  and three-voter ledger `ledger-ha` (`matchengine-ledger:arm64-v23`); BFF
+  `matchengine-order-system:arm64-v26` with a 1 CPU / 512 MiB limit.
+- Client path: ingress `http://orders.match-eu-1.example` (nginx → `orders`
+  Service). Direct `kubectl port-forward` was only usable below ~32 concurrent
+  connections; at 64 it returned connection failures, so all numbers below use
+  the ingress.
+- Target `eurusd` (ledger target 12), dedicated user `9001`, empty book, last
+  trade `1.0`. Maker/taker prices were 0.5/1.2/1.5, so the placement suite did
+  not accidentally consume liquidity. The fill test used 1.05.
+- `scripts/bench_order_system.py`: Python 3 + `httpx`, HTTP/1.1 keep-alive,
+  closed-loop concurrency, per-request `perf_counter` latency, 20-request
+  warm-up per shape. RPS is requests divided by the run wall time.
+- Each placement includes the BFF's symbol-config read, ledger `PlaceIntent`,
+  engine write and ledger `BindOrder` (or `RejectOrder`). It does **not** wait
+  for the ingestor to settle the event. Amend includes the ledger amend command,
+  engine amend and ledger confirm/bind. Cancel includes the ledger cancel command
+  and engine cancel.
+- The ledger state grew during the benchmark (roughly 9.6k → 21k orders and
+  25k outbox records). The per-shape suite is the cleanest snapshot; the later
+  sustained runs are deliberately hot-state numbers.
+
+Reproduce:
+
+```sh
+# one-time boundary deposits
+kubectl -n match-eu-1 exec ledger-ha-2 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+  deposit --user 9001 --asset EUR --amount 1000000000
+kubectl -n match-eu-1 exec ledger-ha-2 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+  deposit --user 9001 --asset USD --amount 1000000000
+
+# establish a last trade on an empty book, then run the suite
+python3 scripts/bench_order_system.py seed \
+  --base-url http://orders.match-eu-1.example --target eurusd --user 9001
+python3 scripts/bench_order_system.py suite \
+  --base-url http://orders.match-eu-1.example --target eurusd --user 9001 \
+  --count 200 --warmup 20 --concurrency 8 \
+  --orders-out /tmp/eurusd-bench-orders.json
+
+# sustained IOC concurrency sweep
+python3 scripts/bench_order_system.py throughput \
+  --base-url http://orders.match-eu-1.example --target eurusd --user 9001 \
+  --type ioc_buy --count 1000 --warmup 50 --concurrency 1 8 16 32 64
+```
+
+## Per-shape placement (200 requests each, warm-up 20, concurrency 8)
+
+| Shape | RPS | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| market buy | 339.6 | 20.42 | 41.31 | 66.20 |
+| market sell | 333.5 | 18.79 | 39.49 | 51.10 |
+| IOC buy | 343.4 | 17.90 | 36.70 | 56.44 |
+| IOC sell | 397.4 | 17.16 | 26.98 | 35.46 |
+| FOK buy | 377.7 | 18.09 | 36.32 | 56.42 |
+| FOK sell | 446.4 | 16.68 | 25.08 | 29.21 |
+| limit buy (GTC) | 406.5 | 16.94 | 27.42 | 32.09 |
+| limit sell (GTC) | 337.2 | 20.30 | 53.51 | 65.03 |
+| post-only buy | 422.6 | 18.09 | 25.54 | 29.97 |
+| iceberg sell | 286.1 | 23.80 | 48.61 | 59.31 |
+| GTD buy | 277.5 | 23.40 | 52.16 | 63.94 |
+| Day buy | 282.1 | 23.71 | 44.99 | 60.40 |
+| stop-market buy (parked) | 272.5 | 23.94 | 46.70 | 59.86 |
+| stop-limit buy (parked) | 302.5 | 21.86 | 37.36 | 59.61 |
+| amend (same price, volume 1→2) | 112.8 | 58.67 | 132.78 | 153.00 |
+| cancel | 209.6 | 30.58 | 74.94 | 90.54 |
+
+Parked stop placements returned `200` with an empty event list; the orders were
+bound and later cancelled successfully. The benchmark's stop place responses
+carry no event, so cleanup tracks their sequences rather than an event kind.
+
+## Sustained IOC placement (1,000 requests per concurrency)
+
+| Concurrency | RPS | p50 ms | p95 ms | p99 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 74.9 | 12.44 | 19.10 | 27.83 |
+| 8 | 335.3 | 21.18 | 39.52 | 50.10 |
+| 16 | 306.7 | 42.90 | 100.39 | 153.10 |
+| 32 | 134.6 | 178.84 | 587.04 | 866.09 |
+| 64 | 99.2 | 387.06 | 1847.64 | 3007.47 |
+
+The system peaks around **335-420 orders/s at concurrency 8**. Beyond that,
+latency grows superlinearly and throughput falls. CPU is not the limit; see the
+component snapshot below.
+
+## Component snapshot (2,000 IOC placements)
+
+| Run | RPS | p50 / p99 ms | BFF CPU s | ledger CPU s | engine CPU s | ledger entries | engine entries |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C=8 | 417.7 | 17.4 / 42.4 | 0.468 | 1.235 | 0.739 | 4,895 | 2,742 |
+| C=32 | 157.0 | 148.9 / 783.5 | 0.664 | 2.127 | 1.184 | 4,923 | 2,612 |
+
+The CPU figures are cgroup deltas over the run (core-seconds). At C=8 the BFF
+used ~0.09 core, the ledger leader ~0.24 core and the engine leader ~0.14 core;
+the 1 CPU BFF limit was never the constraint. The ledger leader also had
+`nr_throttled = 0` in its cgroup.
+
+**Write amplification.** Each IOC order costs two synchronous ledger Raft
+entries (`PlaceIntent` and `BindOrder`) and one engine Raft entry. Measured:
+~2.45 ledger entries and ~1.37 engine entries per order with the dispatcher
+running; ~2.1 and ~1.0 with the dispatcher off. The difference is duplicate
+work from the standalone outbox dispatcher racing the BFF's inline dispatch:
+
+| C=32, 1,000 IOC | RPS | p50 ms | p99 ms | ledger entries/order | engine entries/order |
+|---|---:|---:|---:|---:|---:|
+| dispatcher on | 208.4 | 114.9 | 588.7 | 2.46* | 1.31* |
+| dispatcher off | 228.1 | 103.9 | 521.4 | 2.13 | 1.02 |
+
+`*` entries/order for the dispatcher-on case are from the 2,000-request C=32
+run above; the 1,000-request run's RPS and latency are the direct comparison.
+The direct RPS difference is about 10%; the longer 2,000-request baseline and
+1,000-request off run differ more (157 vs 228) but also differ in run length and
+ledger-state backlog.
+
+The duplicate engine `Place` is deduplicated by the engine's `intent:<id>` key,
+but it still costs a Raft entry before the state machine deduplicates it. This
+is the clearest single tuning target.
+
+The ingestor-off experiment (dispatcher also off) measured 164.7 RPS at C=32,
+p50 138.0 ms, with 2.04 ledger entries/order. It did not improve the saturated
+path and ran with a large event backlog, so it is inconclusive as an isolation
+test; the ingestor's `ApplyEngineEvents` pages are not the dominant cost at this
+load.
+
+## Fill path (100 makers + 100 takers, concurrency 8)
+
+| Run | RPS | p50 ms | p95 ms | p99 ms | events |
+|---|---:|---:|---:|---:|---|
+| maker sell 1.05 | 251.7 | 22.91 | 64.20 | 66.01 | 100 rested |
+| market buy 1 each | 294.9 | 19.38 | 53.91 | 95.35 | 100 fill |
+
+All 100 market buys filled against the maker book at 1.05. The ledger cursor
+caught the engine event tail within ~1 s, the book emptied, and user 9001
+returned to 1,000,000,000 USD / 1,000,000,000 EUR with 0 held. Settlement is
+asynchronous and is not included in the placement latency above.
+
+## Findings
+
+1. **The ledger is the cost center, not the BFF CPU.** A ledger-enforced place
+   is two ledger Raft writes plus one engine Raft write. At C=8 the ledger leader
+   used ~0.24 core and the engine leader ~0.14 core while delivering ~418
+   orders/s; the BFF used ~0.09 core. The BFF's 1 CPU limit is not the current
+   bottleneck.
+2. **The standalone dispatcher duplicates inline work.** It claims a newly
+   created Submit outbox record before the BFF's inline engine write and bind can
+   finish. The engine deduplicates the second Place, but both the engine entry
+   and the dispatcher's BindOrder are still paid for. In the direct 1,000-request
+   C=32 comparison, turning the dispatcher off raised throughput from 208 to 228
+   RPS (~10%); the longer runs show engine entries per order falling from ~1.31
+   to ~1.02. A short claim grace period, or an inline-path claim before the
+   engine call, would recover this.
+3. **Throughput peaks at ~335-420 RPS (C=8) and collapses at C=32-64** while
+   component CPU stays low. The next step is instrumentation of the ledger and
+   engine Raft client queues/fsync wait (OpenRaft runtime stats, tokio-console),
+   plus batch placement, rather than adding CPU.
+4. **Amend is the slowest shape** (p50 58.7 ms, ~113 RPS at C=8): it adds the
+   ledger amend command, engine amend and ledger confirm/bind on top of the
+   placement path. Cancel is cheaper (p50 30.6 ms, ~210 RPS).
+5. **Market orders are not slower than limits** despite the extra depth and
+   last-trade read (p50 ~19-20 ms vs ~17-20 ms for limit/IOC). The ledger and
+   engine round trips dominate the reference-price read.
+6. **A terminal-event/bind race was observed.** When a market/IOC order has no
+   fill, the engine's `cancelled` event can reach the ingestor before the BFF's
+   `BindOrder`. The ledger deliberately ignores terminal events for unbound
+   sequences, so the order stays open and its hold is stuck. The benchmark left
+   2 of 200 market sells (1%) and 15 of roughly 10k IOC orders (~0.15%) in this
+   state. The holds were repaired through the supported console
+   `cancel-intent` action; user 9001 was restored to 0 held. This is a
+   correctness issue to fix before further load tuning: the BFF can detect a
+   no-fill terminal event in the place response and submit `CancelOrder`/
+   `ExpireOrder` instead of binding, or the ledger can retain terminal
+   tombstones for not-yet-bound sequences.
+
+## Tuning implemented (2026-12-03)
+
+1. **Terminal/bind race fixed.** The BFF now inspects the place response. A
+   `cancelled`/`expired` event for the placed sequence with no fill submits
+   `CancelOrder`/`ExpireOrder` instead of binding, so the ingestor cannot ignore
+   the terminal event as an unbound sequence. A terminal event with a fill still
+   binds; the fill stalls the ingestor until the bind and then settles normally.
+   The same rule is applied per item in the batch endpoint.
+2. **Dispatcher grace and outbox-state guard.** The dispatcher records the first
+   time it sees a Submit/Cancel/Amend record and defers it for 2 s
+   (`--grace-ms`). It also re-reads the order view before dispatching and skips
+   any record whose outbox state is already Done, so an inline bind/confirm wins
+   even if the claim arrived first.
+3. **Batched binds and batch entry.** The ledger has a `BindOrders` command that
+   applies many `(order_id, sequence)` binds in one Raft entry, with a
+   pre-validation pass so a conflict cannot partially bind a batch. The BFF has
+   `POST /demo/api/orders/batch` (up to 64 orders, one target): it reserves the
+   intents concurrently, submits one engine `Batch` entry, and binds the resting
+   results with one `BindOrders` entry. Single-order placement still uses the
+   two synchronous ledger writes; a full single-order place+bind collapse would
+   need an engine-side sequence preallocation.
+4. **Bounded ledger growth.** Completed outbox records are capped at 4,096 (the
+   console keeps recent history; Pending/Dead records are never pruned), and the
+   ingestor's default engine event page is 1,000 instead of 500. Terminal-order
+   retention still needs a snapshot migration and is listed as open below.
+5. **Fsync knob, default durable.** The ledger binary accepts
+   `--wal-sync <true|false>`; the default remains true. Setting it false is an
+   explicit durability trade-off for a lab run and is not enabled by the lab CR.
+6. **BFF worker knob.** `--workers` / `ORDER_SYSTEM_WORKERS` pins the actix
+   worker count. The default stays 0 (actix host-CPU default), since the BFF used
+   well under one core in the baseline; on a 1 CPU limit, setting 1-2 is the
+   first thing to try if a tuned ledger makes the BFF the limit.
+
+## Post-tuning re-run (ledger arm64-v24, BFF arm64-v28)
+
+The tuning above was rolled out ledger-first (three voters, then workers) and
+then the BFF. The re-run used the same ingress, target and user. The ledger had
+already grown to 22k-28k retained orders; the single-order C=8 number is a
+hotter-state comparison, not a clean before/after of the same state. The
+numbers below were measured on BFF v27; v28 only adds the duplicate
+`client_order_id` rejection inside a batch.
+
+**Single-order IOC, 2,000 requests:**
+
+| Run | RPS | p50 ms | p99 ms | ledger entries/order | engine entries/order |
+|---|---:|---:|---:|---:|---:|
+| C=8 post-tuning | 351.4 | 20.3 | 54.0 | 2.11 | 1.03 |
+| C=8 pre-tuning | 417.7 | 17.4 | 42.4 | 2.45 | 1.37 |
+| C=32 post-tuning | 213.4 | 108.2 | 556.2 | 2.15 | 1.03 |
+| C=32 pre-tuning | 157.0 | 148.9 | 783.5 | 2.46 | 1.31 |
+
+- The dispatcher duplicate is gone: engine entries/order are now ~1.03 at both
+  concurrency levels (was 1.31-1.37). Ledger entries/order fell from ~2.45 to
+  ~2.13 on average.
+- C=32 improves **+36% RPS** and **-29% p99** even on a larger ledger state.
+- C=8 is lower than the earlier baseline. The ledger state grew from ~15k to
+  ~28k retained orders between the two runs; `ApplyEngineEvents` still clones the
+  state per page, which hurts the single-order path at this size. The batch path
+  below avoids most of that sensitivity.
+
+**Batch entry (`POST /demo/api/orders/batch`, 64 resting limits per batch):**
+
+| Run | Batches | Orders | Batch p50 | Per-order ms | Orders/s | Bind errors |
+|---|---:|---:|---:|---:|---:|---:|
+| concurrency 4 | 10 | 640 | 50.5 ms | 0.790 | 2,745 | 0 |
+| concurrency 8 | 8 | 512 | 70.4 ms | 1.099 | 4,326 | 0 |
+
+All batch items produced `rested` events and the batched `BindOrders` succeeded.
+The cleanup (individual cancels, outside the measured window) ran at 251-403
+cancels/s. Batch entry is **~12x the post-tuning single-order C=8 rate** and
+~20x lower per-order latency (0.79-1.10 ms vs 20.3 ms p50).
+
+**Terminal race check:** one no-fill market buy produced a cancelled event; the
+ledger order is `cancelled` with `engineSequence: null`, price 1.05105 and hold
+0. After 4,000 single IOC orders plus 1,152 batch orders there were no stuck
+holds for user 9001 (1B USD/EUR, 0 held).
+
+## Still open
+
+- **Single-order place + bind collapse.** The engine assigns the order sequence
+  during apply, so one ledger command cannot both reserve and record it without
+  an engine-side preallocation or an optimistic sequence. The batch endpoint is
+  the current amortized path: one engine entry and one ledger bind per batch.
+- **Batch the reservation.** Batch entry still issues one `PlaceIntent` per
+  order (64 concurrent calls per 64-order batch); the engine write and bind are
+  batched. A batched `PlaceIntent`/`PlaceIntents` command is the next ledger
+  write reduction.
+- **Terminal-order retention.** `ApplyEngineEvents` still clones the ledger state
+  for page atomicity; the outbox cap reduces that state, but pruning terminal
+  orders needs a snapshot-version migration or a tombstone design. The single
+  C=8 result shows this sensitivity as the retained-order count grows.
+- **Batch cancel.** Cleanup still uses one cancel per order; a batched cancel
+  would complete the symmetric batch lifecycle.
+- **Fsync mode.** `--wal-sync=false` is available but remains an explicit
+  durability decision; the lab keeps durable writes.
+- **BFF worker/CPU tuning.** The knob exists; the lab keeps the default until a
+  re-benchmark shows the BFF is the limiting tier.
+
+## Caveats
+
+- Lab numbers on OrbStack, not production hardware or networking.
+- Ingress adds a proxy hop. Direct port-forward was not a valid high-concurrency
+  path (connection failures at C=64).
+- The ledger state grew during the run. The per-shape table was captured at
+  ~9.6k retained orders; the sustained C=32 runs are hotter and should be read
+  as a degraded-state comparison.
+- The book was empty for the placement suite, so matching and depth-walk costs
+  are not represented there; the 100×100 fill test is the separate fill-path
+  measurement.
+- The Python/httpx client is a closed-loop benchmark, not a production load
+  generator. Its own overhead is small relative to the 12-24 ms p50 at C=1-8 but
+  is present.

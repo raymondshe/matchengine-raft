@@ -25,6 +25,11 @@ struct Opt {
     #[arg(long, default_value = "127.0.0.1:24300")]
     addr: String,
 
+    /// Actix worker threads. 0 keeps the actix default (host CPU count); on a
+    /// CPU-limited pod pin this to the limit to avoid oversubscription.
+    #[arg(long, env = "ORDER_SYSTEM_WORKERS", default_value_t = 0)]
+    workers: usize,
+
     /// JSON file with one target per engine/symbol. When omitted, the legacy
     /// --engine/--perp-engine flags build `spot` and `perpetual` targets.
     #[arg(long, env = "ORDER_TARGETS")]
@@ -134,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
     // is ready and shows the connection error until then.
     let app = web::Data::new(app);
 
-    let server = HttpServer::new(move || {
+    let builder = HttpServer::new(move || {
         App::new()
             .wrap(Logger::default())
             .app_data(app.clone())
@@ -152,13 +157,19 @@ async fn main() -> anyhow::Result<()> {
             .service(api::book)
             .service(api::events)
             .service(api::place)
+            .service(api::place_batch)
             .service(api::order_status)
             .service(api::freeze_preview)
             .service(api::cancel)
             .service(api::amend)
             .service(api::configure_symbol)
-    })
-    .bind(&opt.addr)?;
+    });
+    let builder = if opt.workers > 0 {
+        builder.workers(opt.workers)
+    } else {
+        builder
+    };
+    let server = builder.bind(&opt.addr)?;
 
     println!(
         "demo order desk: http://{}/demo/ (all users; targets {}; legacy spot engine {})",

@@ -48,7 +48,7 @@ struct Opt {
     #[arg(long, default_value_t = 1)]
     target: u64,
     /// Engine event page size (1..=1000).
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 1000)]
     page_limit: usize,
     /// Idle wait per engine event request in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]

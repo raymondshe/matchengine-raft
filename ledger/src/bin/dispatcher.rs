@@ -30,6 +30,11 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 100)]
     poll_ms: u64,
+    /// Leave a newly observed outbox record to the inline BFF for this many
+    /// milliseconds before dispatching it. A crash still recovers after the
+    /// grace plus the claim lease.
+    #[arg(long, default_value_t = 2_000)]
+    grace_ms: u64,
     /// Advisory outbox lease in milliseconds. It must outlive one engine
     /// dispatch attempt (three 5s RPC attempts) so another replica does not
     /// duplicate work while this one is still waiting.
@@ -84,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         (1..=300_000).contains(&opt.lease_ms),
         "--lease-ms must be 1..=300000"
     );
+    anyhow::ensure!(opt.grace_ms <= 60_000, "--grace-ms must be at most 60000");
     anyhow::ensure!(opt.worker_id != Some(0), "--worker-id must be non-zero");
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
@@ -105,15 +111,17 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_millis(opt.poll_ms),
     )
     .map_err(|error: DispatchError| anyhow::anyhow!(error))?
-    .with_lease(worker_id, opt.lease_ms);
+    .with_lease(worker_id, opt.lease_ms)
+    .with_grace(opt.grace_ms);
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
         dispatcher.worker_id(),
-        opt.lease_ms
+        opt.lease_ms,
+        opt.grace_ms
     );
     dispatcher
         .run_until(async {

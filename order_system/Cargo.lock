@@ -1706,6 +1706,7 @@ dependencies = [
  "blake3",
  "clap",
  "env_logger",
+ "futures",
  "matchengine-ledger",
  "matchengine-raft",
  "openraft",

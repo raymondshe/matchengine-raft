@@ -568,6 +568,197 @@ impl EngineBackend {
         Ok(PlaceOutcome::Accepted(result))
     }
 
+    /// Batch placement for ledger-enforced targets. Reserves all intents first
+    /// (concurrently), submits one engine `Batch` entry, then binds every
+    /// resting sequence with one ledger `BindOrders` entry.
+    pub async fn place_batch(
+        &self,
+        tickets: Vec<PlaceTicket>,
+    ) -> Result<PlaceBatchOutcome, ApiError> {
+        if self.ledger.is_none() {
+            return Err(ApiError::bad_request(
+                "batch placement requires ledger enforcement",
+            ));
+        }
+        if tickets.is_empty() {
+            return Err(ApiError::bad_request(
+                "batch must contain at least one order",
+            ));
+        }
+        if tickets.len() > MAX_PLACE_BATCH {
+            return Err(ApiError::bad_request(format!(
+                "batch must contain at most {MAX_PLACE_BATCH} orders"
+            )));
+        }
+        let mut client_ids = std::collections::HashSet::new();
+        for ticket in &tickets {
+            if !ticket.target.is_empty() && ticket.target != self.id {
+                return Err(ApiError::bad_request(
+                    "every order in a batch must name the same target",
+                ));
+            }
+            if let Some(client_id) = ticket.client_order_id.as_deref()
+                && !client_ids.insert(client_id)
+            {
+                return Err(ApiError::bad_request("duplicate client_order_id in batch"));
+            }
+        }
+        let product = self.product;
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let ledger = self.ledger.as_ref().expect("ledger checked");
+
+        let mut prepared = Vec::with_capacity(tickets.len());
+        for ticket in tickets {
+            let leverage = ticket.leverage.unwrap_or(1);
+            validate_product(&symbol, product, leverage)?;
+            let order = ticket.build_order(symbol.symbol_id)?;
+            prepared.push((ticket, order));
+        }
+
+        // Reserve every intent concurrently. The ledger batches these Raft
+        // writes itself, so N concurrent `PlaceIntent` calls do not serialize
+        // in the BFF.
+        let intents = prepared.into_iter().map(|(ticket, order)| {
+            let symbol = &symbol;
+            async move {
+                let fallback = self.market_reference_price(&order, symbol).await?;
+                let leverage = ticket.leverage.unwrap_or(1);
+                let economics = estimate_ticket_economics(
+                    &order, symbol, fallback, product, leverage,
+                )
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "ledger enforcement needs a reference price and sufficient ticket data",
+                    )
+                })?;
+                let intent = ledger
+                    .place_intent(
+                        ticket.user_id,
+                        ticket.client_order_id.as_deref(),
+                        &order,
+                        symbol,
+                        &economics,
+                        product,
+                    )
+                    .await?;
+                Ok::<_, ApiError>((order, intent))
+            }
+        });
+        let reserved: Vec<Result<(Order, LedgerIntent), ApiError>> =
+            futures::future::join_all(intents).await;
+
+        let mut ready = Vec::with_capacity(reserved.len());
+        let mut first_error = None;
+        for (index, item) in reserved.into_iter().enumerate() {
+            match item {
+                Ok(item) => ready.push(item),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some((index, error));
+                    }
+                }
+            }
+        }
+        if let Some((index, error)) = first_error {
+            for (_, intent) in &ready {
+                let _ = ledger.reject(intent.order_id).await;
+            }
+            return Err(ApiError::bad_request(format!(
+                "batch item {index}: {}",
+                error.message
+            )));
+        }
+
+        let requests: Vec<MatchEngineRequest> = ready
+            .iter()
+            .map(|(order, intent)| MatchEngineRequest::Place {
+                order: *order,
+                client_order_id: Some(format!("intent:{}", intent.order_id)),
+            })
+            .collect();
+        let result = self
+            .write_raw(MatchEngineRequest::Batch { requests })
+            .await?;
+        if let Some(error) = &result.response.error {
+            for (_, intent) in &ready {
+                let _ = ledger.reject(intent.order_id).await;
+            }
+            return Err(ApiError::bad_request(format!(
+                "engine rejected the batch: {error}"
+            )));
+        }
+        let log_index = result.log_index;
+        let mut sub_responses = result.response.batch;
+        if sub_responses.len() != ready.len() {
+            // The engine may have applied the batch; do not release the holds.
+            // The outbox dispatcher recovers the binds after the grace.
+            return Err(ApiError::unavailable(
+                "engine batch response did not match the request count",
+            ));
+        }
+
+        let mut binds = Vec::new();
+        let mut results = Vec::with_capacity(ready.len());
+        let mut finish_error = None;
+        for ((_, intent), sub) in ready.into_iter().zip(sub_responses.drain(..)) {
+            let sequence = sub.sequence;
+            let rejected = sequence.is_some_and(|sequence| {
+                sub.events.iter().any(|event| {
+                    event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                })
+            });
+            if sub.error.is_some() || rejected {
+                if let Err(error) = ledger.reject(intent.order_id).await {
+                    finish_error = Some(error.message);
+                }
+            } else if let Some(sequence) = sequence {
+                // Same terminal/bind race as the single-order path: a no-fill
+                // cancel must finish the intent directly. A fill still binds so
+                // the ingestor can settle it.
+                if let Some(kind) = terminal_without_fill(&sub.events, sequence) {
+                    let finished = match kind {
+                        MatchEventKind::Cancelled => ledger.cancel_order(intent.order_id).await,
+                        MatchEventKind::Expired => ledger.expire_order(intent.order_id).await,
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = finished {
+                        finish_error = Some(error.message);
+                    }
+                } else {
+                    binds.push((intent.order_id, sequence));
+                }
+            }
+            let item = order_result(
+                EngineWriteResult {
+                    log_index,
+                    response: sub,
+                },
+                &self.id,
+                product,
+            );
+            results.push(BatchOrderResult {
+                intent_id: intent.order_id.to_string(),
+                result: item,
+            });
+        }
+
+        let bind_error = if binds.is_empty() {
+            finish_error
+        } else {
+            match ledger.bind_orders(&binds).await {
+                Ok(()) => finish_error,
+                Err(error) => Some(error.message),
+            }
+        };
+        Ok(PlaceBatchOutcome {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product,
+            results,
+            bind_error,
+        })
+    }
+
     async fn place_ledger(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
@@ -621,6 +812,25 @@ impl EngineBackend {
                         "engine accepted the place without a sequence",
                     ));
                 };
+                // A no-fill market/IOC order is cancelled inside the same
+                // engine entry. The ingestor may see that terminal event before
+                // this bind and deliberately ignores terminal events for an
+                // unbound sequence, which would leave the intent open and its
+                // hold stuck. Finish the intent directly instead of binding it;
+                // a terminal event with a fill must still bind so the ingestor
+                // can settle the fill.
+                if let Some(kind) = terminal_without_fill(&result.events, sequence) {
+                    let finished = match kind {
+                        MatchEventKind::Cancelled => ledger.cancel_order(intent.order_id).await,
+                        MatchEventKind::Expired => ledger.expire_order(intent.order_id).await,
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = finished {
+                        return Ok(self.pending_order(&intent, Some(sequence), error.message));
+                    }
+                    self.remember_leverage(Some(sequence), leverage);
+                    return Ok(PlaceOutcome::Accepted(result));
+                }
                 if let Err(error) = ledger.bind(intent.order_id, sequence).await {
                     return Ok(self.pending_order(&intent, Some(sequence), error.message));
                 }
@@ -966,7 +1176,7 @@ impl EngineBackend {
             .await
     }
 
-    async fn write(&self, request: MatchEngineRequest) -> Result<OrderResult, ApiError> {
+    async fn write_raw(&self, request: MatchEngineRequest) -> Result<EngineWriteResult, ApiError> {
         let result = self.client.write(&request).await;
         if let Ok(response) = &result {
             self.min_applied
@@ -975,7 +1185,13 @@ impl EngineBackend {
         // Any write attempt may have changed the ledger; never serve a stale
         // cached snapshot to the desk that just submitted it.
         self.invalidate_caches().await;
-        result.map(|response| order_result(response, &self.id, self.product))
+        result
+    }
+
+    async fn write(&self, request: MatchEngineRequest) -> Result<OrderResult, ApiError> {
+        self.write_raw(request)
+            .await
+            .map(|response| order_result(response, &self.id, self.product))
     }
 
     async fn symbol_id(&self) -> Result<u32, ApiError> {
@@ -1164,6 +1380,28 @@ impl DemoApp {
         self.backend(&ticket.target)?.place(ticket).await
     }
 
+    pub async fn place_batch(
+        &self,
+        request: PlaceBatchTicket,
+    ) -> Result<PlaceBatchOutcome, ApiError> {
+        let target = request
+            .orders
+            .iter()
+            .map(|ticket| ticket.target.as_str())
+            .find(|target| !target.is_empty())
+            .unwrap_or("");
+        if request
+            .orders
+            .iter()
+            .any(|ticket| !ticket.target.is_empty() && ticket.target != target)
+        {
+            return Err(ApiError::bad_request(
+                "every order in a batch must name the same target",
+            ));
+        }
+        self.backend(target)?.place_batch(request.orders).await
+    }
+
     pub async fn order_status(
         &self,
         target: &str,
@@ -1247,6 +1485,26 @@ fn amend_request_id(
         hasher.update(&volume.raw().to_le_bytes());
     }
     format!("amend:{}:{}", order.sequence, hasher.finalize().to_hex())
+}
+
+/// Returns the terminal kind when the placed sequence was cancelled or expired
+/// without any fill. Such an intent must be finished directly: binding it races
+/// the ingestor, which ignores terminal events for a sequence that is not bound
+/// yet and would leave the order open forever.
+fn terminal_without_fill(events: &[MatchEvent], sequence: u64) -> Option<MatchEventKind> {
+    let mut terminal = None;
+    let mut filled = false;
+    for event in events {
+        if event.order_sequence != sequence {
+            continue;
+        }
+        match event.kind {
+            MatchEventKind::Fill => filled = true,
+            MatchEventKind::Cancelled | MatchEventKind::Expired => terminal = Some(event.kind),
+            _ => {}
+        }
+    }
+    if filled { None } else { terminal }
 }
 
 /// Follows the `Amended` events for the order the caller amended and returns
@@ -1717,6 +1975,34 @@ pub struct OrderResult {
     pub error: Option<String>,
 }
 
+/// One request to the batch entry point. All tickets must name the same target
+/// so the engine can apply them in one `/write_batch` entry.
+#[derive(Deserialize)]
+pub struct PlaceBatchTicket {
+    pub orders: Vec<PlaceTicket>,
+}
+
+#[derive(Serialize)]
+pub struct BatchOrderResult {
+    pub intent_id: String,
+    #[serde(flatten)]
+    pub result: OrderResult,
+}
+
+#[derive(Serialize)]
+pub struct PlaceBatchOutcome {
+    pub schema_version: u8,
+    pub target: String,
+    pub product: Product,
+    pub results: Vec<BatchOrderResult>,
+    /// Present when the engine accepted the batch but the batched ledger bind
+    /// failed. The intents stay pending and the outbox dispatcher recovers them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_error: Option<String>,
+}
+
+pub const MAX_PLACE_BATCH: usize = 64;
+
 /// Demo-side estimate for a ticket that has not been submitted.
 #[derive(Serialize)]
 pub struct FreezePreview {
@@ -1825,16 +2111,22 @@ mod tests {
     }
 
     fn amended_event(previous: u64, current: u64) -> MatchEvent {
+        let mut event = kind_event(MatchEventKind::Amended, current);
+        event.previous_sequence = Some(previous);
+        event
+    }
+
+    fn kind_event(kind: MatchEventKind, sequence: u64) -> MatchEvent {
         MatchEvent {
             event_id: EventId {
                 log_index: 3,
                 ordinal: 0,
             },
-            kind: MatchEventKind::Amended,
-            order_sequence: current,
+            kind,
+            order_sequence: sequence,
             side: OrderSide::Buy,
             counterparty_sequence: None,
-            previous_sequence: Some(previous),
+            previous_sequence: None,
             price: Fixed::from_units(1),
             volume: Fixed::from_units(1),
             quote_volume: Fixed::ZERO,
@@ -2431,6 +2723,45 @@ mod tests {
             error: None,
         };
         assert_eq!(Some(11), amended_sequence(&moved, 10));
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_duplicate_client_ids_before_reserving() {
+        let mut spec = target("eurusd", Product::Spot, 1, "127.0.0.1:21001");
+        spec.ledger_addr = Some("127.0.0.1:1".to_string());
+        spec.ledger_target = Some(12);
+        let backend = EngineBackend::new(spec);
+        let ticket = || {
+            serde_json::from_str::<PlaceTicket>(
+                r#"{"side":"Buy","user_id":1,"target":"eurusd","type":"Limit",
+                    "price":"0.5","volume":"1","client_order_id":"same"}"#,
+            )
+            .unwrap()
+        };
+        let error = match backend.place_batch(vec![ticket(), ticket()]).await {
+            Err(error) => error,
+            Ok(_) => panic!("expected a duplicate client_order_id rejection"),
+        };
+        assert_eq!("duplicate client_order_id in batch", error.message);
+    }
+
+    #[test]
+    fn terminal_without_fill_distinguishes_cancels_from_partial_fills() {
+        let cancelled = kind_event(MatchEventKind::Cancelled, 7);
+        assert_eq!(
+            Some(MatchEventKind::Cancelled),
+            terminal_without_fill(&[cancelled], 7)
+        );
+        assert_eq!(None, terminal_without_fill(&[cancelled], 8));
+
+        let expired = kind_event(MatchEventKind::Expired, 7);
+        assert_eq!(
+            Some(MatchEventKind::Expired),
+            terminal_without_fill(&[expired], 7)
+        );
+
+        let fill = kind_event(MatchEventKind::Fill, 7);
+        assert_eq!(None, terminal_without_fill(&[fill, cancelled], 7));
     }
 
     #[test]

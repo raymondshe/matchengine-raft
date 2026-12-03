@@ -188,7 +188,10 @@ When `ledgerAddr`/`--ledger-addr` is set for a spot target, the BFF calls `Place
 engine write, binds the returned engine sequence, leaves ordered event application to the ledger
 ingestor; a definite amend rejection releases its reserved delta, while a cancel stays pending until a
 terminal engine event. An accepted amend binds the identity in the engine's `Amended` event, not the
-amend request's own sequence, so a same-price reduction keeps the resting sequence. A transport/timeout keeps the hold and the durable intent and returns
+amend request's own sequence, so a same-price reduction keeps the resting sequence. The BFF also
+exposes `POST /demo/api/orders/batch` for up to 64 same-target orders: it reserves the intents
+concurrently, submits one engine `Batch` entry and binds the resting results with one ledger
+`BindOrders` entry. A transport/timeout keeps the hold and the durable intent and returns
 `202 Accepted` with `intent_id` and `status_url`; poll `GET /demo/api/orders/{intent_id}?target=<target>`
 until the ledger reports a terminal or open state. Retry with the same `client_order_id`; never use a
 new key after a durable reserve. The ledger event ingestor must be running because it applies ordered

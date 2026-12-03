@@ -54,7 +54,10 @@ freeze through gRPC `LedgerApi.PlaceIntent` before the engine write, binds the r
 leaves ordered event application to the ledger ingestor; a definite amend rejection releases its
 delta, while a cancel stays pending until a terminal event. An accepted amend binds the identity in
 the engine's `Amended` event, not the amend request's own sequence: a same-price reduction keeps the
-resting sequence, while a price move binds the new one. If the engine outcome is unknown, the BFF
+resting sequence, while a price move binds the new one. A batch of up to 64 same-target orders
+reserves the intents concurrently, submits one engine `Batch` entry and binds the resting results
+with one ledger `BindOrders` entry; a no-fill item is finished directly like the single-order path.
+If the engine outcome is unknown, the BFF
 returns `202 Accepted` with a durable `intent_id` and `status_url` instead of a plain failure; poll
 `GET /demo/api/orders/{intent_id}?target=<target>` and retry only with the same `client_order_id`.
 The BFF and the standalone dispatcher use the same engine dedupe key for cancels and amends, so a
@@ -550,6 +553,7 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/api/book?product=` | Active product's complete resting book and full depth (debug, manual) |
 | `GET` | `/demo/api/events?product=` | Active product's leader-aware event page (`after_log_index`, `after_ordinal`, `limit`) |
 | `POST` | `/demo/api/orders` | Place one order; body `product` selects the backend; `202` with `intent_id` when the engine outcome is unknown |
+| `POST` | `/demo/api/orders/batch` | Place up to 64 same-target orders: concurrent ledger reservations, one engine `Batch` entry and one ledger `BindOrders` entry |
 | `GET` | `/demo/api/orders/{intent_id}?target=` | Poll the durable ledger intent after a `202` |
 | `POST` | `/demo/api/freeze` | Estimate freeze/settlement for an unsubmitted ticket |
 | `POST` | `/demo/api/orders/cancel` | Cancel by product + side + price + sequence |

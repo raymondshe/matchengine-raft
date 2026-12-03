@@ -55,7 +55,9 @@ the same `(user, target, client_key)` and identical terms returns the original i
 payload is rejected with `duplicate_client_key`. The engine submission is an idempotent outbox saga:
 
 1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
-   the same client key and appends `BindOrder` (accepted) or `RejectOrder` (definite failure). An
+   the same client key and appends `BindOrder`/`BindOrders` (accepted) or `RejectOrder` (definite
+   failure). A new record is deferred for `--grace-ms` (default 2 s) and the dispatcher re-reads
+   the order's outbox state before dispatching; completed outbox history is capped at 4,096. An
    amend binds the identity carried by the engine's `Amended` event: a same-price volume reduction
    keeps the resting sequence, while a price move re-inserts under a new one. The amend request's
    own `sequence` is never an order identity;
@@ -251,6 +253,10 @@ plus one snapshot build, and lower `--snapshot-logs` if a cell has long-lived hi
 `ledger-ha` cell OOMed at 512 MiB after a sustained order-entry load generated ~210k entries; the
 console then returned 503 because all three voters were restarting. See the runbook for the recovery
 procedure (reset the cell if the log cannot be replayed within the memory budget).
+
+The node binary accepts `--wal-sync <true|false>` (default true). Setting it false skips the
+per-append WAL fsync and is only for a deliberately non-durable lab run; the benchmark harness does
+not enable it.
 
 ## Kubernetes lab deployment
 

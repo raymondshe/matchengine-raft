@@ -176,7 +176,8 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
         Duration::from_millis(50),
     )
     .unwrap()
-    .with_lease(101, 5_000);
+    .with_lease(101, 5_000)
+    .with_grace(0);
     let mut second = Dispatcher::new(
         LedgerClient::connect(api.addr).await.unwrap(),
         targets,
@@ -184,7 +185,8 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
         Duration::from_millis(50),
     )
     .unwrap()
-    .with_lease(202, 5_000);
+    .with_lease(202, 5_000)
+    .with_grace(0);
 
     // Two recovery replicas run at once. The advisory claim gives the record
     // to exactly one of them; the other must not duplicate the engine write.
