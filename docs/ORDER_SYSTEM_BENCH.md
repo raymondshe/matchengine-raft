@@ -175,19 +175,21 @@ asynchronous and is not included in the placement latency above.
    2 of 200 market sells (1%) and 15 of roughly 10k IOC orders (~0.15%) in this
    state. The holds were repaired through the supported console
    `cancel-intent` action; user 9001 was restored to 0 held. This is a
-   correctness issue to fix before further load tuning: the BFF can detect a
-   no-fill terminal event in the place response and submit `CancelOrder`/
-   `ExpireOrder` instead of binding, or the ledger can retain terminal
-   tombstones for not-yet-bound sequences.
+   correctness issue to fix before further load tuning. The final fix is
+   `BindAndFinish`: record the engine sequence and mark the intent terminal in
+   one ledger entry, so the ingestor can ignore or re-apply the event safely and
+   the sequence remains available for audit.
 
 ## Tuning implemented (2026-12-03)
 
 1. **Terminal/bind race fixed.** The BFF now inspects the place response. A
    `cancelled`/`expired` event for the placed sequence with no fill submits
-   `CancelOrder`/`ExpireOrder` instead of binding, so the ingestor cannot ignore
-   the terminal event as an unbound sequence. A terminal event with a fill still
-   binds; the fill stalls the ingestor until the bind and then settles normally.
-   The same rule is applied per item in the batch endpoint.
+   `BindAndFinish`, which records the engine sequence and marks the intent
+   terminal in one Raft entry. The ingestor can therefore ignore the event as
+   unbound or find the order already terminal; either way the sequence is kept
+   for audit and the hold is released. A terminal event with a fill still binds;
+   the fill stalls the ingestor until the bind and then settles normally. The
+   same rule is applied per item in the batch endpoint.
 2. **Dispatcher grace and outbox-state guard.** The dispatcher records the first
    time it sees a Submit/Cancel/Amend record and defers it for 2 s
    (`--grace-ms`). It also re-reads the order view before dispatching and skips
@@ -212,15 +214,23 @@ asynchronous and is not included in the placement latency above.
    worker count. The default stays 0 (actix host-CPU default), since the BFF used
    well under one core in the baseline; on a 1 CPU limit, setting 1-2 is the
    first thing to try if a tuned ledger makes the BFF the limit.
+7. **Stored-intent retry guard.** `PlaceIntent` now returns the existing intent
+   state. If a client retries with the same `client_order_id` and the intent is
+   no longer `PendingSubmit`, the BFF returns the stored ledger order
+   (sequence/state) without writing to the engine. This closes the dedupe-window
+   hazard for open and terminal intents; a `PendingSubmit` retry still goes
+   through the idempotent engine key because the original outcome may be unknown.
 
-## Post-tuning re-run (ledger arm64-v24, BFF arm64-v28)
+## Post-tuning re-run (ledger arm64-v24/v25, BFF arm64-v28/v29)
 
 The tuning above was rolled out ledger-first (three voters, then workers) and
 then the BFF. The re-run used the same ingress, target and user. The ledger had
 already grown to 22k-28k retained orders; the single-order C=8 number is a
 hotter-state comparison, not a clean before/after of the same state. The
-numbers below were measured on BFF v27; v28 only adds the duplicate
-`client_order_id` rejection inside a batch.
+numbers below were measured on BFF v27; v28 adds the duplicate
+`client_order_id` rejection inside a batch and v29 adds `BindAndFinish` plus
+the stored-intent retry guard, neither of which changes the resting/batch
+throughput path.
 
 **Single-order IOC, 2,000 requests:**
 
@@ -252,10 +262,26 @@ The cleanup (individual cancels, outside the measured window) ran at 251-403
 cancels/s. Batch entry is **~12x the post-tuning single-order C=8 rate** and
 ~20x lower per-order latency (0.79-1.10 ms vs 20.3 ms p50).
 
-**Terminal race check:** one no-fill market buy produced a cancelled event; the
-ledger order is `cancelled` with `engineSequence: null`, price 1.05105 and hold
-0. After 4,000 single IOC orders plus 1,152 batch orders there were no stuck
-holds for user 9001 (1B USD/EUR, 0 held).
+**Terminal race check (v24/v28):** one no-fill market buy produced a cancelled
+event; the ledger order was `cancelled` with `engineSequence: null`, price
+1.05105 and hold 0. That missing sequence was the audit gap that motivated
+`BindAndFinish`. After 4,000 single IOC orders plus 1,152 batch orders there
+were no stuck holds for user 9001 (1B USD/EUR, 0 held).
+
+**Terminal audit + retry hardening (v25/v29):**
+
+- A no-fill market buy now records the sequence: the ledger order is
+  `cancelled` with `engineSequence: 56347`, price 1.05105 and hold 0, and it is
+  found by both `?sequence=56347` and `?order_id=...`.
+- Retrying the same `client_order_id` returns the stored result
+  (`sequence=56347`, `state=cancelled`, empty events) and leaves the engine log
+  index unchanged (`53,936 -> 53,936`): no second engine write.
+- Retrying an open limit order returns the stored `open` sequence with the
+  engine log unchanged; a subsequent cancel releases the hold.
+- A two-item batch of no-fill market buys returns `state=cancelled` with
+  sequences 56350/56351, and both ledger orders have their `engineSequence`
+  recorded and hold 0.
+- After all checks, user 9001 is back to 1B USD/EUR with 0 held.
 
 ## Still open
 

@@ -397,6 +397,15 @@ pub enum LedgerCommand {
         engine_id: u64,
         binds: Vec<(OrderId, u64)>,
     },
+    /// Record the engine sequence and finish an order in one Raft entry. Used
+    /// when a no-fill market/IOC terminal event may race the bind; the order
+    /// keeps its engine sequence for audit and reconciliation.
+    BindAndFinish {
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
+        state: OrderState,
+    },
 }
 
 /// Compact error code. The message is intentionally not in the replicated
@@ -592,6 +601,13 @@ impl std::fmt::Display for LedgerCommand {
             Self::BindOrders { binds, .. } => {
                 write!(f, "bind_orders(count={})", binds.len())
             }
+            Self::BindAndFinish {
+                order_id, state, ..
+            } => write!(
+                f,
+                "bind_and_finish(order={order_id},state={})",
+                state.as_str()
+            ),
         }
     }
 }

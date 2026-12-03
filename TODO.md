@@ -51,7 +51,7 @@ lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane re
 validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab runs engine `k8s-nats-arm64-v10`, ledger `arm64-v24`, BFF `arm64-v28` and
+ledger restart. The lab runs engine `k8s-nats-arm64-v10`, ledger `arm64-v25`, BFF `arm64-v29` and
 control plane `operator-v121`; all six desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
 nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
 claim/lease, ledger follower reads and engine follower reads/event streams implemented. The
@@ -188,13 +188,15 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   dispatcher added a duplicate engine entry on ~0.3 orders/order. The run also
   exposed a terminal-event/bind race for no-fill market/IOC orders (the ingestor
   ignored a `cancelled` event for a not-yet-bound sequence and the hold stuck).
-  Implemented: the BFF now finishes no-fill terminal intents directly, the
-  dispatcher defers new outbox records for 2 s and re-checks the outbox state,
-  the ledger has a `BindOrders` batch command and the BFF a 64-order
+  Implemented: no-fill terminal intents use `BindAndFinish` to record the engine
+  sequence and release the hold in one ledger entry, and a retry that reaches an
+  existing non-`PendingSubmit` intent returns the stored ledger state without a
+  second engine write. The dispatcher defers new outbox records for 2 s and
+  re-checks the outbox state, the ledger has a `BindOrders` batch command and the BFF a 64-order
   `POST /demo/api/orders/batch`, completed outbox history is capped at 4,096,
   the ingestor page default is 1,000, and `--wal-sync`/`--workers` are available
-  as explicit knobs. Rolled ledger `arm64-v24` (voters then workers) and BFF
-  `arm64-v28`. Post-tuning single-order C=32 moved from 157 to 213 orders/s
+  as explicit knobs. Rolled ledger `arm64-v24`/`arm64-v25` (voters then
+  workers) and BFF `arm64-v28`/`arm64-v29`. Post-tuning single-order C=32 moved from 157 to 213 orders/s
   (+36%) and p99 from 783 to 556 ms while engine entries/order fell from 1.31 to
   1.03; batch entry reached 2,745 orders/s at 4 concurrent batches and 4,326
   orders/s at 8, with no bind errors and no stuck holds after 4,000 single IOC
@@ -260,8 +262,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   older four-node candidate as a three-voter cluster (quorum 2/3, fsync-every-append)
   and checked in as `docs/matchengine-raft-runtime.html`, replacing the four-voter
   `docs/matchengine-raft-runtime.png`. The matching PNG exports were regenerated
-  from the final HTML through the Viewer's own PNG export; the architecture export keeps
-  its legacy `matchengine-raft.png` filename. All finalize validate/deliver/check/
+  from the final HTML through the Viewer's own PNG export; the architecture export is
+  `docs/matchengine-raft-architecture.png`. All finalize validate/deliver/check/
   browser-check gates passed; visual route review remains advisory.
 
 - **2026-12-03 — Order-system start/pause in the control plane.**

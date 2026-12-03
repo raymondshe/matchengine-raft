@@ -56,8 +56,10 @@ delta, while a cancel stays pending until a terminal event. An accepted amend bi
 the engine's `Amended` event, not the amend request's own sequence: a same-price reduction keeps the
 resting sequence, while a price move binds the new one. A batch of up to 64 same-target orders
 reserves the intents concurrently, submits one engine `Batch` entry and binds the resting results
-with one ledger `BindOrders` entry; a no-fill item is finished directly like the single-order path.
-If the engine outcome is unknown, the BFF
+with one ledger `BindOrders` entry; a no-fill item is finished with
+`BindAndFinish`, which records its engine sequence and releases the hold. An
+existing intent returned by an idempotent retry is reported from the ledger
+without a second engine write. If the engine outcome is unknown, the BFF
 returns `202 Accepted` with a durable `intent_id` and `status_url` instead of a plain failure; poll
 `GET /demo/api/orders/{intent_id}?target=<target>` and retry only with the same `client_order_id`.
 The BFF and the standalone dispatcher use the same engine dedupe key for cancels and amends, so a

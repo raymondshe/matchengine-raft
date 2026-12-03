@@ -23,6 +23,7 @@ use matchengine_ledger::types::LedgerErrorCode;
 use matchengine_ledger::types::LedgerOutcome;
 use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderSide as LedgerSide;
+use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
@@ -45,6 +46,9 @@ pub struct LedgerEnforcement {
 
 pub struct LedgerIntent {
     pub order_id: u128,
+    /// State returned by the idempotent `PlaceIntent`. A retry with the same
+    /// client key returns the existing intent instead of creating a second one.
+    pub state: OrderState,
 }
 
 /// A user's ledger balance for one asset, shaped like Binance's account
@@ -166,7 +170,9 @@ impl LedgerEnforcement {
         };
         let response = self.submit(command).await?;
         match response.outcome {
-            LedgerOutcome::Intent { order_id, .. } => Ok(LedgerIntent { order_id }),
+            LedgerOutcome::Intent {
+                order_id, state, ..
+            } => Ok(LedgerIntent { order_id, state }),
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             other => Err(ApiError::decode(format!(
                 "unexpected ledger PlaceIntent response: {other:?}"
@@ -211,28 +217,35 @@ impl LedgerEnforcement {
         }
     }
 
+    /// Records the engine sequence and finishes a no-fill order atomically.
+    /// Used instead of `bind` + `cancel_order`, which would be two ledger
+    /// entries and still briefly bind a sequence the ingestor may already have
+    /// seen as terminal.
+    pub async fn bind_and_finish(
+        &self,
+        order_id: u128,
+        sequence: u64,
+        state: OrderState,
+    ) -> Result<(), ApiError> {
+        let response = self
+            .submit(LedgerCommand::BindAndFinish {
+                order_id,
+                engine_id: self.engine_id,
+                engine_sequence: sequence,
+                state,
+            })
+            .await?;
+        match response.outcome {
+            LedgerOutcome::Intent { .. } => Ok(()),
+            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected ledger BindAndFinish response: {other:?}"
+            ))),
+        }
+    }
+
     pub async fn reject(&self, order_id: u128) -> Result<(), ApiError> {
         let response = self.submit(LedgerCommand::RejectOrder { order_id }).await?;
-        match response.outcome {
-            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
-            _ => Ok(()),
-        }
-    }
-
-    /// Finishes a no-fill order that the engine cancelled before the ledger
-    /// bind. Called instead of `bind` so the ingestor cannot ignore the
-    /// terminal event as an unbound sequence.
-    pub async fn cancel_order(&self, order_id: u128) -> Result<(), ApiError> {
-        let response = self.submit(LedgerCommand::CancelOrder { order_id }).await?;
-        match response.outcome {
-            LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
-            _ => Ok(()),
-        }
-    }
-
-    /// Expiry counterpart of [`Self::cancel_order`].
-    pub async fn expire_order(&self, order_id: u128) -> Result<(), ApiError> {
-        let response = self.submit(LedgerCommand::ExpireOrder { order_id }).await?;
         match response.outcome {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
@@ -460,7 +473,6 @@ mod tests {
     use openraft::async_runtime::WatchReceiver;
 
     use crate::freeze::estimate_order_economics;
-    use matchengine_ledger::types::OrderState;
 
     fn unique_dir() -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -633,6 +645,22 @@ mod tests {
         assert_eq!(cancelled.state, OrderState::Cancelled);
         let status = enforcement.order(intent.order_id).await.unwrap().unwrap();
         assert_eq!(status.order.state, OrderState::Cancelled);
+
+        // An idempotent retry must surface the stored terminal state; the BFF
+        // uses this to skip a second engine write.
+        let retried = enforcement
+            .place_intent(
+                7,
+                Some("flow-1"),
+                &order,
+                &symbol,
+                &economics,
+                Product::Spot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.order_id, intent.order_id);
+        assert_eq!(retried.state, OrderState::Cancelled);
 
         api.shutdown().await;
         raft.shutdown().await.unwrap();

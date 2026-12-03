@@ -97,7 +97,7 @@ view of the engine internals, open the
 <p align="center"><strong>Software architecture</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft.png" alt="matchengine-raft software architecture" width="1000">
+  <img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft software architecture" width="1000">
 </p>
 
 <p align="center"><strong>Runtime architecture</strong></p>

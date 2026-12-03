@@ -90,7 +90,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 <p align="center"><strong>软件架构</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft.png" alt="matchengine-raft 软件架构" width="1000">
+  <img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft 软件架构" width="1000">
 </p>
 
 <p align="center"><strong>运行时架构</strong></p>

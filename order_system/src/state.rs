@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::engine_amend_key;
 use matchengine_ledger::types::engine_cancel_key;
 use matchengine_raft::match_result::EventId;
@@ -641,6 +642,16 @@ impl EngineBackend {
                         product,
                     )
                     .await?;
+                if intent.state != OrderState::PendingSubmit {
+                    return Err(ApiError::conflict(
+                        "intent_exists",
+                        format!(
+                            "intent {} is already {}",
+                            intent.order_id,
+                            intent.state.as_str()
+                        ),
+                    ));
+                }
                 Ok::<_, ApiError>((order, intent))
             }
         });
@@ -659,14 +670,12 @@ impl EngineBackend {
                 }
             }
         }
-        if let Some((index, error)) = first_error {
+        if let Some((index, mut error)) = first_error {
             for (_, intent) in &ready {
                 let _ = ledger.reject(intent.order_id).await;
             }
-            return Err(ApiError::bad_request(format!(
-                "batch item {index}: {}",
-                error.message
-            )));
+            error.message = format!("batch item {index}: {}", error.message);
+            return Err(error);
         }
 
         let requests: Vec<MatchEngineRequest> = ready
@@ -707,28 +716,37 @@ impl EngineBackend {
                     event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
                 })
             });
+            let terminal = sequence.and_then(|sequence| {
+                terminal_without_fill(&sub.events, sequence).map(|kind| (sequence, kind))
+            });
+            let mut item_state = None;
             if sub.error.is_some() || rejected {
                 if let Err(error) = ledger.reject(intent.order_id).await {
                     finish_error = Some(error.message);
                 }
-            } else if let Some(sequence) = sequence {
-                // Same terminal/bind race as the single-order path: a no-fill
-                // cancel must finish the intent directly. A fill still binds so
-                // the ingestor can settle it.
-                if let Some(kind) = terminal_without_fill(&sub.events, sequence) {
-                    let finished = match kind {
-                        MatchEventKind::Cancelled => ledger.cancel_order(intent.order_id).await,
-                        MatchEventKind::Expired => ledger.expire_order(intent.order_id).await,
-                        _ => Ok(()),
-                    };
-                    if let Err(error) = finished {
-                        finish_error = Some(error.message);
-                    }
+                item_state = Some(OrderState::Rejected);
+            } else if let Some((sequence, kind)) = terminal {
+                // Same terminal/bind race as the single-order path. Record the
+                // sequence and finish in one ledger entry; a fill still binds
+                // through the normal path so the ingestor can settle it.
+                let state = match kind {
+                    MatchEventKind::Cancelled => OrderState::Cancelled,
+                    MatchEventKind::Expired => OrderState::Expired,
+                    _ => unreachable!("terminal_without_fill returns only terminal kinds"),
+                };
+                if let Err(error) = ledger
+                    .bind_and_finish(intent.order_id, sequence, state)
+                    .await
+                {
+                    finish_error = Some(error.message);
                 } else {
-                    binds.push((intent.order_id, sequence));
+                    item_state = Some(state);
                 }
+            } else if let Some(sequence) = sequence {
+                binds.push((intent.order_id, sequence));
+                item_state = Some(OrderState::Open);
             }
-            let item = order_result(
+            let mut item = order_result(
                 EngineWriteResult {
                     log_index,
                     response: sub,
@@ -736,6 +754,7 @@ impl EngineBackend {
                 &self.id,
                 product,
             );
+            item.state = item_state.map(|state| state.as_str().to_string());
             results.push(BatchOrderResult {
                 intent_id: intent.order_id.to_string(),
                 result: item,
@@ -785,6 +804,34 @@ impl EngineBackend {
             )
             .await?;
 
+        // `PlaceIntent` is idempotent by client key. If this key already
+        // produced an intent, never write to the engine again: the order may
+        // already be open, filled or terminal, and the engine dedupe window is
+        // not a durable correctness barrier. Return the stored ledger state.
+        if intent.state != OrderState::PendingSubmit {
+            let view = ledger.order(intent.order_id).await?;
+            let Some(view) = view else {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "intent_not_found",
+                    format!("ledger intent {} disappeared", intent.order_id),
+                ));
+            };
+            let state = view.order.state;
+            return Ok(PlaceOutcome::Accepted(OrderResult {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                product,
+                sequence: view.order.engine_sequence,
+                log_index: 0,
+                events: Vec::new(),
+                events_truncated: false,
+                error: None,
+                intent_id: Some(intent.order_id.to_string()),
+                state: Some(state.as_str().to_string()),
+            }));
+        }
+
         let result = self
             .write(MatchEngineRequest::Place {
                 order,
@@ -792,7 +839,8 @@ impl EngineBackend {
             })
             .await;
         match result {
-            Ok(result) => {
+            Ok(mut result) => {
+                result.intent_id = Some(intent.order_id.to_string());
                 let rejected = result.sequence.is_some_and(|sequence| {
                     result.events.iter().any(|event| {
                         event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
@@ -803,6 +851,7 @@ impl EngineBackend {
                     // do not bind the sequence. The ingestor would otherwise
                     // see a rejection for a bound (open) order.
                     let _ = ledger.reject(intent.order_id).await;
+                    result.state = Some(OrderState::Rejected.as_str().to_string());
                     return Ok(PlaceOutcome::Accepted(result));
                 }
                 let Some(sequence) = result.sequence else {
@@ -815,25 +864,30 @@ impl EngineBackend {
                 // A no-fill market/IOC order is cancelled inside the same
                 // engine entry. The ingestor may see that terminal event before
                 // this bind and deliberately ignores terminal events for an
-                // unbound sequence, which would leave the intent open and its
-                // hold stuck. Finish the intent directly instead of binding it;
-                // a terminal event with a fill must still bind so the ingestor
-                // can settle the fill.
+                // unbound sequence. Bind and finish in one command so the
+                // sequence is retained for audit and the hold is released. A
+                // terminal event with a fill must still take the normal bind
+                // path so the ingestor can settle the fill.
                 if let Some(kind) = terminal_without_fill(&result.events, sequence) {
-                    let finished = match kind {
-                        MatchEventKind::Cancelled => ledger.cancel_order(intent.order_id).await,
-                        MatchEventKind::Expired => ledger.expire_order(intent.order_id).await,
-                        _ => Ok(()),
+                    let state = match kind {
+                        MatchEventKind::Cancelled => OrderState::Cancelled,
+                        MatchEventKind::Expired => OrderState::Expired,
+                        _ => unreachable!("terminal_without_fill returns only terminal kinds"),
                     };
-                    if let Err(error) = finished {
+                    if let Err(error) = ledger
+                        .bind_and_finish(intent.order_id, sequence, state)
+                        .await
+                    {
                         return Ok(self.pending_order(&intent, Some(sequence), error.message));
                     }
+                    result.state = Some(state.as_str().to_string());
                     self.remember_leverage(Some(sequence), leverage);
                     return Ok(PlaceOutcome::Accepted(result));
                 }
                 if let Err(error) = ledger.bind(intent.order_id, sequence).await {
                     return Ok(self.pending_order(&intent, Some(sequence), error.message));
                 }
+                result.state = Some(OrderState::Open.as_str().to_string());
                 self.remember_leverage(Some(sequence), leverage);
                 Ok(PlaceOutcome::Accepted(result))
             }
@@ -1622,6 +1676,8 @@ fn order_result(response: EngineWriteResult, target: &str, product: Product) -> 
         events: response.response.events.to_vec(),
         events_truncated: response.response.events_truncated,
         error: response.response.error,
+        intent_id: None,
+        state: None,
     }
 }
 
@@ -1973,6 +2029,13 @@ pub struct OrderResult {
     pub events: Vec<MatchEvent>,
     pub events_truncated: bool,
     pub error: Option<String>,
+    /// Durable ledger intent for a ledger-enforced place. Present so a client
+    /// can poll `/demo/api/orders/{intent_id}` without a second lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
+    /// Ledger state when the request short-circuited to an existing intent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// One request to the batch entry point. All tickets must name the same target
@@ -2147,7 +2210,10 @@ mod tests {
         spec.ledger_target = Some(11);
         let backend = EngineBackend::new(spec);
         let outcome = backend.pending_order(
-            &LedgerIntent { order_id: 42 },
+            &LedgerIntent {
+                order_id: 42,
+                state: OrderState::PendingSubmit,
+            },
             Some(7),
             "engine outcome unknown",
         );
@@ -2684,6 +2750,8 @@ mod tests {
             events: vec![amended_event(8, 9)],
             events_truncated: false,
             error: None,
+            intent_id: None,
+            state: None,
         };
         let amended = amended_sequence(&ok, 8);
         assert_eq!(Some(9), amended);
@@ -2708,6 +2776,8 @@ mod tests {
             events: vec![amended_event(2_859_947, 2_859_947)],
             events_truncated: false,
             error: None,
+            intent_id: None,
+            state: None,
         };
         assert_eq!(Some(2_859_947), amended_sequence(&result, 2_859_947));
 
@@ -2721,6 +2791,8 @@ mod tests {
             events: vec![amended_event(10, 11)],
             events_truncated: false,
             error: None,
+            intent_id: None,
+            state: None,
         };
         assert_eq!(Some(11), amended_sequence(&moved, 10));
     }

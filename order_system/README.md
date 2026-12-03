@@ -191,7 +191,9 @@ terminal engine event. An accepted amend binds the identity in the engine's `Ame
 amend request's own sequence, so a same-price reduction keeps the resting sequence. The BFF also
 exposes `POST /demo/api/orders/batch` for up to 64 same-target orders: it reserves the intents
 concurrently, submits one engine `Batch` entry and binds the resting results with one ledger
-`BindOrders` entry. A transport/timeout keeps the hold and the durable intent and returns
+`BindOrders` entry. A no-fill terminal uses `BindAndFinish` so its engine sequence is retained
+without a bind/terminal race; a retry that reaches an existing ledger intent returns the stored
+state and sequence without writing to the engine again. A transport/timeout keeps the hold and the durable intent and returns
 `202 Accepted` with `intent_id` and `status_url`; poll `GET /demo/api/orders/{intent_id}?target=<target>`
 until the ledger reports a terminal or open state. Retry with the same `client_order_id`; never use a
 new key after a durable reserve. The ledger event ingestor must be running because it applies ordered

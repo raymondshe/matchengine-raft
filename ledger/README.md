@@ -55,7 +55,8 @@ the same `(user, target, client_key)` and identical terms returns the original i
 payload is rejected with `duplicate_client_key`. The engine submission is an idempotent outbox saga:
 
 1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
-   the same client key and appends `BindOrder`/`BindOrders` (accepted) or `RejectOrder` (definite
+   the same client key and appends `BindOrder`/`BindOrders` (accepted), `BindAndFinish` (a no-fill
+   terminal, recording the engine sequence and finishing in one entry) or `RejectOrder` (definite
    failure). A new record is deferred for `--grace-ms` (default 2 s) and the dispatcher re-reads
    the order's outbox state before dispatching; completed outbox history is capped at 4,096. An
    amend binds the identity carried by the engine's `Amended` event: a same-price volume reduction

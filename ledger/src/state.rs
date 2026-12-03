@@ -419,6 +419,12 @@ impl LedgerState {
             LedgerCommand::BindOrders { engine_id, binds } => {
                 self.bind_orders(*engine_id, binds, seq)
             }
+            LedgerCommand::BindAndFinish {
+                order_id,
+                engine_id,
+                engine_sequence,
+                state,
+            } => self.bind_and_finish(*order_id, *engine_id, *engine_sequence, *state, seq),
             LedgerCommand::RejectOrder { order_id } => {
                 self.finish_order(*order_id, OrderState::Rejected, seq)
             }
@@ -864,6 +870,38 @@ impl LedgerState {
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
         Ok(self.intent_outcome(&order))
+    }
+
+    /// Record the engine sequence and finish a no-fill order atomically. The
+    /// ingestor may process the engine's terminal event before this command
+    /// (and ignore it as unbound) or after it (and find the order already in
+    /// the same terminal state); both orders are safe.
+    fn bind_and_finish(
+        &mut self,
+        order_id: OrderId,
+        engine_id: u64,
+        engine_sequence: u64,
+        state: OrderState,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if !matches!(state, OrderState::Cancelled | OrderState::Expired) {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state == state
+            && order.engine_sequence == Some(engine_sequence)
+            && order.engine_id == Some(engine_id)
+        {
+            return Ok(self.intent_outcome(&order));
+        }
+        if order.state.is_terminal() {
+            return Err(LedgerErrorCode::OrderTerminal);
+        }
+        self.bind_order(order_id, engine_id, engine_sequence, seq)?;
+        self.finish_order(order_id, state, seq)
     }
 
     fn confirm_amend(
@@ -2350,6 +2388,52 @@ mod tests {
         assert!(!conflict.is_ok(), "{conflict}");
         assert_eq!(state.order(102).unwrap().engine_sequence, None);
         assert_eq!(state.order(103).unwrap().engine_sequence, None);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn bind_and_finish_records_the_sequence_and_releases_the_hold() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        let response = state.apply(&LedgerCommand::BindAndFinish {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 7,
+            state: OrderState::Cancelled,
+        });
+        assert!(response.is_ok(), "{response}");
+        let order = state.order(100).unwrap();
+        assert_eq!(order.state, OrderState::Cancelled);
+        assert_eq!(order.engine_sequence, Some(7));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        assert_eq!(state.order_by_sequence(1, 7).unwrap().id, 100);
+        assert_eq!(state.order_view(100).unwrap().submit, OutboxState::Done);
+        state.validate().unwrap();
+
+        let repeated = state.apply(&LedgerCommand::BindAndFinish {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 7,
+            state: OrderState::Cancelled,
+        });
+        assert!(repeated.is_ok(), "{repeated}");
+        state.validate().unwrap();
+
+        let stale = state.apply(&LedgerCommand::BindAndFinish {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 8,
+            state: OrderState::Cancelled,
+        });
+        assert!(!stale.is_ok(), "{stale}");
+        let invalid = state.apply(&LedgerCommand::BindAndFinish {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 8,
+            state: OrderState::Open,
+        });
+        assert!(!invalid.is_ok(), "{invalid}");
         state.validate().unwrap();
     }
 
