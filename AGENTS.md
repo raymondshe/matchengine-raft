@@ -14,24 +14,30 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   snapshot-install tests, the order-intent/outbox lifecycle, and engine event ingestion/settlement):
   `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
   `cargo bench --bench wire` run from that directory. It pins
-  `openraft`/`openraft-rt`/`openraft-rt-tokio`/`openraft-legacy` to `=0.10.2`. Wire and snapshot
-  versions are 4.
+  `openraft`/`openraft-rt`/`openraft-rt-tokio`/`openraft-legacy` to `=0.10.2`. The wire envelope
+  is 4 and snapshots are 5 (v4 snapshots still load); the new `QuarantineOutbox`/`SetTargetStatus`
+  commands are appended variants, so roll workers off, upgrade every voter, then start workers.
   `ApplyEngineEvents`/`SettleBatch` carry the ingestion and clearing batches; `GetOrder`,
   `GetOrderBySequence`, `GetCursor` and `PendingOutbox` are local queries. The standalone `ingestor`
   binary is the stateless clearing/settlement worker and reads gRPC `StreamEvents` by default (JSON
   `/events` is a fallback); `--start-at-tail` reads `EventsStatus` over the selected transport, so
-  the default gRPC worker only needs the engine's gRPC port. `dispatcher` is the outbox recovery
+  the default gRPC worker only needs the engine's gRPC port. An expired cursor stops the page and
+  writes the replicated close-only target gate (`SetTargetStatus`); new places/amends then fail with
+  `target_closed` while cancels continue. `dispatcher` is the outbox recovery
   worker and shares deterministic engine cancel/amend keys with the inline BFF dispatcher, so a
-  duplicate recovery attempt is deduped; the ingestor ignores a stale rejection for a terminal order
+  duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
+  quarantined (`QuarantineOutbox`) with the order `Unknown` and the hold retained. The ingestor
+  ignores a stale rejection for a terminal order
   and keeps a live order open when the engine rejects a cancel/amend. `ledger-cli` is the
-  boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `init`, `add-learner`,
-  `change-membership`, `transfer-leader`, and `account --min-seq`). Ledger addresses are `host:port` or
+  boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `close-target`, `open-target`, `init`,
+  `add-learner`, `change-membership`, `transfer-leader`, and `account --min-seq`). Ledger addresses are `host:port` or
   `http://` URIs, so Service DNS names work. The ledger binary can run CL1
   ingestion with `--engine-addr`. The Raft transport uses a bidirectional `AppendStream` with
   role-specific replication/heartbeat/snapshot channels, HTTP/2 windows/keepalive and a bounded
   gRPC drain on shutdown; the optional `--status-addr` serves `/health`, `/ready`, `/metrics` and an
-  embedded `/console/` WebUI (node/cluster, accounts, orders, holds, outbox, cursors; guarded
-  transfer-leader/snapshot/purge-log/rebind/release actions forwarded to the leader), and a
+  embedded `/console/` WebUI (node/cluster, accounts, orders, holds, outbox, cursors, targets;
+  guarded transfer-leader/snapshot/purge-log/rebind/release/target-status actions forwarded to the
+  leader), and a
   leader-aware `LedgerClient` follows a follower's `ForwardToLeader`
   redirect for writes and supports `LedgerReadMode::PreferFollower` for local queries with a
   `min_seq` read-your-writes barrier, and `k8s_control_plane/deploy/ledger-ha.yaml` is the

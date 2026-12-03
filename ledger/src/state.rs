@@ -44,6 +44,7 @@ use crate::types::OutboxState;
 use crate::types::PendingAmend;
 use crate::types::SettlementId;
 use crate::types::TargetId;
+use crate::types::TargetStatus;
 use crate::types::UserId;
 
 /// Who owns an account.
@@ -121,7 +122,61 @@ pub struct CanonicalState {
     pub sequence_orders: Vec<((TargetId, u64), OrderId)>,
     pub engine_cursors: Vec<((TargetId, u64), EventId)>,
     pub seen_settlements: Vec<(SettlementId, u64)>,
+    pub target_status: Vec<(TargetId, TargetStatus)>,
     pub seq: u64,
+}
+
+/// Canonical state before the v5 target-status gate. Only the snapshot
+/// decoder uses it: postcard is not self-describing, so a v4 body cannot be
+/// decoded into the extended `CanonicalState` without this explicit shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV4 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    seq: u64,
+}
+
+impl From<CanonicalStateV4> for CanonicalState {
+    fn from(state: CanonicalStateV4) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: Vec::new(),
+            seq: state.seq,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV4 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            seq: state.seq,
+        }
+    }
 }
 
 /// All replicated ledger state.
@@ -145,6 +200,8 @@ pub struct LedgerState {
     engine_cursors: FxHashMap<(TargetId, u64), EventId>,
     /// `settlement_id -> payload hash` for atomic batches.
     seen_settlements: FxHashMap<SettlementId, u64>,
+    /// Replicated close-only gate per engine target. Absent means open.
+    target_status: BTreeMap<TargetId, TargetStatus>,
     seq: u64,
 }
 
@@ -165,6 +222,12 @@ pub struct LedgerStats {
     pub holds: usize,
     pub orders: usize,
     pub outbox: usize,
+    pub outbox_pending: usize,
+    pub outbox_quarantined: usize,
+    /// Sequence gap between the oldest Pending record and the applied head.
+    /// This is the same clock the dispatcher uses to quarantine a record that
+    /// may outlive the engine submission-dedupe window.
+    pub outbox_oldest_lag_seqs: u64,
     /// Active advisory dispatcher claims in this process.
     pub outbox_leases: usize,
 }
@@ -175,14 +238,33 @@ impl LedgerState {
     }
 
     pub fn stats(&self) -> LedgerStats {
-        // O(1): raw balance rows (available/held buckets and the external
-        // boundary), so a scrape never scans the account map under the lock.
+        // The account/hold/order counters are O(1) reads. The outbox scan is
+        // proportional to the retained records and only runs on a status
+        // scrape; it keeps the quarantine signal visible without a replicated
+        // counter that every transition would have to maintain.
+        let mut outbox_pending = 0usize;
+        let mut outbox_quarantined = 0usize;
+        let mut oldest_pending = None;
+        for record in self.outbox.values() {
+            match record.state {
+                OutboxState::Pending => {
+                    outbox_pending += 1;
+                    oldest_pending =
+                        Some(oldest_pending.map_or(record.seq, |seq: u64| seq.min(record.seq)));
+                }
+                OutboxState::Quarantined => outbox_quarantined += 1,
+                OutboxState::Done | OutboxState::Dead => {}
+            }
+        }
         LedgerStats {
             seq: self.seq,
             account_rows: self.accounts.len(),
             holds: self.holds.len(),
             orders: self.orders.len(),
             outbox: self.outbox.len(),
+            outbox_pending,
+            outbox_quarantined,
+            outbox_oldest_lag_seqs: oldest_pending.map_or(0, |seq| self.seq.saturating_sub(seq)),
             outbox_leases: self.outbox_leases.len(),
         }
     }
@@ -201,6 +283,10 @@ impl LedgerState {
 
     pub fn outbox(&self) -> &FxHashMap<(OrderId, OutboxKind), OutboxRecord> {
         &self.outbox
+    }
+
+    pub fn target_status(&self) -> &BTreeMap<TargetId, TargetStatus> {
+        &self.target_status
     }
 
     pub fn order(&self, order_id: OrderId) -> Option<&OrderIntent> {
@@ -425,6 +511,16 @@ impl LedgerState {
                 engine_sequence,
                 state,
             } => self.bind_and_finish(*order_id, *engine_id, *engine_sequence, *state, seq),
+            LedgerCommand::QuarantineOutbox {
+                order_id,
+                kind,
+                reason,
+            } => self.quarantine_outbox(*order_id, *kind, reason, seq),
+            LedgerCommand::SetTargetStatus {
+                target,
+                close_only,
+                reason,
+            } => self.set_target_status(*target, *close_only, reason, seq),
             LedgerCommand::RejectOrder { order_id } => {
                 self.finish_order(*order_id, OrderState::Rejected, seq)
             }
@@ -516,6 +612,9 @@ impl LedgerState {
                 return Err(LedgerErrorCode::DuplicateClientKey);
             }
             return Ok(self.intent_outcome(&existing));
+        }
+        if self.target_closed(target) {
+            return Err(LedgerErrorCode::TargetClosed);
         }
         if self.orders.contains_key(&order_id) {
             return Err(LedgerErrorCode::OrderAlreadyExists);
@@ -672,6 +771,9 @@ impl LedgerState {
             .ok_or(LedgerErrorCode::OrderNotFound)?;
         if order.state.is_terminal() {
             return Err(LedgerErrorCode::OrderTerminal);
+        }
+        if self.target_closed(order.target) {
+            return Err(LedgerErrorCode::TargetClosed);
         }
         if order.cancel_pending {
             return Err(LedgerErrorCode::InvalidState);
@@ -902,6 +1004,77 @@ impl LedgerState {
         }
         self.bind_order(order_id, engine_id, engine_sequence, seq)?;
         self.finish_order(order_id, state, seq)
+    }
+
+    /// Stop retrying a record that outlived the safe engine dedupe window. The
+    /// hold is intentionally retained: the engine may already have the order,
+    /// so an operator must reconcile the sequence (rebind) or reject it after
+    /// confirming the engine outcome.
+    fn quarantine_outbox(
+        &mut self,
+        order_id: OrderId,
+        kind: OutboxKind,
+        reason: &str,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        let _ = reason;
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        if order.state.is_terminal() {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        let Some(record) = self.outbox.get_mut(&(order_id, kind)) else {
+            return Err(LedgerErrorCode::InvalidState);
+        };
+        if record.state != OutboxState::Pending {
+            return Err(LedgerErrorCode::InvalidState);
+        }
+        record.state = OutboxState::Quarantined;
+        let Some(order) = self.orders.get_mut(&order_id) else {
+            return Err(LedgerErrorCode::OrderNotFound);
+        };
+        order.state = OrderState::Unknown;
+        order.updated_seq = seq;
+        self.outbox_leases.remove(&(order_id, kind));
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        Ok(self.intent_outcome(&order))
+    }
+
+    /// Applies a close-only gate. The gate is idempotent and only affects
+    /// future intents; existing orders can still be cancelled.
+    fn set_target_status(
+        &mut self,
+        target: TargetId,
+        close_only: bool,
+        reason: &str,
+        seq: u64,
+    ) -> Result<LedgerOutcome, LedgerErrorCode> {
+        if close_only {
+            self.target_status.insert(
+                target,
+                TargetStatus {
+                    close_only: true,
+                    // Bound the replicated reason; console input is operator
+                    // supplied and must not grow the snapshot/log unboundedly.
+                    reason: reason.chars().take(256).collect(),
+                    updated_seq: seq,
+                },
+            );
+        } else {
+            self.target_status.remove(&target);
+        }
+        Ok(LedgerOutcome::TargetStatus { target, close_only })
+    }
+
+    fn target_closed(&self, target: TargetId) -> bool {
+        self.target_status
+            .get(&target)
+            .is_some_and(|status| status.close_only)
     }
 
     fn confirm_amend(
@@ -2044,6 +2217,12 @@ impl LedgerState {
             .collect::<Vec<_>>();
         seen_settlements.sort_unstable_by_key(|(key, _)| *key);
 
+        let target_status = self
+            .target_status
+            .iter()
+            .map(|(target, status)| (*target, status.clone()))
+            .collect();
+
         CanonicalState {
             accounts,
             holds,
@@ -2054,6 +2233,7 @@ impl LedgerState {
             sequence_orders,
             engine_cursors,
             seen_settlements,
+            target_status,
             seq: self.seq,
         }
     }
@@ -2092,6 +2272,7 @@ impl LedgerState {
                 canonical.seen_settlements.len(),
                 Default::default(),
             ),
+            target_status: BTreeMap::new(),
             seq: canonical.seq,
         };
         state.accounts.extend(canonical.accounts);
@@ -2108,6 +2289,7 @@ impl LedgerState {
         state.sequence_orders.extend(canonical.sequence_orders);
         state.engine_cursors.extend(canonical.engine_cursors);
         state.seen_settlements.extend(canonical.seen_settlements);
+        state.target_status.extend(canonical.target_status);
         state
     }
 
@@ -2434,6 +2616,97 @@ mod tests {
             state: OrderState::Open,
         });
         assert!(!invalid.is_ok(), "{invalid}");
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn close_only_target_blocks_new_places_and_amends_but_allows_cancel() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 1_000, 1);
+        let first = place_buy(&mut state, 200, 900, 7, 100, 1, 100);
+        assert!(first.is_ok(), "{first}");
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(100));
+
+        let closed = state.apply(&LedgerCommand::SetTargetStatus {
+            target: 1,
+            close_only: true,
+            reason: "cursor expired".to_string(),
+        });
+        assert!(closed.is_ok(), "{closed}");
+        assert_eq!(
+            closed.outcome,
+            LedgerOutcome::TargetStatus {
+                target: 1,
+                close_only: true
+            }
+        );
+
+        let blocked = place_buy(&mut state, 201, 901, 7, 100, 1, 100);
+        assert_eq!(
+            blocked.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::TargetClosed
+            }
+        );
+        let amend = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 200,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(1),
+            new_hold_amount: Fixed::from_units(101),
+        });
+        assert_eq!(
+            amend.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::TargetClosed
+            }
+        );
+        // The rejected place/amend did not move funds or mutate the order.
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(100));
+        assert_eq!(state.order(200).unwrap().price, Fixed::from_units(100));
+
+        // Close-only still permits risk-reducing cancels.
+        let cancel = state.apply(&LedgerCommand::CancelIntent { order_id: 200 });
+        assert!(cancel.is_ok(), "{cancel}");
+        assert!(state.order(200).unwrap().cancel_pending);
+
+        let reopened = state.apply(&LedgerCommand::SetTargetStatus {
+            target: 1,
+            close_only: false,
+            reason: String::new(),
+        });
+        assert!(reopened.is_ok(), "{reopened}");
+        let allowed = place_buy(&mut state, 202, 902, 7, 100, 1, 100);
+        assert!(allowed.is_ok(), "{allowed}");
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn quarantine_outbox_retains_the_hold_and_marks_the_order_unknown() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        let response = state.apply(&LedgerCommand::QuarantineOutbox {
+            order_id: 100,
+            kind: OutboxKind::Submit,
+            reason: "outbox older than the engine dedupe window".to_string(),
+        });
+        assert!(response.is_ok(), "{response}");
+        let order = state.order(100).unwrap();
+        assert_eq!(order.state, OrderState::Unknown);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(100));
+        assert_eq!(
+            state.order_view(100).unwrap().submit,
+            OutboxState::Quarantined
+        );
+        assert!(state.pending_outbox(10).is_empty());
+        state.validate().unwrap();
+
+        let repeated = state.apply(&LedgerCommand::QuarantineOutbox {
+            order_id: 100,
+            kind: OutboxKind::Submit,
+            reason: "again".to_string(),
+        });
+        assert!(!repeated.is_ok(), "{repeated}");
         state.validate().unwrap();
     }
 

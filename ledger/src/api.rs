@@ -231,9 +231,13 @@ impl LedgerApi for LedgerApiService {
         self.ensure_read_seq(request.min_seq).await?;
         let limit = request.limit.clamp(1, 4096) as usize;
         let records = self.state_machine.pending_outbox(limit).await;
+        let seq = self.state_machine.seq().await;
         let mut buffer = Vec::with_capacity(records.len() * 32);
         encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
-        Ok(Response::new(OutboxResponse { payload: buffer }))
+        Ok(Response::new(OutboxResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn claim_outbox(
@@ -257,9 +261,13 @@ impl LedgerApi for LedgerApiService {
                 &request.targets,
             )
             .await;
+        let seq = self.state_machine.seq().await;
         let mut buffer = Vec::with_capacity(records.len() * 32);
         encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
-        Ok(Response::new(OutboxResponse { payload: buffer }))
+        Ok(Response::new(OutboxResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn init(&self, request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {

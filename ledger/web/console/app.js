@@ -154,6 +154,10 @@
     text("stat-seq", number(node.ledger?.seq));
     text("stat-orders", number(node.ledger?.orders));
     text("stat-outbox", number(node.ledger?.outbox));
+    text(
+      "stat-outbox-foot",
+      `${number(node.ledger?.outboxPending)} pending · ${number(node.ledger?.outboxQuarantined)} quarantined`,
+    );
 
     const warnings = [...(cluster?.warnings || []), ...(node.errors || [])];
     const banner = $("warning-banner");
@@ -299,7 +303,7 @@
       (row) => `<tr>
         <td class="mono mono-wrap" title="${esc(row.orderId)}">${esc(short(row.orderId))}</td>
         <td>${esc(row.kind)}</td>
-        <td><span class="badge ${row.state === "pending" ? "warn" : row.state === "dead" ? "bad" : "good"}">${esc(row.state)}</span></td>
+        <td><span class="badge ${row.state === "pending" ? "warn" : row.state === "dead" || row.state === "quarantined" ? "bad" : "good"}">${esc(row.state)}</span></td>
         <td class="mono num">${esc(row.attempts)}</td>
         <td class="mono num">${esc(row.seq)}</td>
       </tr>`,
@@ -315,6 +319,16 @@
       </tr>`,
     );
     tableRows("cursors-body", cursors, 4, "no engine cursors");
+
+    const targets = (ledger.targets || []).map(
+      (row) => `<tr>
+        <td class="mono">${esc(row.target)}</td>
+        <td><span class="badge ${row.closeOnly ? "bad" : "good"}">${row.closeOnly ? "close-only" : "open"}</span></td>
+        <td class="mono mono-wrap">${esc(row.reason || "—")}</td>
+        <td class="mono num">${esc(row.updatedSeq)}</td>
+      </tr>`,
+    );
+    tableRows("targets-body", targets, 4, "all targets open");
   }
 
   function renderRecentOrders() {
@@ -506,6 +520,26 @@
       "/console/api/actions/purge-log",
       raw ? { upto: Number(raw) } : {},
       $("action-purge-result"),
+    );
+  });
+  $("action-target-close").addEventListener("click", () => {
+    const target = Number($("action-target-id").value);
+    if (!Number.isFinite(target) || target <= 0) return;
+    const reason = window.prompt("Reason for close-only", "cursor expired") || "operator close-only";
+    action(
+      "/console/api/ledger/target-status",
+      { target, closeOnly: true, reason },
+      $("action-target-result"),
+    );
+  });
+  $("action-target-open").addEventListener("click", () => {
+    const target = Number($("action-target-id").value);
+    if (!Number.isFinite(target) || target <= 0) return;
+    if (!window.confirm("Reopen this target? The cursor and engine book must already be reconciled.")) return;
+    action(
+      "/console/api/ledger/target-status",
+      { target, closeOnly: false },
+      $("action-target-result"),
     );
   });
 

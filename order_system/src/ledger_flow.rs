@@ -455,7 +455,8 @@ fn ledger_error(code: LedgerErrorCode) -> ApiError {
         LedgerErrorCode::OrderTerminal
         | LedgerErrorCode::AmendPending
         | LedgerErrorCode::NoPendingAmend
-        | LedgerErrorCode::InvalidState => StatusCode::CONFLICT,
+        | LedgerErrorCode::InvalidState
+        | LedgerErrorCode::TargetClosed => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     ApiError::new(http, "ledger_rejected", code.as_str())

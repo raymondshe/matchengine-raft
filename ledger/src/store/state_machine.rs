@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 
 use crate::LedgerTypeConfig;
 use crate::state::CanonicalState;
+use crate::state::CanonicalStateV4;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -37,7 +38,11 @@ use crate::types::TargetId;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
-const SNAPSHOT_VERSION: u32 = 4;
+/// v5 adds `OutboxState::Quarantined` and the replicated target close-only
+/// gate. v4 bodies use `CanonicalStateV4` because postcard has no field
+/// defaults; the migration sets the target map to empty.
+const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION_V4: u32 = 4;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -66,6 +71,13 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV4<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV4,
 }
 
 impl LedgerStateMachine {
@@ -154,6 +166,11 @@ impl LedgerStateMachine {
     /// Pending outbox records in dispatch order.
     pub async fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
         self.inner.lock().await.state.pending_outbox(limit)
+    }
+
+    /// Applied ledger sequence. Monotonic; used as a coarse staleness clock.
+    pub async fn seq(&self) -> u64 {
+        self.inner.lock().await.state.seq()
     }
 
     /// Claims pending outbox records for one dispatcher. Lease state lives only
@@ -386,7 +403,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .try_into()
             .expect("slice length checked"),
     );
-    if version != SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported ledger snapshot version {version}"),
@@ -407,15 +424,140 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let payload: SnapshotFile<C> = postcard::from_bytes(body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(Some((
-        payload.meta,
-        LedgerState::from_canonical(payload.state),
-        Arc::<[u8]>::from(body.to_vec()),
-    )))
+    let (meta, state) = if version == SNAPSHOT_VERSION_V4 {
+        let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else {
+        let payload: SnapshotFile<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (payload.meta, LedgerState::from_canonical(payload.state))
+    };
+    Ok(Some((meta, state, Arc::<[u8]>::from(body.to_vec()))))
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::Order;
+    use matchengine_raft::order_book::OrderSide;
+
+    use crate::types::LedgerCommand;
+    use crate::types::OrderState;
+    use crate::types::OutboxKind;
+    use crate::types::OutboxState;
+
+    fn meta() -> SnapshotMetaOf<LedgerTypeConfig> {
+        SnapshotMetaOf::<LedgerTypeConfig> {
+            last_log_id: None,
+            last_membership: StoredMembership::default(),
+        }
+    }
+
+    #[test]
+    fn v5_snapshot_round_trips_a_quarantined_outbox() {
+        let mut state = LedgerState::default();
+        assert!(
+            state
+                .apply(&LedgerCommand::Deposit {
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                    external_ref: 1,
+                })
+                .is_ok()
+        );
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.symbol_id = 1;
+        assert!(
+            state
+                .apply(&LedgerCommand::PlaceIntent {
+                    order_id: 10,
+                    client_key: 11,
+                    user: 7,
+                    target: 1,
+                    side: crate::types::OrderSide::Buy,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    hold_id: 12,
+                    hold_asset: 2,
+                    hold_amount: Fixed::from_units(100),
+                    engine_order: order,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&LedgerCommand::QuarantineOutbox {
+                    order_id: 10,
+                    kind: OutboxKind::Submit,
+                    reason: "test".to_string(),
+                })
+                .is_ok()
+        );
+
+        let body = encode_snapshot(&meta(), &state).unwrap();
+        let loaded = decode_snapshot::<LedgerTypeConfig>(&body).unwrap();
+        assert_eq!(loaded.order(10).unwrap().state, OrderState::Unknown);
+        assert_eq!(
+            loaded
+                .outbox()
+                .get(&(10, OutboxKind::Submit))
+                .unwrap()
+                .state,
+            OutboxState::Quarantined
+        );
+        assert!(loaded.pending_outbox(10).is_empty());
+        assert_eq!(loaded.held(7, 2), Fixed::from_units(100));
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn reads_a_v4_snapshot_body_with_the_v5_decoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = LedgerState::default();
+        let body = postcard::to_allocvec(&SnapshotFileV4::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: state.canonical().into(),
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V4.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (meta, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        assert!(meta.last_log_id.is_none());
+        assert_eq!(loaded.seq(), state.seq());
+        loaded.validate().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -500,6 +500,13 @@ Rules for the hot path:
 - The cursor is part of `LedgerState`, updated in the same applied command as the settlement.
 - Dedupe by `(engine_id, log_index, ordinal)`; park out-of-order events; gap → `reconciling`.
 - A fill for an unknown order sequence is parked/quarantined, never guessed.
+- A cursor older than the engine's retained window is fatal and never skipped. The worker also
+  writes a replicated `SetTargetStatus { close_only: true }` gate in the same retry cycle; new
+  `PlaceIntent`/`AmendIntent` commands then fail with `target_closed`, while `CancelIntent` still
+  works. The gate is retried every 30 s if an operator reopens it before the cursor is restored.
+  `ledger-cli close-target/open-target` and the console `target-status` action are the operator
+  path. The gate only fires while an ingestor is running: a down ingestor is a lag-alert problem,
+  not a gate problem.
 
 ### 9.2 Dispatch
 
@@ -515,9 +522,20 @@ Rules for the hot path:
 - An amend binds the order identity carried by the engine's `Amended` event, never the amend
   request's own `sequence`: a same-price volume reduction keeps the resting sequence, while a price
   move re-inserts under a new one.
+- An application rejection is a `Rejected` event with `error` unset (FOK unfillable, post-only
+  crossing, `amend_would_cross`). The dispatcher rejects the submit/amend instead of binding or
+  confirming it; the response `error` field alone is not sufficient.
 - Unknown result → retry with backoff; never release on timeout.
-- The engine dedupe window caveat from the parent design applies; alert/quarantine before a stuck
-  intent can outlive it.
+- A Pending record that is at least `--quarantine-after-seqs` (default 100,000) ledger sequences
+  behind the applied head is not retried. The dispatcher writes `QuarantineOutbox`, the order
+  becomes `Unknown`, the hold stays reserved and the outbox row is `quarantined`. This keeps a
+  retry inside the engine's 262,144-entry submission-dedupe window even when other targets keep
+  advancing the ledger. A premature quarantine is fail-safe but manual: inspect the engine book,
+  then `rebind` the intent to the engine sequence if it exists, or `cancel-intent` to release the
+  hold if it does not. The console shows the quarantined row; `/metrics` exposes
+  `ledger_outbox_pending`, `ledger_outbox_quarantined` and `ledger_outbox_oldest_lag_seqs`.
+- A durable engine client-order-id lookup and an automatic resync/archive remain open; until then,
+  the quarantine boundary is fail-closed, not exactly-once across an evicted dedupe key.
 
 ---
 
@@ -721,7 +739,7 @@ the benchmark is stable.
 
 ### Slice 1 — state machine
 
-- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v4; state hash.
+- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v5 (v4 read migration); state hash.
 - Property tests for double-entry and hold invariants.
 
 ### Slice 2 — transport and cluster
@@ -735,8 +753,8 @@ the benchmark is stable.
 ### Slice 3 — API and BFF integration
 
 - Implemented: `PlaceIntent`/`CancelIntent`/`AmendIntent`, bind/reject/expire/confirm/reject,
-  in-ledger outbox, `GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` and a single-node
-  gRPC client.
+  `QuarantineOutbox`, `SetTargetStatus`, in-ledger outbox,
+  `GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` and a single-node gRPC client.
 - Implemented: the trusted-service engine gRPC API, the BFF's gRPC engine/ledger clients, a
   feature-gated inline spot dispatcher, `PlaceIntent`/bind and cancel/amend intents; the ledger
   ingestor applies ordered events, and a rejected amend releases its delta.
@@ -753,8 +771,10 @@ the benchmark is stable.
   indexing; block-and-retry on unknown fill sequences, overflowed notional/fees and an expired cursor;
   a fill-time hold shortfall funded from the owner's available balance (an unfunded shortfall still
   blocks); CL1 in-process sink and CL2 ledger-client settlement.
-- Open: a separate clearing policy service, an explicit quarantine/dead-letter store (the current
-  worker blocks and retries the same page), and PostgreSQL projector + reconciliation.
+- Open: a separate clearing policy service, an automatic ingestion resync/event archive (the
+  worker still blocks and retries the same page after an expired cursor) and PostgreSQL projector +
+  reconciliation. The outbox has a replicated quarantine state; the ingestor has the close-only
+  gate.
 
 ### Slice 5 — HA evidence
 
@@ -782,7 +802,7 @@ the benchmark is stable.
 | Command/log compatibility | Versioned command envelope; no mixed-version log replay; coordinate breaking changes with a cluster migration |
 | Snapshot incompatibility | Versioned `MRLGSNAP`; reject older unsupported versions; staged validation |
 | Leader-local projector loses progress | `projected_seq` in DB; new leader/learner replays from it; idempotent `(seq, entry_no)` |
-| Engine dedupe window eviction | Prompt dispatch; alert/quarantine; durable/time-based engine dedupe follow-up |
+| Engine dedupe window eviction | Prompt dispatch; stale-outbox quarantine at 100k ledger sequences with a retained hold; durable/time-based engine dedupe follow-up |
 | Large command/snapshot memory | gRPC limits, chunked snapshot, admission caps, backpressure |
 | Raft write latency | Batch commands; group commit; dedicated runtime; 3 voters baseline |
 | HPA confusion | HPA only stateless tiers; core fixed; documented in the parent design §11.5 |

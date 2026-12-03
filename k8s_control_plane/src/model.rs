@@ -1598,7 +1598,7 @@ impl Default for LedgerRelease {
     fn default() -> Self {
         Self {
             wire_version: 4,
-            snapshot_version: 4,
+            snapshot_version: 5,
         }
     }
 }

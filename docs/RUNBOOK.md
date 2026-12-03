@@ -1371,7 +1371,7 @@ Build the image from the repository root (the crate path-depends on `match_engin
 on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v24 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v27 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
 kubectl -n match-eu-1 get ledgerservice ledger-ha
@@ -1439,10 +1439,43 @@ kubectl -n match-eu-1 port-forward svc/ledger-ha-console 7102:7102
 ```
 
 The console is read-only except for deliberate actions: transfer leadership (forwarded to the
-current leader), local snapshot, local log purge, order-sequence rebind and ledger-hold release.
-Use rebind only to repair a lost/moved engine sequence and release only when the engine order is
-already gone; both are audit-logged in process memory and are not replicated. The ledger CRD renders
-the Ingress from `spec.consoleHost`; point it at any host that resolves to the ingress controller.
+current leader), local snapshot, local log purge, order-sequence rebind, ledger-hold release and
+target close/open. Use rebind only to repair a lost/moved engine sequence and release only when the
+engine order is already gone; both are audit-logged in process memory and are not replicated. The
+ledger CRD renders the Ingress from `spec.consoleHost`; point it at any host that resolves to the
+ingress controller.
+
+### Cursor expiry, close-only and quarantined outbox
+
+An ingestor whose cursor is older than the engine's retained event window stops without advancing
+and writes a replicated close-only gate for its target. New `PlaceIntent`/`AmendIntent` calls then
+fail with `ledger_rejected: target_closed`; cancels still work. Check the gate and the gap:
+
+```sh
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 cursor --target 13 --engine-id 0
+kubectl -n match-eu-1 exec ledger-ha-0 -- curl -s localhost:7102/metrics | \
+  grep -E 'ledger_outbox_(pending|quarantined|oldest_lag_seqs)'
+kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=ledger -o wide
+```
+
+Do **not** reset the cursor or reopen the target until the missing range is reconciled. The engine
+event window (`--max-events`, 262,144) has evicted those events, so replaying from the oldest
+retained event would silently omit fills. Stop the writers, compare the engine book and the ledger
+intents/holds, repair missing sequences with the console `rebind` action, and release or reject
+intents that do not exist on the engine. Then reopen and confirm the cursor advances:
+
+```sh
+kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+  --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
+```
+
+A dispatcher Pending record that falls more than `--quarantine-after-seqs` (default 100,000)
+sequences behind is quarantined, not retried. The order shows `state: unknown` and its submit/cancel/
+amend outbox state `quarantined` in the console; its hold stays reserved. Inspect the engine book
+for the deterministic engine client key, then either `rebind` the intent to the engine sequence or
+`cancel-intent` to release the hold. Quarantine is a fail-closed boundary for an evicted engine
+dedupe key, not an automatic resync.
 
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
 must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
@@ -1498,7 +1531,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v24 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v27 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

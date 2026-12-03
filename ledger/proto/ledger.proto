@@ -69,6 +69,9 @@ message OutboxRequest {
 message OutboxResponse {
   // Versioned postcard `Vec<OutboxRecord>`.
   bytes payload = 1;
+  // Applied ledger sequence at the time of the response. Clients use it as a
+  // staleness clock for outbox quarantine decisions.
+  uint64 seq = 2;
 }
 
 message OutboxClaimRequest {

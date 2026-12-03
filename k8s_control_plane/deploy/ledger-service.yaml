@@ -21,10 +21,10 @@ metadata:
     matching.io/cell: eu-1
 spec:
   cell: eu-1
-  image: matchengine-ledger:arm64-v20
+  image: matchengine-ledger:arm64-v27
   release:
     wireVersion: 4
-    snapshotVersion: 4
+    snapshotVersion: 5
   replicas: 3
   storage:
     className: local-path

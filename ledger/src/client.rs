@@ -20,6 +20,7 @@ use crate::api::pb::Member;
 use crate::api::pb::OrderRequest;
 use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
+use crate::api::pb::OutboxResponse;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitRequest;
 use crate::api::pb::TransferLeaderRequest;
@@ -481,13 +482,18 @@ impl LedgerClient {
         let request = OutboxRequest { limit, min_seq };
         let mut client = self.read_client().await;
         match client.pending_outbox(request).await {
-            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Ok(response) => self.decode_outbox(response.into_inner()),
             Err(status) => {
                 let mut leader = self.read_leader(status).await?;
                 let response = leader.pending_outbox(request).await?;
-                decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
+                self.decode_outbox(response.into_inner())
             }
         }
+    }
+
+    fn decode_outbox(&self, response: OutboxResponse) -> Result<Vec<OutboxRecord>, ClientError> {
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims
@@ -513,7 +519,7 @@ impl LedgerClient {
         if let Some(mut client) = self.cached_leader().await {
             match client.claim_outbox(request.clone()).await {
                 Ok(response) => {
-                    return decode_value(&response.into_inner().payload).map_err(ClientError::Wire);
+                    return self.decode_outbox(response.into_inner());
                 }
                 Err(status) => {
                     let follow = Self::is_not_leader(&status);
@@ -527,12 +533,11 @@ impl LedgerClient {
 
         let mut base = self.inner.clone();
         match base.claim_outbox(request.clone()).await {
-            Ok(response) => decode_value(&response.into_inner().payload).map_err(ClientError::Wire),
+            Ok(response) => self.decode_outbox(response.into_inner()),
             Err(status) => {
                 let mut leader = self.redirect_leader(status).await?;
                 let response = leader.claim_outbox(request).await?;
-                let records =
-                    decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                let records = self.decode_outbox(response.into_inner())?;
                 *self.leader.write().await = Some(LeaderClient { client: leader });
                 Ok(records)
             }

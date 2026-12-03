@@ -80,6 +80,30 @@ fn amended_sequence(result: &EngineWriteResult, old_sequence: u64) -> Option<u64
     found.then_some(current)
 }
 
+/// A placement is rejected when the engine assigns it a sequence and emits a
+/// `Rejected` event for that same sequence. The response `error` field is not
+/// set for an application-level rejection (FOK, post-only, stop would trigger),
+/// so both checks are required before binding.
+fn place_rejected(result: &EngineWriteResult) -> bool {
+    result.response.sequence.is_some_and(|sequence| {
+        result
+            .response
+            .events
+            .iter()
+            .any(|event| event.kind == MatchEventKind::Rejected && event.order_sequence == sequence)
+    })
+}
+
+/// An amendment rejection carries a `Rejected` event without setting
+/// `response.error`; the event is the authority.
+fn amend_rejected(result: &EngineWriteResult) -> bool {
+    result
+        .response
+        .events
+        .iter()
+        .any(|event| event.kind == MatchEventKind::Rejected)
+}
+
 /// One engine address for a ledger target.
 #[derive(Debug, Clone)]
 pub struct EngineTarget {
@@ -191,6 +215,7 @@ pub struct DispatchStats {
     pub cancelled: u64,
     pub amended: u64,
     pub rejected: u64,
+    pub quarantined: u64,
     pub failures: u64,
 }
 
@@ -206,6 +231,10 @@ pub struct Dispatcher {
     /// bind/confirm within this window; the engine dedupe key makes a late
     /// duplicate safe, but the extra Raft entry is expensive.
     grace: Duration,
+    /// Stop retrying a Pending record once it is this many ledger sequences
+    /// behind the current applied sequence. 0 disables the guard. This keeps a
+    /// stuck intent inside the engine's 262,144-entry submission dedupe window.
+    quarantine_after_seqs: u64,
     seen: HashMap<(u128, OutboxKind), Instant>,
     deferred: Vec<(Instant, OutboxRecord)>,
     last_attempt: HashMap<(u128, OutboxKind), Instant>,
@@ -231,6 +260,7 @@ impl Dispatcher {
             worker_id: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
             grace: Duration::from_millis(2_000),
+            quarantine_after_seqs: 100_000,
             seen: HashMap::new(),
             deferred: Vec::new(),
             last_attempt: HashMap::new(),
@@ -251,6 +281,12 @@ impl Dispatcher {
     /// before this worker may dispatch it.
     pub fn with_grace(mut self, grace_ms: u64) -> Self {
         self.grace = Duration::from_millis(grace_ms);
+        self
+    }
+
+    /// Sets the quarantine threshold in ledger sequences; 0 disables it.
+    pub fn with_quarantine_after(mut self, sequences: u64) -> Self {
+        self.quarantine_after_seqs = sequences;
         self
     }
 
@@ -376,6 +412,25 @@ impl Dispatcher {
         if intent.state.is_terminal() {
             return Ok(());
         }
+        if self.quarantine_after_seqs > 0 {
+            let current = self.ledger.last_seq();
+            if record.seq.saturating_add(self.quarantine_after_seqs) <= current {
+                let reason = format!(
+                    "outbox seq {} is at least {} behind ledger seq {}; engine dedupe window may evict the intent",
+                    record.seq, self.quarantine_after_seqs, current
+                );
+                let _ = self
+                    .ledger
+                    .submit(&LedgerCommand::QuarantineOutbox {
+                        order_id: record.order_id,
+                        kind: record.kind,
+                        reason,
+                    })
+                    .await;
+                self.stats.quarantined = self.stats.quarantined.saturating_add(1);
+                return Ok(());
+            }
+        }
         let mut target = self.targets.remove(&intent.target).ok_or_else(|| {
             DispatchError::Config(format!(
                 "no engine mapping for ledger target {}",
@@ -402,6 +457,19 @@ impl Dispatcher {
         };
         match target.write(&request).await {
             Ok(result) => {
+                if result.response.error.is_some() || place_rejected(&result) {
+                    // An application rejection never rests. Do not bind the
+                    // assigned sequence: the ledger intent must stay rejected
+                    // and release its hold, matching the inline BFF path.
+                    let _ = self
+                        .ledger
+                        .submit(&LedgerCommand::RejectOrder {
+                            order_id: intent.id,
+                        })
+                        .await;
+                    self.stats.rejected = self.stats.rejected.saturating_add(1);
+                    return Ok(());
+                }
                 if let Some(sequence) = result.response.sequence {
                     let _ = self
                         .ledger
@@ -412,17 +480,7 @@ impl Dispatcher {
                         })
                         .await;
                 }
-                if result.response.error.is_some() {
-                    let _ = self
-                        .ledger
-                        .submit(&LedgerCommand::RejectOrder {
-                            order_id: intent.id,
-                        })
-                        .await;
-                    self.stats.rejected = self.stats.rejected.saturating_add(1);
-                } else {
-                    self.stats.submitted = self.stats.submitted.saturating_add(1);
-                }
+                self.stats.submitted = self.stats.submitted.saturating_add(1);
                 Ok(())
             }
             Err(DispatchError::Definite(_)) => {
@@ -486,7 +544,7 @@ impl Dispatcher {
         };
         match target.write(&request).await {
             Ok(result) => {
-                if result.response.error.is_some() {
+                if result.response.error.is_some() || amend_rejected(&result) {
                     let _ = self
                         .ledger
                         .submit(&LedgerCommand::RejectAmend {
@@ -622,6 +680,30 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    fn rejected_event(sequence: u64) -> MatchEvent {
+        let mut event = amended_event(sequence, sequence);
+        event.kind = MatchEventKind::Rejected;
+        event.previous_sequence = None;
+        event
+    }
+
+    #[test]
+    fn dispatcher_detects_application_rejections_without_response_error() {
+        let rejected = result_with(vec![rejected_event(7)], 7);
+        assert!(place_rejected(&rejected));
+        assert!(amend_rejected(&rejected));
+
+        // A place rejection is keyed by the assigned sequence; an amend
+        // rejection is any rejected event in the amend response.
+        let other_sequence = result_with(vec![rejected_event(8)], 7);
+        assert!(!place_rejected(&other_sequence));
+        assert!(amend_rejected(&other_sequence));
+
+        let accepted = result_with(Vec::new(), 7);
+        assert!(!place_rejected(&accepted));
+        assert!(!amend_rejected(&accepted));
     }
 
     #[test]

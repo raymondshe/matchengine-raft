@@ -92,6 +92,20 @@ enum Command {
         #[arg(long)]
         id: u64,
     },
+    /// Put one engine target into close-only mode: new places and amends are
+    /// rejected, cancels remain available. Use after a cursor/event-window
+    /// incident and before reconciliation.
+    CloseTarget {
+        #[arg(long)]
+        target: u64,
+        #[arg(long, default_value = "operator close-only")]
+        reason: String,
+    },
+    /// Reopen a target after its cursor and book have been reconciled.
+    OpenTarget {
+        #[arg(long)]
+        target: u64,
+    },
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -195,6 +209,36 @@ async fn main() -> anyhow::Result<()> {
         Command::TransferLeader { id } => {
             client.admin_transfer_leader(id).await?;
             println!("requested leadership transfer to id={id}");
+        }
+        Command::CloseTarget { target, reason } => {
+            let response = client
+                .submit(&LedgerCommand::SetTargetStatus {
+                    target,
+                    close_only: true,
+                    reason,
+                })
+                .await?;
+            anyhow::ensure!(
+                response.is_ok(),
+                "close target rejected: {:?}",
+                response.outcome
+            );
+            println!("target {target} is close-only at seq={}", response.seq);
+        }
+        Command::OpenTarget { target } => {
+            let response = client
+                .submit(&LedgerCommand::SetTargetStatus {
+                    target,
+                    close_only: false,
+                    reason: String::new(),
+                })
+                .await?;
+            anyhow::ensure!(
+                response.is_ok(),
+                "open target rejected: {:?}",
+                response.outcome
+            );
+            println!("target {target} is open at seq={}", response.seq);
         }
         Command::Cursor { target, engine_id } => {
             let cursor = client.cursor(target, engine_id).await?;

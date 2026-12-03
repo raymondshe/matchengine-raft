@@ -57,11 +57,17 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
 1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
    the same client key and appends `BindOrder`/`BindOrders` (accepted), `BindAndFinish` (a no-fill
    terminal, recording the engine sequence and finishing in one entry) or `RejectOrder` (definite
-   failure). A new record is deferred for `--grace-ms` (default 2 s) and the dispatcher re-reads
-   the order's outbox state before dispatching; completed outbox history is capped at 4,096. An
-   amend binds the identity carried by the engine's `Amended` event: a same-price volume reduction
-   keeps the resting sequence, while a price move re-inserts under a new one. The amend request's
-   own `sequence` is never an order identity;
+   failure). An application rejection is a `Rejected` event with `error` unset (FOK unfillable,
+   post-only crossing, amend_would_cross); the dispatcher rejects the submit/amend instead of
+   binding or confirming it, matching the inline BFF. A new record is deferred for `--grace-ms`
+   (default 2 s) and the dispatcher re-reads the order's outbox state before dispatching; completed
+   outbox history is capped at 4,096. A record that falls `--quarantine-after-seqs` (default
+   100,000) behind the applied head is not retried: `QuarantineOutbox` marks it `quarantined` and
+   the order `Unknown`, retaining the hold until an operator rebinds the engine sequence or cancels
+   the intent. This keeps a retry inside the engine's 262,144-entry submission-dedupe window.
+   An amend binds the identity carried by the engine's
+   `Amended` event: a same-price volume reduction keeps the resting sequence, while a price move
+   re-inserts under a new one. The amend request's own `sequence` is never an order identity;
 2. `CancelIntent`/`AmendIntent` append their own outbox records; a cancel never releases the hold
    until the engine confirms a terminal event, and an amend reserves an increase before dispatch;
 3. `SettleFill` settles both order sides and fees in one entry, consumes the holds, advances
@@ -96,8 +102,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. A reconciler/dispatcher must bind the missing order, fund the account, or repair the target
-  before the stream resumes.
+  lost. An expired cursor also writes the replicated close-only gate for that target, so new
+  places/amends fail with `target_closed` while cancels continue; `ledger-cli open-target` reopens
+  it only after reconciliation. A reconciler/dispatcher must bind the missing order, fund the
+  account, or repair the target before the stream resumes.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
@@ -142,9 +150,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   draining them through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`,
   `cancel:<order_id>` and `amend:<order_id>` ids. The lease is process-local and not replicated;
   another replica can reclaim after expiry, and the deterministic ids keep a retry idempotent.
-  `--worker-id` overrides the hostname/pid default and `--lease-ms` sets the lease duration.
+  `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration and
+  `--quarantine-after-seqs` sets the stale-outbox threshold (0 disables it).
 - `ledger-cli` for boundary administration: `deposit`, `seed` (top up a user range to a target
-  balance per asset), `account` and `cursor`.
+  balance per asset), `account`, `cursor`, `close-target` and `open-target`.
 - Leader-aware `LedgerClient`: writes follow a follower's `ForwardToLeader` hint, re-dial the
   leader's API address and cache it. The API server maps the leader's Raft host to the cell's
   uniform API port, so a multi-voter API Service works without a leader-only selector. Reads can
@@ -166,8 +175,8 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `SettleFill`; maker/taker fees post to the fee account.
 
 Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrder`, `RejectOrder`,
-`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch` and
-`ApplyEngineEvents`.
+`CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch`,
+`ApplyEngineEvents`, `QuarantineOutbox` and `SetTargetStatus`.
 
 The dispatcher lease is deliberately advisory rather than a replicated per-record field: it
 distributes work while a leader is stable, and a leader change or worker restart may briefly
@@ -312,7 +321,7 @@ recreated voter does not keep the cached image.
 
 ```shell
 docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
-  -t matchengine-ledger:arm64-v10 .
+  -t matchengine-ledger:arm64-v27 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 # OnDelete: roll one voter at a time and wait for it to be Ready between deletions.
@@ -347,7 +356,9 @@ response. The local baseline is recorded in the implementation doc §8.4.
 
 ## Compatibility
 
-Wire and snapshot versions are both 4. The recovery slice added the complete engine order payload to
+The wire envelope stays 4 (the new commands are appended variants, and old clients only receive
+their existing responses); snapshot v5 adds the quarantined outbox state and the replicated target
+gate, and still reads v4 snapshots. The recovery slice added the complete engine order payload to
 the intent, so a data directory written by the version-3 ingestion slice is rejected. Wipe the
 ledger `--data-dir` when moving a development node across this change. There is no mixed
 wire-version cluster support yet.

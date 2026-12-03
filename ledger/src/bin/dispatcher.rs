@@ -35,6 +35,10 @@ struct Opt {
     /// grace plus the claim lease.
     #[arg(long, default_value_t = 2_000)]
     grace_ms: u64,
+    /// Quarantine a Pending outbox record once it is this many ledger
+    /// sequences behind the current applied sequence. 0 disables the guard.
+    #[arg(long, default_value_t = 100_000)]
+    quarantine_after_seqs: u64,
     /// Advisory outbox lease in milliseconds. It must outlive one engine
     /// dispatch attempt (three 5s RPC attempts) so another replica does not
     /// duplicate work while this one is still waiting.
@@ -112,16 +116,18 @@ async fn main() -> anyhow::Result<()> {
     )
     .map_err(|error: DispatchError| anyhow::anyhow!(error))?
     .with_lease(worker_id, opt.lease_ms)
-    .with_grace(opt.grace_ms);
+    .with_grace(opt.grace_ms)
+    .with_quarantine_after(opt.quarantine_after_seqs);
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms quarantine_after={}seqs",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
         dispatcher.worker_id(),
         opt.lease_ms,
-        opt.grace_ms
+        opt.grace_ms,
+        opt.quarantine_after_seqs
     );
     dispatcher
         .run_until(async {
@@ -130,12 +136,13 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={}",
+        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} quarantined={} failures={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
         stats.amended,
         stats.rejected,
+        stats.quarantined,
         stats.failures
     );
     Ok(())

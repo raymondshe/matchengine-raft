@@ -224,7 +224,7 @@ impl LedgerApi for Leader {
             &mut payload,
         )
         .unwrap();
-        Ok(Response::new(OutboxResponse { payload }))
+        Ok(Response::new(OutboxResponse { payload, seq: 0 }))
     }
 
     async fn init(&self, _request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {

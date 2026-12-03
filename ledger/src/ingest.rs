@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::time::Duration;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use matchengine_raft::MatchEngineTypeConfig;
@@ -68,6 +69,13 @@ pub trait LedgerSink: Send {
     async fn submit(&mut self, command: LedgerCommand) -> Result<LedgerResponse, IngestError>;
     async fn cursor(&mut self, target: u64, engine_id: u64)
     -> Result<Option<EventId>, IngestError>;
+
+    /// Sets the replicated close-only gate for a target whose cursor fell out
+    /// of the engine event window. The default is a no-op for test sinks and
+    /// callers that do not support the gate.
+    async fn set_close_only(&mut self, _target: u64, _reason: &str) -> Result<(), IngestError> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -266,6 +274,20 @@ impl LedgerSink for LedgerClient {
             .await
             .map_err(IngestError::from_client)
     }
+
+    async fn set_close_only(&mut self, target: u64, reason: &str) -> Result<(), IngestError> {
+        LedgerClient::submit(
+            self,
+            &LedgerCommand::SetTargetStatus {
+                target,
+                close_only: true,
+                reason: reason.to_string(),
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(IngestError::from_client)
+    }
 }
 
 /// In-process sink for CL1: submit directly to the ledger Raft handle.
@@ -290,6 +312,16 @@ impl LedgerSink for RaftLedgerSink {
         engine_id: u64,
     ) -> Result<Option<EventId>, IngestError> {
         Ok(self.state_machine.engine_cursor(target, engine_id).await)
+    }
+
+    async fn set_close_only(&mut self, target: u64, reason: &str) -> Result<(), IngestError> {
+        self.submit(LedgerCommand::SetTargetStatus {
+            target,
+            close_only: true,
+            reason: reason.to_string(),
+        })
+        .await
+        .map(|_| ())
     }
 }
 
@@ -340,6 +372,10 @@ pub struct Ingestor<S, L> {
     config: IngestConfig,
     cursor: Option<EventId>,
     stats: IngestStats,
+    /// Last time this worker successfully published the close-only gate. A
+    /// retry cadence re-publishes it if an operator reopens the target before
+    /// the cursor is restored.
+    close_only_marked_at: Option<Instant>,
 }
 
 impl<S, L> Ingestor<S, L>
@@ -356,6 +392,7 @@ where
             config,
             cursor,
             stats: IngestStats::default(),
+            close_only_marked_at: None,
         })
     }
 
@@ -392,8 +429,29 @@ where
             && oldest > cursor
         {
             self.stats.failures = self.stats.failures.saturating_add(1);
-            return Err(IngestError::CursorExpired { cursor, oldest });
+            let error = IngestError::CursorExpired { cursor, oldest };
+            let recheck = self
+                .close_only_marked_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+            if recheck {
+                match self
+                    .ledger
+                    .set_close_only(self.config.target, &error.to_string())
+                    .await
+                {
+                    Ok(()) => self.close_only_marked_at = Some(Instant::now()),
+                    Err(mark_error) => {
+                        warn!(
+                            target = self.config.target,
+                            %mark_error,
+                            "failed to publish close-only gate for an expired cursor"
+                        );
+                    }
+                }
+            }
+            return Err(error);
         }
+        self.close_only_marked_at = None;
 
         if page.events.is_empty() {
             self.stats.pages = self.stats.pages.saturating_add(1);
@@ -714,6 +772,16 @@ mod tests {
         ) -> Result<Option<EventId>, IngestError> {
             Ok(self.state.engine_cursor(target, engine_id))
         }
+
+        async fn set_close_only(&mut self, target: u64, reason: &str) -> Result<(), IngestError> {
+            let response = self.state.apply(&LedgerCommand::SetTargetStatus {
+                target,
+                close_only: true,
+                reason: reason.to_string(),
+            });
+            assert!(response.is_ok(), "{response}");
+            Ok(())
+        }
     }
 
     fn event_id(log_index: u64, ordinal: u32) -> EventId {
@@ -950,6 +1018,19 @@ mod tests {
             .unwrap();
         let error = ingestor.run_once().await.unwrap_err();
         assert!(matches!(error, IngestError::CursorExpired { .. }));
+        let status = ingestor
+            .ledger
+            .state
+            .target_status()
+            .get(&1)
+            .expect("expired cursor must close the target");
+        assert!(status.close_only);
+        assert!(status.reason.contains("older than retained engine event"));
+        // The gate is retried on a cadence, not on every backoff tick.
+        let seq = ingestor.ledger.state.seq();
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(error, IngestError::CursorExpired { .. }));
+        assert_eq!(ingestor.ledger.state.seq(), seq);
     }
 
     #[test]

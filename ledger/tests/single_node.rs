@@ -251,6 +251,78 @@ async fn grpc_api_submits_commands_and_queries_accounts() {
     assert_eq!(account.available, Fixed::from_units(300));
     assert_eq!(account.held, Fixed::from_units(200));
 
+    let closed = client
+        .submit(&LedgerCommand::SetTargetStatus {
+            target: 1,
+            close_only: true,
+            reason: "grpc test".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.outcome,
+        matchengine_ledger::types::LedgerOutcome::TargetStatus {
+            target: 1,
+            close_only: true
+        }
+    );
+    let blocked = client
+        .submit(&LedgerCommand::PlaceIntent {
+            order_id: 50,
+            client_key: 51,
+            user: 11,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Sell,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 52,
+            hold_asset: 1,
+            hold_amount: Fixed::from_units(1),
+            engine_order: engine_order(matchengine_ledger::types::OrderSide::Sell, 100, 1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.outcome,
+        matchengine_ledger::types::LedgerOutcome::Rejected {
+            code: matchengine_ledger::types::LedgerErrorCode::TargetClosed
+        }
+    );
+
+    let reopened = client
+        .submit(&LedgerCommand::SetTargetStatus {
+            target: 1,
+            close_only: false,
+            reason: String::new(),
+        })
+        .await
+        .unwrap();
+    assert!(reopened.is_ok());
+    let allowed = client
+        .submit(&LedgerCommand::PlaceIntent {
+            order_id: 50,
+            client_key: 51,
+            user: 11,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Sell,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 52,
+            hold_asset: 1,
+            hold_amount: Fixed::from_units(1),
+            engine_order: engine_order(matchengine_ledger::types::OrderSide::Sell, 100, 1),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        allowed.outcome,
+        matchengine_ledger::types::LedgerOutcome::Intent { .. }
+    ));
+
     api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);

@@ -132,6 +132,7 @@ pub(crate) fn router(
         .route("/console/api/actions/purge-log", post(purge_log))
         .route("/console/api/ledger/rebind", post(rebind))
         .route("/console/api/ledger/cancel-intent", post(cancel_intent))
+        .route("/console/api/ledger/target-status", post(target_status))
         .with_state(state)
 }
 
@@ -200,6 +201,9 @@ fn metrics_text(
          ledger_holds {holds}\n\
          ledger_orders {orders}\n\
          ledger_outbox {outbox}\n\
+         ledger_outbox_pending {outbox_pending}\n\
+         ledger_outbox_quarantined {outbox_quarantined}\n\
+         ledger_outbox_oldest_lag_seqs {outbox_oldest_lag_seqs}\n\
          ledger_outbox_leases {outbox_leases}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
@@ -208,6 +212,9 @@ fn metrics_text(
         holds = stats.holds,
         orders = stats.orders,
         outbox = stats.outbox,
+        outbox_pending = stats.outbox_pending,
+        outbox_quarantined = stats.outbox_quarantined,
+        outbox_oldest_lag_seqs = stats.outbox_oldest_lag_seqs,
         outbox_leases = stats.outbox_leases,
     )
 }
@@ -291,6 +298,9 @@ struct StatsSnapshot {
     holds: usize,
     orders: usize,
     outbox: usize,
+    outbox_pending: usize,
+    outbox_quarantined: usize,
+    outbox_oldest_lag_seqs: u64,
     outbox_leases: usize,
 }
 
@@ -363,6 +373,9 @@ async fn collect_node(state: &ConsoleState) -> NodeSnapshot {
             holds: stats.holds,
             orders: stats.orders,
             outbox: stats.outbox,
+            outbox_pending: stats.outbox_pending,
+            outbox_quarantined: stats.outbox_quarantined,
+            outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
         },
         cursors: cursor_rows(&current),
@@ -373,6 +386,7 @@ async fn collect_node(state: &ConsoleState) -> NodeSnapshot {
             "purge-log".to_string(),
             "rebind".to_string(),
             "cancel-intent".to_string(),
+            "target-status".to_string(),
         ],
         errors,
     }
@@ -572,7 +586,17 @@ struct LedgerSnapshot {
     holds: Vec<HoldRow>,
     outbox: Vec<OutboxRow>,
     cursors: Vec<CursorSnapshot>,
+    targets: Vec<TargetRow>,
     row_limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetRow {
+    target: u64,
+    close_only: bool,
+    reason: String,
+    updated_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -703,6 +727,9 @@ async fn ledger(State(state): State<Arc<ConsoleState>>) -> Json<LedgerSnapshot> 
             holds: stats.holds,
             orders: stats.orders,
             outbox: stats.outbox,
+            outbox_pending: stats.outbox_pending,
+            outbox_quarantined: stats.outbox_quarantined,
+            outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
         },
         accounts,
@@ -711,6 +738,7 @@ async fn ledger(State(state): State<Arc<ConsoleState>>) -> Json<LedgerSnapshot> 
         holds,
         outbox,
         cursors: cursor_rows(&current),
+        targets: target_rows(&current),
         row_limit: MAX_ROWS,
     })
 }
@@ -811,6 +839,19 @@ fn cursor_rows(state: &LedgerState) -> Vec<CursorSnapshot> {
     rows
 }
 
+fn target_rows(state: &LedgerState) -> Vec<TargetRow> {
+    state
+        .target_status()
+        .iter()
+        .map(|(target, status)| TargetRow {
+            target: *target,
+            close_only: status.close_only,
+            reason: status.reason.clone(),
+            updated_seq: status.updated_seq,
+        })
+        .collect()
+}
+
 fn owner_label(owner: AccountOwner) -> String {
     match owner {
         AccountOwner::User(user) => format!("user:{user}"),
@@ -879,6 +920,15 @@ struct RebindAction {
 #[serde(rename_all = "camelCase")]
 struct CancelIntentAction {
     order_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetStatusAction {
+    target: u64,
+    close_only: bool,
+    #[serde(default)]
+    reason: String,
 }
 
 async fn actions(State(state): State<Arc<ConsoleState>>) -> Json<Vec<ActionRecord>> {
@@ -1230,6 +1280,73 @@ async fn cancel_intent(
         accepted,
         "cancel-intent",
         None,
+        metrics.id,
+        metrics.current_leader,
+        metrics.current_term,
+        message,
+    )
+}
+
+async fn target_status(
+    State(state): State<Arc<ConsoleState>>,
+    headers: HeaderMap,
+    Json(body): Json<TargetStatusAction>,
+) -> Response {
+    if !action_headers_ok(&headers) {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "missing X-Console-Action header or cross-origin request",
+        );
+    }
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    if metrics.current_leader != Some(metrics.id) {
+        return forward_action(
+            &state,
+            "/console/api/ledger/target-status",
+            &body,
+            "target-status",
+            Some(body.target),
+        )
+        .await;
+    }
+    let guard = match state.action_guard().await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return action_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "another console action is in progress",
+            );
+        }
+    };
+    let result = state
+        .raft
+        .client_write(LedgerCommand::SetTargetStatus {
+            target: body.target,
+            close_only: body.close_only,
+            reason: body.reason.clone(),
+        })
+        .await;
+    let (accepted, message) = match &result {
+        Ok(_) if body.close_only => (true, format!("target {} is close-only", body.target)),
+        Ok(_) => (true, format!("target {} is open", body.target)),
+        Err(error) => (false, format!("target status failed: {error}")),
+    };
+    state.record(ActionRecord {
+        at_ms: now_ms(),
+        action: "target-status".to_string(),
+        target: Some(body.target),
+        result: if accepted { "accepted" } else { "failed" }.to_string(),
+        error: (!accepted).then(|| message.clone()),
+        detail: Some(format!(
+            "target={} close_only={} reason={}",
+            body.target, body.close_only, body.reason
+        )),
+    });
+    drop(guard);
+    action_response(
+        accepted,
+        "target-status",
+        Some(body.target),
         metrics.id,
         metrics.current_leader,
         metrics.current_term,

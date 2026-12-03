@@ -259,6 +259,12 @@
               <tbody id="cursors-body"></tbody>
             </table>
           </div>
+          <div class="table-wrap">
+            <table class="compact">
+              <thead><tr><th>Target</th><th>Gate</th><th>Reason</th><th class="num">Seq</th></tr></thead>
+              <tbody id="targets-body"></tbody>
+            </table>
+          </div>
         </section>
       </div>
     </section>
@@ -327,6 +333,17 @@
             <button class="btn" type="button" id="action-purge">Purge</button>
           </div>
           <div class="result" id="action-purge-result"></div>
+        </section>
+
+        <section class="action-card">
+          <h3>Target gate</h3>
+          <p>Close-only rejects new places/amends and keeps cancels. Open only after the cursor and book are reconciled.</p>
+          <div class="row">
+            <input id="action-target-id" type="number" min="1" placeholder="ledger target">
+            <button class="btn" type="button" id="action-target-close">Close-only</button>
+            <button class="btn primary" type="button" id="action-target-open">Open</button>
+          </div>
+          <div class="result" id="action-target-result"></div>
         </section>
 
         <section class="action-card">

@@ -188,6 +188,10 @@ pub enum OutboxState {
     Pending,
     Done,
     Dead,
+    /// The dispatcher refused to retry a record that outlived the safe engine
+    /// dedupe window. The order becomes `Unknown`; the hold is retained until an
+    /// operator reconciles the engine sequence.
+    Quarantined,
 }
 
 impl OutboxState {
@@ -197,6 +201,7 @@ impl OutboxState {
             Self::Pending => "pending",
             Self::Done => "done",
             Self::Dead => "dead",
+            Self::Quarantined => "quarantined",
         }
     }
 }
@@ -406,6 +411,30 @@ pub enum LedgerCommand {
         engine_sequence: u64,
         state: OrderState,
     },
+    /// Stop retrying an outbox record that outlived the safe engine dedupe
+    /// window. The order becomes `Unknown`; the hold is retained for operator
+    /// reconciliation.
+    QuarantineOutbox {
+        order_id: OrderId,
+        kind: OutboxKind,
+        reason: String,
+    },
+    /// Gate one engine target. Close-only rejects new `PlaceIntent` and
+    /// `AmendIntent` while leaving `CancelIntent` available; the ingestor sets
+    /// it when its cursor falls outside the engine event window.
+    SetTargetStatus {
+        target: TargetId,
+        close_only: bool,
+        reason: String,
+    },
+}
+
+/// Replicated close-only gate for one engine target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetStatus {
+    pub close_only: bool,
+    pub reason: String,
+    pub updated_seq: u64,
 }
 
 /// Compact error code. The message is intentionally not in the replicated
@@ -439,6 +468,7 @@ pub enum LedgerErrorCode {
     CursorExpired,
     MatchDataUnavailable,
     AmendMismatch,
+    TargetClosed,
 }
 
 impl LedgerErrorCode {
@@ -470,6 +500,7 @@ impl LedgerErrorCode {
             Self::CursorExpired => "cursor_expired",
             Self::MatchDataUnavailable => "match_data_unavailable",
             Self::AmendMismatch => "amend_mismatch",
+            Self::TargetClosed => "target_closed",
         }
     }
 }
@@ -515,6 +546,10 @@ pub enum LedgerOutcome {
         cursor: EventId,
     },
     Empty,
+    TargetStatus {
+        target: TargetId,
+        close_only: bool,
+    },
 }
 
 impl LedgerResponse {
@@ -533,6 +568,7 @@ impl LedgerResponse {
                 | LedgerOutcome::Settled { .. }
                 | LedgerOutcome::BatchSettled { .. }
                 | LedgerOutcome::Ingested { .. }
+                | LedgerOutcome::TargetStatus { .. }
         )
     }
 }
@@ -608,6 +644,15 @@ impl std::fmt::Display for LedgerCommand {
                 "bind_and_finish(order={order_id},state={})",
                 state.as_str()
             ),
+            Self::QuarantineOutbox { order_id, kind, .. } => {
+                write!(f, "quarantine_outbox(order={order_id},kind={kind:?})")
+            }
+            Self::SetTargetStatus {
+                target, close_only, ..
+            } => write!(
+                f,
+                "set_target_status(target={target},close_only={close_only})"
+            ),
         }
     }
 }
@@ -666,6 +711,11 @@ impl std::fmt::Display for LedgerResponse {
                 self.seq, cursor.log_index, cursor.ordinal
             ),
             LedgerOutcome::Empty => write!(f, "empty(seq={})", self.seq),
+            LedgerOutcome::TargetStatus { target, close_only } => write!(
+                f,
+                "target_status(seq={},target={target},close_only={close_only})",
+                self.seq
+            ),
         }
     }
 }

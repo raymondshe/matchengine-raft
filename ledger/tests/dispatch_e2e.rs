@@ -28,6 +28,8 @@ use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
 use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::order_book::TimeInForce;
+use matchengine_raft::store::MatchEngineRequest;
 use openraft::async_runtime::WatchReceiver;
 
 const ENGINE_ADDR: &str = "127.0.0.1:21991";
@@ -222,6 +224,199 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
         .unwrap();
     let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
     assert_eq!(orders.len(), 1);
+
+    // Application-level rejection parity: the engine reports FOK/post-only/
+    // crossing failures as a `Rejected` event with `error: None`. The
+    // dispatcher must reject the intent and must not bind the sequence.
+    let mut ask = Order::new(
+        OrderSide::Sell,
+        Fixed::from_units(105),
+        Fixed::from_units(1),
+        0,
+    );
+    ask.symbol_id = 1;
+    let ask_response = engine_client
+        .write(&MatchEngineRequest::Place {
+            order: ask,
+            client_order_id: None,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ask_response.data.error.is_none());
+
+    let mut fok_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    fok_order.symbol_id = 1;
+    fok_order.tif = TimeInForce::Fok;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 45,
+                client_key: 46,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id: 47,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order: fok_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::AmendIntent {
+                order_id: 42,
+                new_price: Fixed::from_units(110),
+                new_volume: Fixed::from_units(1),
+                new_hold_amount: Fixed::from_units(110),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let dispatched = first.run_once().await.unwrap();
+    assert_eq!(dispatched, 2, "both rejected intents must be dispatched");
+    assert_eq!(first.stats().rejected, 2);
+    assert_eq!(first.stats().amended, 0);
+
+    let fok = check.order(45).await.unwrap().unwrap();
+    assert_eq!(fok.order.state, OrderState::Rejected);
+    assert_eq!(fok.order.engine_sequence, None);
+    assert_eq!(fok.order.hold_amount, Fixed::ZERO);
+
+    let open = check.order(42).await.unwrap().unwrap();
+    assert_eq!(open.order.state, OrderState::Open);
+    assert_eq!(open.order.engine_sequence, Some(0));
+    assert_eq!(open.order.hold_amount, Fixed::from_units(100));
+    assert!(open.order.pending_amend.is_none());
+    assert_eq!(
+        open.amend,
+        Some(matchengine_ledger::types::OutboxState::Dead)
+    );
+    assert!(check.pending_outbox(10).await.unwrap().is_empty());
+    assert_eq!(
+        check.account(7, 2).await.unwrap().held,
+        Fixed::from_units(100)
+    );
+
+    // A Pending record that outlives the dispatcher's safe sequence window is
+    // quarantined instead of retried: the engine dedupe key may have been
+    // evicted, so a retry could duplicate the order. The hold stays reserved
+    // and the intent becomes Unknown for operator reconciliation.
+    let mut stale_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(90),
+        Fixed::from_units(1),
+        0,
+    );
+    stale_order.symbol_id = 1;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 48,
+                client_key: 49,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(90),
+                volume: Fixed::from_units(1),
+                hold_id: 50,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(90),
+                engine_order: stale_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1),
+                external_ref: 2,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let mut quarantine = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        HashMap::from([(
+            1,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        )]),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(303, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1);
+    let scanned = quarantine.run_once().await.unwrap();
+    assert_eq!(scanned, 1, "the stale record is claimed once");
+    assert_eq!(quarantine.stats().quarantined, 1);
+    assert_eq!(quarantine.stats().submitted, 0);
+
+    let stale = check.order(48).await.unwrap().unwrap();
+    assert_eq!(stale.order.state, OrderState::Unknown);
+    assert_eq!(stale.order.engine_sequence, None);
+    assert_eq!(
+        stale.submit,
+        matchengine_ledger::types::OutboxState::Quarantined
+    );
+    assert_eq!(
+        check.account(7, 2).await.unwrap().held,
+        Fixed::from_units(190)
+    );
+    assert!(check.pending_outbox(10).await.unwrap().is_empty());
+
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders.iter().all(|order| order.id != 48),
+        "a quarantined intent must not reach the engine"
+    );
+
+    // Operator reconciliation: once the engine sequence is known to be absent,
+    // cancelling the intent releases the retained hold and closes the record.
+    assert!(
+        check
+            .submit(&LedgerCommand::CancelOrder { order_id: 48 })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let cleared = check.order(48).await.unwrap().unwrap();
+    assert_eq!(cleared.order.state, OrderState::Cancelled);
+    assert_eq!(cleared.submit, matchengine_ledger::types::OutboxState::Done);
+    assert_eq!(
+        check.account(7, 2).await.unwrap().held,
+        Fixed::from_units(100)
+    );
 
     engine.shutdown().await.unwrap();
     api.shutdown().await;
