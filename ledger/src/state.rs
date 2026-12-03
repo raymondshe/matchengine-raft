@@ -1015,13 +1015,26 @@ impl LedgerState {
             || seller_hold.user != seller.user
             || buyer_hold.asset != buyer.quote_asset
             || seller_hold.asset != seller.base_asset
-            || buyer_hold.remaining < buyer_quote_debit
-            || seller_hold.remaining < seller_base_debit
-            || buyer.hold_amount < buyer_quote_debit
-            || seller.hold_amount < seller_base_debit
         {
             return Err(LedgerErrorCode::InsufficientHold);
         }
+        // A market order has no engine-side spend cap, so a fill can exceed the
+        // protection price it was reserved at. The fill has already executed;
+        // fund the shortfall from the owner's available balance instead of
+        // stalling ingestion. Only an unavailable balance is a hard rejection.
+        let buyer_shortfall =
+            hold_shortfall(buyer_hold.remaining, buyer.hold_amount, buyer_quote_debit);
+        let seller_shortfall =
+            hold_shortfall(seller_hold.remaining, seller.hold_amount, seller_base_debit);
+        if (buyer_shortfall > Fixed::ZERO
+            && self.available(buyer.user, buyer.quote_asset) < buyer_shortfall)
+            || (seller_shortfall > Fixed::ZERO
+                && self.available(seller.user, seller.base_asset) < seller_shortfall)
+        {
+            return Err(LedgerErrorCode::InsufficientHold);
+        }
+        self.fund_hold_shortfall(&buyer, buyer.quote_asset, buyer_shortfall)?;
+        self.fund_hold_shortfall(&seller, seller.base_asset, seller_shortfall)?;
 
         // Quote leg: buyer held -> seller available + fee account.
         self.post(
@@ -1400,6 +1413,53 @@ impl LedgerState {
             self.mark_outbox(order.id, OutboxKind::Cancel, OutboxState::Dead);
             self.mark_outbox(order.id, OutboxKind::Amend, OutboxState::Dead);
             self.release_order_hold(order.hold_id)?;
+        }
+        Ok(())
+    }
+
+    /// Moves `shortfall` from the owner's available balance into the order
+    /// hold so a fill that exceeds its reservation can still settle. The order
+    /// and hold amounts move together, keeping `validate()`'s invariant.
+    fn fund_hold_shortfall(
+        &mut self,
+        order: &OrderIntent,
+        asset: AssetId,
+        shortfall: Fixed,
+    ) -> Result<(), LedgerErrorCode> {
+        if shortfall == Fixed::ZERO {
+            return Ok(());
+        }
+        if shortfall < Fixed::ZERO {
+            return Err(LedgerErrorCode::InvalidAmount);
+        }
+        let hold = self
+            .holds
+            .get(&order.hold_id)
+            .copied()
+            .ok_or(LedgerErrorCode::HoldNotFound)?;
+        let current = self
+            .orders
+            .get(&order.id)
+            .ok_or(LedgerErrorCode::OrderNotFound)?;
+        let remaining = add_fixed(hold.remaining, shortfall)?;
+        let hold_amount = add_fixed(current.hold_amount, shortfall)?;
+        self.post(
+            AccountOwner::User(order.user),
+            asset,
+            Bucket::Available,
+            neg(shortfall),
+        )?;
+        self.post(
+            AccountOwner::User(order.user),
+            asset,
+            Bucket::Held,
+            shortfall,
+        )?;
+        if let Some(entry) = self.holds.get_mut(&order.hold_id) {
+            entry.remaining = remaining;
+        }
+        if let Some(entry) = self.orders.get_mut(&order.id) {
+            entry.hold_amount = hold_amount;
         }
         Ok(())
     }
@@ -1969,6 +2029,18 @@ fn sub_fixed(left: Fixed, right: Fixed) -> Result<Fixed, LedgerErrorCode> {
         .ok_or(LedgerErrorCode::InvalidAmount)
 }
 
+/// How much a hold must gain to cover `required`. The order mirror and the
+/// hold bucket are normally equal; taking the smaller conserves the invariant
+/// even if they have drifted.
+fn hold_shortfall(remaining: Fixed, hold_amount: Fixed, required: Fixed) -> Fixed {
+    let held = remaining.min(hold_amount);
+    if held >= required {
+        Fixed::ZERO
+    } else {
+        Fixed::from_raw(required.raw() - held.raw())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_payload_hash(
     taker_order: OrderId,
@@ -2410,6 +2482,55 @@ mod tests {
         assert_eq!(state.available(7, QUOTE), Fixed::from_units(9_060));
         assert_eq!(state.available(8, QUOTE), Fixed::from_units(940));
         assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn a_fill_above_the_protection_price_tops_up_from_available() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        // A market buy reserved at 100 for 10 units; the book moved to 110.
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        settle(&mut state, (1, 21, 0), 100, 200, 100, 4, 0, 0);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+
+        let fill = settle(&mut state, (1, 21, 1), 100, 200, 110, 6, 0, 0);
+        assert!(fill.is_ok(), "{fill}");
+        assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
+        assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
+        // 1,000 reserved + 60 topped up, all spent; the rest stays available.
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(8_940));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert_eq!(state.available(8, QUOTE), Fixed::from_units(1_060));
+        assert_eq!(state.held(8, BASE), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn a_shortfall_without_available_balance_rejects_without_moving_value() {
+        let mut state = LedgerState::default();
+        // The whole quote balance is already in the hold.
+        deposit(&mut state, 7, QUOTE, 1_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+
+        settle(&mut state, (1, 22, 0), 100, 200, 100, 4, 0, 0);
+        let short = settle(&mut state, (1, 22, 1), 100, 200, 110, 6, 0, 0);
+        assert_eq!(
+            short.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::InsufficientHold
+            }
+        );
+        assert_eq!(state.order(100).unwrap().state, OrderState::PartiallyFilled);
+        assert_eq!(state.held(7, QUOTE), Fixed::from_units(600));
+        assert_eq!(state.available(7, QUOTE), Fixed::ZERO);
+        assert_eq!(state.held(8, BASE), Fixed::from_units(6));
         state.validate().unwrap();
     }
 

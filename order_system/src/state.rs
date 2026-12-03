@@ -39,6 +39,7 @@ use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
 use crate::freeze::estimate_order_economics;
 use crate::freeze::estimate_ticket_economics;
+use crate::freeze::market_protection_price;
 use crate::freeze::perpetual_supported;
 use crate::freeze::summarize_freezes;
 use crate::freeze::validate_leverage;
@@ -573,9 +574,7 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, product, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
-        let fallback_price = self
-            .read_optional_fixed("orderbook_last_trade_price")
-            .await?;
+        let fallback_price = self.market_reference_price(&order, &symbol).await?;
         let economics =
             estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage)
                 .ok_or_else(|| {
@@ -642,6 +641,39 @@ impl EngineBackend {
         }
     }
 
+    /// Reference price used to size a ledger hold. A base-volume market order
+    /// reserves the worst visible level it can sweep plus a protection buffer;
+    /// the last trade alone can be far below the next fill. Limit/stop tickets
+    /// keep their own price, and the last trade remains the fallback when the
+    /// book side is empty.
+    async fn market_reference_price(
+        &self,
+        order: &Order,
+        symbol: &SymbolConfig,
+    ) -> Result<Option<Fixed>, ApiError> {
+        if order.live != OrderType::Market
+            || order.price > Fixed::ZERO
+            || order.stop_price > Fixed::ZERO
+        {
+            return self.read_optional_fixed("orderbook_last_trade_price").await;
+        }
+        let depth: BookDepth = self.read_json("orderbook_depth:200").await?;
+        let last_trade = self
+            .read_optional_fixed("orderbook_last_trade_price")
+            .await?;
+        let levels = match order.side {
+            OrderSide::Buy => &depth.asks,
+            OrderSide::Sell => &depth.bids,
+        };
+        Ok(market_protection_price(
+            order.side,
+            order.open_volume(),
+            levels,
+            last_trade,
+            symbol.price_tick,
+        ))
+    }
+
     fn pending_order(
         &self,
         intent: &LedgerIntent,
@@ -704,9 +736,7 @@ impl EngineBackend {
         }
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         let order = ticket.build_order(symbol.symbol_id)?;
-        let fallback_price = self
-            .read_optional_fixed("orderbook_last_trade_price")
-            .await?;
+        let fallback_price = self.market_reference_price(&order, &symbol).await?;
         let economics =
             estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage);
         let reason = economics.is_none().then(|| {
@@ -715,7 +745,9 @@ impl EngineBackend {
             } else {
                 match order.live {
                     OrderType::Market => {
-                        "no reference price: enter a stop price or trade first".to_string()
+                        "no reference price: enter a stop price, place a resting opposite \
+                         order, or trade first"
+                            .to_string()
                     }
                     _ => "no reference price: enter a limit price".to_string(),
                 }
@@ -868,7 +900,15 @@ impl EngineBackend {
                 _ => {}
             }
         }
-        let result = self.finish_amend(old_sequence, result);
+        // `result.sequence` is the sequence consumed by the amend request, not
+        // the resting order's identity: a same-price volume reduction keeps the
+        // old sequence. Follow the `Amended` event instead, or the ledger will
+        // bind the order to a sequence no fill can ever reference.
+        let amended = result
+            .as_ref()
+            .ok()
+            .and_then(|result| amended_sequence(result, old_sequence));
+        let result = self.finish_amend(old_sequence, amended, result);
         if let (Some(ledger), Some(intent_id), Ok(result)) = (&self.ledger, ledger_amend, &result)
             && !rejected
             && result.error.is_none()
@@ -876,7 +916,7 @@ impl EngineBackend {
             if let Err(error) = ledger.confirm_amend(intent_id).await {
                 eprintln!("ledger warning: amend confirm failed for {intent_id}: {error}");
             }
-            if let Some(new_sequence) = result.sequence
+            if let Some(new_sequence) = amended
                 && new_sequence != old_sequence
                 && let Err(error) = ledger.bind(intent_id, new_sequence).await
             {
@@ -886,11 +926,13 @@ impl EngineBackend {
         result
     }
 
-    /// Moves the demo-side leverage tag to the sequence the engine assigned on
-    /// a successful amend. Split out so the failure path is directly testable.
+    /// Moves the demo-side leverage tag to the identity the engine gave the
+    /// order on a successful amend. Split out so the failure path is directly
+    /// testable.
     fn finish_amend(
         &self,
         old_sequence: u64,
+        amended: Option<u64>,
         result: Result<OrderResult, ApiError>,
     ) -> Result<OrderResult, ApiError> {
         let result = result?;
@@ -900,10 +942,12 @@ impl EngineBackend {
                 .iter()
                 .any(|event| event.kind == MatchEventKind::Rejected);
         if let Some(leverage) = self.take_leverage(old_sequence) {
-            match (accepted, result.sequence) {
-                (true, Some(new_sequence)) => self.restore_leverage(new_sequence, leverage),
-                _ => self.restore_leverage(old_sequence, leverage),
-            }
+            let target = if accepted {
+                amended.unwrap_or(old_sequence)
+            } else {
+                old_sequence
+            };
+            self.restore_leverage(target, leverage);
         }
         Ok(result)
     }
@@ -1203,6 +1247,25 @@ fn amend_request_id(
         hasher.update(&volume.raw().to_le_bytes());
     }
     format!("amend:{}:{}", order.sequence, hasher.finalize().to_hex())
+}
+
+/// Follows the `Amended` events for the order the caller amended and returns
+/// its final identity. `OrderResult.sequence` is the sequence consumed by the
+/// amend request, not the resting order's identity: a same-price reduction
+/// keeps the old sequence, while a move re-inserts under a new one.
+fn amended_sequence(result: &OrderResult, old_sequence: u64) -> Option<u64> {
+    let mut current = old_sequence;
+    let mut found = false;
+    for event in &result.events {
+        if event.kind != MatchEventKind::Amended {
+            continue;
+        }
+        if event.previous_sequence == Some(current) || event.order_sequence == current {
+            current = event.order_sequence;
+            found = true;
+        }
+    }
+    found.then_some(current)
 }
 
 fn is_definite_rejection(error: &ApiError) -> bool {
@@ -1524,6 +1587,13 @@ pub struct DepthState {
     pub asks: Vec<DepthLevel>,
 }
 
+/// `orderbook_depth` payload: the visible book for both sides.
+#[derive(Deserialize)]
+struct BookDepth {
+    bids: Vec<DepthLevel>,
+    asks: Vec<DepthLevel>,
+}
+
 /// A resting or parked order plus its demo-side freeze/settlement estimate.
 #[derive(Serialize, Clone)]
 pub struct DeskOrder {
@@ -1751,6 +1821,30 @@ mod tests {
             engine_members: Vec::new(),
             ledger_addr: None,
             ledger_target: None,
+        }
+    }
+
+    fn amended_event(previous: u64, current: u64) -> MatchEvent {
+        MatchEvent {
+            event_id: EventId {
+                log_index: 3,
+                ordinal: 0,
+            },
+            kind: MatchEventKind::Amended,
+            order_sequence: current,
+            side: OrderSide::Buy,
+            counterparty_sequence: None,
+            previous_sequence: Some(previous),
+            price: Fixed::from_units(1),
+            volume: Fixed::from_units(1),
+            quote_volume: Fixed::ZERO,
+            volume_unit: VolumeUnit::Base,
+            taker_fee_asset: None,
+            maker_fee_asset: None,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+            error: Default::default(),
+            reason: None,
         }
     }
 
@@ -2282,12 +2376,12 @@ mod tests {
 
         // A transport/timeout failure returns from `amend` before the tag is
         // touched; the order is still resting under the old sequence.
-        let failed = perpetual.finish_amend(7, Err(ApiError::unavailable("timeout")));
+        let failed = perpetual.finish_amend(7, None, Err(ApiError::unavailable("timeout")));
         assert!(failed.is_err());
         assert_eq!(Some(25), perpetual.take_leverage(7));
 
-        // A completed write moves the tag to the new sequence (or keeps the
-        // old one when the engine rejected the amend).
+        // A completed write moves the tag to the identity in the `Amended`
+        // event (or keeps the old one when the engine rejected the amend).
         perpetual.remember_leverage(Some(8), 10);
         let ok = OrderResult {
             schema_version: SCHEMA_VERSION,
@@ -2295,14 +2389,48 @@ mod tests {
             product: Product::Perpetual,
             sequence: Some(9),
             log_index: 3,
-            events: Vec::new(),
+            events: vec![amended_event(8, 9)],
             events_truncated: false,
             error: None,
         };
-        let returned = perpetual.finish_amend(8, Ok(ok)).unwrap();
+        let amended = amended_sequence(&ok, 8);
+        assert_eq!(Some(9), amended);
+        let returned = perpetual.finish_amend(8, amended, Ok(ok)).unwrap();
         assert_eq!(Some(9), returned.sequence);
         assert_eq!(None, perpetual.take_leverage(8));
         assert_eq!(Some(10), perpetual.take_leverage(9));
+    }
+
+    #[test]
+    fn a_same_price_amend_keeps_the_resting_sequence() {
+        // The engine assigns the amend request its own sequence (here 2,859,949)
+        // but keeps the resting order at 2,859,947 when the price is unchanged
+        // and the open volume only shrinks. Binding the request sequence would
+        // make every later fill reference an unknown order.
+        let result = OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: "gbpusd".to_string(),
+            product: Product::Spot,
+            sequence: Some(2_859_949),
+            log_index: 6_350_823,
+            events: vec![amended_event(2_859_947, 2_859_947)],
+            events_truncated: false,
+            error: None,
+        };
+        assert_eq!(Some(2_859_947), amended_sequence(&result, 2_859_947));
+
+        // A price change re-inserts the order under a new sequence.
+        let moved = OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: "gbpusd".to_string(),
+            product: Product::Spot,
+            sequence: Some(11),
+            log_index: 4,
+            events: vec![amended_event(10, 11)],
+            events_truncated: false,
+            error: None,
+        };
+        assert_eq!(Some(11), amended_sequence(&moved, 10));
     }
 
     #[test]

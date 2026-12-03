@@ -17,6 +17,7 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::network::grpc::app::decode_engine_write_result;
@@ -55,6 +56,27 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+/// The identity the engine gave the order after an amendment.
+///
+/// `EngineWriteResult.response.sequence` is the sequence consumed by the amend
+/// request; a same-price reduction keeps the resting order's sequence, and a
+/// move re-inserts it under a new one. Only the `Amended` event carries the
+/// order's final identity.
+fn amended_sequence(result: &EngineWriteResult, old_sequence: u64) -> Option<u64> {
+    let mut current = old_sequence;
+    let mut found = false;
+    for event in &result.response.events {
+        if event.kind != MatchEventKind::Amended {
+            continue;
+        }
+        if event.previous_sequence == Some(current) || event.order_sequence == current {
+            current = event.order_sequence;
+            found = true;
+        }
+    }
+    found.then_some(current)
 }
 
 /// One engine address for a ledger target.
@@ -412,7 +434,8 @@ impl Dispatcher {
                             order_id: intent.id,
                         })
                         .await;
-                    if let Some(sequence) = result.response.sequence
+                    if let Some(sequence) =
+                        amended_sequence(&result, intent.engine_sequence.unwrap_or(0))
                         && intent.engine_sequence != Some(sequence)
                     {
                         let _ = self
@@ -486,4 +509,63 @@ impl std::error::Error for DispatchError {}
 
 fn ledger_error(error: ClientError) -> DispatchError {
     DispatchError::Ledger(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use matchengine_raft::match_result::EventId;
+    use matchengine_raft::match_result::MatchEvent;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::OrderSide;
+    use matchengine_raft::order_book::VolumeUnit;
+    use matchengine_raft::store::MatchEngineResponse;
+
+    fn amended_event(previous: u64, current: u64) -> MatchEvent {
+        MatchEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: MatchEventKind::Amended,
+            order_sequence: current,
+            side: OrderSide::Buy,
+            counterparty_sequence: None,
+            previous_sequence: Some(previous),
+            price: Fixed::from_units(1),
+            volume: Fixed::from_units(1),
+            quote_volume: Fixed::ZERO,
+            volume_unit: VolumeUnit::Base,
+            taker_fee_asset: None,
+            maker_fee_asset: None,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+            error: Default::default(),
+            reason: None,
+        }
+    }
+
+    fn result_with(events: Vec<MatchEvent>, sequence: u64) -> EngineWriteResult {
+        EngineWriteResult {
+            log_index: 1,
+            response: MatchEngineResponse {
+                sequence: Some(sequence),
+                events: events.into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn amend_binding_uses_the_amended_event_identity() {
+        // The amend request consumes its own sequence (2,860,290); a same-price
+        // reduction keeps the resting order at 2,860,289.
+        let same_price = result_with(vec![amended_event(2_860_289, 2_860_289)], 2_860_290);
+        assert_eq!(Some(2_860_289), amended_sequence(&same_price, 2_860_289));
+
+        // A price change re-inserts the order under a new sequence.
+        let moved = result_with(vec![amended_event(10, 11)], 11);
+        assert_eq!(Some(11), amended_sequence(&moved, 10));
+    }
 }

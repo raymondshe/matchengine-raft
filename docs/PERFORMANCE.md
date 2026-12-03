@@ -923,7 +923,7 @@ fallback and report it through `GET /read-policy/status`.
 
 These gains are smaller than the upstream 90.4x/3.9x local-lease result because the original
 alpha.37 `ReadPolicy::LeaseRead` baseline still went through RaftCore; the benchmark's
-`enable_local_lease_read` local-cache path is newer. Stable `0.10.0` provides that API, and the
+`enable_local_lease_read` local-cache path is newer. Stable 0.10 provides that API, and the
 `local_lease` experiment below measured 11-36% higher linearizable-read throughput with
 ~40% lower 64-reader p50/p99. The original lease gain is still material: **2.17x** for one
 linearizable reader, **1.71x** at 64 readers, with p50/p99 reduced by 2-3x. Local-lease reads are
@@ -1091,8 +1091,8 @@ What transfers:
   the leader and then serves pages/values locally through `src/network/grpc/linearizer.rs`. Lease reads (the caller-side local cache by default) avoid the
   heartbeat round while the lease is valid; a stale lease falls back to `ReadIndex`, which pays the
   quorum round trip.
-  The upstream benchmark reports 90.4x/3.9x for its local lease path. Stable
-  `openraft 0.10.0` has `enable_local_lease_read`/`get_local_read_linearizer`, and the default
+  The upstream benchmark reports 90.4x/3.9x for its local lease path. OpenRaft 0.10 has
+  `enable_local_lease_read`/`get_local_read_linearizer`, and the default
   `local_lease` mode measured 11-36% higher linearizable-read throughput with ~40% lower 64-reader
   p50/p99; the core `lease` path remains available. Use `--read-policy read_index` when clock
   drift is not bounded.
@@ -1494,10 +1494,12 @@ truncate, snapshot install/reopen and 20k-record recovery.
 - **Streamed snapshot receive.** `InstallSnapshot` writes chunks to a `snapshot-staging-*` file
   with a running CRC and the 256 MiB cap. The state machine verifies length/CRC/postcard before the
   atomic durable write; staging files are removed on success, failure and startup.
-- **OpenRaft version.** `openraft` is on stable `0.10.0` (upgraded from `0.10.0-alpha.37` on
-  2026-11-10). The network API returns `AppendResult`; the gRPC transport converts to the existing
-  serializable payloads. Stable 0.10 also adds `enable_local_lease_read`/
-  `get_local_read_linearizer`, which is an unmeasured read-path follow-up.
+- **OpenRaft version.** `openraft` is now on stable `0.10.2` (upgraded from `0.10.0-alpha.37` to
+  `0.10.0` on 2026-11-10, then to `0.10.2` on 2026-12-03). The measurements above were taken on
+  `0.10.0`; the network and storage formats are unchanged, but the follower-read payload now carries
+  the separate no-op and committed log IDs. The network API returns `AppendResult`; the gRPC
+  transport converts to the existing serializable payloads. Stable 0.10 also adds
+  `enable_local_lease_read`/`get_local_read_linearizer`, which is an unmeasured read-path follow-up.
 
 The default 8 MiB cap does not split the 100-entry `storage` benchmark batches; its append rate
 stayed within the existing run-to-run spread (1.26M-3.30M entries/s over two local runs versus the

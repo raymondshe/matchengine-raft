@@ -246,8 +246,9 @@ impl MatchEngineApi for MatchEngineApiService {
         let linearizer = ret.map_err(|error| Status::failed_precondition(error.to_string()))?;
         let data = LinearizerData {
             node_id: *linearizer.node_id(),
-            read_log_id: *linearizer.read_log_id(),
-            applied: linearizer.applied().cloned(),
+            noop_log_id: *linearizer.noop_log_id(),
+            committed: linearizer.committed().copied(),
+            applied: linearizer.applied().copied(),
         };
         let payload =
             postcard::to_allocvec(&data).map_err(|error| Status::internal(error.to_string()))?;

@@ -620,6 +620,13 @@ balance. If the fee asset differs from the frozen asset and the settlement leg i
 order system must reject or top up before submission, or clearing must quarantine the fill for
 manual handling.
 
+The ledger implementation resolves a per-fill principal shortfall before it posts: it moves the
+difference between the fill's debit and the remaining hold from the owner's `available` balance into
+the hold, then settles normally. A shortfall is rejected only when that available balance is also
+insufficient, in which case ingestion blocks rather than skipping the fill. The order system sizes
+base-volume market buys from the worst visible book level plus a 10 bps buffer, so this top-up is a
+backstop for a book that moved between the reserve and the fill, not the primary freeze.
+
 Example freeze requirements (ignoring buffers and rounding):
 
 | Order | Policy | Freeze |

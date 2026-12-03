@@ -713,7 +713,7 @@ pub async fn events_status(app: Data<MatchEngineApp>) -> actix_web::Result<impl 
 /// linearizability guarantees:
 /// 1. Get current leader from local metrics
 /// 2. Fetch a fresh linearizer from the leader via HTTP (one shared client; no follower-side cache)
-/// 3. Wait for local state machine to catch up to the linearizer's read_log_id
+/// 3. Wait for local state machine to catch up to the linearizer's read boundary
 /// 4. Read from local state machine
 ///
 /// The linearizer is deliberately not cached on the follower: one obtained before a
@@ -801,7 +801,8 @@ pub async fn follower_read(
     // Reconstruct linearizer from the data
     let linearizer = Linearizer::new(
         linearizer_data.node_id,
-        linearizer_data.read_log_id,
+        linearizer_data.noop_log_id,
+        linearizer_data.committed,
         linearizer_data.applied,
     );
 

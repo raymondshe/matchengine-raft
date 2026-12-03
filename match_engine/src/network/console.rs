@@ -285,7 +285,8 @@ pub struct PurgeLogAction {
 ///
 /// All fields are optional; at least one must be present. The action is refused
 /// on the leader so a maintenance toggle cannot break heartbeats/leases for the
-/// whole cluster.
+/// whole cluster. In OpenRaft 0.10.2 `tick` controls the heartbeat timer while
+/// `elect` independently controls election timers.
 #[derive(Debug, Default, Deserialize)]
 pub struct RuntimeConfigAction {
     #[serde(default)]

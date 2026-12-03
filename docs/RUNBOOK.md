@@ -1077,7 +1077,11 @@ record their wire/snapshot versions; then change the image/release.
 
 1. Back up the CR catalog and take a volume-group snapshot of the shard's four PVCs.
 2. Disable the affected `SymbolRoute`s at the gateway. Stop every symbol in the shard, or scale the
-   StatefulSet to zero after disabling the routes, so no old-version process remains.
+   StatefulSet to zero after disabling the routes, so no old-version process remains. A
+   containers-mode shard is pruned with its last active symbol; a supervisor-mode shard keeps its
+   supervisor pods, so scale that StatefulSet to zero explicitly. Scaling the operator to zero for
+   the swap window keeps it from reconciling a half-stopped fleet; restore it before starting the
+   symbols.
 3. Patch `spec.image` and `spec.release` together on the `SymbolShard`:
    ```sh
    kubectl -n match-eu-1 patch symbolshard <shard> --type=merge \
@@ -1367,7 +1371,7 @@ Build the image from the repository root (the crate path-depends on `match_engin
 on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v20 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v23 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
 kubectl -n match-eu-1 get ledgerservice ledger-ha
@@ -1494,7 +1498,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v20 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v23 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

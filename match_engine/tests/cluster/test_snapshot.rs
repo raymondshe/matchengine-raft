@@ -433,28 +433,54 @@ fn snapshot_install_preserves_a_followers_event_cursor_contract() {
                 let received = body["Ok"]["transport_metrics"]["snapshot_received"]
                     .as_u64()
                     .unwrap_or(0);
-                if received >= 1
-                    && nodes[1]
-                        .as_ref()
-                        .unwrap()
-                        .state_machine
-                        .inner()
-                        .lock()
-                        .await
-                        .retained_event_count()
-                        == snapshot_events
+                let follower_applied = clients[1]
+                    .metrics()
+                    .await
+                    .ok()
+                    .and_then(|metrics| metrics.last_applied.map(|log_id| log_id.index))
+                    .unwrap_or(0);
+                let leader_applied = clients[0]
+                    .metrics()
+                    .await
+                    .unwrap()
+                    .last_applied
+                    .map(|log_id| log_id.index)
+                    .unwrap_or(0);
+                let retained = nodes[1]
+                    .as_ref()
+                    .unwrap()
+                    .state_machine
+                    .inner()
+                    .lock()
+                    .await
+                    .retained_event_count();
+                // The follower can apply the post-snapshot log tail immediately
+                // after installing the snapshot, so retain at least the snapshot
+                // window rather than requiring the transient pre-catch-up count.
+                if received >= 1 && retained >= snapshot_events && follower_applied >= leader_applied
                 {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "follower did not install the snapshot with the retained event window"
+                    "follower did not install the snapshot with the retained event window \
+                     (received={received}, retained={retained}, expected_at_least={snapshot_events}, \
+                     applied={follower_applied}/{leader_applied})"
                 );
                 MatchEngineTypeConfig::sleep(Duration::from_millis(50)).await;
             }
 
-            // The pre-install cursor resumes at the snapshot boundary: all
-            // events committed after the cursor and present in the snapshot.
+            // The pre-install cursor resumes at the snapshot boundary and then
+            // follows the post-snapshot log tail. Compare the whole retained
+            // suffix with the leader, which has the same snapshot boundary.
+            let (leader_resumed, _, leader_has_more) = nodes[0]
+                .as_ref()
+                .unwrap()
+                .state_machine
+                .inner()
+                .lock()
+                .await
+                .events_since(Some(cursor), 100);
             let (resumed, _, has_more) = nodes[1]
                 .as_ref()
                 .unwrap()
@@ -468,15 +494,26 @@ fn snapshot_install_preserves_a_followers_event_cursor_contract() {
                 resumed.len()
             );
             assert_eq!(
-                snapshot_events - 30,
-                resumed.len(),
-                "cursor skipped or replayed events"
+                leader_resumed
+                    .iter()
+                    .map(|event| event.event_id)
+                    .collect::<Vec<_>>(),
+                resumed
+                    .iter()
+                    .map(|event| event.event_id)
+                    .collect::<Vec<_>>(),
+                "cursor resumed a different suffix than the leader"
+            );
+            assert!(
+                resumed.len() >= snapshot_events - 30,
+                "cursor skipped events present in the snapshot"
             );
             assert!(
                 resumed.iter().all(|event| event.event_id > cursor),
                 "cursor replayed an event it had already seen"
             );
             assert!(!has_more);
+            assert!(!leader_has_more);
 
             let leader_status = clients[0].events_status().await.unwrap();
             let follower_status = clients[1].events_status().await.unwrap();
@@ -484,7 +521,11 @@ fn snapshot_install_preserves_a_followers_event_cursor_contract() {
                 leader_status.oldest_event_id, follower_status.oldest_event_id,
                 "leader and follower disagree on the retained window boundary"
             );
-            assert_eq!(snapshot_events, follower_status.retained_events);
+            assert_eq!(
+                leader_status.retained_events, follower_status.retained_events,
+                "leader and follower disagree on the retained event count"
+            );
+            assert!(follower_status.retained_events >= snapshot_events);
             assert_eq!(
                 0, follower_status.evictions_total,
                 "events were silently evicted"

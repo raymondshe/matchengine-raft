@@ -113,7 +113,8 @@ async fn fetch_and_wait(app: &MatchEngineApp, leader_raft_addr: &str) -> Result<
         })?;
     let data: LinearizerData = postcard::from_bytes(&response.into_inner().payload)
         .map_err(|error| Status::internal(error.to_string()))?;
-    let linearizer: Linearizer<C> = Linearizer::new(data.node_id, data.read_log_id, data.applied);
+    let linearizer: Linearizer<C> =
+        Linearizer::new(data.node_id, data.noop_log_id, data.committed, data.applied);
     linearizer
         .await_ready(&app.raft)
         .await

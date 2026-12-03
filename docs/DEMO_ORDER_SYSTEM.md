@@ -52,7 +52,9 @@ orders. The engine processes are not modified; the demo connects to them over th
 A spot target can also be configured with `--ledger-addr`/`ledgerAddr`: the BFF then reserves the
 freeze through gRPC `LedgerApi.PlaceIntent` before the engine write, binds the returned sequence and
 leaves ordered event application to the ledger ingestor; a definite amend rejection releases its
-delta, while a cancel stays pending until a terminal event. If the engine outcome is unknown, the BFF
+delta, while a cancel stays pending until a terminal event. An accepted amend binds the identity in
+the engine's `Amended` event, not the amend request's own sequence: a same-price reduction keeps the
+resting sequence, while a price move binds the new one. If the engine outcome is unknown, the BFF
 returns `202 Accepted` with a durable `intent_id` and `status_url` instead of a plain failure; poll
 `GET /demo/api/orders/{intent_id}?target=<target>` and retry only with the same `client_order_id`.
 The BFF and the standalone dispatcher use the same engine dedupe key for cancels and amends, so a
@@ -416,10 +418,12 @@ fees only. The policy being estimated is [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md
 shows the estimated freeze before submit. For a restable limit order the preview uses the **worse**
 of the maker and taker rates, because it may rest or cross; market, IOC/FOK and stop tickets use the
 taker rate only. The badge says "worst-case rate" for a restable limit and "taker rate" for a
-taker-only ticket, rather than claiming a role the order may not take. A market order without a
-limit/stop price uses `orderbook_last_trade_price` as its reference; if there is no last
-trade either, the preview shows a reason instead of a number. Changing side, type, unit, price,
-volume, stop, iceberg, expiry or the fee inputs refreshes the preview.
+taker-only ticket, rather than claiming a role the order may not take. A base-volume market order
+uses the worst visible level its size can sweep on the relevant book side plus a 10 bps protection
+buffer as its reference (the last trade is only the fallback when that side is empty); if there is
+no reference either, the preview shows a reason instead of a number. A limit ticket never borrows a
+reference price. Changing side, type, unit, price, volume, stop, iceberg, expiry or the fee inputs
+refreshes the preview.
 
 **Wallet and ticket balance.** The terminal polls `GET /demo/api/assets?target=&user_id=` alongside
 the state snapshot. `free` is the ledger available bucket and `locked` is held for orders; both are

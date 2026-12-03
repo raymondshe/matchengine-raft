@@ -428,10 +428,11 @@ message TransferLeaderResponse { bytes payload = 1; }
   Blank `upto` uses the snapshot index. OpenRaft clamps the request and may delay the purge while
   a replication task still reads the entries, so the action only schedules the purge.
 - `runtime-config` toggles OpenRaft's `tick`, `heartbeat`, `elect` and `pre_vote` switches on the
-  serving node. At least one field is required (`400` otherwise). It is refused with `409` when
-  this node is the leader: disabling ticks or heartbeats on the leader would stop leases and
-  replication for the whole cluster. Transfer leadership first, then tune the follower. These
-  switches are in-memory and reset on restart.
+  serving node. In OpenRaft 0.10.2 `tick` controls the heartbeat timer and `elect` independently
+  controls election timers. At least one field is required (`400` otherwise). It is refused with
+  `409` when this node is the leader: disabling the heartbeat timer or elections on the leader
+  would stop leases and replication for the whole cluster. Transfer leadership first, then tune
+  the follower. These switches are in-memory and reset on restart.
 - Both actions use the same `X-Console-Action`/origin check, process-wide action lock and action
   history as transfer/election/snapshot; the history records the purge index or the exact runtime
   changes in `detail`.

@@ -69,9 +69,16 @@ async-stream = "0.3.6"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 crc32fast = "1.5.3"
 env_logger = "0.11.11"
-# Stable 0.10 released after the alpha.37 pin. Keep the minor pinned until a
-# deliberate 0.11 migration; the transport converts AppendResult explicitly.
-openraft = { version = "0.10.0", features = ["serde", "type-alias"] }
+# Stable 0.10 released after the alpha.37 pin. Pin the exact release until a
+# deliberate upgrade; the transport converts AppendResult explicitly.
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
+# Keep the runtime crates on the same release as openraft 0.10.2; the
+# notification-channel and transport APIs are not mix-and-match across 0.10.x.
+openraft-rt = "=0.10.2"
+openraft-rt-tokio = "=0.10.2"
+# 0.10.2 moved the serde AppendEntriesResponse used by the gRPC wire mirror
+# into the legacy crate.
+openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 futures = "0.3.34"
 i256 = "0.2.5"
 libc = "0.2.191"

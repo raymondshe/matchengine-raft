@@ -11,7 +11,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use matchengine_raft::order_book::{
-    FeeAsset, FeeAssetPolicy, Fixed, Order, OrderSide, OrderType, SymbolConfig, VolumeUnit,
+    DepthLevel, FeeAsset, FeeAssetPolicy, Fixed, Order, OrderSide, OrderType, SymbolConfig,
+    VolumeUnit,
 };
 
 /// Instrument overlay modelled by the demo order desk.
@@ -179,6 +180,59 @@ pub fn estimate_ticket_economics(
     leverage: u32,
 ) -> Option<OrderEconomics> {
     estimate(order, symbol, fallback_price, true, product, leverage)
+}
+
+/// Market-order protection buffer: 10 bps above the worst visible level (or
+/// the last trade when the book side is empty).
+pub const MARKET_PROTECTION_BUFFER: Fixed = Fixed::from_raw(1_000_000_000_000_000);
+
+/// Worst visible price needed to fill `volume` on the order's book side, plus
+/// the protection buffer, rounded up to the price tick.
+///
+/// A base-volume market order has no engine-side spend cap, so the ledger hold
+/// must be sized from the depth the order can actually sweep rather than the
+/// last trade. If the visible side cannot cover `volume`, the worst level still
+/// bounds every fill the current book can produce; the unfilled remainder is
+/// cancelled by the engine. An empty side falls back to the last trade.
+pub fn market_protection_price(
+    side: OrderSide,
+    volume: Fixed,
+    levels: &[DepthLevel],
+    last_trade: Option<Fixed>,
+    price_tick: Fixed,
+) -> Option<Fixed> {
+    let mut levels: Vec<DepthLevel> = levels
+        .iter()
+        .copied()
+        .filter(|level| level.price > Fixed::ZERO && level.volume > Fixed::ZERO)
+        .collect();
+    levels.sort_by(|a, b| match side {
+        OrderSide::Buy => a.price.cmp(&b.price),
+        OrderSide::Sell => b.price.cmp(&a.price),
+    });
+
+    let mut remaining = volume.max(Fixed::ZERO);
+    let mut reference = None;
+    for level in &levels {
+        reference = Some(level.price);
+        remaining = remaining.checked_sub(level.volume).unwrap_or(Fixed::ZERO);
+        if remaining <= Fixed::ZERO {
+            break;
+        }
+    }
+    let reference = reference
+        .or(last_trade)
+        .filter(|price| *price > Fixed::ZERO)?;
+    let buffer = reference
+        .checked_mul(MARKET_PROTECTION_BUFFER)
+        .unwrap_or(Fixed::ZERO)
+        .max(price_tick.max(Fixed::ZERO));
+    let protected = reference.saturating_add(buffer);
+    Some(if price_tick > Fixed::ZERO {
+        protected.ceil_to_multiple(price_tick)
+    } else {
+        protected
+    })
 }
 
 /// Whether the demo can model a linear perpetual for this symbol. The engine's
@@ -762,6 +816,73 @@ mod tests {
         let mut order = order(OrderSide::Buy, 0, 1, "0", "0");
         order.live = OrderType::Market;
         assert!(estimate_order_economics(&order, &symbol, Product::Spot, 1).is_none());
+    }
+
+    fn level(price: &str, volume: &str) -> DepthLevel {
+        DepthLevel {
+            price: price.parse().unwrap(),
+            volume: volume.parse().unwrap(),
+            orders: 1,
+        }
+    }
+
+    #[test]
+    fn market_protection_uses_the_worst_level_the_volume_can_reach() {
+        let asks = [level("1.1", "2"), level("1.111", "2")];
+        // Two units only need the first level; four units cross into the second.
+        assert_eq!(
+            "1.1011",
+            market_protection_price(
+                OrderSide::Buy,
+                "2".parse().unwrap(),
+                &asks,
+                Some("1.089".parse().unwrap()),
+                "0.0001".parse().unwrap(),
+            )
+            .unwrap()
+            .to_string()
+        );
+        assert_eq!(
+            "1.1122",
+            market_protection_price(
+                OrderSide::Buy,
+                "4".parse().unwrap(),
+                &asks,
+                Some("1.089".parse().unwrap()),
+                "0.0001".parse().unwrap(),
+            )
+            .unwrap()
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn market_protection_falls_back_to_the_last_trade_and_sells_use_bids() {
+        let tick: Fixed = "0.0001".parse().unwrap();
+        let last: Fixed = "1.089".parse().unwrap();
+        assert_eq!(
+            "1.0901",
+            market_protection_price(OrderSide::Buy, Fixed::from_units(4), &[], Some(last), tick)
+                .unwrap()
+                .to_string()
+        );
+        let bids = [level("1.095", "1"), level("1.09", "5")];
+        assert_eq!(
+            "1.0911",
+            market_protection_price(
+                OrderSide::Sell,
+                "4".parse().unwrap(),
+                &bids,
+                Some(last),
+                tick,
+            )
+            .unwrap()
+            .to_string()
+        );
+        assert!(
+            market_protection_price(OrderSide::Buy, Fixed::from_units(1), &[], None, tick)
+                .is_none()
+        );
     }
 
     #[test]

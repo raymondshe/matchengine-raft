@@ -139,9 +139,11 @@ balances. The desk therefore estimates what an order system following
 Estimates use exact `Fixed` arithmetic, round up to asset precision/lot, and are computed by the BFF
 from the replicated `SymbolConfig`, the order fields and the entered fee rates. The ticket preview
 uses the worse of the maker/taker rates for a restable limit order because it may rest or cross;
-market, IOC/FOK and stop tickets use the taker rate only. A market order with no price or stop
-price uses the last trade as its reference; without one it shows no estimate and a reason. Every
-figure is labelled a demo estimate — it is not engine state and the engine never enforces it.
+market, IOC/FOK and stop tickets use the taker rate only. A base-volume market order uses the worst
+visible level its size can sweep on the relevant side plus a 10 bps protection buffer as its
+reference; when that side is empty it falls back to the last trade, and without either it shows no
+estimate and a reason. A limit ticket never borrows a reference price. Every figure is labelled a
+demo estimate — it is not engine state and the engine never enforces it.
 
 **Perpetual overlay.** The **Perpetual** product is a demo-only linear quote-margined overlay that
 runs against the second engine's own book (BTC/USDT in `scripts/demo-pair.sh`). Buy opens a long,
@@ -185,7 +187,8 @@ this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
 When `ledgerAddr`/`--ledger-addr` is set for a spot target, the BFF calls `PlaceIntent` before the
 engine write, binds the returned engine sequence, leaves ordered event application to the ledger
 ingestor; a definite amend rejection releases its reserved delta, while a cancel stays pending until a
-terminal engine event. A transport/timeout keeps the hold and the durable intent and returns
+terminal engine event. An accepted amend binds the identity in the engine's `Amended` event, not the
+amend request's own sequence, so a same-price reduction keeps the resting sequence. A transport/timeout keeps the hold and the durable intent and returns
 `202 Accepted` with `intent_id` and `status_url`; poll `GET /demo/api/orders/{intent_id}?target=<target>`
 until the ledger reports a terminal or open state. Retry with the same `client_order_id`; never use a
 new key after a durable reserve. The ledger event ingestor must be running because it applies ordered

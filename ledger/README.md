@@ -55,12 +55,18 @@ the same `(user, target, client_key)` and identical terms returns the original i
 payload is rejected with `duplicate_client_key`. The engine submission is an idempotent outbox saga:
 
 1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
-   the same client key and appends `BindOrder` (accepted) or `RejectOrder` (definite failure);
+   the same client key and appends `BindOrder` (accepted) or `RejectOrder` (definite failure). An
+   amend binds the identity carried by the engine's `Amended` event: a same-price volume reduction
+   keeps the resting sequence, while a price move re-inserts under a new one. The amend request's
+   own `sequence` is never an order identity;
 2. `CancelIntent`/`AmendIntent` append their own outbox records; a cancel never releases the hold
    until the engine confirms a terminal event, and an amend reserves an increase before dispatch;
 3. `SettleFill` settles both order sides and fees in one entry, consumes the holds, advances
    `filled_volume`, releases a buy's price improvement when the order fills, and dedupes by
-   `(engine_id, log_index, ordinal)` with a payload hash;
+   `(engine_id, log_index, ordinal)` with a payload hash. A fill that exceeds its pre-trade hold
+   funds the shortfall from the owner's `available` balance first; only an insufficient available
+   balance is rejected (`insufficient_hold`). This keeps a market fill above its protection price
+   settling instead of stalling ingestion, and leaves an unfunded fill blocked for manual repair;
 4. unknown engine outcomes keep the hold; `ConfirmAmend`/`RejectAmend` release or apply the
    reserved delta only after the outcome is known.
 
@@ -84,10 +90,11 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `SettleBatch`; the ledger validates and posts, and clearing never writes balances directly.
   `cargo run --bin ingestor` is the reference stateless clearing/settlement worker: it talks gRPC to
   both the engine event stream and the ledger, and is safe to place behind a per-target lease.
-- **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, or a cursor older than
-  the retained engine window stops the page and is retried. The cursor does not advance, so the fill
-  cannot be lost. A reconciler/dispatcher must bind the missing order or repair the target before the
-  stream resumes.
+- **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
+  hold (the owner has no available balance for the shortfall), or a cursor older than the retained
+  engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
+  lost. A reconciler/dispatcher must bind the missing order, fund the account, or repair the target
+  before the stream resumes.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
@@ -340,9 +347,10 @@ wire-version cluster support yet.
 
 ## Dependency pins
 
-OpenRaft `0.10.0` is pinned exactly, together with `openraft-rt = "=0.10.0"` and
-`openraft-rt-tokio = "=0.10.0"`. A caret dependency picks 0.10.2 for the runtime crates and fails
-against the 0.10.0 APIs.
+OpenRaft `0.10.2` is pinned exactly, together with `openraft-rt = "=0.10.2"`,
+`openraft-rt-tokio = "=0.10.2"` and `openraft-legacy = { version = "=0.10.2", features = ["serde"] }`.
+The runtime and legacy crates must stay on the same release as the core crate; the 0.10.x
+sub-crates are not mix-and-match.
 
 ## Layout
 

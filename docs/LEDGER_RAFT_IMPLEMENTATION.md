@@ -185,10 +185,10 @@ variant that carries a versioned payload) before the first production deployment
 breaking command change as a coordinated cluster migration. Mixed-version log replay is not
 supported.
 
-**Dependency pin:** the ledger pins `openraft = "=0.10.0"`, `openraft-rt = "=0.10.0"` and
-`openraft-rt-tokio = "=0.10.0"`. A caret dependency resolves the runtime crates to 0.10.2, whose
-`watch` API is incompatible with OpenRaft 0.10.0. The engine's lockfile already has 0.10.0; the
-ledger's standalone workspace needs the explicit pins.
+**Dependency pin:** the ledger pins `openraft = "=0.10.2"`, `openraft-rt = "=0.10.2"`,
+`openraft-rt-tokio = "=0.10.2"` and `openraft-legacy = { version = "=0.10.2", features = ["serde"] }`.
+The runtime and legacy crates must stay on the same release as the core crate; the 0.10.x
+sub-crates are not mix-and-match. The engine and order system use the same pins.
 
 ---
 
@@ -196,7 +196,7 @@ ledger's standalone workspace needs the explicit pins.
 
 | MatchEngine piece | Path | Reuse mode | Notes |
 |---|---|---|---|
-| `openraft` dependency | `match_engine/Cargo.toml` | Copy the version pin (`0.10.0`, features `serde`, `type-alias`) | Keep the minor pinned; migration to 0.11 is deliberate |
+| `openraft` dependency | `match_engine/Cargo.toml` | Copy the exact version pins (`0.10.2`, features `serde`, `type-alias`, plus the matching runtime and legacy crates) | Pin exactly; a migration is deliberate and cluster-wide |
 | Type config macro | `src/lib.rs` | Copy/adapt | `LedgerCommand`/`LedgerResponse` |
 | `LogStore<C>` | `src/store/log_store.rs` | **Direct dependency** | Generic over `C`; verify the ledger entry meets `Clone + Send + 'static` |
 | WAL fsync/async settings | `LogStore::open_with_...`, `StorageConfig` | Adapt | Ledger default `always`; lab override |
@@ -512,6 +512,9 @@ Rules for the hot path:
   completed bind/reject/cancel/amend clears the lease. The engine's deterministic
   `intent:<id>`/`cancel:<id>`/`amend:<id>` ids and the ledger's idempotent commands remain the
   correctness barrier if a lease is lost or a worker crashes mid-call.
+- An amend binds the order identity carried by the engine's `Amended` event, never the amend
+  request's own `sequence`: a same-price volume reduction keeps the resting sequence, while a price
+  move re-inserts under a new one.
 - Unknown result → retry with backoff; never release on timeout.
 - The engine dedupe window caveat from the parent design applies; alert/quarantine before a stuck
   intent can outlive it.
@@ -748,7 +751,8 @@ the benchmark is stable.
 - Implemented: `SettleFill`/`SettleBatch` for both maker and taker, fees/rebates, partial fills and
   event-id dedupe; gRPC `StreamEvents` and JSON `/events` ingestion; a replicated cursor; sequence
   indexing; block-and-retry on unknown fill sequences, overflowed notional/fees and an expired cursor;
-  CL1 in-process sink and CL2 ledger-client settlement.
+  a fill-time hold shortfall funded from the owner's available balance (an unfunded shortfall still
+  blocks); CL1 in-process sink and CL2 ledger-client settlement.
 - Open: a separate clearing policy service, an explicit quarantine/dead-letter store (the current
   worker blocks and retries the same page), and PostgreSQL projector + reconciliation.
 

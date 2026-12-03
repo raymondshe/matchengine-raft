@@ -6,7 +6,7 @@ git history — check out an earlier `TODO.md` from git for the full record
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
 state.
 
-**Current baseline.** The engine runs OpenRaft 0.10.0 with a segmented WAL, snapshot v11, exact
+**Current baseline.** The engine runs OpenRaft 0.10.2 with a segmented WAL, snapshot v11, exact
 18-scale `Fixed` values, the full v11 order-type set with STP and asset-aware fees, a replicated
 event log, local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or
 cluster trades one symbol; multi-symbol isolation is deployment-level. The control plane manages
@@ -51,7 +51,7 @@ lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane re
 validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab runs engine `k8s-nats-arm64-v9`, ledger `arm64-v20`, BFF `arm64-v23` and
+ledger restart. The lab runs engine `k8s-nats-arm64-v10`, ledger `arm64-v23`, BFF `arm64-v26` and
 control plane `operator-v121`; all six desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
 nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
 claim/lease, ledger follower reads and engine follower reads/event streams implemented. The
@@ -171,9 +171,76 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `503` until that shard is started. The lab does not set `MATCHENGINE_HTTP_WRITES=0` yet, although
   the BFF was verified to use gRPC only. The ingestor follows leader Service pod restarts, but a
   bare leadership change can pin its channel; reconnect-on-`failed_precondition` is part of #37's
-  remaining hardening.
+  remaining hardening. The v23 roll exposed one startup edge: an ingestor whose first
+  `EventsStatus` call hits a refused engine gRPC port exits instead of retrying (target 11 exited
+  once and k8s restarted it), so the initial status fetch should back off. The outbox dispatcher
+  also still needs the BFF's rejected-event check: a `Rejected` event with `error: None` must
+  reject a submit/amend rather than bind or confirm it.
 
 ## History
+
+- **2026-12-03 — OpenRaft 0.10.2 rolled out to the OrbStack lab.**
+  Stop-the-world, because mixed 0.10.0/0.10.2 peers are unsupported: paused
+  `OrderSystem/orders`, shut down all six symbols, paused `LedgerService/ledger-ha`
+  (voters and workers to zero), scaled the operator to zero and patched the images
+  while no engine was running. Engine shards moved to
+  `matchengine-raft:k8s-nats-arm64-v10`, the ledger voters/ingestor/dispatcher to
+  `matchengine-ledger:arm64-v21` and the BFF to
+  `matchengine-order-system:arm64-v24`; `fx-eu-02` remains `Reserved` and only had
+  its image metadata patched. The supervisor shard (`fx-sup-01`) keeps its pods
+  after its last child symbol stops, so it was scaled to zero explicitly before the
+  swap. Restored the operator, unpaused the ledger (`3/3` voters, leader elected),
+  started all six symbols and unpaused the order system. Every shard is `Ready`, the
+  ledger is `Ready 3/3` and the BFF is `Ready 1/1`; the books reopened at the
+  pre-upgrade sequences (eurusd 23715, gbpusd 2860287, eurgbp 211, nzdusd 6, eurchf
+  9, btcusdt 8832). A eurusd place/cancel smoke test settled end to end (rested
+  23715, cancelled 23716, intent `cancelled` with the hold released). The
+  pre-existing target-13 stall at `InsufficientHold` (event 6350755:1) was
+  repaired later the same day; see the target-13 entry above.
+
+- **2026-12-03 — Target-13 ledger stall repaired.**
+  Two defects combined. A market buy reserved only at the last-trade protection
+  price, so fills at 1.1/1.111 exceeded the hold; the ledger now funds a fill-time
+  shortfall from the owner's available balance and rejects only when that balance
+  is also short. Separately, the BFF and the outbox dispatcher bound an amended
+  order to the amend request's own sequence instead of the identity in the
+  engine's `Amended` event, so four buy-5-at-1.1 makers (2859947, 2860045,
+  2860143, 2860241) had no ledger sequence for their fills. Fixed both binders
+  to follow the `Amended` event (a same-price reduction keeps the resting
+  sequence; a price move binds the new one) and rebound the four existing
+  intents through the console action. Rolled the ledger from `arm64-v21` to
+  `arm64-v22` (shortfall top-up) then `arm64-v23` (dispatcher amend identity)
+  and the BFF to `arm64-v26`; target 13 caught up from `6350755:0` to the tail,
+  all four makers and the original taker settled, and a depth-priced market-buy
+  sweep plus a same-price amend/cancel test settled with the cursor current.
+  The events after the catch-up were deduped cancel retries, not skipped fills.
+
+- **2026-12-03 — OpenRaft 0.10.2 migration.**
+  Upgraded the engine, ledger, order system, market-data service and fuzz crate from `0.10.0` to
+  `0.10.2`, pinning `openraft`, `openraft-rt`, `openraft-rt-tokio` and the new `openraft-legacy`
+  dependency exactly. The unary gRPC append mirror now uses the serde
+  `openraft_legacy::network_v1::AppendEntriesResponse`; follower reads carry the separate no-op and
+  committed log IDs required by the 0.10.2 linearizer. Updated the snapshot-cursor test to accept a
+  follower that installs the snapshot and immediately applies the post-snapshot tail. Engine 359,
+  ledger 55, order-system 58, market-data 162 and control-plane 270 tests pass, plus the 1.89 MSRV
+  checks and the nightly fuzz check. A 0.10.0 release binary's snapshot + WAL re-opened under 0.10.2
+  and served the recovered book. This is a coordinated cluster upgrade; mixed 0.10.0/0.10.2
+  followers are not supported.
+
+- **2026-12-03 — Archify diagrams refreshed at HEAD.**
+  Updated the five tracked `docs/*.html` Archify artifacts against revision
+  `8ed6108`: the Kubernetes diagram now covers LedgerService, the embedded
+  ledger console, six ledger targets and order-system start/pause; the
+  order/clearing diagram records all six ledger-enforced targets while keeping
+  clearing/projector design-only; the engine and thread diagrams record wire
+  v7, follower-linearizable reads and EventService; the historical-bars diagram
+  was regenerated at the current revision. The runtime topology was rebuilt from the
+  older four-node candidate as a three-voter cluster (quorum 2/3, fsync-every-append)
+  and checked in as `docs/matchengine-raft-runtime.html`, replacing the four-voter
+  `docs/matchengine-raft-runtime.png`. The matching PNG exports were regenerated
+  from the final HTML through the Viewer's own PNG export; the architecture export keeps
+  its legacy `matchengine-raft.png` filename. All finalize validate/deliver/check/
+  browser-check gates passed; visual route review remains advisory.
 
 - **2026-12-03 — Order-system start/pause in the control plane.**
   Added `POST /api/v1/order-systems/{name}/start` and `/pause`. Pause scales

@@ -14,7 +14,6 @@ use openraft::errors::Infallible;
 use openraft::errors::decompose::DecomposeResult;
 use openraft::metrics::RaftDataMetrics;
 use openraft::metrics::RaftServerMetrics;
-use openraft::raft::linearizable_read::ReadLogId;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -25,12 +24,18 @@ use crate::network::admission::AdmissionStatus;
 use crate::network::grpc::metrics::TransportMetricsSnapshot;
 use crate::network::read_policy::ReadPath;
 
-/// Serializable representation of linearizer data for follower reads
+/// Serializable representation of linearizer data for follower reads.
+///
+/// Openraft 0.10.2 keeps the no-op and committed log IDs separate so a
+/// follower can rebuild the exact read boundary. Both belong to the leader
+/// that authorized the read; the follower waits for the maximum of the two.
+/// This is an internal wire payload; changing its fields requires upgrading
+/// every voter together.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinearizerData {
     pub node_id: MatchEngineNodeId,
-    /// Serializes transparently as a `LogId`.
-    pub read_log_id: ReadLogId<MatchEngineTypeConfig>,
+    pub noop_log_id: LogIdOf<MatchEngineTypeConfig>,
+    pub committed: Option<LogIdOf<MatchEngineTypeConfig>>,
     pub applied: Option<LogIdOf<MatchEngineTypeConfig>>,
 }
 
@@ -215,8 +220,9 @@ pub async fn get_linearizer(app: Data<MatchEngineApp>) -> actix_web::Result<impl
         Ok(lin) => {
             let data = LinearizerData {
                 node_id: *lin.node_id(),
-                read_log_id: *lin.read_log_id(),
-                applied: lin.applied().cloned(),
+                noop_log_id: *lin.noop_log_id(),
+                committed: lin.committed().copied(),
+                applied: lin.applied().copied(),
             };
             Ok(data)
         }

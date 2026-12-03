@@ -88,10 +88,11 @@ black boxes, no hidden state and no guessing about what the engine did.
 This project extends the
 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv) with
 persistent storage, a gRPC transport and a live market-data path. The software architecture is
-shown first, followed by the runtime architecture with the four-voter engine cluster, the
+shown first, followed by the runtime architecture with the three-voter engine cluster, the
 order-desk tier shared by user ID, and the market-data fan-out. For an interactive, source-linked
 view of the engine internals, open the
-[interactive architecture diagram](./docs/matchengine-raft-architecture.html).
+[interactive architecture diagram](./docs/matchengine-raft-architecture.html); the
+[interactive runtime diagram](./docs/matchengine-raft-runtime.html) covers the deployment topology.
 
 <p align="center"><strong>Software architecture</strong></p>
 
@@ -102,10 +103,10 @@ view of the engine internals, open the
 <p align="center"><strong>Runtime architecture</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft-runtime.png" alt="Four-voter match engine runtime with order-desk and market-data tiers" width="1000">
+  <a href="./docs/matchengine-raft-runtime.html"><img src="./docs/matchengine-raft-runtime.png" alt="Three-voter match engine runtime with order-desk and market-data tiers" width="1000"></a>
 </p>
 
-<p align="center"><em>Four-voter engine cluster, order-desk tier shared by user ID, and the leader-gated Aeron feed fanned out to stateless market-data instances.</em></p>
+<p align="center"><em>Three-voter engine cluster (quorum 2/3), order-desk tier shared by user ID, and the leader-gated Aeron feed fanned out to stateless market-data instances.</em></p>
 
 Peer-to-peer Raft RPCs, the trusted-service `MatchEngineApi`, and the `EventService` stream use gRPC
 on `port + 1000`. The public application and management JSON API stays on the `--http-addr`

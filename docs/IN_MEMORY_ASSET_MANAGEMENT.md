@@ -237,11 +237,15 @@ stop-market uses a protection price/budget. A stop that is cancelled before trig
 hold like any other order.
 
 **Caveat:** the engine has no `max_quote_spend`/protection field for a true market or stop-market
-child. If the book moves beyond the protection price, the engine will still fill it and the hold may
-be insufficient. For a hard guarantee, submit a limit (or stop-limit) at the protection price
-instead of a market order, or treat the excess as a documented risk event and top up/quarantine.
-This is the same limitation §6.6 of `FEE_DEDUCTION.md` records; the ledger does not silently cap an
-engine fill it cannot bound.
+child. If the book moves beyond the protection price, the engine will still fill it. The order
+system now sizes a base-volume market buy from the worst visible book level it can sweep plus a
+10 bps protection buffer (and falls back to the last trade only when that side is empty), so the
+hold covers the visible book rather than the last print. For a hard guarantee, submit a limit (or
+stop-limit) at the protection price instead of a market order. If a fill still exceeds the hold, the
+ledger funds the shortfall from the owner's `available` balance at settlement and rejects only when
+that balance is also insufficient; an unfunded fill remains blocked for manual repair. This is the
+same limitation §6.6 of `FEE_DEDUCTION.md` records; the ledger does not silently cap an engine fill
+it cannot bound.
 
 A hold may need two components:
 

@@ -82,9 +82,10 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 ## 🏗️ 架构
 
 本项目扩展了 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv)，
-增加了持久化存储、gRPC 传输和实时行情链路。下面是软件架构，以及四投票成员引擎集群、按用户 ID
+增加了持久化存储、gRPC 传输和实时行情链路。下面是软件架构，以及三投票成员引擎集群、按用户 ID
 共享的订单系统层和行情分发的运行时架构。可交互、带源码引用的引擎内部架构见
-[交互式架构图](./docs/matchengine-raft-architecture.html)。
+[交互式架构图](./docs/matchengine-raft-architecture.html)，部署拓扑见
+[交互式运行时架构图](./docs/matchengine-raft-runtime.html)。
 
 <p align="center"><strong>软件架构</strong></p>
 
@@ -95,10 +96,10 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 <p align="center"><strong>运行时架构</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft-runtime.png" alt="四节点撮合引擎运行时与订单、行情演示层" width="1000">
+  <a href="./docs/matchengine-raft-runtime.html"><img src="./docs/matchengine-raft-runtime.png" alt="三节点撮合引擎运行时与订单、行情演示层" width="1000"></a>
 </p>
 
-<p align="center"><em>四投票成员引擎集群、按用户 ID 共享的订单系统层，以及 leader-gated Aeron feed 分发到无状态行情实例。</em></p>
+<p align="center"><em>三投票成员引擎集群（quorum 2/3）、按用户 ID 共享的订单系统层，以及 leader-gated Aeron feed 分发到无状态行情实例。</em></p>
 
 Raft 节点间 RPC 使用 gRPC，端口为 HTTP 端口 + 1000；公共应用和管理 API 仍在 `--http-addr` 上，
 Raft RPC 不属于 HTTP JSON API。
