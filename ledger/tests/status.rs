@@ -94,8 +94,19 @@ async fn health_ready_and_metrics_report_the_raft_state() {
         .unwrap();
     wait_for_leader(&raft).await;
 
-    let ready = fetch(status.addr, "/ready").await;
-    assert!(ready.contains("200 OK"), "{ready}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ready = loop {
+        let ready = fetch(status.addr, "/ready").await;
+        if ready.contains("200 OK") {
+            break ready;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ledger did not become ready: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(ready.contains("applied="), "{ready}");
     raft.client_write(LedgerCommand::Deposit {
         user: 7,
         asset: 1,

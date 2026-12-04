@@ -160,8 +160,18 @@ async fn ready(State(state): State<Arc<ConsoleState>>) -> Response {
     let metrics = state.raft.metrics().borrow_watched().clone();
     let applied = metrics.last_applied.map_or(0, |id| id.index);
     let last = metrics.last_log_index.unwrap_or(0);
-    if metrics.current_leader.is_some() && applied >= last {
-        (StatusCode::OK, "ready\n").into_response()
+    // Readiness is a liveness signal, not an apply barrier. Requiring
+    // `applied == last` made a voter unready whenever a write was in flight,
+    // which flapped the Service endpoints and the operator's roll gate under
+    // any sustained load. Reads already carry a `min_seq` barrier that waits
+    // for local apply or redirects to the leader, so a known leader plus an
+    // applied state machine is the right check.
+    if metrics.current_leader.is_some() && metrics.last_applied.is_some() {
+        (
+            StatusCode::OK,
+            format!("ready applied={applied} last={last}\n"),
+        )
+            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
