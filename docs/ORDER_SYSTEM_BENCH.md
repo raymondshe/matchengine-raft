@@ -487,7 +487,9 @@ Method: `fortio load` in a `fortio/fortio` pod in `match-eu-1`, 10 s per step,
 keep-alive, `POST http://<orders ClusterIP>:24300/demo/api/orders` with
 `X-Demo-Action: submit`, IOC buy at 1.2 for user 9001 / target `eurusd`.
 Ledger `matchengine-ledger:arm64-v38`, wire 6, every-append fsync (durable
-default), three voters, one BFF replica (1 CPU limit).
+default), three voters, one BFF replica (1 CPU limit). The sweep ran while the
+dispatcher was draining the previous 128-way burst, so the ledger leader was
+also serving binds; treat the rates as conservative.
 
 | Concurrency | Orders/s | p50 ms | p99 ms |
 |---:|---:|---:|---:|
@@ -514,8 +516,11 @@ symbol config in the BFF or adding replicas.
 The 128-concurrency burst created ~180k intents faster than the dispatcher
 could execute them, which exposed and fixed the quarantine policy described in
 [`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md#quarantine-must-not-punish-a-burst).
-Execution is still one engine write and one ledger bind per outbox record; that
-is the next slice.
+Execution is still one engine write and one ledger bind per outbox record: the
+dispatcher drained the backlog at roughly **20-25 orders/s** here, because each
+write waits on the engine shard's every-append WAL fsync (`walFsync: every` in
+the lab). Coalescing a claimed page into one engine `Batch` and one
+`BindOrders` entry is the next slice and the largest remaining execution win.
 
 ## Still open
 
