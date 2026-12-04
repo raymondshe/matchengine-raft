@@ -55,11 +55,19 @@ lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane re
 validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab runs engine `k8s-nats-arm64-v11`, ledger `arm64-v31`, BFF `arm64-v31`,
-market-data `history-arm64-v25`, terminal `arm64-v12` and control plane `operator-v122`; all six
+ledger restart. The lab runs engine `k8s-nats-arm64-v11`, ledger `arm64-v39` (wire 6), BFF
+`arm64-v37`, market-data `history-arm64-v25`, terminal `arm64-v12` and control plane
+`operator-v126`; all six
 desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
 nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
 claim/lease, ledger follower reads and engine follower reads/event streams implemented. The
+ledger API coalesces concurrent `Submit`s into one Raft `Batch` entry (wire 6), so one WAL
+append/fsync covers every write that queued behind the in-flight one; placement measured
+220/844/2,795/4,244/6,752 orders/s at C=1/8/32/64/128 in-cluster with every-append fsync, and
+8,907/s with two BFF replicas (details in `docs/ORDER_SYSTEM_BENCH.md` and
+`docs/QUEUE_OF_QUEUES.md`). Execution is still one engine write and one ledger bind per outbox
+record and drains at ~20-25 orders/s against the lab engine's every-append fsync (#41b); batch
+apply still clones the full state for atomicity (#41a). The
 current state machine is still in-memory with full-state snapshots; #43 tracks the durable
 storage/partitioning work needed for large user and asset counts. Not yet implemented: a separate
 clearing policy service, PostgreSQL
@@ -112,7 +120,7 @@ the previous top 10: #1a–#1e (P0 auth, partial), #45c (partial), #43a (partial
 | 9 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
 | 10 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
 
-Next lab-verifiable pieces: **#14c, #20b, #13b, #37b, #39b, #39d, #43b, #18b**.
+Next lab-verifiable pieces: **#14c, #20b, #13b, #37b, #39b, #39d, #43b, #18b**, then the measured ledger follow-ups **#41b, #41a, #41e**.
 Re-rank after each round; the full backlog is below.
 
 **Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45c/#43a/#45d/#38a/#40a (P1),
@@ -217,10 +225,11 @@ optional umbrellas.
 - **#18d (open)** — Multi-host, TLS/auth capacity run. Done when one run covers multiple hosts with authentication enabled.
 
 **#41 — ledger performance (P2)**
-- **#41a (open)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Done when batch apply no longer clones the full state.
-- **#41b (in progress)** — Server-side submit coalescing is implemented (wire 6 `Batch`: concurrent `Submit`s share one Raft entry, 64-way test in `tests/submit_batch.rs`, counters `ledger_submit_batches`/`ledger_submit_commands`). Remaining: a client-side `PlaceIntents`/`SubmitBatch` RPC, batch cancel, and dispatcher-side engine `Batch`/`BindOrders` coalescing. Done when batch entry keeps one Raft entry per batch on both the placement and execution paths.
+- **#41a (open, measured)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Batch apply clones the full state per page, so a 445k-order/363k-outbox state allocates ~1 GB per engine event page, pins both CPU workers and the apply lock, and starves the status listener. A reset (fresh cell) was the only cleanup after the 2026-12-04 burst. Done when batch apply no longer clones the full state and a large-state soak keeps apply lock hold time bounded.
+- **#41b (in progress)** — Server-side submit coalescing is implemented and deployed (wire 6 `Batch`: concurrent `Submit`s share one Raft entry, 64-way test in `tests/submit_batch.rs`, counters `ledger_submit_batches`/`ledger_submit_commands`; live gRPC `PlaceIntent` 8,010/s at C=64 with every-append fsync, +15% over one-entry-per-write). Remaining: a client-side `PlaceIntents`/`SubmitBatch` RPC, batch cancel, and dispatcher-side engine `Batch`/`BindOrders` (+`FinishOrders`) coalescing. Done when batch entry keeps one Raft entry per batch on both the placement and execution paths.
 - **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
-- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`.
+- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`; run it on a fresh cell (or after #41a/#41e) so the per-page state clone does not dominate the result.
+- **#41e (open)** — Terminal/quarantined record pruning or tombstones. The 2026-12-04 burst left 325k quarantined intents and 445k orders in the lab; a reset was the only cleanup, and the retained state is what made #41a pathological. Done when closed/quarantined records can be pruned without breaking outbox idempotency or requiring a manual cell wipe.
 
 **#7 — supply-chain and namespace hardening (P1)**
 - **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
@@ -287,13 +296,51 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   split-brain drill.
 - **Ledger lab (#37):** the lab cell is `LedgerService/ledger-ha`; `ledger-ha.yaml` is the static
   bootstrap fallback and `ledger-ha-lab.yaml` adds OrbStack node/pod access. Current images are
-  ledger `arm64-v31` and BFF `arm64-v31`. Remaining: rerun the full three-voter leader-kill matrix;
-  set `MATCHENGINE_HTTP_WRITES=0`; add ingestor initial-`EventsStatus` backoff and
-  reconnect-on-`failed_precondition`. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` targets
-  return `503` until that shard starts. The v31 rollout and live close-only/place/cancel evidence
-  are in History.
+  ledger `arm64-v39` (wire 6) and BFF `arm64-v37`. Remaining: rerun the full three-voter
+  leader-kill matrix; set `MATCHENGINE_HTTP_WRITES=0`; add ingestor initial-`EventsStatus` backoff
+  and reconnect-on-`failed_precondition`. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` targets return `503` until that shard
+  starts. The v31 rollout and live close-only/place/cancel evidence are in History; the coalescer
+  and quarantine/readiness fixes are in the 2026-12-04 entries there.
 
 ## History
+
+- **2026-12-04 — ledger submit coalescing and placement throughput (#41b).**
+  The ledger API `Submit` handler now enqueues into a bounded 4,096-slot `mpsc`; one writer task
+  drains up to 128 already-queued commands into a single `client_write(LedgerCommand::Batch)`, so
+  one WAL append/fsync covers every write that arrived behind the in-flight one. Apply recurses
+  through `LedgerState::apply`, so each sub-command keeps its own sequence and response and the
+  gRPC server returns the sub-response. Wire envelope 6 appends `Batch` (snapshot 6 unchanged);
+  only a new leader writes a `Batch`, so a followers-first roll is safe. `/metrics` exposes
+  `ledger_submit_batches`/`ledger_submit_commands`; `tests/submit_batch.rs` proves 64 concurrent
+  placements coalesce into <16 entries with per-caller sequence/response, and
+  `state::tests::batch_applies_each_command_with_its_own_sequence` covers apply. Live gRPC
+  `PlaceIntent` on the lab leader with every-append fsync: 61.6 / 1,889 / 5,047 / 8,010 intents/s
+  at C=1/8/32/64 (C=64 +15% over one write per entry) and 16,258/s at C=256. In-cluster BFF
+  placement (fortio, direct Service, IOC): 220/844/2,795/4,244/6,752 orders/s at C=1/8/32/64/128,
+  8,907/s with two BFF replicas. The earlier 465 orders/s baseline was bounded by the starved
+  single ingress controller (100m CPU request, ~800 rps on a trivial endpoint) plus the
+  per-append fsync. Rolled ledger `arm64-v38`; design and measurements in
+  `docs/QUEUE_OF_QUEUES.md` and `docs/ORDER_SYSTEM_BENCH.md`.
+
+- **2026-12-04 — outbox quarantine gate, ledger readiness and cell reset.**
+  A 128-concurrency placement burst exposed three faults. (1) The dispatcher quarantined any
+  Pending record 100k ledger sequences behind the head, which destroyed ~325k healthy queued
+  intents that no dispatcher had ever written; quarantine now requires a prior replicated claim
+  (`ClaimOutbox` increments `OutboxRecord.attempts`, returned as the pre-claim count) and a
+  never-claimed stale record is dispatched normally. (2) `/ready` required
+  `applied >= last_log`, so a voter flapped unready whenever a write was in flight and the API
+  Service and operator roll gate flapped with it; readiness is now a known leader plus an applied
+  state machine (reads keep the `min_seq` barrier). (3) `Raft::new` replays the retained WAL
+  before the status listener binds, and the 1 s liveness probe killed a voter mid-replay; voters
+  now carry a 10-minute `/health` startup probe. The renderer/API also reject a whitespace-joined
+  image reference, after a `LedgerService.spec.image` corrupted into three newline-joined
+  digests produced `InvalidImageName` voters. The 445k-order / 325k-quarantined state made every
+  `ApplyEngineEvents` page clone ~1 GB and pinned the apply lock, so the disposable cell was reset
+  (StatefulSet + PVCs under a paused operator), reseeded (users 0-2 six assets, 9001 EUR/USD) and
+  the BFF restarted to clear its pre-wipe `last_seq` read barrier. Rolled ledger `arm64-v39`,
+  operator `v125`/`v126`; place → dispatch → cancel smoke test passes, 3/3 ready, 0 pending, 0
+  quarantined. Follow-ups: #41a (copy-on-write batch apply), #41e (prune terminal/quarantined
+  records), #41b (dispatcher batching).
 
 - **2026-12-04 — per-target ingestor Lease and HPA (#39a).**
   Added a Kubernetes `coordination.k8s.io/v1` Lease guard to the ingestor: each target's Deployment
