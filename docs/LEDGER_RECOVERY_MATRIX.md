@@ -33,6 +33,24 @@ cargo test --lib store::state_machine
 - `dispatch_e2e::committed_place_intent_is_dispatched_and_bound_once` also covers two concurrent
   dispatcher replicas claiming exactly one record.
 
+## Lab failover check (2026-12-04)
+
+Deleting the elected ledger voter (`kubectl delete pod ledger-ha-2`, leader id 2) while the
+order path was live exercised the client's cached leader address. The dispatcher and BFF are
+leader-aware; a replicated leader hint carries the voter's pod address, and a replaced pod gets a
+new IP. A read that failed against the dead cached leader with `Unavailable` used to keep the
+stale address until the process restarted (observed after a roll: one intent stayed pending for
+minutes). `dcfc775` treats a transport status as a cache miss, drops the leader and retries the
+configured Service endpoint, which re-resolves.
+
+Result of the live check: two baseline IOC placements executed, the leader pod was deleted, then
+eight more IOC placements over 16 s **all returned `202` and executed as `cancelled`** (latency
+52-103 ms, elevated by the election, no failures). The dispatcher pod was the same before and
+after (`restartCount` 0) and logged no `poll failed` or retention warnings. User 9001 ended with
+0 held. This is lab evidence, not a `cargo test`; the unit test
+`client::tests::leader_cache_survives_a_redirect_but_not_a_transport_failure` pins the cache
+behavior.
+
 ## Boundaries
 
 - The dispatcher-crash case simulates the crash by writing the deterministic `intent:<id>` order
