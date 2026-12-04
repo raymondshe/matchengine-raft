@@ -11,7 +11,14 @@ use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 
-const SUPERVISOR_ADDR: &str = "127.0.0.1:39090";
+fn shifted(port: u16) -> u16 {
+    port.checked_add(crate::common::port_offset())
+        .expect("supervisor test port exceeds 65535")
+}
+
+fn test_addr(base: u16) -> String {
+    format!("127.0.0.1:{}", shifted(base))
+}
 
 fn temp_dir() -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -59,8 +66,8 @@ fn write_processes(path: &std::path::Path, processes: &[(&str, u16)]) {
             json!({
                 "name": name,
                 "slot": slot,
-                "httpPort": port,
-                "raftPort": port + 1000,
+                "httpPort": shifted(*port),
+                "raftPort": shifted(*port + 1000),
             })
         })
         .collect();
@@ -82,8 +89,8 @@ fn write_processes_with_market_data(
             let mut process = json!({
                 "name": name,
                 "slot": slot,
-                "httpPort": port,
-                "raftPort": port + 1000,
+                "httpPort": shifted(*port),
+                "raftPort": shifted(*port + 1000),
             });
             if let Some(market_data) = market_data {
                 process["marketData"] = market_data.clone();
@@ -182,9 +189,9 @@ async fn changing_market_data_restarts_only_the_affected_child() {
     let config = dir.join("processes.json");
     let engine = script(&dir);
     write_processes(&config, &[("alpha", 39191), ("beta", 39192)]);
-    let addr = "127.0.0.1:39190";
+    let addr = test_addr(39190);
 
-    let mut supervisor = start_supervisor(&dir, &config, &engine, addr, &[]).await;
+    let mut supervisor = start_supervisor(&dir, &config, &engine, &addr, &[]).await;
     let client = Client::builder()
         .timeout(crate::common::wait_secs(2))
         .build()
@@ -192,7 +199,7 @@ async fn changing_market_data_restarts_only_the_affected_child() {
     assert!(
         wait_for(
             &client,
-            addr,
+            &addr,
             &["alpha", "beta"],
             crate::common::wait_secs(10)
         )
@@ -212,7 +219,7 @@ async fn changing_market_data_restarts_only_the_affected_child() {
 
     let market_data = json!({
         "channel": "aeron:udp?endpoint=239.1.2.1:24001|ttl=1",
-        "dir": "/dev/shm/test-alpha",
+        "dir": dir.join("market-data").display().to_string(),
         "embedded": true,
         "heartbeatMs": 1000,
         "statusEvery": 10,
@@ -264,8 +271,9 @@ async fn adding_a_process_does_not_restart_existing_children() {
     let config = dir.join("processes.json");
     let engine = script(&dir);
     write_processes(&config, &[("alpha", 39101)]);
+    let supervisor_addr = test_addr(39090);
 
-    let mut supervisor = start_supervisor(&dir, &config, &engine, SUPERVISOR_ADDR, &[]).await;
+    let mut supervisor = start_supervisor(&dir, &config, &engine, &supervisor_addr, &[]).await;
     let client = Client::builder()
         .timeout(crate::common::wait_secs(2))
         .build()
@@ -274,7 +282,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
     assert!(
         wait_for(
             &client,
-            SUPERVISOR_ADDR,
+            &supervisor_addr,
             &["alpha"],
             crate::common::wait_secs(10)
         )
@@ -292,7 +300,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
     assert!(
         wait_for(
             &client,
-            SUPERVISOR_ADDR,
+            &supervisor_addr,
             &["alpha", "beta"],
             crate::common::wait_secs(10)
         )
@@ -323,7 +331,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
     assert!(
         wait_for(
             &client,
-            SUPERVISOR_ADDR,
+            &supervisor_addr,
             &["beta"],
             crate::common::wait_secs(10)
         )
@@ -392,7 +400,7 @@ async fn wait_for_restart(
 
 #[tokio::test]
 async fn max_processes_rejects_excess_children() {
-    const ADDR: &str = "127.0.0.1:39091";
+    let addr = test_addr(39091);
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");
@@ -403,7 +411,7 @@ async fn max_processes_rejects_excess_children() {
         &dir,
         &config,
         &engine,
-        ADDR,
+        &addr,
         &["--max-processes", "1", "--restart-base-ms", "100"],
     )
     .await;
@@ -413,11 +421,11 @@ async fn max_processes_rejects_excess_children() {
         .unwrap();
 
     assert!(
-        wait_for(&client, ADDR, &["alpha"], crate::common::wait_secs(10)).await,
+        wait_for(&client, &addr, &["alpha"], crate::common::wait_secs(10)).await,
         "alpha did not start"
     );
     sleep(Duration::from_millis(300)).await;
-    let body = status(&client, ADDR).await.expect("status");
+    let body = status(&client, &addr).await.expect("status");
     let running: Vec<&str> = body["running"]
         .as_array()
         .unwrap()
@@ -443,7 +451,7 @@ async fn max_processes_rejects_excess_children() {
 
 #[tokio::test]
 async fn crashed_child_restarts_with_a_backoff_count() {
-    const ADDR: &str = "127.0.0.1:39092";
+    let addr = test_addr(39092);
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");
@@ -454,7 +462,7 @@ async fn crashed_child_restarts_with_a_backoff_count() {
         &dir,
         &config,
         &engine,
-        ADDR,
+        &addr,
         &[
             "--restart-base-ms",
             "100",
@@ -471,7 +479,7 @@ async fn crashed_child_restarts_with_a_backoff_count() {
         .unwrap();
 
     assert!(
-        wait_for(&client, ADDR, &["alpha"], crate::common::wait_secs(10)).await,
+        wait_for(&client, &addr, &["alpha"], crate::common::wait_secs(10)).await,
         "alpha did not start"
     );
     assert!(
@@ -484,7 +492,7 @@ async fn crashed_child_restarts_with_a_backoff_count() {
     }
     let (new_pid, restarts) = wait_for_restart(
         &client,
-        ADDR,
+        &addr,
         "alpha",
         old_pid as u32,
         crate::common::wait_secs(10),
@@ -503,8 +511,8 @@ async fn crashed_child_restarts_with_a_backoff_count() {
 
 #[tokio::test]
 async fn startup_stops_orphans_from_a_killed_supervisor() {
-    const FIRST_ADDR: &str = "127.0.0.1:39093";
-    const SECOND_ADDR: &str = "127.0.0.1:39094";
+    let first_addr = test_addr(39093);
+    let second_addr = test_addr(39094);
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");
@@ -512,7 +520,7 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
     write_processes(&config, &[("alpha", 39131)]);
     let extra = ["--restart-base-ms", "100"];
 
-    let mut first = start_supervisor(&dir, &config, &engine, FIRST_ADDR, &extra).await;
+    let mut first = start_supervisor(&dir, &config, &engine, &first_addr, &extra).await;
     let client = Client::builder()
         .timeout(crate::common::wait_secs(2))
         .build()
@@ -520,7 +528,7 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
     assert!(
         wait_for(
             &client,
-            FIRST_ADDR,
+            &first_addr,
             &["alpha"],
             crate::common::wait_secs(10)
         )
@@ -542,7 +550,7 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
         "the child should outlive a SIGKILLed supervisor"
     );
 
-    let mut second = start_supervisor(&dir, &config, &engine, SECOND_ADDR, &extra).await;
+    let mut second = start_supervisor(&dir, &config, &engine, &second_addr, &extra).await;
     let start = Instant::now();
     let mut replacement = None;
     while start.elapsed() < Duration::from_secs(15) {
