@@ -636,14 +636,27 @@ impl LedgerClient {
         &self,
         status: tonic::Status,
     ) -> Result<LedgerApiClient<Channel>, ClientError> {
-        if !Self::is_not_leader(&status) {
-            return Err(ClientError::Status(status));
+        if Self::is_not_leader(&status)
+            && let Some(addr) = Self::leader_hint(&status).1
+        {
+            let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+            return Ok(api_client(endpoint.connect_lazy()));
         }
-        let Some(addr) = Self::leader_hint(&status).1 else {
-            return Err(ClientError::Status(status));
-        };
-        let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
-        Ok(api_client(endpoint.connect_lazy()))
+        // A leader that was replaced can fail with Unavailable/Unknown and no
+        // redirect metadata. The cached client is then pinned to a pod IP that
+        // no longer exists, so drop it and retry once against the configured
+        // seed endpoint (a Service DNS name, which re-resolves on reconnect).
+        if matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::Cancelled
+                | tonic::Code::Unknown
+                | tonic::Code::DeadlineExceeded
+        ) {
+            self.clear_leader().await;
+            return Ok(self.inner.clone());
+        }
+        Err(ClientError::Status(status))
     }
 
     /// Returns the leader hint from a redirect/status, if present.
@@ -681,4 +694,38 @@ fn endpoint(uri: &str) -> Result<Endpoint, ClientError> {
 /// Re-exported for callers that build commands from a wire payload.
 pub fn command_from_wire(bytes: &[u8]) -> Result<LedgerCommand, WireError> {
     decode_command(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn leader_cache_survives_a_redirect_but_not_a_transport_failure() {
+        let client = LedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+
+        // A follower's not-leader status carries the leader address; the read
+        // fallback follows it without touching the cache.
+        let mut redirect = tonic::Status::failed_precondition("not leader");
+        redirect
+            .metadata_mut()
+            .insert("leader-addr", "http://127.0.0.1:3".parse().unwrap());
+        let hinted = client.redirect_leader(redirect).await.unwrap();
+        drop(hinted);
+
+        // A replaced leader pod fails without redirect metadata. The cached
+        // client must be dropped so the next call retries the seed endpoint
+        // (Service DNS) instead of the dead pod IP forever.
+        let dead = api_client(endpoint("http://127.0.0.1:2").unwrap().connect_lazy());
+        *client.leader.write().await = Some(LeaderClient { client: dead });
+        let fallback = client
+            .redirect_leader(tonic::Status::unavailable("leader pod replaced"))
+            .await
+            .expect("a transport failure must fall back to the seed");
+        drop(fallback);
+        assert!(
+            client.leader.read().await.is_none(),
+            "the dead leader must be evicted from the cache"
+        );
+    }
 }
