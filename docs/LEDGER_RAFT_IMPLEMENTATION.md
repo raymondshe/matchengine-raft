@@ -649,9 +649,13 @@ The former single-voter `ledger.yaml` cell has been removed. The image is
   `FailedPrecondition`/leader hint, so the client re-reads the leader.
 - `--status-addr 0.0.0.0:7102` serves `/health`, `/ready` and `/metrics` over plain HTTP for the
   kubelet probes and Prometheus-style scrapes; no sidecar is required. `/ready` requires a known
-  leader and an applied log at least as new as the durable tail; `/health` only requires the Raft
-  core to be running. `/metrics` exports the Raft term/log/applied/snapshot/leader/voters/state
-  plus the state-machine `ledger_seq`, O(1) balance-row/hold/order/outbox counts and active
+  leader and an applied state machine; it deliberately does **not** require the applied index to
+  equal the last log index, because that made a voter unready whenever a write was in flight and
+  flapped the Service endpoints and the operator's roll gate under load. Reads already carry a
+  `min_seq` barrier that waits for local apply or redirects to the leader. `/health` only requires
+  the Raft core to be running. `/metrics` exports the Raft term/log/applied/snapshot/leader/voters/state
+  plus the state-machine `ledger_seq`, O(1) account-row/hold/order counts, an O(outbox)
+  pending/quarantined/oldest-lag scan (status scrapes only) and the active
 outbox-lease count. The
   listener is plaintext like the API and stays behind the cell NetworkPolicy.
 - Live OrbStack validation (2026-12-02, `matchengine-ledger:arm64-v5`/`v6`): ordinal 0 bootstrapped the
