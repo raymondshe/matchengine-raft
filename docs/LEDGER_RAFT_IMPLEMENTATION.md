@@ -658,6 +658,9 @@ The former single-voter `ledger.yaml` cell has been removed. The image is
   pending/quarantined/oldest-lag scan (status scrapes only) and the active
 outbox-lease count. The
   listener is plaintext like the API and stays behind the cell NetworkPolicy.
+  `Raft::new` replays the retained log before the listener binds, so the rendered
+  voter carries a `/health` startup probe with a 10-minute budget; without it a
+  large-WAL restart is killed by the 1 s liveness probe before it can catch up.
 - Live OrbStack validation (2026-12-02, `matchengine-ledger:arm64-v5`/`v6`): ordinal 0 bootstrapped the
   3-voter group; the seed through the `ledger-ha` Service redirected to the leader; a rolling
   `OnDelete` restart of all three voters one at a time preserved the account (`BTC 16`, `seq 8`),
