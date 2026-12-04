@@ -1571,17 +1571,40 @@ surviving archive or an operator reconciliation.
 
 The ledger decodes its snapshot and replays the retained WAL tail at startup. A sustained write
 flood can exhaust a 512 MiB voter, and all voters then enter `CrashLoopBackOff`/`OOMKilled`, which
-the console surfaces as `503` because the pinned console Service has no ready endpoint.
+the console surfaces as `503` because the pinned console Service has no ready endpoint. Voters
+carry a 10-minute `/health` startup probe so the 1 s liveness probe cannot kill a slow replay;
+`Raft::new` replays before the status listener binds.
 
 1. Stop the writers: pause the `OrderSystem` and scale the ledger workers off
    (`spec.workers.ingestor: false`, `dispatcher: false`), or scale the BFF to zero.
 2. Raise the voter budget (`resources.requests.memory: 1Gi`, `limits.memory: 4Gi` is the lab
    default) and restart the voters. Do not let workers add entries while they replay.
 3. If the retained log still cannot be replayed within the budget, reset the disposable cell:
-   pause the `LedgerService`, force-delete the three pods and their PVCs, unpause with workers off,
-   wait for `3/3`, clear all engine books while ingestion is off, re-enable workers with
-   `startAtTail`, seed user balances, then unpause the BFF. Only do this for a lab/demo cell; it
-   discards committed ledger state.
+   pause the `LedgerService` and both workers, scale the operator to zero (so it cannot recreate the
+   StatefulSet mid-wipe), delete the StatefulSet and its per-voter `data-<name>-N` PVCs, then scale
+   the operator back up. Only ordinal 0 `--init`s; the other two join with empty stores. Wait for
+   `3/3` and `/ready` on every voter, restart every order BFF (its cached `last_seq` otherwise
+   fails reads with `ledger seq N is below min_seq M`), seed user balances, then re-enable the
+   workers with `startAtTail`. Engine books keep their old orders unless they are cleared while
+   ingestion is off; the fresh cursors start at the engine tail either way. Only do this for a
+   lab/demo cell; it discards committed ledger state.
+
+   ```sh
+   kubectl -n match-eu-1 patch ledgerservice ledger-ha --type merge \
+     -p '{"spec":{"workers":{"dispatcher":false,"ingestor":false}}}'
+   kubectl -n match-control scale deploy/match-operator --replicas=0
+   kubectl -n match-eu-1 delete sts ledger-ha --cascade=foreground
+   kubectl -n match-eu-1 delete pvc data-ledger-ha-0 data-ledger-ha-1 data-ledger-ha-2
+   kubectl -n match-control scale deploy/match-operator --replicas=2
+   # wait for 3/3, then seed:
+   kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
+     --addr ledger-ha.match-eu-1.svc.cluster.local:7100 \
+     seed --users 0-2 --fund BTC=10 --fund USDT=1000000 --fund GBP=1000000 \
+     --fund USD=1000000 --fund EUR=1000000 --fund NZD=1000000 --fund CHF=1000000
+   kubectl -n match-eu-1 rollout restart deploy/orders
+   kubectl -n match-eu-1 patch ledgerservice ledger-ha --type merge \
+     -p '{"spec":{"workers":{"dispatcher":true,"ingestor":true}}}'
+   ```
 4. Check `http://ledger.match-eu-1.example/console/` and `/console/api/node` until `ready` is true
    and `lastAppliedIndex` catches `lastLogIndex`.
 
