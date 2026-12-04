@@ -317,9 +317,12 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     );
 
     // A Pending record that outlives the dispatcher's safe sequence window is
-    // quarantined instead of retried: the engine dedupe key may have been
-    // evicted, so a retry could duplicate the order. The hold stays reserved
-    // and the intent becomes Unknown for operator reconciliation.
+    // quarantined instead of retried: this is the engine-submission eviction
+    // case. The engine dedupe key may have been evicted, so a retry could
+    // duplicate the order. The dispatcher first looks up `submission:<key>`;
+    // this intent was never written, so the definite miss quarantines it. The
+    // hold stays reserved and the intent becomes Unknown for operator
+    // reconciliation.
     let mut stale_order = Order::new(
         OrderSide::Buy,
         Fixed::from_units(90),
@@ -453,6 +456,11 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
             .unwrap()
             .is_ok()
     );
+    // Simulate a dispatcher crash after the engine write but before its bind:
+    // the engine already has the deterministic `intent:60` order, while the
+    // ledger still shows PendingSubmit. The recovery dispatcher must find the
+    // retained engine submission and bind its original sequence rather than
+    // writing a second order.
     let direct = engine_client
         .write(&MatchEngineRequest::Place {
             order: recovered_order,
@@ -512,6 +520,11 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
             .filter(|order| order.sequence == direct_sequence)
             .count(),
         "lookup recovery must not place a duplicate engine order"
+    );
+    assert_eq!(
+        0,
+        recovery.run_once().await.unwrap(),
+        "the recovered record must not be dispatched again"
     );
 
     // The retention monitor is the backup for a stopped ingestor: a cursor

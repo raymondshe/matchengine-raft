@@ -1362,9 +1362,21 @@ status 7102, one ingestor per `spec.targets` entry reading `EventService.StreamE
 Services, PDB, NetworkPolicy and workers; it rolls stale voters one at a time, followers first.
 The dispatcher claims records with a short leader-only lease (`--worker-id`, `--lease-ms`); replicas
 may be scaled, and an expired or failed claim is retried with the same deterministic engine id.
-Keep the ingestor at one replica per target until a per-target ingestion lease exists: the cursor is
-safe across duplicates, but a second worker only adds duplicate gRPC reads. The OrbStack lab also
-applies `ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no broad node CIDR.
+Each ingestor target is Lease-guarded: the operator renders one
+`coordination.k8s.io/v1` Lease per target (`<cell>-ingestor-<target>`), a per-cell
+ServiceAccount/Role/RoleBinding, and one HPA per target Deployment. The HPA owns the Deployment
+scale (`minReplicas: 1`, `maxReplicas` from `workers.ingestorMaxReplicas`, default 3; CPU target
+`workers.ingestorCpuPercent`, default 70). The Lease holder reads pages and advances the cursor;
+standby replicas log `lease held by another worker; paused` and take over after expiry or release.
+Check the holders and the HPA:
+
+```sh
+kubectl -n match-eu-1 get leases | grep ledger-ha-ingestor
+kubectl -n match-eu-1 get hpa | grep ledger-ha-ingestor
+```
+
+The OrbStack lab also applies `ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no
+broad node CIDR.
 `ledger-ha.yaml` remains as a static bootstrap/fallback and must not be applied to a cell already
 managed by the `LedgerService` CR. The former single-voter `ledger.yaml` cell has been removed.
 Build the image from the repository root (the crate path-depends on `match_engine`); bump the tag
@@ -1449,9 +1461,9 @@ ingress controller.
 
 An ingestor that hits a fatal page error (expired cursor, overflow, invalid event or unexpected
 ledger response) stops without advancing and writes a replicated close-only gate for its target. An
-unknown fill sequence is retried for a 5 s bind grace first, because the inline BFF binds the engine
-sequence in a separate ledger entry immediately after the engine write; only a still-unbound fill
-after the grace is fatal. The dispatcher independently checks each cursor against the engine window
+unknown fill sequence is retried for a 5 s bind grace first, because the dispatcher (or the inline
+migration path) binds the engine sequence in a separate ledger entry immediately after the engine
+write; only a still-unbound fill after the grace is fatal. The dispatcher independently checks each cursor against the engine window
 every `--retention-interval-ms` (default 5 s), so a stopped ingestor does not leave the target open.
 New `PlaceIntent`/`AmendIntent` calls then fail with `ledger_rejected: target_closed`; cancels still
 work. Unbound lifecycle events (`Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired`,
@@ -1476,11 +1488,11 @@ kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
 ```
 
-Rapid successive amends can still hit `amend_mismatch`: the inline BFF confirms an amend in the
-ledger immediately after the engine write, while the ingestor applies the engine's `Amended` event
-asynchronously. A later confirmed amend can therefore make an intermediate event look stale. The
-replay driver waits 0.6 s after each amend; a serialized confirm/ingest or per-order engine
-watermark is tracked as **#45g**.
+Rapid successive amends can still hit `amend_mismatch`: the dispatcher (or the inline migration
+path) confirms an amend in the ledger immediately after the engine write, while the ingestor applies
+the engine's `Amended` event asynchronously. A later confirmed amend can therefore make an
+intermediate event look stale. The replay driver waits 0.6 s after each amend; a serialized
+confirm/ingest or per-order engine watermark is tracked as **#45g**.
 
 A dispatcher Pending Submit that falls more than `--quarantine-after-seqs` (default 100,000)
 sequences behind first asks the engine for its retained `submission:<intent-key>` record. If the
@@ -1496,24 +1508,44 @@ must advance past the tail the ingestor started at once the first enforced order
 `Location` header (`GET /demo/api/orders/{intent_id}?target=<target>`) until it reports `open`,
 `partially_filled`, `filled` or `cancelled`.
 
+The BFF uses ledger-only entry for every target with `ledgerAddr`: it never submits an order to the
+engine itself, and the dispatcher is the sole engine writer. `--order-entry inline` is the
+migration fallback. The same mutations are available through a borrowed, unsigned Binance-style
+`/api/v3/*` subset (`order`, `openOrders`, `account`, `exchangeInfo`, `time`); the demo account is
+selected with `userId` and no HMAC signature is checked. It does not call Binance or use Binance
+credentials. Query and cancel by `origClientOrderId` derive the ledger intent from the same client
+key:
+
+```sh
+curl -s -X POST http://127.0.0.1:24300/api/v3/order \
+  -d 'symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=100&newClientOrderId=demo-1&userId=7'
+curl -s 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
+curl -s -X DELETE 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
+```
+
 ### Event archive and ledger resync
 
 The `events_bridge` archive is the out-of-band repair source for a cursor that has outlived the
-engine's retained event window. Build the image and apply the per-target reference manifest:
+engine's retained event window. The manifest deploys one archive per engine target (11–16), each
+with its own PVC, cursor and append-only JSONL file:
 
 ```sh
 docker build --platform linux/arm64 \
   -f match_engine/docker/events_bridge.Dockerfile \
-  -t matchengine-events-bridge:arm64-v1 .
-kubectl apply -f k8s_control_plane/deploy/event-archive-eurusd.yaml
-kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=match-events-archive
-kubectl -n match-eu-1 exec event-archive-eurusd-<pod> -- sh -c 'ls -l /archive'
+  -t matchengine-events-bridge:arm64-v2 .
+kubectl apply -f k8s_control_plane/deploy/event-archives.yaml
+kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=match-events-archive -o wide
+kubectl -n match-eu-1 exec event-archive-gbpusd-<pod> -- \
+  curl -s localhost:9300/metrics
 ```
 
 The bridge follows the engine leader, fsyncs the JSONL, then advances `--cursor` atomically. Keep
-the PVC. One process per engine target is intentional: copy the manifest and change the name,
-`--engine`, `--engine-id`, output and cursor paths. The archive is at-least-once and deduped by
-`event_id`; a crash may replay one page.
+the PVC. One process per engine target is intentional; the archive is at-least-once and deduped by
+`event_id`, so a crash may replay one page. Each pod exposes `/metrics`, `/health` and `/ready` on
+port `9300`; Prometheus scrapes the `match-events-archive` job and alerts on `up == 0`,
+`events_bridge_retention_gap`, cursor lag above 100k log indices and an archive file that stops
+growing while the engine tail advances. A restart resumes from the saved cursor; a retention-gap
+exit (code 2) requires the resync procedure below.
 
 After a `CursorExpired`/close-only incident, copy the archive into a ledger pod, dry-run it, apply
 it, and verify the cursor before reopening:

@@ -59,8 +59,10 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
    terminal, recording the engine sequence and finishing in one entry) or `RejectOrder` (definite
    failure). An application rejection is a `Rejected` event with `error` unset (FOK unfillable,
    post-only crossing, amend_would_cross); the dispatcher rejects the submit/amend instead of
-   binding or confirming it, matching the inline BFF. A new record is deferred for `--grace-ms`
-   (default 2 s) and the dispatcher re-reads the order's outbox state before dispatching; completed
+   binding or confirming it, matching the inline BFF. Ledger-only entry dispatches immediately
+   (`--grace-ms 0`, default); `--grace-ms` remains for a migration-era inline BFF. `run_once` checks
+   the pending page before appending a replicated claim, so an idle worker does not write a Raft
+   entry every poll. The dispatcher re-reads the order's outbox state before dispatching; completed
    outbox history is capped at 4,096. A Submit that falls `--quarantine-after-seqs` (default
    100,000) behind the applied head first looks up `submission:<intent-key>` on the engine; a
    retained record is bound to its original sequence without another write. A definite miss is
@@ -105,16 +107,17 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. An unknown sequence gets a short (5 s) bind grace first: the inline BFF binds the engine
-  sequence in a separate ledger entry just after the engine write, so the ingestor can observe the
-  fill first; a normal late bind retries successfully instead of closing the symbol. Any fatal page
+  lost. An unknown sequence gets a short (5 s) bind grace first: the dispatcher binds the engine
+  sequence in a separate ledger entry just after the engine write (the inline migration path does
+  the same from the BFF), so the ingestor can observe the fill first; a normal late bind retries
+  successfully instead of closing the symbol. Any fatal page
   error that remains after that grace (unknown fill still unbound, expired cursor, overflow,
   invalid event, or an unexpected ledger response) writes the replicated close-only gate for that
   target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
   open-target` reopens it only after reconciliation. A reconciler/dispatcher must bind the missing
   order, fund the account, or repair the target before the stream resumes.
-- **Amend ordering.** The BFF confirms an amend immediately after the engine write, while the
-  ingestor applies the engine's `Amended` event asynchronously. Rapid successive amends on one
+- **Amend ordering.** The dispatcher confirms an amend after the engine write, while the ingestor
+  applies the engine's `Amended` event asynchronously. Rapid successive amends on one
   order can therefore outrun ingestion and make an intermediate event look stale (`amend_mismatch`).
   The replay driver pauses after each amend; a serialized confirm/ingest or per-order engine
   watermark is tracked as **#45g**.
@@ -227,6 +230,13 @@ cargo run --bin ingestor -- \
   --ledger-addr 127.0.0.1:27000 \
   --engine-addr 127.0.0.1:21001 --engine-id 1 --target 1
 
+# Kubernetes: one Lease per target (<name>-<target>) with an HPA-managed
+# Deployment. Omit --lease-name for single-worker mode.
+cargo run --bin ingestor -- \
+  --ledger-addr 127.0.0.1:27000 \
+  --engine-addr 127.0.0.1:21001 --engine-id 1 --target 1 \
+  --lease-name ledger-ha-ingestor --lease-ttl-secs 15 --lease-renew-ms 5000
+
 # Crash-recovery dispatcher (one mapping per ledger target; use the same
 # ledgerTarget that the BFF sends in PlaceIntent):
 cargo run --bin dispatcher -- \
@@ -244,6 +254,10 @@ cargo run --bin ledger-cli -- --addr 127.0.0.1:27000 \
 `ledger-cli seed` reads each account first and only deposits the shortfall, so a re-run after a
 partial seed converges instead of double-crediting. The external reference is derived from
 `(user, asset, target, current)`, which also makes a retried deposit idempotent.
+
+The crash/eviction acceptance matrix (submission/event eviction, ledger restart during
+close-only/quarantine, dispatcher crash between engine write and bind, and archive resync) is in
+[`docs/LEDGER_RECOVERY_MATRIX.md`](../docs/LEDGER_RECOVERY_MATRIX.md).
 
 ## Scaling and durable storage
 
@@ -294,8 +308,28 @@ three `ledger-ha` voters (API 7100, Raft 7101, status 7102, one `local-path` PVC
 ingestor per target (`ledger-ha-ingestor-11` btcusdt, `-12` eurusd, `-13` gbpusd, `-14` eurgbp,
 `-15` nzdusd, `-16` eurchf) with `--start-at-tail`, and one `ledger-ha-dispatcher`. A target may
 address a packed or supervisor shard; the ingestor follows the current leader for `StreamEvents`
-and the dispatcher follows `ForwardToLeader` on writes. The base policy has no broad node CIDR; the OrbStack lab also applies
-`ledger-ha-lab.yaml`. The manager exposes `/api/v1/ledger-services` (list/create, detail,
+and the dispatcher follows `ForwardToLeader` on writes. The base policy has no broad node CIDR; the
+OrbStack lab also applies `ledger-ha-lab.yaml`.
+
+### Per-target ingestor Lease and HPA
+
+Each ingestor Deployment has a `coordination.k8s.io/v1` Lease named
+`<ledger-cell>-ingestor-<target>` (for example `ledger-ha-ingestor-13`). The operator renders a
+per-cell `ServiceAccount`, `Role` and `RoleBinding` with `get/create/update/patch` on `leases`;
+the pod mounts that token. `--lease-name` enables the guard and `--lease-identity` defaults to the
+pod name (`HOSTNAME`). Only the holder reads engine pages and advances the ledger cursor; a
+standby replica waits for the Lease to expire or be released, then acquires it. The guard is
+advisory: the ledger cursor is committed in the same Raft entry as the postings, so a brief
+overlap is idempotent.
+
+The renderer adds one HPA per target Deployment (`<deployment>-hpa`) with `minReplicas: 1`,
+`maxReplicas` from `workers.ingestorMaxReplicas` (default 3) and CPU utilization
+`workers.ingestorCpuPercent` (default 70). The HPA does not reset on the operator's reconcile
+because ingestor Deployments omit `spec.replicas`; the HPA owns the scale. Set
+`ingestorMaxReplicas: 1` to disable standby replicas, or omit `--lease-name` outside Kubernetes
+for the original single-worker mode.
+
+The manager exposes `/api/v1/ledger-services` (list/create, detail,
 manifests, scale, upgrade, image inventory) and the GUI **ledger** view. The static
 `ledger-ha.yaml` is a bootstrap/fallback only and must not be applied to a CR-managed cell. The
 former single-voter `ledger.yaml` cell has been removed. The image is

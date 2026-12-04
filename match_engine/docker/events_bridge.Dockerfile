@@ -3,10 +3,10 @@
 # Build from the repository root:
 #   docker build --platform linux/arm64 \
 #     -f match_engine/docker/events_bridge.Dockerfile \
-#     -t matchengine-events-bridge:arm64-v1 .
+#     -t matchengine-events-bridge:arm64-v2 .
 #
 # Run one process per engine target. The deployment manifest is
-# k8s_control_plane/deploy/event-archive-eurusd.yaml.
+# k8s_control_plane/deploy/event-archives.yaml.
 
 # syntax=docker/dockerfile:1
 

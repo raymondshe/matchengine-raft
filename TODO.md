@@ -101,18 +101,18 @@ the previous top 10: #1a–#1e (P0 auth, partial), #45c (partial), #43a (partial
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
-| 1 | #45e | #45 | P1 | Func/Data | Crash/eviction matrix: engine submission/event eviction, ledger restart, dispatcher crash and archive resync | open | yes | Done when each case asserts no duplicate/skip and a clean cursor. |
-| 2 | #45f | #45 | P1 | Data/Ops | Fleet archive coverage and continuity | open | yes | One archive per engine target, cursor/line-growth monitoring and a bridge-window alert. |
-| 3 | #39a | #39 | P1 | Ops/HA | Per-target ingestor lease/HPA | open | yes | Done when the ingestor scales without duplicate cursor work. |
-| 4 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
-| 5 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
-| 6 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
-| 7 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
-| 8 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
-| 9 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
-| 10 | #45g | #45 | P1 | Func/Data | Amend confirm/ingest ordering | open | yes | Done when a rapid amend burst on one order ingests without closing the target. |
+| 1 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
+| 2 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
+| 3 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
+| 4 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
+| 5 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
+| 6 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
+| 7 | #45g | #45 | P1 | Func/Data | Amend confirm/ingest ordering | open | yes | Done when a rapid amend burst on one order ingests without closing the target. |
+| 8 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 9 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 10 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
 
-Next lab-verifiable pieces: **#7b, #7c, #14b, #14c, #20b, #13b, #37b, #39b, #39d, #43b**.
+Next lab-verifiable pieces: **#14c, #20b, #13b, #37b, #39b, #39d, #43b, #18b**.
 Re-rank after each round; the full backlog is below.
 
 **Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45c/#43a/#45d/#38a/#40a (P1),
@@ -166,8 +166,8 @@ optional umbrellas.
 **#45 — retention boundaries and recovery (P1)**
 - **#45c (open)** — Engine/ledger reconciliation report: compare engine open orders/stops with ledger non-terminal intents and holds; report orphan engine orders, stale intents and hold/volume mismatches. Done when a seeded mismatch produces a deterministic diff and a clean book produces none.
 - **#45d (open)** — Ledger backup/verify/restore drill: snapshot trigger/export or PVC snapshot, checksum, restore into a scratch cell, compare accounts/orders/cursors. Done when a restore matches the source state hash.
-- **#45e (open)** — Crash/eviction matrix: engine submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync. Done when each case asserts no duplicate/skip and a clean cursor.
-- **#45f (open)** — Fleet archive coverage and continuity: one archive per engine target, cursor/line-growth monitoring, and an alert when a bridge falls outside the engine window. Done when all six desks report a tail and a bridge restart resumes without a gap.
+- **#45e (done)** — Crash/eviction matrix: submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync; see `docs/LEDGER_RECOVERY_MATRIX.md`.
+- **#45f (done)** — Fleet archive coverage and continuity: six per-target archives (`event-archives.yaml`), cursor/line-growth Prometheus metrics and alerts. Live: all six report `lag_events 0` / `retention_gap 0`; a gbpusd pod restart resumed from the saved cursor and advanced 302 more events without a gap.
 - **#45g (open)** — Amend confirm/ingest ordering: rapid successive amends can confirm ahead of the ingestor and produce `amend_mismatch`. Done when a burst of amends on one order ingests without closing the target (serialize confirm against the cursor or store a per-order engine watermark).
 
 **#43 — ledger scale and storage (P1)**
@@ -194,11 +194,12 @@ optional umbrellas.
 - **#37b (open)** — Per-target clearing lease and HPA. Done when two replicas share a target safely and scale without duplicate engine calls.
 - **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
 - **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on ledger v31/BFF v31.
-- **#37e (open)** — Engine-write ownership decision: document and choose between the inline BFF write and a ledger-outbox single writer (or the hybrid where the BFF enqueues and waits). Done when the handoff/ordering contract is recorded and the chosen path is explicit.
-- **#37f (open)** — Single-writer/hybrid engine submission: make the ledger outbox/dispatcher the only engine writer for enforced orders, with the BFF enqueue-and-wait or `202` fallback. Done when one ledger-enforced order has exactly one engine writer and the bind/ingest race is removed.
+- **#37e (done)** — Engine-write ownership decision: `docs/ENGINE_WRITE_OWNERSHIP.md` chooses the ledger-outbox single writer with a BFF enqueue-and-wait/202 handoff; the inline BFF mutation path is migration-only.
+- **#37f (done)** — Ledger-only order entry: the BFF defaults to `PlaceIntent`/`CancelIntent`/`AmendIntent` for targets with `ledgerAddr`, waits for the dispatcher bind/terminal state or returns `202`, and the dispatcher is the sole engine writer. `--order-entry inline` is the migration fallback. It also exposes a borrowed Binance-style unsigned `/api/v3/*` subset mapped onto the same path. Acceptance: `order_system/src/ledger_order_entry_test.rs`.
+- **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
 
 **#39 — ledger Raft/Kubernetes hardening (P1)**
-- **#39a (open)** — Per-target ingestor lease/HPA. Done when the ingestor can scale without duplicate cursor work.
+- **#39a (done)** — Per-target ingestor lease/HPA: Kubernetes `coordination.k8s.io/v1` Lease per target (`<cell>-ingestor-<target>`), operator-rendered ServiceAccount/Role/RoleBinding, and one HPA per target (min 1, max 3, CPU 70) that owns the Deployment scale. Live: six Leases/HPAs; a 2-replica gbpusd target had one holder and one paused standby, and deleting the holder moved the Lease to the standby.
 - **#39b (open)** — Clearing-tier HPA. Done when the stateless clearing tier scales on CPU without changing settlement semantics.
 - **#39c (blocked on #38)** — Database-failover drill. Done when a projector DB failover preserves the checkpoint.
 - **#39d (open)** — Raft `read_index`/lease read-policy decision and benchmark. Done when the policy is chosen from measured data.
@@ -293,6 +294,73 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   are in History.
 
 ## History
+
+- **2026-12-04 — per-target ingestor Lease and HPA (#39a).**
+  Added a Kubernetes `coordination.k8s.io/v1` Lease guard to the ingestor: each target's Deployment
+  acquires `<cell>-ingestor-<target>` before reading pages, renews it every 5 s with a 15 s TTL,
+  and a losing worker pauses instead of duplicating cursor work. The operator renders a per-cell
+  ServiceAccount/Role/RoleBinding (`leases` get/create/update/patch), mounts the token only on
+  ingestors, and renders one HPA per target Deployment (`minReplicas: 1`, `maxReplicas` from
+  `ingestorMaxReplicas`, default 3; CPU `ingestorCpuPercent`, default 70). Ingestor Deployments omit
+  `spec.replicas` so the HPA owns the scale. Rolled operator/manager `operator-v123` and ledger
+  `arm64-v33`; all six targets show a Lease and HPA. Manual gbpusd scale to 2 left one holder and
+  one paused standby; deleting the holder moved the Lease to the standby. Ledger and
+  k8s-control-plane suites, clippy and fmt pass.
+
+- **2026-12-04 — fleet archive coverage (#45f).**
+  Deployed `k8s_control_plane/deploy/event-archives.yaml`: six per-target PVC/Deployment pairs and
+  the additive engine NetworkPolicy, image `matchengine-events-bridge:arm64-v2`. All six archives
+  report `lag_events 0` / `retention_gap 0` on `/metrics` and `/ready` 200. Prometheus now discovers
+  six `match-events-archive` targets (all `up`) and loads the four archive alerts
+  (`Down`, `RetentionGap`, `CursorLag`, `LineGrowthStalled`). A `gbpusd` pod restart resumed from
+  the saved cursor (`6,892,891 -> 6,893,193`, 136 events, no gap); a live GBPUSD market buy was
+  observed in the archive. The old `event-archive-eurusd` v1 Deployment was upgraded in place on
+  the retained PVC.
+
+- **2026-12-04 — borrowed exchange-style REST subset.**
+  The order BFF now serves an unsigned, local Binance-style `/api/v3/*` subset (`order`,
+  `openOrders`, `account`, `exchangeInfo`, `time`). It is a parameter/response adapter over the
+  ledger-only path, not a Binance client: no outbound Binance calls, credentials or SDK. Query and
+  cancel accept `orderId` or `origClientOrderId`; placement accepts the usual `newClientOrderId`,
+  `quantity`/`quoteOrderQty`, stop/iceberg fields and `newOrderRespType=FULL`. Signed auth is
+  tracked as #37g. The end-to-end test exercises place/query/cancel through this surface.
+
+- **2026-12-04 — ledger-only order entry (#37f).**
+  The order BFF now defaults to ledger-only mutation for targets with `ledgerAddr`: `place`,
+  `cancel`, `amend` and batch reserve through the ledger, wait for the replicated bind/terminal
+  state, and never submit the engine themselves. `--order-entry inline` (env
+  `ORDER_ENTRY_MODE=inline`, or per-target `"orderEntry":"inline"`) is the migration fallback.
+  The dispatcher now defaults to `--grace-ms 0` / `--poll-ms 25` and checks the local pending page
+  before appending a replicated `ClaimOutbox`, so ledger-only entry is prompt without an idle Raft
+  write stream. Added `order_system/src/ledger_order_entry_test.rs`, an end-to-end test with a real
+  ledger, dispatcher and engine: one placement produces exactly one engine order, a duplicate
+  client key returns the bound sequence without a second write, a same-price amend stays on the
+  resting sequence, and a cancel is dispatched by the worker. It also covers the borrowed
+  `/api/v3/*` place/query/cancel path. `order_system` 70 tests, ledger suite, clippy and fmt pass.
+  Rolled `matchengine-ledger:arm64-v32` (voters 3/3, dispatcher `grace=0 poll=25ms`) and
+  `matchengine-order-system:arm64-v33` (all six startup targets report `[ledger]`). Live GBPUSD:
+  a borrowed `POST /api/v3/order` filled at 1.122, a resting 1.00 buy appeared in `openOrders`, and
+  `DELETE /api/v3/order?origClientOrderId=live-2` removed it.
+
+- **2026-12-04 — engine-write ownership decision (#37e).**
+  Added `docs/ENGINE_WRITE_OWNERSHIP.md`: the order BFF will call only the ledger for mutations
+  (`PlaceIntent`/`CancelIntent`/`AmendIntent`), the ledger outbox/dispatcher is the sole engine
+  writer, and the BFF waits for the bound/terminal state or returns `202` with the intent location.
+  The document records the handoff sequence, failure rules, rejected alternatives and the #37f
+  implementation/acceptance plan. The existing inline BFF mutation path is migration-only; no BFF
+  behavior changed in this decision step.
+
+- **2026-12-04 — crash/eviction recovery matrix (#45e).**
+  Added `docs/LEDGER_RECOVERY_MATRIX.md` mapping each required case to its test and invariants.
+  Extended `single_node` with a close-only/quarantine/lease restart test: after a snapshot and
+  reopen, the gate, quarantined outbox, `Unknown` intent, hold, pending intent and replicated lease
+  survive; another worker cannot claim the live lease and the owner can renew it. Strengthened
+  `resync_e2e` with a second archive replay that leaves the cursor and state hash unchanged, and
+  made the dispatcher recovery test explicitly simulate a crash after the engine write but before
+  the bind (retained `intent:60` lookup, original sequence bound, no second engine order). The
+  existing quarantine test now documents the engine-submission-eviction lookup-miss path. Ledger
+  suite 48 lib + 7 single-node + dispatch/resync/ingest tests, clippy and fmt pass. No runtime
+  rollout was needed.
 
 - **2026-12-04 — durable/replicated outbox claim lease (#37a).**
   `ClaimOutbox` is now a Raft `LedgerCommand` instead of a leader-local mutation. The claim returns
@@ -410,7 +478,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `ledger-cli resync --archive ... --target ... --engine-id ... [--after] [--batch] [--dry-run]`,
   which submits `ApplyEngineEvents` pages and stops on the first rejection. Added
   `match_engine/docker/events_bridge.Dockerfile` and
-  `k8s_control_plane/deploy/event-archive-eurusd.yaml` (PVC, `Recreate` Deployment, additive engine
+  `k8s_control_plane/deploy/event-archives.yaml` (PVC, `Recreate` Deployment, additive engine
   NetworkPolicy) plus runbook/README instructions. Tests: archive cursor/dedup/batch reader and a
   real ledger API resync through the CLI binary, and a forced-gap e2e: a real engine with a
   three-event window evicts the first archived event after the ledger applied it, then

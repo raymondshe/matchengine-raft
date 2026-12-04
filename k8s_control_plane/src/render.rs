@@ -3239,7 +3239,7 @@ fn ledger_worker_deployment(
         MANAGED_BY.to_string(),
     );
     let resources = ledger_worker_resources(ctx);
-    json!({
+    let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": {
@@ -3287,6 +3287,111 @@ fn ledger_worker_deployment(
                 },
             },
         },
+    });
+    if role == "ingestor" {
+        // The HPA owns the scale subresource; the operator must not reset
+        // `replicas` to 1 on every reconcile. The Kubernetes Lease elects one
+        // active worker and leaves the extra replicas as hot standbys.
+        if let Some(spec) = deployment["spec"].as_object_mut() {
+            spec.remove("replicas");
+        }
+        if let Some(pod_spec) = deployment["spec"]["template"]["spec"].as_object_mut() {
+            pod_spec.insert("automountServiceAccountToken".to_string(), json!(true));
+            pod_spec.insert(
+                "serviceAccountName".to_string(),
+                json!(format!("{}-ingestor", ctx.name())),
+            );
+        }
+    }
+    deployment
+}
+
+fn ledger_ingestor_service_account(ctx: &LedgerCtx<'_>) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "ServiceAccount",
+        "metadata": {
+            "name": format!("{}-ingestor", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&ledger_meta_labels(ctx)),
+        },
+        "automountServiceAccountToken": true,
+    })
+}
+
+fn ledger_ingestor_role(ctx: &LedgerCtx<'_>) -> Value {
+    json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "Role",
+        "metadata": {
+            "name": format!("{}-ingestor-lease", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&ledger_meta_labels(ctx)),
+        },
+        "rules": [{
+            "apiGroups": ["coordination.k8s.io"],
+            "resources": ["leases"],
+            "verbs": ["get", "create", "update", "patch"],
+        }],
+    })
+}
+
+fn ledger_ingestor_role_binding(ctx: &LedgerCtx<'_>) -> Value {
+    let role = format!("{}-ingestor-lease", ctx.name());
+    json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "RoleBinding",
+        "metadata": {
+            "name": role,
+            "namespace": ctx.namespace,
+            "labels": labels_value(&ledger_meta_labels(ctx)),
+        },
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": role,
+        },
+        "subjects": [{
+            "kind": "ServiceAccount",
+            "name": format!("{}-ingestor", ctx.name()),
+            "namespace": ctx.namespace,
+        }],
+    })
+}
+
+fn ledger_ingestor_hpa(ctx: &LedgerCtx<'_>, deployment: &str, target: u64) -> Value {
+    let mut meta = ledger_worker_labels(ctx, "ingestor", Some(target));
+    meta.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    json!({
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {
+            "name": format!("{deployment}-hpa"),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&meta),
+        },
+        "spec": {
+            "scaleTargetRef": {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "name": deployment,
+            },
+            "minReplicas": 1,
+            "maxReplicas": ctx.service.spec.workers.ingestor_max_replicas.max(1),
+            "metrics": [{
+                "type": "Resource",
+                "resource": {
+                    "name": "cpu",
+                    "target": {
+                        "type": "Utilization",
+                        "averageUtilization": ctx.service.spec.workers.ingestor_cpu_percent.clamp(1, 100),
+                    },
+                },
+            }],
+        },
     })
 }
 
@@ -3303,6 +3408,9 @@ fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
     );
     let mut objects = Vec::new();
     if spec.workers.ingestor {
+        objects.push(ledger_ingestor_service_account(ctx));
+        objects.push(ledger_ingestor_role(ctx));
+        objects.push(ledger_ingestor_role_binding(ctx));
         for target in &spec.targets {
             let name = format!("{}-ingestor-{}", ctx.name(), target.target);
             let mut args = vec![
@@ -3314,6 +3422,8 @@ fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                 json!(target.engine_id.to_string()),
                 json!("--target"),
                 json!(target.target.to_string()),
+                json!("--lease-name"),
+                json!(format!("{}-ingestor", ctx.name())),
             ];
             if target.start_at_tail {
                 args.push(json!("--start-at-tail"));
@@ -3326,6 +3436,7 @@ fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                 "ingestor",
                 args,
             ));
+            objects.push(ledger_ingestor_hpa(ctx, &name, target.target));
         }
     }
     if spec.workers.dispatcher {
@@ -6083,15 +6194,61 @@ mod tests {
             .iter()
             .filter(|object| object["kind"] == "Deployment")
             .collect();
+        let ingestor = deployments
+            .iter()
+            .find(|deployment| deployment["metadata"]["name"] == "ledger-ha-ingestor-11")
+            .expect("ingestor deployment");
         assert!(
-            deployments
-                .iter()
-                .any(|deployment| deployment["metadata"]["name"] == "ledger-ha-ingestor-11")
+            ingestor["spec"].get("replicas").is_none(),
+            "the HPA owns the ingestor scale: {ingestor}"
         );
+        assert_eq!(
+            ingestor["spec"]["template"]["spec"]["serviceAccountName"],
+            "ledger-ha-ingestor"
+        );
+        assert_eq!(
+            ingestor["spec"]["template"]["spec"]["automountServiceAccountToken"],
+            true
+        );
+        let ingestor_args: Vec<&str> =
+            ingestor["spec"]["template"]["spec"]["containers"][0]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap())
+                .collect();
+        assert!(ingestor_args.contains(&"--lease-name"));
+        assert!(ingestor_args.contains(&"ledger-ha-ingestor"));
+
+        let hpa = object(&objects, "HorizontalPodAutoscaler");
+        assert_eq!(hpa["metadata"]["name"], "ledger-ha-ingestor-11-hpa");
+        assert_eq!(
+            hpa["spec"]["scaleTargetRef"]["name"],
+            "ledger-ha-ingestor-11"
+        );
+        assert_eq!(hpa["spec"]["minReplicas"], 1);
+        assert_eq!(hpa["spec"]["maxReplicas"], 3);
+        assert_eq!(
+            hpa["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            70
+        );
+
+        assert!(
+            objects
+                .iter()
+                .any(|object| object["kind"] == "ServiceAccount"
+                    && object["metadata"]["name"] == "ledger-ha-ingestor")
+        );
+        assert!(objects.iter().any(|object| object["kind"] == "Role"
+            && object["metadata"]["name"] == "ledger-ha-ingestor-lease"));
+        assert!(objects.iter().any(|object| object["kind"] == "RoleBinding"
+            && object["metadata"]["name"] == "ledger-ha-ingestor-lease"));
+
         let dispatcher = deployments
             .iter()
             .find(|deployment| deployment["metadata"]["name"] == "ledger-ha-dispatcher")
             .expect("dispatcher deployment");
+        assert_eq!(dispatcher["spec"]["replicas"], 1);
         let args: Vec<&str> = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
             .as_array()
             .unwrap()

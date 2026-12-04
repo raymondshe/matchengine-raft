@@ -9,6 +9,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -25,6 +27,8 @@ use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderSide as LedgerSide;
 use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::OrderView;
+use matchengine_ledger::types::OutboxKind;
+use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::asset_id;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -35,6 +39,11 @@ use matchengine_raft::order_book::VolumeUnit;
 use crate::freeze::OrderEconomics;
 use crate::freeze::Product;
 use crate::state::ApiError;
+
+/// BFF poll cadence while waiting for the dispatcher to commit an outcome.
+const OUTBOX_POLL: Duration = Duration::from_millis(10);
+/// Let the dispatcher's follow-up `BindOrder` land after `ConfirmAmend`.
+const AMEND_BIND_SETTLE: Duration = Duration::from_millis(25);
 
 pub struct LedgerEnforcement {
     client: LedgerClient,
@@ -266,19 +275,106 @@ impl LedgerEnforcement {
     }
 
     pub async fn order_by_sequence(&self, sequence: u64) -> Result<OrderIntent, ApiError> {
+        self.find_by_sequence(sequence).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                format!("no ledger intent for engine sequence {sequence}"),
+            )
+        })
+    }
+
+    /// Non-erroring sequence lookup for the Binance-compatible query.
+    pub async fn find_by_sequence(&self, sequence: u64) -> Result<Option<OrderIntent>, ApiError> {
         let view = self
             .client
             .order_by_sequence_shared_leader(self.target, sequence)
             .await
-            .map_err(ledger_client_error)?
-            .ok_or_else(|| {
+            .map_err(ledger_client_error)?;
+        Ok(view.map(|view| view.order))
+    }
+
+    /// Deterministic ledger order id for a Binance `newClientOrderId`. The BFF
+    /// stores the client key as the order id, so a query/cancel by
+    /// `origClientOrderId` can find the same intent without a second lookup
+    /// table. Zero means the client key could not be derived.
+    pub fn intent_id_for(&self, user: u64, client_order_id: &str) -> u128 {
+        client_key(user, self.target, Some(client_order_id)).unwrap_or(0)
+    }
+
+    /// Waits for the dispatcher to bind the submit outbox record. This is the
+    /// BFF's synchronous handoff in ledger-only mode: the dispatcher is the
+    /// only engine writer, and the BFF observes the committed outcome through
+    /// the replicated ledger state. A timeout returns the last view; the
+    /// caller turns a still-pending view into `202`.
+    pub async fn wait_for_submit(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        self.wait_for_outbox(order_id, OutboxKind::Submit, timeout)
+            .await
+    }
+
+    /// Waits for the dispatcher to finish a cancel or for the ingestor to
+    /// apply the terminal engine event.
+    pub async fn wait_for_cancel(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        self.wait_for_outbox(order_id, OutboxKind::Cancel, timeout)
+            .await
+    }
+
+    /// Waits for the dispatcher to confirm or reject a pending amend. An
+    /// accepted reprice is followed by a second `BindOrder`; callers re-read
+    /// after [`AMEND_BIND_SETTLE`] so the returned sequence is the amended
+    /// identity.
+    pub async fn wait_for_amend(
+        &self,
+        order_id: u128,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        self.wait_for_outbox(order_id, OutboxKind::Amend, timeout)
+            .await
+    }
+
+    async fn wait_for_outbox(
+        &self,
+        order_id: u128,
+        kind: OutboxKind,
+        timeout: Duration,
+    ) -> Result<OrderView, ApiError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let view = self.order(order_id).await?.ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
-                    "order_not_found",
-                    format!("no ledger intent for engine sequence {sequence}"),
+                    "intent_not_found",
+                    format!("ledger intent {order_id} disappeared"),
                 )
             })?;
-        Ok(view.order)
+            if !outbox_pending(&view, kind) || Instant::now() >= deadline {
+                return Ok(view);
+            }
+            tokio::time::sleep(OUTBOX_POLL).await;
+        }
+    }
+
+    /// Reads the intent once more after an accepted amend so the dispatcher's
+    /// follow-up bind is visible. This is best-effort: a same-price reduction
+    /// keeps the sequence and returns immediately; a reprice may take one
+    /// extra Raft entry.
+    pub async fn settle_amend(&self, order_id: u128) -> Result<OrderView, ApiError> {
+        tokio::time::sleep(AMEND_BIND_SETTLE).await;
+        self.order(order_id).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "intent_not_found",
+                format!("ledger intent {order_id} disappeared"),
+            )
+        })
     }
 
     pub async fn cancel_intent(&self, order_id: u128) -> Result<(), ApiError> {
@@ -399,6 +495,24 @@ fn ledger_side(side: OrderSide) -> LedgerSide {
     match side {
         OrderSide::Buy => LedgerSide::Buy,
         OrderSide::Sell => LedgerSide::Sell,
+    }
+}
+
+/// Whether the BFF should keep waiting for this outbox kind. The ledger state
+/// is authoritative: a terminal order or a completed outbox record is done
+/// even if a lease or an old `pending` flag is still visible.
+fn outbox_pending(view: &OrderView, kind: OutboxKind) -> bool {
+    if view.order.state.is_terminal() {
+        return false;
+    }
+    match kind {
+        OutboxKind::Submit => {
+            view.submit == OutboxState::Pending && view.order.state == OrderState::PendingSubmit
+        }
+        OutboxKind::Cancel => {
+            view.cancel == Some(OutboxState::Pending) && view.order.cancel_pending
+        }
+        OutboxKind::Amend => view.order.pending_amend.is_some(),
     }
 }
 

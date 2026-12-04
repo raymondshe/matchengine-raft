@@ -70,6 +70,12 @@ pub trait LedgerSink: Send {
     async fn cursor(&mut self, target: u64, engine_id: u64)
     -> Result<Option<EventId>, IngestError>;
 
+    /// Whether this worker currently holds the per-target ingress Lease. A
+    /// single-worker/local deployment has no Lease and returns `true`.
+    fn owns_lease(&self) -> bool {
+        true
+    }
+
     /// Sets the replicated close-only gate for a target whose cursor fell out
     /// of the engine event window. The default is a no-op for test sinks and
     /// callers that do not support the gate.
@@ -450,6 +456,17 @@ where
 
     /// Fetches and applies at most one page.
     pub async fn run_once(&mut self) -> Result<IngestReport, IngestError> {
+        if !self.ledger.owns_lease() {
+            // A standby replica waits for the Kubernetes Lease. It must not
+            // read pages or submit cursor writes while another worker owns the
+            // target.
+            return Ok(IngestReport {
+                fetched: 0,
+                applied: 0,
+                skipped: 0,
+                cursor: self.cursor,
+            });
+        }
         let after = self.cursor;
         let page = match self
             .source
@@ -720,6 +737,7 @@ fn fee_leg(value: Option<FeeAsset>, event_id: EventId) -> Result<FeeLeg, IngestE
 pub enum IngestError {
     Engine(String),
     Ledger(String),
+    LeaseLost,
     Rejected(LedgerErrorCode),
     CursorExpired {
         cursor: EventId,
@@ -749,6 +767,7 @@ impl fmt::Display for IngestError {
         match self {
             Self::Engine(message) => write!(f, "engine event source: {message}"),
             Self::Ledger(message) => write!(f, "ledger sink: {message}"),
+            Self::LeaseLost => write!(f, "ingestor lease is held by another worker"),
             Self::Rejected(code) => write!(f, "ledger rejected ingest: {}", code.as_str()),
             Self::CursorExpired { cursor, oldest } => write!(
                 f,
@@ -1139,5 +1158,76 @@ mod tests {
         let event = engine_event_from_match(&event).unwrap();
         assert_eq!(event.kind, EngineEventKind::Cancelled);
         assert_eq!(event.order_sequence, 10);
+    }
+
+    struct CountingSource {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        page: EventsResponse,
+    }
+
+    #[async_trait]
+    impl EngineEventSource for CountingSource {
+        async fn page(
+            &mut self,
+            _after: Option<EventId>,
+            _limit: usize,
+            _wait_ms: u64,
+        ) -> Result<EventsResponse, IngestError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(self.page.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_standby_ingestor_does_not_fetch_or_apply() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use crate::lease::LeasedLedger;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            calls: calls.clone(),
+            page: page(vec![fill_event(1, 0, 10, 20)]),
+        };
+        let sink = LeasedLedger::new(
+            FakeSink {
+                state: seeded_state(),
+            },
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
+            .await
+            .unwrap();
+        let report = ingestor.run_once().await.unwrap();
+        assert_eq!(0, report.fetched);
+        assert_eq!(0, report.applied);
+        assert_eq!(0, calls.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn leased_ledger_blocks_writes_until_the_lease_is_held() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        use crate::lease::LeasedLedger;
+
+        let owned = Arc::new(AtomicBool::new(false));
+        let mut sink = LeasedLedger::new(
+            FakeSink {
+                state: seeded_state(),
+            },
+            owned.clone(),
+        );
+        let command = LedgerCommand::Noop;
+        assert!(matches!(
+            sink.submit(command.clone()).await,
+            Err(IngestError::LeaseLost)
+        ));
+        owned.store(true, Ordering::Release);
+        assert!(sink.submit(command).await.is_ok());
     }
 }

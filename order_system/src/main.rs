@@ -1,11 +1,16 @@
 mod api;
 mod engine_grpc;
+mod exchange_api;
 mod freeze;
 mod ledger_flow;
 mod state;
 
+#[cfg(test)]
+mod ledger_order_entry_test;
+
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use actix_web::App;
 use actix_web::HttpServer;
@@ -14,6 +19,8 @@ use actix_web::web;
 use clap::Parser;
 
 use crate::freeze::Product;
+use crate::state::DEFAULT_ORDER_WAIT_MS;
+use crate::state::OrderEntryMode;
 use crate::state::TargetSpec;
 use crate::state::TargetsFile;
 
@@ -61,6 +68,17 @@ struct Opt {
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
     ledger_target: Option<u64>,
+
+    /// Mutation path for ledger-enforced targets: `auto` (ledger when the
+    /// target has a ledger address), `ledger` (single-writer dispatcher), or
+    /// `inline` (migration fallback that writes the engine from the BFF).
+    #[arg(long, env = "ORDER_ENTRY_MODE", default_value = "auto")]
+    order_entry: String,
+
+    /// How long the BFF waits for the ledger dispatcher to bind a mutation
+    /// before returning `202` with the intent status URL.
+    #[arg(long, env = "ORDER_WAIT_MS", default_value_t = DEFAULT_ORDER_WAIT_MS)]
+    order_wait_ms: u64,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -78,6 +96,15 @@ async fn main() -> anyhow::Result<()> {
 
     if opt.ledger_target.is_some() && opt.ledger_addr.is_none() {
         anyhow::bail!("--ledger-target requires --ledger-addr");
+    }
+    let order_entry = match opt.order_entry.as_str() {
+        "auto" => OrderEntryMode::Auto,
+        "inline" => OrderEntryMode::Inline,
+        "ledger" => OrderEntryMode::Ledger,
+        other => anyhow::bail!("invalid --order-entry {other}; expected auto, inline or ledger"),
+    };
+    if !(1..=300_000).contains(&opt.order_wait_ms) {
+        anyhow::bail!("--order-wait-ms must be 1..=300000");
     }
     let targets = if let Some(path) = &opt.targets {
         if opt.ledger_addr.is_some() || opt.ledger_target.is_some() {
@@ -100,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
             engine_members: Vec::new(),
             ledger_addr: opt.ledger_addr,
             ledger_target: opt.ledger_target,
+            order_entry: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -111,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
                 engine_members: Vec::new(),
                 ledger_addr: None,
                 ledger_target: None,
+                order_entry: None,
             });
         }
         targets
@@ -127,12 +156,23 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("target {} needs a non-empty engine address", target.id);
         }
     }
-    let app = state::DemoApp::new(targets);
+    let app = state::DemoApp::new_with_config(
+        targets,
+        order_entry,
+        Duration::from_millis(opt.order_wait_ms),
+    );
     let target_summary = app
         .backends()
         .targets
         .iter()
-        .map(|target| format!("{}@{}", target.id, target.http_addr))
+        .map(|target| {
+            format!(
+                "{}@{}[{}]",
+                target.id,
+                target.http_addr,
+                target.order_entry.as_str()
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     // The engine may still be starting or uninitialized; the page polls until it
@@ -163,6 +203,13 @@ async fn main() -> anyhow::Result<()> {
             .service(api::cancel)
             .service(api::amend)
             .service(api::configure_symbol)
+            .service(exchange_api::place_order)
+            .service(exchange_api::cancel_order)
+            .service(exchange_api::query_order)
+            .service(exchange_api::open_orders)
+            .service(exchange_api::account)
+            .service(exchange_api::exchange_info)
+            .service(exchange_api::server_time)
     });
     let builder = if opt.workers > 0 {
         builder.workers(opt.workers)

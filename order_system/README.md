@@ -75,11 +75,16 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 - `--engine-id`: that node's Raft id.
 - `--perp-engine`: optional HTTP/member address of a **second** engine for the legacy Perpetual target.
 - `--perp-engine-id`: the perpetual node's Raft id (default 1).
-- `--ledger-addr`: optional ledger API address. When set, spot orders reserve funds and create a
-  ledger intent before the engine write. `--ledger-target` sets the stable ledger target id; set it
-  explicitly and pass the same value to the clearing worker's `--target` (the default is a hash of
-  the target id). Point `--ledger-addr` at the ledger leader; automatic ledger-leader forwarding is
-  a follow-up.
+- `--ledger-addr`: optional ledger API address. When set on a spot target, the BFF uses ledger-only
+  order entry by default: it creates the intent and waits for the ledger dispatcher to bind the
+  engine order. `--ledger-target` sets the stable ledger target id; pass the same value to the
+  clearing worker's `--target` (the default is a hash of the target id). The client follows a
+  follower's leader hint for writes.
+- `--order-entry`: `auto` (default; ledger when `--ledger-addr` is set), `ledger` (force the
+  single-writer dispatcher path) or `inline` (migration fallback that writes the engine from the
+  BFF).
+- `--order-wait-ms`: BFF deadline for the dispatcher to bind a mutation before returning `202`
+  (default 1000 ms).
 - User-ID ranges are no longer enforced in the process. Deployments are stateless and any replica
   serves any user; per-user state would live in a sharded store (design-level, see
   `docs/GATEWAY_ROUTING.md`).
@@ -184,23 +189,28 @@ this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
 - a binary gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` API with versioned postcard payloads;
 - persistent state-machine snapshots and a node binary.
 
-When `ledgerAddr`/`--ledger-addr` is set for a spot target, the BFF calls `PlaceIntent` before the
-engine write, binds the returned engine sequence, leaves ordered event application to the ledger
-ingestor; a definite amend rejection releases its reserved delta, while a cancel stays pending until a
-terminal engine event. An accepted amend binds the identity in the engine's `Amended` event, not the
-amend request's own sequence, so a same-price reduction keeps the resting sequence. The BFF also
-exposes `POST /demo/api/orders/batch` for up to 64 same-target orders: it reserves the intents
-concurrently, submits one engine `Batch` entry and binds the resting results with one ledger
-`BindOrders` entry. A no-fill terminal uses `BindAndFinish` so its engine sequence is retained
-without a bind/terminal race; a retry that reaches an existing ledger intent returns the stored
-state and sequence without writing to the engine again. A transport/timeout keeps the hold and the durable intent and returns
-`202 Accepted` with `intent_id` and `status_url`; poll `GET /demo/api/orders/{intent_id}?target=<target>`
-until the ledger reports a terminal or open state. Retry with the same `client_order_id`; never use a
-new key after a durable reserve. The ledger event ingestor must be running because it applies ordered
-fills and terminal cancel events, and the ledger `dispatcher` binary can drain a committed intent if
-the BFF dies. The
-inline BFF dispatcher and the standalone recovery worker are implemented; dispatcher claim/lease, a
-clearing policy service and the PostgreSQL projector remain. Perpetual remains a
+When `ledgerAddr`/`--ledger-addr` is set for a spot target, the default is ledger-only order entry:
+the BFF calls `PlaceIntent`/`CancelIntent`/`AmendIntent` and never writes the engine. The ledger
+dispatcher is the sole engine writer; it submits with the deterministic `intent:<id>` key and binds,
+confirms or rejects in the ledger. The BFF waits `--order-wait-ms` (default 1 s) for the bound or
+terminal state and returns `202 Accepted` with `intent_id` and `status_url` when the dispatcher has
+not finished. Poll `GET /demo/api/orders/{intent_id}?target=<target>` until the ledger reports a
+terminal or open state. Retry with the same `client_order_id`; never use a new key after a durable
+reserve. The ledger event ingestor must be running because it applies ordered fills and terminal
+cancel events, and the ledger `dispatcher` drains a committed intent if the BFF dies.
+
+`POST /demo/api/orders/batch` reserves up to 64 same-target intents concurrently and waits for the
+dispatcher; each item reports its intent id and may still be `pending_submit`. Batch dispatch is one
+engine order per intent until ledger batching lands.
+
+**Migration fallback:** `--order-entry inline` (or `"orderEntry":"inline"` on one target) restores the
+older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the ledger whenever
+`ledgerAddr` is set; the inline path exists only for a controlled rollback. The handoff contract and
+failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWNERSHIP.md).
+
+The standalone dispatcher and the inline migration fallback are implemented; the replicated
+claim/lease is in snapshot v6. A separate clearing policy service and the PostgreSQL projector
+remain. Perpetual remains a
 synthetic demo overlay and is not enforced by the spot ledger; enforcement currently requires
 base-volume spot orders and a Received/Quote fee policy (a Base-policy sell holds quote collateral,
 which the current spot intent model does not represent). Deposits are an admin/custody
@@ -218,6 +228,39 @@ The design and current implementation are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md),
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md) and
 [`ledger/README.md`](../ledger/README.md).
+
+### Borrowed exchange-style REST API
+
+The BFF also exposes a small Binance-style `/api/v3/*` subset for clients that already use those
+conventions. This is a local adapter only: it does not call Binance, use Binance credentials or
+depend on a Binance client. The demo is unsigned (`X-MBX-APIKEY`, `timestamp`, `recvWindow` and
+`signature` are accepted but ignored), and the account is selected with the extension parameter
+`userId` (default 0).
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/v3/order` | `symbol`, `side`, `type`, `quantity`/`quoteOrderQty`, `price`, `stopPrice`, `timeInForce`, `goodTillDate`, `icebergQty`, `newClientOrderId`, `newOrderRespType`, `userId`. Supports `LIMIT`, `MARKET`, `STOP_LOSS`, `STOP_LOSS_LIMIT` and `LIMIT_MAKER`; `TAKE_PROFIT*` is rejected. |
+| DELETE | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId`. |
+| GET | `/api/v3/order` | `symbol` plus `orderId` or `origClientOrderId`. |
+| GET | `/api/v3/openOrders` | Optional `symbol`; all spot targets otherwise. |
+| GET | `/api/v3/account` | Ledger balances for `userId`; optional `symbol`. |
+| GET | `/api/v3/exchangeInfo` | Symbol filters from the replicated symbol config. |
+| GET | `/api/v3/time` | Server time in milliseconds. |
+
+For ledger-enforced targets, the routes use the same ledger-only path as `/demo/api/*`; the
+dispatcher submits to the engine. `orderId` is the engine sequence, and `newClientOrderId` is the
+idempotency key used by the engine and ledger. A pending dispatcher result returns the exchange-style `-1001` error with
+the durable intent id in `data`; retry with the same `newClientOrderId`. Query/cancel by
+`origClientOrderId` derives the ledger intent from the same key, so no second lookup table is
+needed. `cummulativeQuoteQty` is derived from the limit price and filled quantity; per-fill
+commissions are returned for `newOrderRespType=FULL`.
+
+```sh
+curl -s -X POST http://127.0.0.1:24300/api/v3/order \
+  -d 'symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=100&newClientOrderId=demo-1&userId=7'
+curl -s 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
+curl -s -X DELETE 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
+```
 
 ## 🛡️ Safety
 

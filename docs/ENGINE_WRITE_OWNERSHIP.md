@@ -1,0 +1,173 @@
+# Engine-write ownership and order-entry handoff
+
+Status: **implemented 2026-12-04** (#37e decision, #37f implementation).
+
+## Decision
+
+The order-system BFF must not submit order mutations to the matching engine. For ledger-enforced
+order entry, the BFF talks to the ledger only:
+
+1. BFF writes `PlaceIntent` / `CancelIntent` / `AmendIntent` to the ledger.
+2. The ledger records the intent, hold and replicated outbox record in one Raft entry.
+3. The ledger dispatcher is the **only** engine writer. It claims the outbox record with a
+   replicated lease and calls the engine with the deterministic `intent:<id>`, `cancel:<id>` or
+   `amend:<id>` key.
+4. The dispatcher binds the engine sequence or records the rejection/terminal state.
+5. The BFF waits briefly for the bound/terminal state. If the dispatcher has not finished, the BFF
+   returns `202 Accepted` with the intent location and the client polls.
+
+This is the **hybrid single-writer** path: one durable engine writer, with a best-effort
+synchronous response for the common low-latency case.
+
+## Why
+
+The migration path is:
+
+```text
+BFF -> PlaceIntent -> engine Place -> BindOrder
+```
+
+That makes the BFF and the recovery dispatcher two independent engine writers. The deterministic
+engine key prevents duplicate orders, but it does not order the ledger bind against the ingestor:
+the ingestor can observe the fill before `BindOrder` commits. The 5-second `UnknownSequence` grace
+absorbs the normal race, but the ownership boundary is still implicit.
+
+The ledger cannot call the engine from `apply` — Raft apply must stay deterministic and do no
+external I/O. Therefore the only place for engine submission is the outbox worker. Making that
+worker the sole writer is the smallest change that gives one ordering contract:
+
+- one durable submission path per intent;
+- the replicated `ClaimOutbox` lease prevents two dispatchers from claiming the same record across
+  a leader change;
+- the BFF no longer needs a second engine mutation client;
+- ambiguous engine results are resolved by the dispatcher with the same deterministic key and,
+  after the dedupe window, by the quarantine/resubmit procedure.
+
+## Handoff contract
+
+### Place
+
+```text
+BFF                         Ledger                         Dispatcher                    Engine
+ | PlaceIntent -------------> |                                 |                          |
+ |                           | intent + hold + PendingSubmit   |                          |
+ | <---- intent_id/state ---- |                                 |                          |
+ |                           | <------ ClaimOutbox(worker) ---- |                          |
+ |                           | ------ claimed record ---------> |                          |
+ |                           |                                 | Place(intent:<id>) -----> |
+ |                           |                                 | <------ sequence -------- |
+ |                           | <------ BindOrder(sequence) ---- |                          |
+ | GetOrder(poll) ---------> |                                 |                          |
+ | <---- Open/sequence ------ |                                 |                          |
+```
+
+- `PlaceIntent` is idempotent by `(user, target, client_order_id)`. A retry returns the original
+  intent; it never creates a second hold or a second engine order.
+- The BFF waits up to `--order-wait-ms` (default 1000 ms, poll interval 10 ms) for `Open`,
+  `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`.
+- `PendingSubmit` at the deadline returns `202` with `Location: /demo/api/orders/{intent_id}`.
+- The BFF never turns a timeout into a new intent or a direct engine write.
+
+### Cancel and amend
+
+`CancelIntent` and `AmendIntent` use the same outbox and dispatcher. The BFF waits for the
+terminal/open state in the same way. An amend that re-inserts under a new sequence is bound by the
+dispatcher from the engine's `Amended` event; the BFF does not bind it.
+
+### Reads
+
+Market-data reads, book reads and the reference price used to size a hold may still go to the
+engine. The single-writer rule applies to **mutations**, not reads. The ledger remains the authority
+for holds, intents and settlement.
+
+## Implementation status
+
+- `order_system` resolves `auto` to `Ledger` whenever the target has a `ledgerAddr`, so the
+  default is ledger-only entry. `--order-entry inline` (or per-target `"orderEntry":"inline"`)
+  restores the migration path.
+- `place_ledger` waits on `GetOrder` for the dispatcher bind; `cancel` and `amend` wait for their
+  outbox records. A still-pending cancel/amend returns `200` with `state=pending_cancel` /
+  `pending_amend` because those routes predate the `202` shape; placement returns `202` with the
+  status URL.
+- `place_batch` reserves all intents, waits for the dispatcher, and returns a per-item result; a
+  pending item reports its `pending_submit` state and `intent_id` for polling. It does not submit a
+  BFF engine batch.
+- The dispatcher defaults to `--grace-ms 0` and `--poll-ms 25`. `run_once` checks the local pending
+  page before appending a replicated `ClaimOutbox`, so an idle dispatcher does not write a Raft
+  entry on every poll.
+- The end-to-end acceptance test is
+  `order_system/src/ledger_order_entry_test.rs::ledger_only_place_is_submitted_once_by_the_dispatcher`:
+  the BFF places, amends and cancels through the ledger, the dispatcher writes exactly one engine
+  order, a duplicate client key returns the bound sequence without a second write, and the cancel
+  terminal event finishes the intent.
+- `order_system/src/exchange_api.rs` exposes a borrowed, unsigned Binance-style `/api/v3/*` adapter
+  (`order`, `openOrders`, `account`, `exchangeInfo`, `time`) over the same path. It does not call
+  Binance or use Binance credentials; signed auth is #37g.
+- Live lab (2026-12-04): ledger `arm64-v32` and order-system `arm64-v33` are rolled; every BFF
+  target starts `[ledger]`. A borrowed GBPUSD buy filled at 1.122, a resting 1.00 buy appeared in
+  `openOrders`, and `DELETE` by `origClientOrderId` removed it.
+
+## Failure rules
+
+| Condition | Behaviour |
+|---|---|
+| Engine accepts, dispatcher crashes before bind | Outbox stays `PendingSubmit`; a new dispatcher claims after lease expiry and retries with the same engine key. Engine dedupe returns the original sequence. |
+| Engine result is ambiguous/timeout | No bind; retry with the same key. Do not release the hold. |
+| Engine submission key likely evicted | The dispatcher looks up `submission:<intent-key>`; a retained record is bound, a definite miss is quarantined (`Unknown`, hold retained) for rebind/cancel-intent. |
+| Ingestor sees a fill before bind | The 5-second `UnknownSequence` grace retries the page; a genuinely unbound fill still closes the target. |
+| Dispatcher unavailable | BFF intents remain pending and return `202`; order entry is degraded, not duplicated. |
+| Target close-only | `PlaceIntent`/`AmendIntent` return `409 target_closed`; cancels still pass. |
+| BFF retry after timeout | `client_order_id` returns the existing intent; no second engine order. |
+
+## Landed implementation (#37f)
+
+1. `LedgerEnforcement` waits on `GetOrder` (`wait_for_submit`, `wait_for_cancel`,
+   `wait_for_amend`); a `WaitOrder` long-poll can replace the 10 ms poll if latency warrants it.
+2. BFF mutation paths:
+   - `place_ledger` calls only `PlaceIntent` and waits; the inline engine `Place` is behind
+     `--order-entry inline`.
+   - `cancel`/`amend` call `CancelIntent`/`AmendIntent` and wait.
+   - Placement returns `202` + `Location` while `PendingSubmit`; cancel/amend return a pending
+     state until their routes gain a `202` shape.
+   - Ledger rejections (`insufficient_funds`, `target_closed`, `duplicate_client_key`, …) map to
+     the existing desk errors.
+3. The engine gRPC client is reads/reference price only on the ledger path; the migration flag
+   keeps mutation client construction for rollback.
+4. The dispatcher is the order-entry dependency: per-target lease/HPA (#37b), health and
+   pending-age metrics remain the production follow-ups.
+5. Batch placement reserves/fans out through the dispatcher and reports per-item intent state;
+   atomic ledger batching remains #41b.
+6. `ORDER_ENTRY_MODE=ledger|inline|auto` (and per-target `orderEntry`) selects the path. The lab
+   runs `auto`, which is ledger for every target that carries `ledgerAddr`.
+7. Acceptance:
+   - BFF writes an intent and the engine receives exactly one order from the dispatcher;
+   - duplicate BFF retry returns the original intent/sequence;
+   - dispatcher crash between engine write and bind recovers without a second order (existing
+     `dispatch_e2e` / `docs/LEDGER_RECOVERY_MATRIX.md`);
+   - a wait deadline returns `202` and the status poll succeeds (the pending state is exercised by
+     the cancel test; placement uses the same view);
+   - target close-only rejects place/amend but allows cancel;
+   - batch placement has one engine writer per intent;
+   - a leader change during a pending intent does not duplicate it (the replicated claim lease is
+     covered by `single_node`).
+
+## Rejected alternatives
+
+- **Keep the inline BFF write.** Lowest latency, but keeps two engine writers and the bind/ingest
+  race. Acceptable only as a temporary migration path.
+- **Pure asynchronous ledger-only entry without a wait.** Simplest, but every order returns `202`
+  and clients must poll. Keep as the fallback when the wait deadline expires, not the default.
+- **Call the engine from ledger `apply`.** Rejected: Raft apply must be deterministic and performs
+  no external I/O.
+- **A third order-entry service.** Rejected for now: the ledger outbox already provides the durable
+  queue and the dispatcher already provides idempotent engine submission.
+
+## Consequences
+
+- The dispatcher becomes part of the order-entry critical path; #37b/#39a capacity and health work
+  must land before production.
+- The BFF gains a `202`/poll path and a configurable wait deadline.
+- Fast synchronous entry costs one ledger round trip plus a dispatcher wake-up; the dispatcher
+  should be notified (or poll tightly) rather than adding a fixed 100 ms delay.
+- The quiescent dispatcher still claims pages periodically; the replicated claim is a Raft write.
+  A future fast path can use a short-lived claim only when pending records exist.

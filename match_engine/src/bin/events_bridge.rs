@@ -23,12 +23,19 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use clap::Parser;
 use serde::Deserialize;
 use serde::Serialize;
 
+use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
 use matchengine_raft::MatchEngineTypeConfig;
@@ -67,6 +74,9 @@ struct Opt {
     /// Stop after this many pages (0 = run until interrupted).
     #[clap(long, default_value_t = 0)]
     max_pages: u64,
+    /// Optional `host:port` for `/metrics`, `/health` and `/ready`.
+    #[clap(long)]
+    status_addr: Option<String>,
 }
 
 /// Persisted cursor. Kept as JSON so operators can inspect and edit it.
@@ -135,6 +145,104 @@ fn is_retention_gap(cursor: Option<EventId>, oldest: Option<EventId>) -> bool {
     }
 }
 
+/// Live status exported on the optional HTTP listener.
+#[derive(Debug, Default)]
+struct BridgeStatus {
+    cursor_log_index: AtomicU64,
+    cursor_ordinal: AtomicU64,
+    pages: AtomicU64,
+    events: AtomicU64,
+    last_page_ms: AtomicU64,
+    archive_bytes: AtomicU64,
+    oldest_log_index: AtomicU64,
+    last_log_index: AtomicU64,
+    retention_gap: AtomicBool,
+}
+
+impl BridgeStatus {
+    fn set_cursor(&self, cursor: Option<EventId>) {
+        if let Some(cursor) = cursor {
+            self.cursor_log_index
+                .store(cursor.log_index, Ordering::Relaxed);
+            self.cursor_ordinal
+                .store(u64::from(cursor.ordinal), Ordering::Relaxed);
+        }
+    }
+
+    fn metrics(&self) -> String {
+        let now = now_ms();
+        let last_page = self.last_page_ms.load(Ordering::Relaxed);
+        let age = if last_page == 0 {
+            0.0
+        } else {
+            now.saturating_sub(last_page) as f64 / 1_000.0
+        };
+        let cursor = self.cursor_log_index.load(Ordering::Relaxed);
+        let last = self.last_log_index.load(Ordering::Relaxed);
+        format!(
+            "events_bridge_up 1\n\
+             events_bridge_cursor_log_index {cursor}\n\
+             events_bridge_cursor_ordinal {}\n\
+             events_bridge_pages_total {}\n\
+             events_bridge_events_total {}\n\
+             events_bridge_last_page_age_seconds {age:.3}\n\
+             events_bridge_archive_bytes {}\n\
+             events_bridge_engine_oldest_log_index {}\n\
+             events_bridge_engine_last_log_index {last}\n\
+             events_bridge_lag_events {}\n\
+             events_bridge_retention_gap {}\n",
+            self.cursor_ordinal.load(Ordering::Relaxed),
+            self.pages.load(Ordering::Relaxed),
+            self.events.load(Ordering::Relaxed),
+            self.archive_bytes.load(Ordering::Relaxed),
+            self.oldest_log_index.load(Ordering::Relaxed),
+            last.saturating_sub(cursor),
+            u8::from(self.retention_gap.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Minimal HTTP listener for Prometheus and Kubernetes probes.
+async fn serve_status(listener: tokio::net::TcpListener, status: Arc<BridgeStatus>) {
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let status = status.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0_u8; 2_048];
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let gap = status.retention_gap.load(Ordering::Relaxed);
+            let (code, body) = match path {
+                "/metrics" => ("200 OK", status.metrics()),
+                "/health" | "/ready" if !gap => ("200 OK", "ok\n".to_string()),
+                "/health" | "/ready" => ("503 Service Unavailable", "retention gap\n".to_string()),
+                _ => ("404 Not Found", "not found\n".to_string()),
+            };
+            let response = format!(
+                "HTTP/1.1 {code}\r\nContent-Type: text/plain; version=0.0.4\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opt = Opt::parse();
@@ -163,8 +271,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let mut publisher = tokio::io::BufWriter::new(out);
 
+    let status = Arc::new(BridgeStatus::default());
+    if let Some(addr) = &opt.status_addr {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tokio::spawn(serve_status(listener, status.clone()));
+    }
+
     let client = MatchEngineClient::<C>::new(opt.engine_id, opt.engine.clone());
     let mut cursor = load_cursor(&opt.cursor).await?;
+    status.set_cursor(cursor);
     let mut pages = 0u64;
 
     loop {
@@ -189,7 +304,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
+        if let Some(oldest) = page.oldest_event_id {
+            status
+                .oldest_log_index
+                .store(oldest.log_index, Ordering::Relaxed);
+        }
+        if let Some(last) = page.last_event_id {
+            status
+                .last_log_index
+                .store(last.log_index, Ordering::Relaxed);
+        }
+
         if is_retention_gap(cursor, page.oldest_event_id) {
+            status.retention_gap.store(true, Ordering::Relaxed);
             eprintln!(
                 "retention gap: cursor {:?} is older than oldest retained {:?}; \
                  resync out of band and restart from a newer cursor",
@@ -207,9 +334,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         publisher.flush().await?;
         publisher.get_ref().sync_data().await?;
+        status
+            .events
+            .fetch_add(page.events.len() as u64, Ordering::Relaxed);
+        status.pages.fetch_add(1, Ordering::Relaxed);
+        status.last_page_ms.store(now_ms(), Ordering::Relaxed);
+        if let Ok(metadata) = tokio::fs::metadata(&opt.out).await {
+            status
+                .archive_bytes
+                .store(metadata.len(), Ordering::Relaxed);
+        }
 
         if let Some(next) = page.next_after {
             cursor = Some(next);
+            status.set_cursor(cursor);
             save_cursor(&opt.cursor, cursor).await?;
         }
 
@@ -256,6 +394,61 @@ mod tests {
         std::fs::write(&path, b"not-json").unwrap();
         assert!(load_cursor(&path).await.is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn metrics_export_cursor_lag_and_gap() {
+        let status = BridgeStatus::default();
+        status.set_cursor(Some(EventId {
+            log_index: 100,
+            ordinal: 2,
+        }));
+        status.last_log_index.store(130, Ordering::Relaxed);
+        status.oldest_log_index.store(90, Ordering::Relaxed);
+        status.retention_gap.store(true, Ordering::Relaxed);
+        let metrics = status.metrics();
+        assert!(metrics.contains("events_bridge_cursor_log_index 100"));
+        assert!(metrics.contains("events_bridge_cursor_ordinal 2"));
+        assert!(metrics.contains("events_bridge_engine_last_log_index 130"));
+        assert!(metrics.contains("events_bridge_lag_events 30"));
+        assert!(metrics.contains("events_bridge_retention_gap 1"));
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_serves_metrics_and_readiness() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = Arc::new(BridgeStatus::default());
+        status.set_cursor(Some(EventId {
+            log_index: 7,
+            ordinal: 1,
+        }));
+        tokio::spawn(serve_status(listener, status.clone()));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("events_bridge_cursor_log_index 7"), "{text}");
+
+        status.retention_gap.store(true, Ordering::Relaxed);
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /ready HTTP/1.1\r\nHost: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{text}"
+        );
     }
 
     #[test]

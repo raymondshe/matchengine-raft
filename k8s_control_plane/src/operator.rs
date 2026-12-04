@@ -359,6 +359,9 @@ fn spawn_watchers(client: Client, tx: mpsc::Sender<()>, namespace: Option<String
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WorkloadKind {
     ConfigMap,
+    ServiceAccount,
+    Role,
+    RoleBinding,
     Service,
     PodDisruptionBudget,
     NetworkPolicy,
@@ -370,8 +373,11 @@ pub enum WorkloadKind {
 }
 
 impl WorkloadKind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::ConfigMap,
+        Self::ServiceAccount,
+        Self::Role,
+        Self::RoleBinding,
         Self::Service,
         Self::PodDisruptionBudget,
         Self::NetworkPolicy,
@@ -385,6 +391,9 @@ impl WorkloadKind {
     fn from_kind(kind: &str) -> Option<Self> {
         match kind {
             "ConfigMap" => Some(Self::ConfigMap),
+            "ServiceAccount" => Some(Self::ServiceAccount),
+            "Role" => Some(Self::Role),
+            "RoleBinding" => Some(Self::RoleBinding),
             "Service" => Some(Self::Service),
             "PodDisruptionBudget" => Some(Self::PodDisruptionBudget),
             "NetworkPolicy" => Some(Self::NetworkPolicy),
@@ -400,6 +409,14 @@ impl WorkloadKind {
     fn api_resource(self) -> ApiResource {
         let (group, version, kind, plural) = match self {
             Self::ConfigMap => ("", "v1", "ConfigMap", "configmaps"),
+            Self::ServiceAccount => ("", "v1", "ServiceAccount", "serviceaccounts"),
+            Self::Role => ("rbac.authorization.k8s.io", "v1", "Role", "roles"),
+            Self::RoleBinding => (
+                "rbac.authorization.k8s.io",
+                "v1",
+                "RoleBinding",
+                "rolebindings",
+            ),
             Self::Service => ("", "v1", "Service", "services"),
             Self::PodDisruptionBudget => (
                 "policy",

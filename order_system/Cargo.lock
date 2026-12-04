@@ -1653,6 +1653,7 @@ dependencies = [
  "postcard",
  "prost",
  "protoc-bin-vendored",
+ "reqwest",
  "rustc-hash",
  "serde",
  "serde_json",

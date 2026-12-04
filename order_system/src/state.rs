@@ -14,7 +14,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderState;
+use matchengine_ledger::types::OrderView;
+use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::engine_amend_key;
 use matchengine_ledger::types::engine_cancel_key;
 use matchengine_raft::match_result::EventId;
@@ -51,6 +54,10 @@ use crate::ledger_flow::LedgerIntent;
 pub const MAX_STATE_ORDERS: usize = 200;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 2;
+/// Default BFF deadline for the ledger dispatcher to bind a single mutation.
+/// The dispatcher polls immediately and the engine write is local; 1 s leaves
+/// room for one slow Raft round trip before the BFF returns `202`.
+pub const DEFAULT_ORDER_WAIT_MS: u64 = 1_000;
 const PERPETUAL_POLICY_HINT: &str =
     "linear perpetual requires fee_asset_policy=quote; configure the symbol before trading";
 /// A 1 Hz desk poll must not clone the whole engine book on every request.
@@ -99,6 +106,45 @@ pub struct TargetSpec {
     /// Stable ledger target id. Defaults to a hash of `id`.
     #[serde(default)]
     pub ledger_target: Option<u64>,
+    /// Per-target override for the mutation path. `auto` (the default) uses
+    /// the ledger outbox whenever `ledgerAddr` is set, otherwise the legacy
+    /// inline engine write.
+    #[serde(default)]
+    pub order_entry: Option<OrderEntryMode>,
+}
+
+/// Who submits an order mutation to the engine.
+///
+/// `Ledger` is the accepted single-writer path: the BFF writes an intent to
+/// the ledger and the dispatcher performs the engine call. `Inline` is the
+/// migration path that writes the engine from the BFF and then binds the
+/// sequence. `Auto` chooses `Ledger` when the target has a ledger address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderEntryMode {
+    #[default]
+    Auto,
+    Inline,
+    Ledger,
+}
+
+impl OrderEntryMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Inline => "inline",
+            Self::Ledger => "ledger",
+        }
+    }
+
+    fn resolve(self, has_ledger: bool) -> Self {
+        match self {
+            Self::Auto if has_ledger => Self::Ledger,
+            Self::Auto => Self::Inline,
+            Self::Ledger if !has_ledger => Self::Inline,
+            explicit => explicit,
+        }
+    }
 }
 
 fn default_engine_id() -> u64 {
@@ -113,6 +159,16 @@ fn normalize_engine_addr(addr: &str) -> String {
         .or_else(|| addr.strip_prefix("https://"))
         .unwrap_or(addr)
         .to_string()
+}
+
+/// Binance symbols are compact (`BTCUSDT`); the demo target ids are already
+/// lowercase (`btcusdt`), but a label such as `BTC/USDT` also resolves.
+fn normalize_symbol(symbol: &str) -> String {
+    symbol
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// JSON file accepted by `--targets`: one entry per engine/symbol target.
@@ -155,6 +211,10 @@ pub struct EngineBackend {
     pub engine_id: u64,
     pub http_addr: String,
     pub ledger_target: u64,
+    /// Resolved mutation path for this target (`Ledger` or `Inline`).
+    order_entry: OrderEntryMode,
+    /// BFF deadline for the dispatcher to bind a ledger mutation.
+    order_wait: Duration,
     client: EngineGrpcClient,
     ledger: Option<LedgerEnforcement>,
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
@@ -171,7 +231,20 @@ pub struct EngineBackend {
 }
 
 impl EngineBackend {
+    #[cfg(test)]
     fn new(target: TargetSpec) -> Self {
+        Self::new_with_config(
+            target,
+            OrderEntryMode::Auto,
+            Duration::from_millis(DEFAULT_ORDER_WAIT_MS),
+        )
+    }
+
+    fn new_with_config(
+        target: TargetSpec,
+        default_mode: OrderEntryMode,
+        order_wait: Duration,
+    ) -> Self {
         let engine = normalize_engine_addr(&target.engine);
         // When the renderer supplies the full Raft member set, enable
         // leader discovery so a dead target pod fails over to the current
@@ -188,6 +261,10 @@ impl EngineBackend {
         } else {
             None
         };
+        let order_entry = target
+            .order_entry
+            .unwrap_or(default_mode)
+            .resolve(ledger.is_some());
         let members: Vec<(u64, String)> = target
             .engine_members
             .into_iter()
@@ -206,6 +283,8 @@ impl EngineBackend {
             engine_id: target.engine_id,
             http_addr: target.engine,
             ledger_target,
+            order_entry,
+            order_wait,
             client,
             ledger,
             leverages: Mutex::new(HashMap::new()),
@@ -223,7 +302,50 @@ impl EngineBackend {
             engine_id: self.engine_id,
             http_addr: self.http_addr.clone(),
             ledger_target: self.ledger_target,
+            order_entry: self.order_entry,
+            order_wait_ms: self.order_wait.as_millis() as u64,
         }
+    }
+
+    /// Replicated symbol configuration used by the Binance `exchangeInfo`
+    /// and the order filters.
+    pub(crate) async fn symbol_config(&self) -> Result<SymbolConfig, ApiError> {
+        self.read_json("symbol_config").await
+    }
+
+    /// Ledger intent for the Binance query/cancel-by-client-id path.
+    pub(crate) async fn ledger_order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
+        let ledger = self.ledger.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ledger_not_enabled",
+                "ledger enforcement is not enabled for this target",
+            )
+        })?;
+        ledger.order(order_id).await
+    }
+
+    pub(crate) async fn ledger_order_by_sequence(
+        &self,
+        sequence: u64,
+    ) -> Result<Option<OrderIntent>, ApiError> {
+        let ledger = self.ledger.as_ref().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "ledger_not_enabled",
+                "ledger enforcement is not enabled for this target",
+            )
+        })?;
+        ledger.find_by_sequence(sequence).await
+    }
+
+    pub(crate) fn ledger_intent_id_for(&self, user: u64, client_order_id: &str) -> Option<u128> {
+        let id = self
+            .ledger
+            .as_ref()
+            .map(|ledger| ledger.intent_id_for(user, client_order_id))
+            .unwrap_or(0);
+        (id != 0).then_some(id)
     }
 
     fn remember_leverage(&self, sequence: Option<u64>, leverage: u32) {
@@ -678,6 +800,50 @@ impl EngineBackend {
             return Err(error);
         }
 
+        if self.order_entry == OrderEntryMode::Ledger {
+            // The dispatcher submits each reserved intent. Wait for all of
+            // them, but keep the batch response shape: an item that is still
+            // pending reports its intent id and state, and the client polls
+            // `/demo/api/orders/{id}`.
+            let waits = ready
+                .iter()
+                .map(|(_, intent)| ledger.wait_for_submit(intent.order_id, self.order_wait));
+            let views = futures::future::join_all(waits).await;
+            let mut results = Vec::with_capacity(ready.len());
+            let mut pending = Vec::new();
+            for ((_, intent), view) in ready.into_iter().zip(views) {
+                let item = match view {
+                    Ok(view) => {
+                        if (view.submit == OutboxState::Pending
+                            && view.order.state == OrderState::PendingSubmit)
+                            || view.order.state == OrderState::Unknown
+                        {
+                            pending.push(intent.order_id);
+                        }
+                        self.ledger_result(&intent, &view)
+                    }
+                    Err(error) => self.ledger_error_result(&intent, error.message),
+                };
+                results.push(BatchOrderResult {
+                    intent_id: intent.order_id.to_string(),
+                    result: item,
+                });
+            }
+            let bind_error = (!pending.is_empty()).then(|| {
+                format!(
+                    "{} intent(s) are still pending; poll /demo/api/orders/{{intent_id}}",
+                    pending.len()
+                )
+            });
+            return Ok(PlaceBatchOutcome {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                product,
+                results,
+                bind_error,
+            });
+        }
+
         let requests: Vec<MatchEngineRequest> = ready
             .iter()
             .map(|(order, intent)| MatchEngineRequest::Place {
@@ -817,19 +983,57 @@ impl EngineBackend {
                     format!("ledger intent {} disappeared", intent.order_id),
                 ));
             };
-            let state = view.order.state;
-            return Ok(PlaceOutcome::Accepted(OrderResult {
-                schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
-                product,
-                sequence: view.order.engine_sequence,
-                log_index: 0,
-                events: Vec::new(),
-                events_truncated: false,
-                error: None,
-                intent_id: Some(intent.order_id.to_string()),
-                state: Some(state.as_str().to_string()),
-            }));
+            if view.order.state == OrderState::Unknown || view.submit == OutboxState::Quarantined {
+                return Ok(self.pending_order(
+                    &intent,
+                    view.order.engine_sequence,
+                    view.order.state.as_str(),
+                    "the intent is quarantined for operator reconciliation",
+                ));
+            }
+            return Ok(PlaceOutcome::Accepted(self.ledger_result(&intent, &view)));
+        }
+
+        // Ledger-only entry: the dispatcher is the sole engine writer. The BFF
+        // observes the replicated bind/reject through `GetOrder`; a timeout is
+        // a `202`, never a second engine write.
+        if self.order_entry == OrderEntryMode::Ledger {
+            let view = match ledger
+                .wait_for_submit(intent.order_id, self.order_wait)
+                .await
+            {
+                Ok(view) => view,
+                Err(error) => {
+                    // The intent and hold are committed; a read failure must
+                    // not invite a retry with a new key. Return the status URL.
+                    return Ok(self.pending_order(&intent, None, "pending_submit", error.message));
+                }
+            };
+            let pending = view.submit == OutboxState::Pending
+                || view.order.state == OrderState::PendingSubmit;
+            if pending {
+                return Ok(self.pending_order(
+                    &intent,
+                    view.order.engine_sequence,
+                    "pending_submit",
+                    "the dispatcher has not bound the intent yet",
+                ));
+            }
+            if view.order.state == OrderState::Unknown || view.submit == OutboxState::Quarantined {
+                return Ok(self.pending_order(
+                    &intent,
+                    view.order.engine_sequence,
+                    view.order.state.as_str(),
+                    "the intent is quarantined for operator reconciliation",
+                ));
+            }
+            if matches!(
+                view.order.state,
+                OrderState::Open | OrderState::PartiallyFilled
+            ) {
+                self.remember_leverage(view.order.engine_sequence, leverage);
+            }
+            return Ok(PlaceOutcome::Accepted(self.ledger_result(&intent, &view)));
         }
 
         let result = self
@@ -858,6 +1062,7 @@ impl EngineBackend {
                     return Ok(self.pending_order(
                         &intent,
                         None,
+                        "pending_submit",
                         "engine accepted the place without a sequence",
                     ));
                 };
@@ -878,14 +1083,24 @@ impl EngineBackend {
                         .bind_and_finish(intent.order_id, sequence, state)
                         .await
                     {
-                        return Ok(self.pending_order(&intent, Some(sequence), error.message));
+                        return Ok(self.pending_order(
+                            &intent,
+                            Some(sequence),
+                            "pending_submit",
+                            error.message,
+                        ));
                     }
                     result.state = Some(state.as_str().to_string());
                     self.remember_leverage(Some(sequence), leverage);
                     return Ok(PlaceOutcome::Accepted(result));
                 }
                 if let Err(error) = ledger.bind(intent.order_id, sequence).await {
-                    return Ok(self.pending_order(&intent, Some(sequence), error.message));
+                    return Ok(self.pending_order(
+                        &intent,
+                        Some(sequence),
+                        "pending_submit",
+                        error.message,
+                    ));
                 }
                 result.state = Some(OrderState::Open.as_str().to_string());
                 self.remember_leverage(Some(sequence), leverage);
@@ -899,9 +1114,72 @@ impl EngineBackend {
                     // The intent is durable. Returning a plain failure here
                     // would invite a retry with a new key and a second hold;
                     // return 202 and let the client poll the intent instead.
-                    Ok(self.pending_order(&intent, None, error.message))
+                    Ok(self.pending_order(&intent, None, "pending_submit", error.message))
                 }
             }
+        }
+    }
+
+    /// Builds the BFF response for a ledger-owned outcome. The ledger stores
+    /// the authoritative state and engine sequence; it does not replay engine
+    /// events to the BFF, so `events` is empty and the desk reads the book /
+    /// event feed as usual.
+    fn ledger_result(&self, intent: &LedgerIntent, view: &OrderView) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            sequence: view.order.engine_sequence,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: None,
+            intent_id: Some(intent.order_id.to_string()),
+            state: Some(view.order.state.as_str().to_string()),
+        }
+    }
+
+    /// The BFF could not read the durable intent after reserving it. The hold
+    /// and intent still exist; report an unknown outcome so the client polls
+    /// instead of retrying with a new key.
+    fn ledger_error_result(
+        &self,
+        intent: &LedgerIntent,
+        message: impl Into<String>,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            sequence: None,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: Some(message.into()),
+            intent_id: Some(intent.order_id.to_string()),
+            state: Some("unknown".to_string()),
+        }
+    }
+
+    /// A cancel/amend whose durable intent exists but whose dispatcher
+    /// observation failed or timed out. The caller polls the status route.
+    fn ledger_pending_result(
+        &self,
+        intent_id: u128,
+        sequence: Option<u64>,
+        state: &str,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            sequence,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: None,
+            intent_id: Some(intent_id.to_string()),
+            state: Some(state.to_string()),
         }
     }
 
@@ -942,6 +1220,7 @@ impl EngineBackend {
         &self,
         intent: &LedgerIntent,
         engine_sequence: Option<u64>,
+        state: &str,
         message: impl Into<String>,
     ) -> PlaceOutcome {
         PlaceOutcome::Pending(PendingOrder {
@@ -949,9 +1228,10 @@ impl EngineBackend {
             target: self.id.clone(),
             product: self.product,
             intent_id: intent.order_id.to_string(),
-            // The ledger has not bound the sequence yet, so the durable state
-            // is still PendingSubmit even when the engine already answered.
-            state: "pending_submit".to_string(),
+            // A bound sequence can still be pending in the ledger when the
+            // dispatcher has not committed the bind yet; the caller passes the
+            // current durable state.
+            state: state.to_string(),
             engine_sequence,
             status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
             message: message.into(),
@@ -1059,6 +1339,39 @@ impl EngineBackend {
             // turn a valid cancel into `order_not_found`.
             order.side = engine_order_side(intent.side);
             order.price = intent.price;
+            if self.order_entry == OrderEntryMode::Ledger {
+                ledger.cancel_intent(intent.id).await?;
+                let view = match ledger.wait_for_cancel(intent.id, self.order_wait).await {
+                    Ok(view) => view,
+                    Err(_) => {
+                        return Ok(self.ledger_pending_result(
+                            intent.id,
+                            intent.engine_sequence,
+                            "pending_cancel",
+                        ));
+                    }
+                };
+                if matches!(
+                    view.cancel,
+                    Some(OutboxState::Dead | OutboxState::Quarantined)
+                ) {
+                    return Err(ApiError::conflict(
+                        "cancel_not_dispatched",
+                        "the dispatcher could not submit the cancel; reconcile the intent",
+                    ));
+                }
+                let intent_view = LedgerIntent {
+                    order_id: intent.id,
+                    state: view.order.state,
+                };
+                let mut result = self.ledger_result(&intent_view, &view);
+                if view.cancel == Some(OutboxState::Pending) && !view.order.state.is_terminal() {
+                    result.state = Some("pending_cancel".to_string());
+                } else {
+                    self.take_leverage(sequence);
+                }
+                return Ok(result);
+            }
             ledger.cancel_intent(intent.id).await?;
             ledger_intent = Some(intent.id);
         }
@@ -1125,6 +1438,46 @@ impl EngineBackend {
             ledger
                 .amend_intent(intent.id, new_price, new_open, new_hold)
                 .await?;
+            // Ledger-only entry: the dispatcher performs the engine amend and
+            // commits ConfirmAmend/RejectAmend (plus a bind when the reprice
+            // gets a new sequence). The BFF only observes the durable result.
+            if self.order_entry == OrderEntryMode::Ledger {
+                let view = match ledger.wait_for_amend(intent.id, self.order_wait).await {
+                    Ok(view) => view,
+                    Err(_) => {
+                        let result = self.ledger_pending_result(
+                            intent.id,
+                            intent.engine_sequence,
+                            "pending_amend",
+                        );
+                        return self.finish_amend(old_sequence, None, Ok(result));
+                    }
+                };
+                let rejected = matches!(
+                    view.amend,
+                    Some(OutboxState::Dead | OutboxState::Quarantined)
+                );
+                let settled = if rejected {
+                    view
+                } else {
+                    ledger.settle_amend(intent.id).await?
+                };
+                let intent_view = LedgerIntent {
+                    order_id: intent.id,
+                    state: settled.order.state,
+                };
+                let mut result = self.ledger_result(&intent_view, &settled);
+                if rejected {
+                    result.error = Some("amend_rejected".to_string());
+                    return self.finish_amend(old_sequence, None, Ok(result));
+                }
+                if settled.order.pending_amend.is_some() {
+                    result.state = Some("pending_amend".to_string());
+                    return self.finish_amend(old_sequence, None, Ok(result));
+                }
+                let new_sequence = settled.order.engine_sequence;
+                return self.finish_amend(old_sequence, new_sequence, Ok(result));
+            }
             (Some(intent.id), Some((new_price, new_open)))
         } else {
             (None, None)
@@ -1296,13 +1649,29 @@ pub struct DemoApp {
 }
 
 impl DemoApp {
+    #[cfg(test)]
     pub fn new(targets: Vec<TargetSpec>) -> Self {
+        Self::new_with_config(
+            targets,
+            OrderEntryMode::Auto,
+            Duration::from_millis(DEFAULT_ORDER_WAIT_MS),
+        )
+    }
+
+    pub fn new_with_config(
+        targets: Vec<TargetSpec>,
+        default_mode: OrderEntryMode,
+        order_wait: Duration,
+    ) -> Self {
         assert!(
             !targets.is_empty(),
             "at least one engine target is required"
         );
         Self {
-            targets: targets.into_iter().map(EngineBackend::new).collect(),
+            targets: targets
+                .into_iter()
+                .map(|target| EngineBackend::new_with_config(target, default_mode, order_wait))
+                .collect(),
         }
     }
 
@@ -1319,6 +1688,36 @@ impl DemoApp {
                 .cloned(),
             targets,
         }
+    }
+
+    pub(crate) fn targets(&self) -> &[EngineBackend] {
+        &self.targets
+    }
+
+    /// Resolves a Binance `symbol` (for example `BTCUSDT` or `btc/usdt`) to
+    /// the configured target id. The demo target id is the symbol name.
+    pub(crate) fn backend_by_symbol(&self, symbol: &str) -> Result<&EngineBackend, ApiError> {
+        let normalized = normalize_symbol(symbol);
+        if normalized.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_symbol",
+                "Invalid symbol.",
+            ));
+        }
+        self.targets
+            .iter()
+            .find(|target| {
+                normalize_symbol(&target.id) == normalized
+                    || normalize_symbol(&target.label) == normalized
+            })
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_symbol",
+                    format!("Invalid symbol: {symbol}"),
+                )
+            })
     }
 
     fn backend(&self, target: &str) -> Result<&EngineBackend, ApiError> {
@@ -1857,6 +2256,8 @@ pub struct BackendInfo {
     pub engine_id: u64,
     pub http_addr: String,
     pub ledger_target: u64,
+    pub order_entry: OrderEntryMode,
+    pub order_wait_ms: u64,
 }
 
 /// Both demo backends. `perpetual` is `null` when the demo was started without
@@ -2170,6 +2571,7 @@ mod tests {
             engine_members: Vec::new(),
             ledger_addr: None,
             ledger_target: None,
+            order_entry: None,
         }
     }
 
@@ -2215,6 +2617,7 @@ mod tests {
                 state: OrderState::PendingSubmit,
             },
             Some(7),
+            "pending_submit",
             "engine outcome unknown",
         );
         match outcome {

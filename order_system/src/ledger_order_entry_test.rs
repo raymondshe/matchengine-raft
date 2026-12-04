@@ -1,0 +1,388 @@
+//! End-to-end acceptance for ledger-only BFF placement (#37f).
+//!
+//! The BFF writes a `PlaceIntent` and never calls the engine. The ledger
+//! dispatcher performs the only engine `Place`. The test asserts the bound
+//! sequence, one engine order, and idempotent retry behavior.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use matchengine_ledger::LedgerCommand;
+use matchengine_ledger::LedgerLogStore;
+use matchengine_ledger::LedgerRaft;
+use matchengine_ledger::LedgerStateMachine;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::dispatch::Dispatcher;
+use matchengine_ledger::dispatch::EngineTarget;
+use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_ledger::types::OrderState;
+use matchengine_ledger::types::asset_id;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::StorageConfig;
+use matchengine_raft::build_match_engine_node;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::default_raft_config;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::OrderType;
+use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::order_book::VolumeUnit;
+use openraft::async_runtime::WatchReceiver;
+
+use crate::exchange_api::CancelParams;
+use crate::exchange_api::PlaceParams;
+use crate::exchange_api::QueryOrderParams;
+use crate::freeze::Product;
+use crate::state::AmendTicket;
+use crate::state::CancelTicket;
+use crate::state::DemoApp;
+use crate::state::OrderEntryMode;
+use crate::state::PlaceOutcome;
+use crate::state::PlaceTicket;
+use crate::state::TargetSpec;
+
+const ENGINE_ADDR: &str = "127.0.0.1:24995";
+const ENGINE_ID: u64 = 1;
+const LEDGER_TARGET: u64 = 1;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let counter = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "matchengine-bff-ledger-{label}-{}-{nanos}-{counter}",
+        std::process::id()
+    ))
+}
+
+async fn wait_ledger_leader(raft: &LedgerRaft) {
+    for _ in 0..200 {
+        if raft.metrics().borrow_watched().current_leader == Some(1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("ledger did not elect itself");
+}
+
+async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
+    for _ in 0..200 {
+        if let Ok(metrics) = client.metrics().await
+            && metrics.current_leader == Some(ENGINE_ID)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("engine did not elect itself");
+}
+
+fn ticket(client_order_id: &str) -> PlaceTicket {
+    PlaceTicket {
+        side: OrderSide::Buy,
+        user_id: 7,
+        target: "btcusdt".to_string(),
+        leverage: None,
+        order_type: OrderType::Limit,
+        tif: "GTC".to_string(),
+        price: Some(Fixed::from_units(100)),
+        volume: Fixed::from_units(1),
+        volume_unit: VolumeUnit::Base,
+        post_only: false,
+        stop_price: None,
+        display_volume: None,
+        expiry_ms: None,
+        maker_fee_rate: Fixed::ZERO,
+        taker_fee_rate: Fixed::ZERO,
+        client_order_id: Some(client_order_id.to_string()),
+    }
+}
+
+fn accepted(outcome: PlaceOutcome) -> crate::state::OrderResult {
+    match outcome {
+        PlaceOutcome::Accepted(result) => result,
+        PlaceOutcome::Pending(pending) => panic!(
+            "expected a bound order, got state={} message={}",
+            pending.state, pending.message
+        ),
+    }
+}
+
+async fn engine_orders(client: &MatchEngineClient<MatchEngineTypeConfig>) -> Vec<Order> {
+    let raw = client.read(&"orderbook_orders".to_string()).await.unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
+    let ledger_dir = unique_dir("ledger");
+    let engine_dir = unique_dir("engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "bff-ledger-order-entry".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+
+    let symbol = SymbolConfig::new(1, 2, 4).unwrap();
+    let quote = asset_id(&symbol.quote_asset.code);
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: quote,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        ENGINE_ID,
+        ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("bff-ledger-order-entry"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let dispatcher_client = LedgerClient::connect(api.addr).await.unwrap();
+    let mut dispatcher = Dispatcher::new(
+        dispatcher_client,
+        HashMap::from([(
+            LEDGER_TARGET,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )]),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap()
+    .with_grace(0);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatcher_task = tokio::spawn(async move {
+        dispatcher
+            .run_until(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    let targets = vec![TargetSpec {
+        id: "btcusdt".to_string(),
+        label: "BTC/USDT".to_string(),
+        engine: ENGINE_ADDR.to_string(),
+        engine_id: ENGINE_ID,
+        product: Product::Spot,
+        engine_members: Vec::new(),
+        ledger_addr: Some(api.addr.to_string()),
+        ledger_target: Some(LEDGER_TARGET),
+        order_entry: Some(OrderEntryMode::Ledger),
+    }];
+    let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::from_secs(2));
+
+    let first = accepted(app.place(ticket("flow-1")).await.unwrap());
+    let sequence = first.sequence.expect("dispatcher-bound sequence");
+    assert_eq!(first.state.as_deref(), Some("open"));
+    let intent_id: u128 = first.intent_id.as_deref().unwrap().parse().unwrap();
+
+    let view = ledger.order(intent_id).await.unwrap().unwrap();
+    assert_eq!(view.order.state, OrderState::Open);
+    assert_eq!(view.order.engine_sequence, Some(sequence));
+
+    let orders = engine_orders(&engine_client).await;
+    assert_eq!(
+        1,
+        orders.len(),
+        "the dispatcher must write exactly one order"
+    );
+    assert_eq!(sequence, orders[0].sequence);
+
+    // The same client key returns the existing intent and performs no second
+    // engine write.
+    let retry = accepted(app.place(ticket("flow-1")).await.unwrap());
+    assert_eq!(Some(sequence), retry.sequence);
+    assert_eq!(retry.intent_id, first.intent_id);
+    assert!(retry.events.is_empty());
+    assert_eq!(1, engine_orders(&engine_client).await.len());
+
+    // A ledger-only amend is dispatched and confirmed without the BFF writing
+    // the engine. A same-price reduction keeps the resting sequence.
+    let amended = app
+        .amend(AmendTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            sequence,
+            new_price: None,
+            new_volume: Some(Fixed::from_raw(500_000_000_000_000_000)),
+        })
+        .await
+        .unwrap();
+    assert!(amended.error.is_none(), "{:?}", amended.error);
+    assert_eq!(Some(sequence), amended.sequence);
+    let view = ledger.order(intent_id).await.unwrap().unwrap();
+    assert_eq!(
+        view.order.open_volume(),
+        Fixed::from_raw(500_000_000_000_000_000)
+    );
+    assert_eq!(1, engine_orders(&engine_client).await.len());
+
+    // The Binance-compatible layer uses the same ledger-only path. Place at a
+    // different price, query by orderId and by origClientOrderId, then cancel
+    // by the client id.
+    let exchange_order = crate::exchange_api::place_inner(
+        &app,
+        PlaceParams {
+            symbol: "BTCUSDT".to_string(),
+            side: "BUY".to_string(),
+            order_type: "LIMIT".to_string(),
+            time_in_force: Some("GTC".to_string()),
+            quantity: Some("1".to_string()),
+            quote_order_qty: None,
+            price: Some("99".to_string()),
+            stop_price: None,
+            iceberg_qty: None,
+            new_client_order_id: Some("exchange-1".to_string()),
+            new_order_resp_type: Some("FULL".to_string()),
+            good_till_date: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("BTCUSDT", exchange_order.symbol());
+    assert_eq!("exchange-1", exchange_order.client_order_id());
+    assert_eq!("NEW", exchange_order.status());
+    assert!(exchange_order.order_id() > sequence);
+    assert_eq!(2, engine_orders(&engine_client).await.len());
+
+    let queried = crate::exchange_api::query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: Some(exchange_order.order_id()),
+            orig_client_order_id: None,
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchange_order.order_id(), queried.order_id());
+
+    let queried_by_client = crate::exchange_api::query_order_inner(
+        &app,
+        QueryOrderParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: None,
+            orig_client_order_id: Some("exchange-1".to_string()),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exchange_order.order_id(), queried_by_client.order_id());
+    assert_eq!("exchange-1", queried_by_client.client_order_id());
+
+    let cancelled_exchange = crate::exchange_api::cancel_inner(
+        &app,
+        CancelParams {
+            symbol: "BTCUSDT".to_string(),
+            order_id: None,
+            orig_client_order_id: Some("exchange-1".to_string()),
+            new_client_order_id: Some("cancel-1".to_string()),
+            user_id: Some(7),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!("CANCELED", cancelled_exchange.status());
+    assert_eq!(1, engine_orders(&engine_client).await.len());
+
+    // The direct cancel is dispatched by the ledger worker too. Without an
+    // ingestor the durable intent remains `pending_cancel`; the engine order is
+    // already gone. Applying the terminal event from the ingestor finishes it.
+    let cancelled = app
+        .cancel(CancelTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            sequence,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state.as_deref(), Some("pending_cancel"));
+    assert!(engine_orders(&engine_client).await.is_empty());
+    assert!(
+        ledger
+            .submit(&LedgerCommand::CancelOrder {
+                order_id: intent_id
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let view = ledger.order(intent_id).await.unwrap().unwrap();
+    assert_eq!(view.order.state, OrderState::Cancelled);
+
+    let _ = shutdown_tx.send(());
+    dispatcher_task.await.unwrap();
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(ledger_dir);
+    let _ = std::fs::remove_dir_all(engine_dir);
+}

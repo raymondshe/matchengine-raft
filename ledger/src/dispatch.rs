@@ -358,9 +358,8 @@ pub struct Dispatcher {
     worker_id: u64,
     lease_ms: u64,
     /// Wait before a newly seen Submit/Cancel/Amend record is dispatched.
-    /// The BFF normally completes the inline engine call and the ledger
-    /// bind/confirm within this window; the engine dedupe key makes a late
-    /// duplicate safe, but the extra Raft entry is expensive.
+    /// Ledger-only entry leaves this at zero. The engine dedupe key keeps an
+    /// inline migration caller safe if one is still running.
     grace: Duration,
     /// Stop retrying a Pending record once it is this many ledger sequences
     /// behind the current applied sequence. 0 disables the guard. This keeps a
@@ -398,7 +397,10 @@ impl Dispatcher {
             idle,
             worker_id: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
-            grace: Duration::from_millis(2_000),
+            // Ledger-only BFF order entry has no inline writer to wait for.
+            // The deterministic engine key keeps an inline migration caller
+            // safe if one is still running, so dispatch immediately.
+            grace: Duration::ZERO,
             quarantine_after_seqs: 100_000,
             retention_interval: Duration::from_secs(5),
             last_retention_check: None,
@@ -420,8 +422,8 @@ impl Dispatcher {
         self
     }
 
-    /// Sets how long a newly observed outbox record is left to the inline BFF
-    /// before this worker may dispatch it.
+    /// Sets how long a newly observed outbox record is left to a migration-era
+    /// inline BFF before this worker may dispatch it. Ledger-only entry uses 0.
     pub fn with_grace(mut self, grace_ms: u64) -> Self {
         self.grace = Duration::from_millis(grace_ms);
         self
@@ -550,6 +552,19 @@ impl Dispatcher {
     pub async fn run_once(&mut self) -> Result<usize, DispatchError> {
         let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
         targets.sort_unstable();
+        // A claim is a replicated write. Check the cheap local pending page
+        // first so an idle dispatcher does not append an empty `ClaimOutbox`
+        // entry on every poll; the next poll catches a newly committed intent.
+        let peek = self
+            .ledger
+            .pending_outbox(self.page_limit)
+            .await
+            .map_err(ledger_error)?;
+        let now = Instant::now();
+        let due_deferred = self.deferred.iter().any(|(at, _)| *at <= now);
+        if peek.is_empty() && !due_deferred {
+            return Ok(0);
+        }
         let records = match self
             .ledger
             .claim_outbox(
@@ -572,7 +587,6 @@ impl Dispatcher {
             Err(error) => return Err(ledger_error(error)),
         };
         let scanned = records.len();
-        let now = Instant::now();
         let mut dispatched = 0usize;
         let mut due = Vec::new();
         self.deferred.retain(|(at, record)| {

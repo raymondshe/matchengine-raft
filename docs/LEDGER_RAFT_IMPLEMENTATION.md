@@ -1,6 +1,6 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF now uses gRPC and can enforce spot intents inline; a standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v6), while the clearing policy service and projector remain.
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF defaults to ledger-only mutation for targets with a ledger address; [`ENGINE_WRITE_OWNERSHIP.md`](./ENGINE_WRITE_OWNERSHIP.md) records the handoff and the outbox dispatcher is the sole engine writer (#37f). A standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v6), while the clearing policy service and projector remain.
 
 **Date:** 2026-12-01
 
@@ -765,9 +765,10 @@ the benchmark is stable.
 - Implemented: `PlaceIntent`/`CancelIntent`/`AmendIntent`, bind/reject/expire/confirm/reject,
   `QuarantineOutbox`, `SetTargetStatus`, in-ledger outbox,
   `GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` and a single-node gRPC client.
-- Implemented: the trusted-service engine gRPC API, the BFF's gRPC engine/ledger clients, a
-  feature-gated inline spot dispatcher, `PlaceIntent`/bind and cancel/amend intents; the ledger
-  ingestor applies ordered events, and a rejected amend releases its delta.
+- Implemented: the trusted-service engine gRPC API, the BFF's gRPC engine/ledger clients,
+  ledger-only `PlaceIntent`/bind and cancel/amend intents by default (the inline spot dispatcher
+  remains behind `--order-entry inline`); the ledger ingestor applies ordered events, and a
+  rejected amend releases its delta.
 - Implemented: a standalone `dispatcher` worker that rebuilds the engine order from the intent and
   drains `PendingOutbox` with deterministic engine ids and a replicated claim/lease.
 - Implemented: the `202` unknown-outcome response and `GET /demo/api/orders/{intent_id}` status
@@ -782,10 +783,13 @@ the benchmark is stable.
   overflowed notional/fees and an expired cursor;
   a fill-time hold shortfall funded from the owner's available balance (an unfunded shortfall still
   blocks); CL1 in-process sink and CL2 ledger-client settlement.
-- Open: a separate clearing policy service, an automatic ingestion resync/event archive (the
-  worker still blocks and retries the same page after an expired cursor) and PostgreSQL projector +
-  reconciliation. The outbox has a replicated quarantine state; the ingestor has the close-only
-  gate.
+- Implemented: a per-target Kubernetes `Lease` guard and HPA for ingestors. Only the Lease holder
+  reads pages and advances the cursor; standby replicas idle and take over after expiry/release.
+  The operator renders the ServiceAccount/Role/RoleBinding, one HPA per target Deployment and omits
+  `spec.replicas` so the HPA owns the scale.
+- Open: a separate clearing policy service and PostgreSQL projector + reconciliation. The outbox
+  has a replicated quarantine state; the ingestor has the close-only gate and the durable event
+  archive/resync path is `docs/LEDGER_RECOVERY_MATRIX.md`.
 
 ### Slice 5 — HA evidence
 

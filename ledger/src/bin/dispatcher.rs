@@ -28,12 +28,11 @@ struct Opt {
     #[arg(long, default_value_t = 128)]
     page_limit: u32,
     /// Idle poll interval in milliseconds.
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = 25)]
     poll_ms: u64,
-    /// Leave a newly observed outbox record to the inline BFF for this many
-    /// milliseconds before dispatching it. A crash still recovers after the
-    /// grace plus the claim lease.
-    #[arg(long, default_value_t = 2_000)]
+    /// Leave a newly observed outbox record to a migration-era inline BFF for
+    /// this many milliseconds before dispatching it. Ledger-only entry uses 0.
+    #[arg(long, default_value_t = 0)]
     grace_ms: u64,
     /// Quarantine a Pending outbox record once it is this many ledger
     /// sequences behind the current applied sequence. 0 disables the guard.

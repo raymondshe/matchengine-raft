@@ -60,6 +60,8 @@ spec:
   workers:
     ingestor: true
     dispatcher: true
+    ingestorMaxReplicas: 3
+    ingestorCpuPercent: 70
   resources:
     requests:
       cpu: 200m

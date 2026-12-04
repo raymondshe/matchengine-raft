@@ -6,6 +6,9 @@
 //! a fill. Run one worker per engine target; the ledger's `UnknownSequence`
 //! rejection makes duplicate workers safe but wasteful.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -16,9 +19,14 @@ use matchengine_ledger::ingest::EngineEventSource;
 use matchengine_ledger::ingest::GrpcEventSource;
 use matchengine_ledger::ingest::IngestConfig;
 use matchengine_ledger::ingest::Ingestor;
+use matchengine_ledger::ingest::LedgerSink;
+use matchengine_ledger::lease::LeaseConfig;
+use matchengine_ledger::lease::LeaseManager;
+use matchengine_ledger::lease::LeasedLedger;
 use matchengine_raft::MatchEngineTypeConfig;
 use matchengine_raft::client::MatchEngineClient;
 use matchengine_raft::match_result::EventId;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Transport {
@@ -65,6 +73,20 @@ struct Opt {
     /// ledger joins an engine that already has history.
     #[arg(long)]
     start_at_tail: bool,
+    /// Kubernetes Lease base name. The target id is appended, so one Lease is
+    /// created per `--target`. Omit outside Kubernetes for single-worker mode.
+    #[arg(long, env = "INGESTOR_LEASE_NAME")]
+    lease_name: Option<String>,
+    /// Stable Lease holder identity. Defaults to `HOSTNAME` (the pod name) or
+    /// `ingestor-<pid>` outside Kubernetes.
+    #[arg(long, env = "INGESTOR_LEASE_IDENTITY")]
+    lease_identity: Option<String>,
+    /// Lease duration in seconds. Must exceed one page fetch plus apply.
+    #[arg(long, env = "INGESTOR_LEASE_TTL_SECS", default_value_t = 15)]
+    lease_ttl_secs: u64,
+    /// How often the holder renews the Lease.
+    #[arg(long, env = "INGESTOR_LEASE_RENEW_MS", default_value_t = 5_000)]
+    lease_renew_ms: u64,
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -82,10 +104,51 @@ async fn main() -> anyhow::Result<()> {
         opt.unknown_sequence_grace_ms <= 60_000,
         "--unknown-sequence-grace-ms must be 0..=60000"
     );
+    anyhow::ensure!(
+        opt.lease_ttl_secs >= 5,
+        "--lease-ttl-secs must be at least 5"
+    );
+    anyhow::ensure!(
+        opt.lease_renew_ms >= 1_000
+            && opt.lease_renew_ms < opt.lease_ttl_secs.saturating_mul(1_000),
+        "--lease-renew-ms must be at least 1000 and below the lease TTL"
+    );
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
         .await
         .context("connect ledger API")?;
+
+    let (lease_stop_tx, lease_stop_rx) = watch::channel(false);
+    let (lease, owned) = if let Some(name) = &opt.lease_name {
+        let identity = opt
+            .lease_identity
+            .clone()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("ingestor-{}", std::process::id()));
+        let lease_config = LeaseConfig::from_env(
+            name.clone(),
+            identity,
+            opt.lease_ttl_secs,
+            opt.lease_renew_ms,
+        )?;
+        let manager =
+            LeaseManager::acquire_all(&lease_config, &[opt.target.to_string()], lease_stop_rx)
+                .await
+                .context("acquire ledger ingestor Lease")?;
+        let owned = manager.owns(&opt.target.to_string());
+        (
+            Some(LeaseRuntime {
+                manager,
+                stop: lease_stop_tx,
+                owned: owned.clone(),
+            }),
+            owned,
+        )
+    } else {
+        (None, Arc::new(AtomicBool::new(true)))
+    };
+    let ledger = LeasedLedger::new(ledger, owned);
 
     let mut config = IngestConfig::new(opt.target, opt.engine_id);
     config.page_limit = opt.page_limit;
@@ -109,14 +172,14 @@ async fn main() -> anyhow::Result<()> {
             let source = GrpcEventSource::connect(&opt.engine_addr)
                 .await
                 .context("connect engine gRPC event stream")?;
-            run(source, ledger, config, start_after, start_at_tail).await
+            run(source, ledger, config, start_after, start_at_tail, lease).await
         }
         Transport::Http => {
             let source = MatchEngineClient::<MatchEngineTypeConfig>::new(
                 opt.engine_id,
                 opt.engine_addr.clone(),
             );
-            run(source, ledger, config, start_after, start_at_tail).await
+            run(source, ledger, config, start_after, start_at_tail, lease).await
         }
     }
 }
@@ -145,13 +208,24 @@ async fn engine_tail(engine_addr: &str, engine_id: u64) -> anyhow::Result<Option
     Ok(status.last_event_id)
 }
 
-async fn run<S: EngineEventSource>(
+struct LeaseRuntime {
+    manager: LeaseManager,
+    stop: watch::Sender<bool>,
+    owned: Arc<AtomicBool>,
+}
+
+async fn run<S, L>(
     source: S,
-    ledger: LedgerClient,
+    ledger: L,
     config: IngestConfig,
     start_after: Option<EventId>,
     start_at_tail: Option<EventId>,
-) -> anyhow::Result<()> {
+    lease: Option<LeaseRuntime>,
+) -> anyhow::Result<()>
+where
+    S: EngineEventSource,
+    L: LedgerSink,
+{
     let mut ingestor = Ingestor::new(source, ledger, config)
         .await
         .context("restore ledger cursor")?;
@@ -172,17 +246,29 @@ async fn run<S: EngineEventSource>(
     }
 
     println!(
-        "ledger ingestor target={} engine={} cursor={:?}",
+        "ledger ingestor target={} engine={} cursor={:?} lease_held={}",
         config.target,
         config.engine_id,
-        ingestor.cursor()
+        ingestor.cursor(),
+        lease
+            .as_ref()
+            .is_none_or(|runtime| runtime.owned.load(Ordering::Acquire))
     );
 
+    let stop = lease.as_ref().map(|runtime| runtime.stop.clone());
     ingestor
-        .run_until(async {
+        .run_until(async move {
             let _ = tokio::signal::ctrl_c().await;
+            if let Some(stop) = stop {
+                let _ = stop.send(true);
+            }
         })
         .await;
+
+    if let Some(runtime) = lease {
+        let _ = runtime.stop.send(true);
+        runtime.manager.shutdown().await;
+    }
 
     let stats = ingestor.stats();
     println!(

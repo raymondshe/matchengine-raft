@@ -91,6 +91,28 @@ data:
             target_label: __address__
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+      - job_name: match-events-archive
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-eu-1]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-events-archive
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_matching_io_target]
+            target_label: target
+          - source_labels: [__meta_kubernetes_pod_label_matching_io_symbol]
+            target_label: symbol
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -185,6 +207,41 @@ data:
             annotations:
               summary: "Oldest ledger outbox record is far behind"
               description: "The oldest Pending record is >50k ledger sequences behind and may reach the engine dedupe boundary."
+          - alert: EventsArchiveDown
+            expr: up{job="match-events-archive"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Match-event archive target {{ $labels.target }} is down"
+              description: "The archive bridge cannot be scraped; check its pod and retention-gap exit."
+          - alert: EventsArchiveRetentionGap
+            expr: events_bridge_retention_gap > 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Match-event archive target {{ $labels.target }} fell outside the engine window"
+              description: "The bridge cursor is older than the engine's oldest retained event; resync out of band and restart from a newer cursor."
+          - alert: EventsArchiveCursorLag
+            expr: max by (target, symbol) (events_bridge_lag_events) > 100000
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Match-event archive target {{ $labels.target }} is falling behind"
+              description: "The cursor is more than 100k log indices behind the engine tail (window is 262,144)."
+          - alert: EventsArchiveLineGrowthStalled
+            expr: |-
+              increase(events_bridge_archive_bytes{job="match-events-archive"}[1h]) == 0
+                and
+              increase(events_bridge_engine_last_log_index{job="match-events-archive"}[1h]) > 0
+            for: 15m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Match-event archive target {{ $labels.target }} is not growing"
+              description: "The engine advanced but the archive file did not grow for an hour."
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -445,18 +445,19 @@ cargo run --bin events_bridge -- \
 ```
 
 For a durable archive, `match_engine/docker/events_bridge.Dockerfile` packages the bridge and
-`k8s_control_plane/deploy/event-archive-eurusd.yaml` is the reference per-target Deployment/PVC
-(one process per engine target; `Recreate`, `fsGroup: 10001`, a 2 Gi PVC, and an additive engine
-NetworkPolicy for the archive label). The bridge fsyncs the JSONL and then checkpoints the cursor,
-so a crash replays at most one page; the PVC must be retained. If the bridge itself falls behind
-the retained window it exits with code 2 and cannot repair its own gap; the operator must use the
-other surviving archive or reconcile out of band.
+`k8s_control_plane/deploy/event-archives.yaml` deploys one archive per engine target (11–16), each
+with a 2 Gi PVC, its own cursor and an additive engine NetworkPolicy for the archive label. Each pod
+exposes `/metrics`, `/health` and `/ready` on port 9300; Prometheus alerts on a down bridge, a
+retention gap, cursor lag and stalled archive growth. The bridge fsyncs the JSONL and then
+checkpoints the cursor, so a crash replays at most one page; the PVC must be retained. If the bridge
+itself falls behind the retained window it exits with code 2 and cannot repair its own gap; the
+operator must use the other surviving archive or reconcile out of band.
 
 ```shell
 docker build --platform linux/arm64 \
   -f match_engine/docker/events_bridge.Dockerfile \
-  -t matchengine-events-bridge:arm64-v1 .
-kubectl apply -f k8s_control_plane/deploy/event-archive-eurusd.yaml
+  -t matchengine-events-bridge:arm64-v2 .
+kubectl apply -f k8s_control_plane/deploy/event-archives.yaml
 ```
 
 Replay an archive into the ledger after a cursor-expiry incident:

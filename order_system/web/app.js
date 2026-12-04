@@ -1317,10 +1317,12 @@ function showResult(result, bad = false) {
   const banner = $("ticket-result");
   banner.hidden = false;
   banner.classList.toggle("bad-result", bad);
+  const state = result.state;
+  const pendingState = ["pending_submit", "unknown", "pending_cancel", "pending_amend"].includes(state);
   if (bad) {
     setText("result-title", "Rejected");
     setText("result-text", result);
-  } else if (result.intent_id) {
+  } else if (pendingState || (result.intent_id && !state)) {
     const product = result.product ? `${productName(result.product)} · ` : "";
     setText("result-title", `${product}Pending · intent ${result.intent_id}`);
     setText("result-text", `${result.message || "engine outcome not confirmed"} · poll ${result.status_url}`);
@@ -1328,9 +1330,14 @@ function showResult(result, bad = false) {
   } else {
     const rejected = (result.events || []).find((event) => event.kind === "rejected");
     const product = result.product ? `${productName(result.product)} · ` : "";
-    setText("result-title", `${product}${rejected ? `Rejected · sequence ${result.sequence ?? "—"}` : `Accepted · sequence ${result.sequence ?? "—"}`}`);
-    banner.classList.toggle("bad-result", Boolean(rejected || result.error));
-    const detail = result.error || rejected?.reason || `${result.events?.length ?? 0} event(s) · log_index ${result.log_index}`;
+    const label = rejected || state === "rejected"
+      ? "Rejected"
+      : state
+        ? state.charAt(0).toUpperCase() + state.slice(1)
+        : "Accepted";
+    setText("result-title", `${product}${label} · sequence ${result.sequence ?? "—"}`);
+    banner.classList.toggle("bad-result", Boolean(rejected || result.error || state === "rejected"));
+    const detail = result.error || rejected?.reason || (state ? `state ${state}` : `${result.events?.length ?? 0} event(s) · log_index ${result.log_index}`);
     setText("result-text", detail);
   }
   const body = $("result-events-body");

@@ -13,6 +13,7 @@ pub mod client;
 mod console;
 pub mod dispatch;
 pub mod ingest;
+pub mod lease;
 pub mod network;
 pub mod state;
 pub mod status;

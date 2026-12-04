@@ -243,7 +243,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v27
+          image: matchengine-ledger:arm64-v33
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -326,6 +326,46 @@ spec:
           requests:
             storage: 1Gi
 ---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ledger-ha-ingestor
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    matching.io/ledger: ledger-ha
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ledger-ha-ingestor-lease
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    matching.io/ledger: ledger-ha
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ledger-ha-ingestor-lease
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    matching.io/ledger: ledger-ha
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ledger-ha-ingestor-lease
+subjects:
+  - kind: ServiceAccount
+    name: ledger-ha-ingestor
+    namespace: match-eu-1
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -335,7 +375,6 @@ metadata:
     app.kubernetes.io/name: match-ledger
     app.kubernetes.io/instance: ledger-ingestor
 spec:
-  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: match-ledger
@@ -346,7 +385,8 @@ spec:
         app.kubernetes.io/name: match-ledger
         app.kubernetes.io/instance: ledger-ingestor
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: ledger-ha-ingestor
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -355,7 +395,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ingestor
-          image: matchengine-ledger:arm64-v27
+          image: matchengine-ledger:arm64-v33
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/ingestor
@@ -368,6 +408,8 @@ spec:
             - "0"
             - --target
             - "11"
+            - --lease-name
+            - ledger-ha-ingestor
             - --start-at-tail
           resources:
             requests:
@@ -388,6 +430,29 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ledger-ingestor-hpa
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-ledger
+    app.kubernetes.io/instance: ledger-ingestor
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ledger-ingestor
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -418,7 +483,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dispatcher
-          image: matchengine-ledger:arm64-v27
+          image: matchengine-ledger:arm64-v33
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/dispatcher

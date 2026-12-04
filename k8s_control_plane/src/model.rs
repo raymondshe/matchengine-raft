@@ -1629,8 +1629,23 @@ pub struct LedgerWorkers {
     pub ingestor: bool,
     #[serde(default = "default_true")]
     pub dispatcher: bool,
+    /// Maximum ingestor replicas per target. The Kubernetes Lease elects one
+    /// active worker; the rest are hot standbys.
+    #[serde(default = "default_ingestor_max_replicas")]
+    pub ingestor_max_replicas: u16,
+    /// HPA CPU target for each per-target ingestor Deployment.
+    #[serde(default = "default_ingestor_cpu_percent")]
+    pub ingestor_cpu_percent: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+}
+
+fn default_ingestor_max_replicas() -> u16 {
+    3
+}
+
+fn default_ingestor_cpu_percent() -> u16 {
+    70
 }
 
 impl Default for LedgerWorkers {
@@ -1638,6 +1653,8 @@ impl Default for LedgerWorkers {
         Self {
             ingestor: true,
             dispatcher: true,
+            ingestor_max_replicas: default_ingestor_max_replicas(),
+            ingestor_cpu_percent: default_ingestor_cpu_percent(),
             resources: None,
         }
     }

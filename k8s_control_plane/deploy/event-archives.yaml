@@ -1,0 +1,761 @@
+# Durable match-event archives for every engine target in the eu-1 cell.
+#
+# One events_bridge per engine target is intentional: each process owns its own
+# cursor and append-only JSONL file. The archive is the ledger's out-of-band
+# resync source when the ingestor outlives the engine's retained event window.
+# Keep the PVCs: the archive and cursor are the recovery evidence.
+#
+# Build the image from the repository root:
+#   docker build --platform linux/arm64 \
+#     -f match_engine/docker/events_bridge.Dockerfile \
+#     -t matchengine-events-bridge:arm64-v2 .
+#
+# Apply:
+#   kubectl apply -f k8s_control_plane/deploy/event-archives.yaml
+#
+# The bridge exposes /metrics, /health and /ready on port 9300. Prometheus
+# scrapes the pods through the match-events-archive job; the alerts cover a
+# down bridge, a retention gap and a cursor that falls too far behind.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-btcusdt
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "11"
+    matching.io/symbol: btcusdt
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-btcusdt
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: btcusdt
+    matching.io/cell: eu-1
+    matching.io/target: "11"
+    matching.io/symbol: btcusdt
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "11"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: btcusdt
+        matching.io/cell: eu-1
+        matching.io/target: "11"
+        matching.io/symbol: btcusdt
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - me-btcusdt-leader.match-eu-1.svc.cluster.local:21001
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/btcusdt.jsonl
+            - --cursor
+            - /archive/btcusdt.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-btcusdt
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-eurusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "12"
+    matching.io/symbol: eurusd
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-eurusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: eurusd
+    matching.io/cell: eu-1
+    matching.io/target: "12"
+    matching.io/symbol: eurusd
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "12"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: eurusd
+        matching.io/cell: eu-1
+        matching.io/target: "12"
+        matching.io/symbol: eurusd
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - fx-eu-01-0.fx-eu-01-headless.match-eu-1.svc.cluster.local:21001
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/eurusd.jsonl
+            - --cursor
+            - /archive/eurusd.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-eurusd
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-gbpusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "13"
+    matching.io/symbol: gbpusd
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-gbpusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: gbpusd
+    matching.io/cell: eu-1
+    matching.io/target: "13"
+    matching.io/symbol: gbpusd
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "13"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: gbpusd
+        matching.io/cell: eu-1
+        matching.io/target: "13"
+        matching.io/symbol: gbpusd
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - fx-eu-01-0.fx-eu-01-headless.match-eu-1.svc.cluster.local:21002
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/gbpusd.jsonl
+            - --cursor
+            - /archive/gbpusd.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-gbpusd
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-eurgbp
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "14"
+    matching.io/symbol: eurgbp
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-eurgbp
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: eurgbp
+    matching.io/cell: eu-1
+    matching.io/target: "14"
+    matching.io/symbol: eurgbp
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "14"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: eurgbp
+        matching.io/cell: eu-1
+        matching.io/target: "14"
+        matching.io/symbol: eurgbp
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - fx-sup-01-0.fx-sup-01-headless.match-eu-1.svc.cluster.local:21101
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/eurgbp.jsonl
+            - --cursor
+            - /archive/eurgbp.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-eurgbp
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-nzdusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "15"
+    matching.io/symbol: nzdusd
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-nzdusd
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: nzdusd
+    matching.io/cell: eu-1
+    matching.io/target: "15"
+    matching.io/symbol: nzdusd
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "15"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: nzdusd
+        matching.io/cell: eu-1
+        matching.io/target: "15"
+        matching.io/symbol: nzdusd
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - fx-sup-01-0.fx-sup-01-headless.match-eu-1.svc.cluster.local:21102
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/nzdusd.jsonl
+            - --cursor
+            - /archive/nzdusd.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-nzdusd
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: event-archive-eurchf
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    matching.io/cell: eu-1
+    matching.io/target: "16"
+    matching.io/symbol: eurchf
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-archive-eurchf
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-events-archive
+    app.kubernetes.io/component: archive
+    app.kubernetes.io/instance: eurchf
+    matching.io/cell: eu-1
+    matching.io/target: "16"
+    matching.io/symbol: eurchf
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-events-archive
+      app.kubernetes.io/component: archive
+      matching.io/target: "16"
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-events-archive
+        app.kubernetes.io/component: archive
+        app.kubernetes.io/instance: eurchf
+        matching.io/cell: eu-1
+        matching.io/target: "16"
+        matching.io/symbol: eurchf
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9300"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: events-bridge
+          image: matchengine-events-bridge:arm64-v2
+          imagePullPolicy: IfNotPresent
+          args:
+            - --engine
+            - fx-sup-01-0.fx-sup-01-headless.match-eu-1.svc.cluster.local:21103
+            - --engine-id
+            - "0"
+            - --out
+            - /archive/eurchf.jsonl
+            - --cursor
+            - /archive/eurchf.cursor
+            - --limit
+            - "1000"
+            - --wait-ms
+            - "1000"
+            - --status-addr
+            - 0.0.0.0:9300
+          ports:
+            - name: status
+              containerPort: 9300
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: status
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: status
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: archive
+              mountPath: /archive
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: archive
+          persistentVolumeClaim:
+            claimName: event-archive-eurchf
+        - name: tmp
+          emptyDir: {}
+---
+# Additive ingress rule for every archive consumer. The rendered engine policy
+# admits ledger gRPC and BFF HTTP/gRPC; this rule adds the archive label to the
+# engine's HTTP/gRPC ports without weakening the base policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: event-archive-engine-access
+  namespace: match-eu-1
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-engine
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-events-archive
+      ports:
+        - protocol: TCP
+          port: 21000
+          endPort: 22199

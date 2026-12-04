@@ -717,6 +717,26 @@ fn validate_ledger_services(catalog: &Catalog, report: &mut Report) {
                 "worker ingestors are enabled but no targets are declared; no ingestors will be rendered",
             );
         }
+        if service.spec.workers.ingestor {
+            if service.spec.workers.ingestor_max_replicas == 0
+                || service.spec.workers.ingestor_max_replicas > 20
+            {
+                report.error(
+                    "ledger_service_ingestor_replicas",
+                    object,
+                    "ingestorMaxReplicas must be 1..=20",
+                );
+            }
+            if service.spec.workers.ingestor_cpu_percent == 0
+                || service.spec.workers.ingestor_cpu_percent > 100
+            {
+                report.error(
+                    "ledger_service_ingestor_cpu",
+                    object,
+                    "ingestorCpuPercent must be 1..=100",
+                );
+            }
+        }
     }
 }
 

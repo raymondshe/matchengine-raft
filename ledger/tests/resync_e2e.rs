@@ -221,7 +221,37 @@ async fn resync_recovers_events_evicted_before_the_ledger_cursor() {
     let last = archive_cursor.expect("archive cursor");
     assert_eq!(Some(last), ledger.cursor(1, 1).await.unwrap());
     assert!(ledger.cursor(1, 1).await.unwrap().unwrap() >= oldest);
+    let hash_after = state_machine.state().await.state_hash().unwrap();
     state_machine.state().await.validate().unwrap();
+
+    // Replaying the same archive is a no-op: the cursor and state hash stay
+    // fixed, proving the resync neither skips nor duplicates an event.
+    let rerun = std::process::Command::new(env!("CARGO_BIN_EXE_ledger-cli"))
+        .args([
+            "--addr",
+            &api.addr.to_string(),
+            "resync",
+            "--archive",
+            archive_path.to_str().unwrap(),
+            "--target",
+            "1",
+            "--engine-id",
+            "1",
+            "--batch",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rerun.status.success(),
+        "resync rerun failed: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    assert_eq!(Some(last), ledger.cursor(1, 1).await.unwrap());
+    assert_eq!(
+        hash_after,
+        state_machine.state().await.state_hash().unwrap()
+    );
 
     engine.shutdown().await.unwrap();
     api.shutdown().await;

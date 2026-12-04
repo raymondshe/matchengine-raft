@@ -166,6 +166,164 @@ async fn one_node_ledger_applies_reserves_and_recovers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_only_and_quarantine_survive_restart_with_a_replicated_lease() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+
+    assert!(matches!(
+        write(
+            &harness.raft,
+            LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(2_000),
+                external_ref: 1,
+            },
+        )
+        .await
+        .outcome,
+        Outcome::Applied { .. }
+    ));
+
+    for (order_id, client_key, hold_id) in [(100, 101, 110), (200, 201, 210)] {
+        let placed = write(
+            &harness.raft,
+            LedgerCommand::PlaceIntent {
+                order_id,
+                client_key,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 1),
+            },
+        )
+        .await;
+        assert!(placed.is_ok(), "{placed}");
+    }
+
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::QuarantineOutbox {
+                order_id: 200,
+                kind: matchengine_ledger::types::OutboxKind::Submit,
+                reason: "restart matrix".to_string(),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    let claimed = write(
+        &harness.raft,
+        LedgerCommand::ClaimOutbox {
+            worker: 9,
+            now_ms: 1_000,
+            lease_ms: 60_000,
+            limit: 10,
+            targets: vec![1],
+        },
+    )
+    .await;
+    assert!(claimed.is_ok(), "{claimed}");
+    assert_eq!(1, claimed.records.len(), "{claimed:?}");
+
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::SetTargetStatus {
+                target: 1,
+                close_only: true,
+                reason: "restart matrix".to_string(),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    let hash_before = harness.state_machine.state().await.state_hash().unwrap();
+    harness.raft.trigger().snapshot().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    harness.raft.shutdown().await.unwrap();
+    drop(harness.state_machine);
+    drop(harness.raft);
+
+    let recovered = open(dir.clone()).await;
+    recovered
+        .raft
+        .wait_for_recovery(Some(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let state = recovered.state_machine.state().await;
+    assert_eq!(state.state_hash().unwrap(), hash_before);
+    let status = state.target_status().get(&1).expect("close-only gate");
+    assert!(status.close_only);
+    assert_eq!("restart matrix", status.reason);
+    assert_eq!(
+        state.order(200).unwrap().state,
+        matchengine_ledger::types::OrderState::Unknown
+    );
+    assert_eq!(
+        state.outbox()[&(200, matchengine_ledger::types::OutboxKind::Submit)].state,
+        matchengine_ledger::types::OutboxState::Quarantined
+    );
+    assert_eq!(
+        state.order(100).unwrap().state,
+        matchengine_ledger::types::OrderState::PendingSubmit
+    );
+    let lease = state
+        .outbox_lease(100, matchengine_ledger::types::OutboxKind::Submit)
+        .expect("lease survives snapshot/restart");
+    assert_eq!(9, lease.owner);
+    assert_eq!(61_000, lease.expires_at_ms);
+    assert_eq!(state.held(7, 2), Fixed::from_units(200));
+    assert!(state.engine_cursor(1, 1).is_none());
+    state.validate().unwrap();
+
+    // Another worker cannot take the recovered lease; the owner can renew it.
+    let denied = write(
+        &recovered.raft,
+        LedgerCommand::ClaimOutbox {
+            worker: 10,
+            now_ms: 2_000,
+            lease_ms: 60_000,
+            limit: 10,
+            targets: vec![1],
+        },
+    )
+    .await;
+    assert!(denied.records.is_empty(), "{denied:?}");
+    let renewed = write(
+        &recovered.raft,
+        LedgerCommand::ClaimOutbox {
+            worker: 9,
+            now_ms: 2_000,
+            lease_ms: 60_000,
+            limit: 10,
+            targets: vec![1],
+        },
+    )
+    .await;
+    assert_eq!(1, renewed.records.len(), "{renewed:?}");
+
+    recovered.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn insufficient_funds_and_duplicate_external_ref_are_rejected() {
     let dir = unique_dir();
     let harness = open(dir.clone()).await;
