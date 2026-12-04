@@ -283,6 +283,97 @@ were no stuck holds for user 9001 (1B USD/EUR, 0 held).
   recorded and hold 0.
 - After all checks, user 9001 is back to 1B USD/EUR with 0 held.
 
+## Ledger-only dispatcher path (2026-12-04)
+
+The default entry mode for a target with `ledgerAddr` is now **ledger-only**: the
+BFF writes `PlaceIntent`/`CancelIntent`/`AmendIntent` and waits for the
+standalone dispatcher to perform the engine write and bind. The BFF no longer
+writes the engine (`--order-entry inline` is the migration fallback), so the
+inline numbers above no longer describe the deployed path.
+
+Environment: same OrbStack lab and target `eurusd` (ledger target 12), engine
+`matchengine-raft:k8s-nats-arm64-v12`, ledger `matchengine-ledger:arm64-v33`,
+BFF `matchengine-order-system:arm64-v34`, dispatcher `poll=25ms`, BFF
+`ORDER_WAIT_MS=1000`, empty book, last trade 1.0, user 9001 with 1B EUR/USD.
+Direct `kubectl port-forward` worked at every concurrency below; the host was
+busy (load average 19-48 on 10 cores), so absolute values are pessimistic.
+
+### Sustained IOC placement (100 requests per step, warm-up 10)
+
+| Concurrency | RPS | p50 ms | p95 ms | p99 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 12.1 | 78.2 | 122.0 | 149.9 |
+| 2 | 24.2 | 76.9 | 123.1 | 147.0 |
+| 4 | 45.3 | 77.8 | 155.4 | 255.5 |
+| 8 | 86.7 | 85.9 | 131.4 | 146.5 |
+| 16 | 78.5 | 197.7 | 262.8 | 276.6 |
+| 32 | 59.2 | 399.0 | 473.6 | 475.8 |
+| 64 | 62.5 | 463.3 | 745.2 | 774.8 |
+
+The fixed cost is **~78 ms per placement**: at C=1 the client pays 12.1
+orders/s, and latency stays flat through C=4 because requests pipeline. Throughput
+peaks at **~87 orders/s around C=8**; above that the queue grows (p50 198 ms at
+C=16) and the rate falls toward ~60/s on this loaded host.
+
+### Per-shape suite (100 requests per shape, warm-up 10, concurrency 16)
+
+| Shape | p50 ms | p99 ms |
+|---|---:|---:|
+| market / IOC / FOK / GTC / post-only / iceberg / GTD / Day / stops | 206-325 | 317-605 |
+| cancel | 238.6 | 482.9 |
+| amend (volume 1→2) | 1081.0 | 1203.1 |
+
+Amend p50 is the BFF's full 1 s wait: 110 concurrent amends exceed the
+dispatcher's serial capacity, so the response is the still-pending ledger view.
+At low concurrency the same amend completes in **211 ms p50** (n=10, sequential),
+place in **85 ms p50** and cancel in **139 ms p50**. The engine's own HTTP
+`/write` on the leader is **0.20 ms p50** (n=20), so the engine is not the cost.
+
+### Where the 78 ms goes
+
+1. BFF `PlaceIntent` — one ledger Raft write (~holds + intent).
+2. Dispatcher idle poll — up to 25 ms (`--poll-ms`).
+3. Dispatcher claim — one replicated `ClaimOutbox` write per page (amortized),
+   then one engine `/write` (0.2 ms) and one `BindOrder` ledger Raft write per
+   order, **sequentially**: `run_once` dispatches its claimed page with
+   `for record in records { dispatch_one(record).await }`.
+4. BFF wait — polls the ledger intent every 10 ms until the bind is visible.
+
+Two ledger Raft writes plus the dispatcher's serial engine-write/bind loop are
+the ceiling. The 2026-12-03 inline baseline reached 335-420 orders/s at C=8; the
+ownership change costs roughly **4x throughput** at C=8 because the BFF can no
+longer overlap its engine write with the ledger writes. The batch endpoint does
+not recover it: it reserves N intents concurrently but then waits for the same
+per-item dispatcher submissions.
+
+### Ledger-mode behaviour and the terminal/bind race
+
+- A ledger-enforced response has an **empty `events` list** and `log_index: 0`;
+  `sequence` is the ledger's `engineSequence`. The script no longer warns about
+  missing event kinds in this mode and amend takes the new sequence from
+  `body["sequence"]`.
+- The dispatcher's submit path binds on success and rejects on an application
+  rejection, but it does **not** call `BindAndFinish` for a terminal-without-fill
+  placement (a market/IOC order cancelled inside the same engine entry). The
+  ingestor ignores lifecycle events for unbound sequences, so the race that the
+  inline BFF fixed is still open here: this run left 14 IOC orders `open` with
+  their holds retained, and 10 more from earlier runs were in the same state.
+  All were repaired through the console `cancel-intent` action; user 9001 is back
+  to 1B EUR/USD with 0 held and the book is empty.
+- Cleanup with the old sequence fails (`404 order_not_found`) once an amend has
+  re-inserted the order under a new sequence, which is why the response sequence
+  has to be tracked.
+
+### Follow-ups
+
+- Dispatch a claimed page concurrently (bounded) and/or send one engine `Batch`
+  plus one `BindOrders` per page; this is the main throughput lever now.
+- Use `BindAndFinish` in the dispatcher's submit path for terminal-without-fill
+  results.
+- Batch `PlaceIntent` so a batch costs one ledger write for the reservation.
+- Re-run on a quiet host and on the ingress before publishing a production
+  sizing number.
+
 ## Still open
 
 - **Single-order place + bind collapse.** The engine assigns the order sequence

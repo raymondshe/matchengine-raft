@@ -10,6 +10,11 @@ The BFF under test is normally reached through
 
     kubectl -n match-eu-1 port-forward svc/orders 24300:24300
 
+A ledger-enforced target (one with `ledgerAddr`/`ledgerTarget`) answers with an
+empty `events` list: the BFF reports the ledger view and does not replay engine
+events. The engine sequence in that body is authoritative, so amend follows
+`body["sequence"]` when no `amended` event is present.
+
 Example:
 
     python3 scripts/bench_order_system.py suite \
@@ -327,13 +332,17 @@ async def place_spec(
     statuses: Counter[int] = Counter()
     kinds: Counter[str] = Counter()
     errors: Counter[str] = Counter()
+    saw_events = False
     for latency, status, body, error in results:
         latencies.append(latency)
         statuses[status] += 1
         if error:
             errors[error] += 1
         if body:
-            for event in body.get("events") or []:
+            events = body.get("events") or []
+            if events:
+                saw_events = True
+            for event in events:
                 kind = event.get("kind")
                 if isinstance(kind, str):
                     kinds[kind] += 1
@@ -353,7 +362,9 @@ async def place_spec(
                 )
 
     row = summarize(spec.label, latencies, wall, statuses, kinds, errors)
-    if spec.expected_kind:
+    # A ledger-enforced target reports no events at all, so an empty kind set
+    # there is expected and not a missing-event failure.
+    if spec.expected_kind and saw_events:
         expected = spec.expected_kind
         if kinds.get(expected, 0) == 0:
             print(
@@ -404,6 +415,12 @@ async def amend_orders(
                 if event.get("kind") == "amended":
                     new_sequence = event.get("order_sequence")
                     break
+            # Ledger-enforced targets answer with no events; the ledger view
+            # carries the authoritative (possibly re-inserted) sequence.
+            if new_sequence is None:
+                sequence = body.get("sequence")
+                if isinstance(sequence, int):
+                    new_sequence = sequence
         return latency, status, body, error, order, new_sequence
 
     sem = asyncio.Semaphore(concurrency)
