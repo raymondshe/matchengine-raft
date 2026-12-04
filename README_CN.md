@@ -18,6 +18,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![快照 v11](https://img.shields.io/badge/%E5%BF%AB%E7%85%A7-v11-blue.svg)](./docs)
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
+[![账本线格式 v6](https://img.shields.io/badge/%E8%B4%A6%E6%9C%AC%20wire-v6-blue.svg)](./ledger/README.md)
 [![WAL fsync: 可配置](https://img.shields.io/badge/WAL%20fsync-%E5%8F%AF%E9%85%8D%E7%BD%AE-blue.svg)](./docs/zh-CN/STORAGE.md)
 
 **一套可检查、可重放、可运维的完整交易所系统——从撮合到行情，再到下单与集群控制。**
@@ -52,7 +53,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 📡 **行情** | 有界且 leader-gated 的成交 feed，经 Aeron/NATS 分发为 Binance 风格 WebSocket；TDengine 历史 K 线精确到 18 位，按 symbol 的 Lease 保证单 writer，REST 尾部回填真实缺口。 | [历史 K 线](#-基于-tdengine-的历史-k-线) · [行情服务](./market_data_system/README.md) |
 | 🧾 **客户端与 API** | leader 感知客户端、`/events` 游标、批量写入、local-lease 读与 `ReadIndex` 回退、按节点写入准入。 | [API](./docs/API.md) · [撮合结果](./docs/MATCH_RESULTS.md) |
 | 🖥️ **交易界面** | 无状态下单 BFF + 纯 React/TS 终端；订单簿来自行情 feed，浏览器绝不调用引擎 `/write`。 | [终端](#-交易终端) · [下单系统](./order_system/README.md) |
-| 🧾 **资产** | Raft 复制的内存复式账本，支持冻结、精确 postcard 线格式、二进制 gRPC API 与快照安装；数据库设计为异步投影，不是下单路径的权威。 | [资产账本](#-资产账本) · [设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
+| 🧾 **资产** | Raft 复制的内存复式账本，支持冻结、claim/lease dispatcher（唯一引擎写入者）、`Submit` 合批（一个 Raft entry 覆盖一批排队命令）和精确 postcard 线格式；数据库设计为异步投影，不是下单路径的权威。 | [资产账本](#-资产账本) · [设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
 | ☸️ **运维** | 内置控制台、探针、指标、重放工具、CRD 集群控制、逐 Pod 滚动、可校验备份和现成可观测栈。 | [Kubernetes](#-kubernetes-控制平面) · [可观测性](#-可观测性界面) |
 
 ## 🧩 六个项目，一套系统
@@ -62,8 +63,8 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 🦀 **match_engine** | Raft 复制、确定性撮合：订单簿、WAL/快照、gRPC Raft、事件日志、行情 feed 和运维控制台 | [`match_engine/README_CN.md`](./match_engine/README_CN.md) |
 | ☸️ **k8s_control_plane** | 面向单 symbol 引擎集群的 CRD 管理器、Lease 选举 operator、渲染器和 GUI | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | 独立的 Aeron/NATS/JSONL 消费端，提供 Binance 风格 WebSocket 行情和 TDengine 历史 K 线 | [`market_data_system/README.md`](./market_data_system/README.md) |
-| 🧾 **order_system** | 无状态下单 BFF/WebUI，使用 gRPC 引擎/账本客户端，可选账本冻结强制执行 | [`order_system/README.md`](./order_system/README.md) |
-| 🧾 **ledger** | Raft 复制的内存资产账本：复式账户、冻结、gRPC `Submit`/`GetAccount`、快照与节点二进制 | [`ledger/README.md`](./ledger/README.md) |
+| 🧾 **order_system** | 无状态下单 BFF/WebUI，使用 gRPC 引擎/账本客户端，默认 ledger-only 下单（`202` + intent 状态） | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **ledger** | Raft 复制的内存资产账本：复式账户、冻结、合批 gRPC submit、claim/lease outbox dispatcher、快照与节点二进制 | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | 纯 React/TS 的 Binance 风格现货终端：订单簿、成交、K 线和下单票据，经 nginx 部署 | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
@@ -104,9 +105,6 @@ dispatcher 是唯一的引擎写入者，ledger 与每个 symbol engine 各自�
 
 <p align="center"><em>三投票成员引擎集群（quorum 2/3）、按用户 ID 共享的订单系统层，以及 leader-gated Aeron feed 分发到无状态行情实例。</em></p>
 
-Raft 节点间 RPC 使用 gRPC，端口为 HTTP 端口 + 1000；公共应用和管理 API 仍在 `--http-addr` 上，
-Raft RPC 不属于 HTTP JSON API。
-
 Peer-to-peer Raft RPC、可信服务 `MatchEngineApi` 与 `EventService` 流都使用 gRPC（HTTP 端口 + 1000）；
 公开 JSON 应用/管理 API 仍在 `--http-addr`。下单 BFF 与 clearing worker 使用 gRPC；
 `MATCHENGINE_HTTP_WRITES=0` 可关闭 JSON 下单写路由。
@@ -122,6 +120,9 @@ quorum 往返，`lease` 保留核心路径。lease read 要求节点间时钟漂
 行情出口不在共识路径上：tap 使用有界 `try_send`，慢订阅者不会阻塞 `apply`。feature 门控的
 `AeronSink` 从独立 publisher 线程把同一份 wire-v7 消息发布到 2001–2007 流，每个流一个独占
 publication；JSONL sink 仍可用于调试。
+
+下单路径上，BFF 提交 `PlaceIntent` 后，只要冻结在账本中持久化就返回 `202`；账本 API 把并发
+`Submit` 合并进一个 Raft `Batch` entry，outbox dispatcher（复制 claim/lease）是唯一的引擎写入者。
 
 ## 🧪 核心能力
 
@@ -155,13 +156,16 @@ publication；JSONL sink 仍可用于调试。
 - **批量写入** `POST /write_batch`：多个请求合并为一个 Raft entry 和一次 WAL append，每个请求独立 sequence，事件 ordinal 连续。
 - **关注 P99 的写入准入**：每节点默认限制 1,024 个并发 JSON 与 gRPC 写入，超出返回 `429`/`RESOURCE_EXHAUSTED`，并在 `/admission/status` 暴露当前/峰值/准入/拒绝计数。
 
-**🧾 资产账本（早期实现）**
+**🧾 资产账本**
 - **内存复式状态**：存款、取款、冻结、释放、转账与订单 intent；用户 available/held 不允许为负，每种资产合计为零。
 - **订单 intent 与账本内 outbox**：`PlaceIntent` 在一个 Raft entry 内完成冻结、创建 intent 与写入提交 outbox；随后是撤单/改单、绑定/拒绝/过期与成交结算，支持作用域幂等键与事件 ID 去重。
+- **合批下单（wire 6）**：API 的 `Submit` 先进入有界队列，writer 把至多 128 条已排队命令合并为一个 `client_write(LedgerCommand::Batch)`，一次 WAL append/fsync 覆盖一整批下单。apply 递归执行每条命令，逐条保留 sequence 与响应，调用方看不到包装层。
+- **claim/lease dispatcher**：outbox dispatcher 是唯一引擎写入者，通过复制 lease 领取分页，副本可在 leader 变更后共享恢复工作。只有“此前已被领取”的过期记录才会被隔离，突发流量把队列推过安全窗口时不会误伤健康 intent。
 - **引擎事件消费与批量结算**：gRPC/HTTP 结算 worker 按日志顺序读取引擎事件，将持久 cursor 与记账写入同一个 Raft entry；未知 sequence 或溢出的字段会阻塞而不是跳过，clearing 也可以提交 `SettleBatch`。
-- **OpenRaft 0.10 复制**：直接复用引擎的分段 `LogStore`、持久状态机快照，并有三个投票成员与 leader kill 测试。
+- **OpenRaft 0.10 复制**：直接复用引擎的分段 `LogStore`、持久状态机快照（v6 含复制 lease）、三投票成员与 leader kill 测试，并支持 followers-first 滚动升级。
 - **二进制内部 API**：gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` 使用带版本的 postcard payload、定宽 ID 与紧凑错误码；内部命令路径不使用 JSON。
-- **性能证据**：`Reserve` 命令编码 33 B、解码约 16.5 ns；JSON 为 98 B、解码约 243 ns；`cargo bench --bench wire` 记录对比。
+- **性能证据**：每次 append 都 fsync 时，C=64 达 8,010 笔持久 `PlaceIntent`/s，C=256 达 16,258/s；BFF 在 C=128 达 6,752 单/s，两个 BFF 副本达 8,907/s。`Reserve` 命令仍编码 33 B、解码约 16.5 ns；JSON 为 98 B、解码约 243 ns。见[性能](#-性能)与 `cargo bench --bench wire`。
+- **默认可运维**：`--status-addr` 提供 `/health`、`/ready`、`/metrics` 与内置控制台；就绪条件是“已知 leader + 已 apply 的状态机”（不是逐条 apply 屏障），重启时 10 分钟启动探针覆盖较慢的 WAL 重放。
 - **可运行节点**：`cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`。
 
 **📊 运维可见性**
@@ -175,7 +179,7 @@ publication；JSONL sink 仍可用于调试。
 - **零影响 supervisor 模式**——每 Pod 一个 supervisor 容器读取 `processes.json` 并启停单个子进程；添加/停止/启动 symbol 不影响其他引擎的 PID、监听与数据目录。OrbStack 验证中，添加和轮转子进程时所有 Pod UID 与重启计数保持不变。
 - **显式 containers 爆炸半径保护**——非空 containers shard 返回 `409 restart_required`；`allowRestart` 才允许一票一 Pod 的滚动，常规添加不会静默重启整个集群。
 - **完整生命周期与存储决策**——优雅停启复用同一 deployment、slot/端口和 PVC，无需重新 `/init` 即可恢复 WAL/snapshot；空闲 shard 可删除，并显式选择保留 PVC 以便恢复或不可逆删除。
-- **CRD 期望状态**——八个 `matching.io` CRD（`TradingSymbol`、`SymbolShard`、`SymbolDeployment`、`SymbolRoute`、`Cell`、`MarketDataService`、`OrderSystem`、`TradingTerminal`）带 status subresource；manager 通过 Kubernetes API server 写入，用 informer 重建缓存，使用 `resourceVersion` 并发控制并对 status 写入限流。etcd 保存 CR；manager 从不直接连接 etcd，引擎 WAL/事件也不写入 etcd。
+- **CRD 期望状态**——九个 `matching.io` CRD（`TradingSymbol`、`SymbolShard`、`SymbolDeployment`、`SymbolRoute`、`Cell`、`MarketDataService`、`OrderSystem`、`LedgerService`、`TradingTerminal`）带 status subresource；manager 通过 Kubernetes API server 写入，用 informer 重建缓存，使用 `resourceVersion` 并发控制并对 status 写入限流。etcd 保存 CR；manager 从不直接连接 etcd，引擎 WAL/事件也不写入 etcd。
 - **Lease 选举 cell operator**——监听 CRD，server-side apply/prune StatefulSet/Services/PDB/NetworkPolicy/ConfigMap，为 dedicated-shard leader 打标签供 leader Service 使用，写入 shard/deployment/route/symbol 状态与 conditions。watch 触发即时 reconcile；Kubernetes Lease 保证副本间互斥。
 - **期望状态 manager，而非手工 YAML 堆**——目录校验、最低空闲 slot 与 `httpBasePort + slot` 分配、渲染 StatefulSet/Services/PDB/NetworkPolicy/ConfigMap、reconcile bootstrap/upgrade 计划、审计，以及跨 shard/cell 的引擎控制台代理。
 - **生产 Kubernetes 原语**——四投票 shard、每 Pod 一个 PVC、PDB、NetworkPolicy、headless gRPC service、健康/就绪探针、非 root 镜像和 leader 感知路由元数据。参考 manager、supervisor 与 Lease 选举 operator 均已在本仓库实现；operator 还执行 bootstrap/config/membership、quorum 安全的 containers 增删启停滚动、PVC 保留和跨 shard cutover/rollback。
@@ -242,17 +246,20 @@ README 中。
 - **内存优先**：单个 Raft leader 按序 apply `LedgerCommand`；用户 `available`/`held`、存款、取款、转账与订单 intent 都在内存更新，下单路径不需要数据库事务。
 - **Raft 复制**：OpenRaft 0.10，生产 3 投票成员（开发 1 个），直接复用引擎的分段 `LogStore`、持久状态机快照和迟到 learner 的快照安装。
 - **订单 intent 与 outbox**：`PlaceIntent` 在一个 Raft entry 内冻结最坏情况资金、创建订单 intent 并写入提交 outbox。`CancelIntent`/`AmendIntent`、绑定/拒绝/过期与 `SettleFill` 完成生命周期；成交同时结算 maker/taker、手续费与部分成交，并按 `(engine_id, log_index, ordinal)` 去重。
+- **合批下单（wire 6）**：gRPC `Submit` 进入有界队列，单个 writer 把至多 128 条已排队命令合并为一个 `LedgerCommand::Batch`，一次 WAL append/fsync 覆盖整批下单。apply 走正常命令路径，每条子命令保留自己的 sequence 与响应。
+- **下单契约**：BFF 默认 ledger-only 下单——intent 持久化后立即返回 `202`（含 `intent_id` 与状态 URL），不等待执行；outbox dispatcher 是唯一引擎写入者，通过复制 claim/lease 在 leader 变更后共享恢复，并与迁移期 inline 路径使用确定性键去重。`--order-wait-ms` 为正数时回到等待绑定。
+- **突发安全隔离**：只有此前被复制 claim 过（`attempts` 计数）的 Pending 记录才会在超出 100k sequence 窗口后隔离；订单变为 `Unknown` 且保留冻结，交由运维对账。仅是排队中的记录会正常派发，不会被突发流量误杀。
 - **引擎事件消费与批量结算**：结算 ingestor 按 `(log_index, ordinal)` 读取引擎 `StreamEvents`，把精确成交转换为紧凑事件，每页提交一个原子 `ApplyEngineEvents`。cursor 与记账同 entry 持久化；未知 sequence 或溢出字段会阻塞该页而不是跳过。clearing 可提交带 settlement id 的 `SettleBatch`。
 - **二进制内部 API**：gRPC `Submit`、`GetAccount`、`GetOrder`、`GetOrderBySequence`、`GetCursor` 和 `PendingOutbox` 携带带版本的 postcard payload；ID 定宽、成功响应无 `String`，JSON 只保留在外部 BFF/UI 边界。
-- **下单强制执行**：下单 BFF 可为现货调用 `PlaceIntent` 冻结资金，经 gRPC `MatchEngineApi` 派发并绑定引擎 sequence；撤单/改单记录 intent，改单被拒释放其 delta，账本事件 ingestor 按序应用事件；BFF 崩溃后由 dispatcher 恢复已提交 intent。两个客户端均为 gRPC。
 - **数据库设计为投影**：journal/snapshot 是财务事实来源；异步 PostgreSQL projector 是下一阶段，不是下单路径的前置条件。
 - **现在可运行**：节点二进制同时提供 Raft 与 API 监听，并支持单节点/多投票成员初始化。
 
 完整设计、方案调研与 Raft 代码计划见
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) 与
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md)。账本已实现订单
-intent/outbox 生命周期、引擎事件消费与成交/批量结算；dispatcher worker、独立 clearing 策略服务、
-PostgreSQL projector 以及 order-system/BFF 接入是后续里程碑。
+intent/outbox 生命周期、引擎事件消费、成交/批量结算、claim/lease dispatcher 与 ledger-only BFF
+下单路径。dispatcher 的引擎批量合并（每个 claim page 一个引擎 `Batch` + 一个 `BindOrders`）、
+独立 clearing 策略服务与 PostgreSQL projector 是后续里程碑。
 
 ```shell
 cargo test --manifest-path ledger/Cargo.toml
@@ -315,7 +322,7 @@ containers 模式需要显式允许重启。
 
 同一个控制平面支持单个 symbol 的优雅停启，保留 slot、端口和 PVC，并在不重新 `/init` 的情况下恢复
 WAL/snapshot；空闲 shard 可删除，并显式选择保留 PVC 或不可逆删除。期望状态可以使用 JSON demo store
-或 CRD 后端；后者通过 Kubernetes API server 写入八个 `matching.io` CRD（含 `MarketDataService`、`TradingTerminal`）（底层 etcd），并从 informer
+或 CRD 后端；后者通过 Kubernetes API server 写入九个 `matching.io` CRD（含 `MarketDataService`、`LedgerService`、`TradingTerminal`）（底层 etcd），并从 informer
 重建缓存。Lease 选举的 operator 监听 CRD、apply/prune 渲染出的工作负载、给 dedicated leader Pod 打标签、
 写入 shard/deployment/route 状态、bootstrap/config 每个 Raft 组、在 quorum 门禁下逐 Pod 滚动、执行 PVC
 保留窗口，并用不重叠的 Raft ID 范围完成跨 shard cutover/rollback。
@@ -352,11 +359,30 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000，含 Raft、`MatchEngineApi` �
 | gRPC 快照流 | 总量 256 MiB (`MAX_SNAPSHOT_BYTES`)，每块 staging 前校验 |
 
 畸形 JSON 与非法字段返回 `400`；超大请求体返回 `413`。复制的 `client_order_id` 去重表最多保留 262,144 条记录，因此 key 长度上限也限制了其内存占用。
+
 ## 📊 性能
 
 参考机器（Apple M4、Rust 1.93.1、release bench profile）的主要数据。纯订单簿行不含 HTTP、Raft 和 WAL；
 复制行使用四个进程内 loopback 投票成员并关闭 WAL fsync。方法、分位数、持久化模式和 caveat 见
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md)。
+
+**Ledger-only 下单（2026-12-04，OrbStack 实验环境）。** 下单不再为每笔订单等待一次 WAL fsync：
+账本 API 把在途写入之后排队的 `Submit` 合并进一个 `Batch` Raft entry。BFF 提交持久冻结后立即返回
+`202`；执行（dispatcher 的引擎写入与绑定）是独立的后续步骤。
+
+| 工作负载 | 结果 |
+|---|---:|
+| gRPC 持久 `PlaceIntent`，C=1 / 8 / 32 / 64 / 256 | 61.6 / 1,889 / 5,047 / **8,010** / **16,258** 笔/s |
+| BFF 下单（IOC，集群内 HTTP），C=1 / 8 / 32 / 64 / 128 | 220 / 844 / 2,795 / 4,244 / **6,752** 单/s |
+| BFF 下单，C=128 + 两个 BFF 副本 | **8,907** 单/s |
+| 执行排空，每条记录一次引擎写入 + 一次绑定 | 实验引擎 every-append fsync 下约 20–25 单/s |
+
+旧的 465 单/s 上限来自“每笔一次 Raft entry”加上单个资源不足的 ingress controller。仅合批就把
+C=64 的持久 intent 速率从 6,945 提升到 8,010/s（+15%）；其余来自 ingress CPU 修复与 fsync 摊销。
+`202` 是持久冻结而非成交：dispatcher 仍是每条 outbox 记录一次引擎写入加一次账本绑定，这是下一批
+优化（[`docs/QUEUE_OF_QUEUES.md`](./docs/QUEUE_OF_QUEUES.md)）。以上是 OrbStack 实验环境（三投票
+成员、every-append fsync）的数据，不是 Apple M4 参考机；方法与分位数见
+[`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md)。
 
 **订单簿亮点（2026-11-26）。** 停单、GTD 截止时间和 peg 订单改为索引后，三个原本每次请求都执行的全表扫描被消除：
 
@@ -422,9 +448,12 @@ payload/purge、async WAL 或 thin LTO，它们都没有超过默认配置。详
 - [事件交付](./docs/MATCH_RESULTS.md) — 事件、游标和幂等。
 - [测试](./docs/zh-CN/TESTING.md) — 集群测试、回放矩阵和故障测试。
 - [性能](./docs/PERFORMANCE.md) — 实测基线和测量方法。
+- [下单基准](./docs/ORDER_SYSTEM_BENCH.md) — ledger-only 下单吞吐、fsync 模式与执行延迟。
+- [队列套队列合批](./docs/QUEUE_OF_QUEUES.md) — 已实现的 submit 合批与 dispatcher/ingestor 合批设计。
 - [Kubernetes 行情消息总线](./docs/AERON_K8S_MESSAGE_BUS.md) — 行情消息总线、multicast 限制和扩展方案。
 - [实验室可观测性](./docs/OBSERVABILITY.md) — HPA CPU 的 metrics-server、Prometheus 桥接、operator 指标、告警、Grafana 面板和 Loki 日志收集。
 - [资产账本](./ledger/README.md) — Raft 复制的内存资产账本、gRPC API、快照和测试。
+- [账本恢复矩阵](./docs/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离与重放场景。
 - [内存资产设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
 - [账本 Raft 实现](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、阶段和性能。
 - [交易终端](./trading_terminal/README.md) — React/TS 客户端、部署代理和由 TDengine 种子的图表。

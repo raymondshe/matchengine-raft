@@ -18,6 +18,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
 [![Snapshot v11](https://img.shields.io/badge/snapshot-v11-blue.svg)](./docs)
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
+[![Ledger wire v6](https://img.shields.io/badge/ledger%20wire-v6-blue.svg)](./ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
 **A complete exchange stack you can inspect, replay and operate — end to end.**
@@ -56,7 +57,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 📡 **Market data** | A bounded, leader-gated trade feed over Aeron or NATS, Binance-style WebSocket streams with conflation, and exact TDengine historical bars with Lease-guarded writers and REST gap repair. | [Historical bars](#-historical-bars-with-tdengine) · [Market-data system](./market_data_system/README.md) |
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
 | 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
-| 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, exact postcard wire format, binary gRPC API and snapshot install — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
+| 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, a claim/lease dispatcher as the sole engine writer, coalesced `Submit` batching (one Raft entry per queued batch) and exact postcard wire format — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
 ## 🧩 Six projects, one stack
@@ -66,8 +67,8 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🦀 **match_engine** | Raft-replicated, deterministic matching engine: order book, WAL/snapshots, gRPC Raft, event log, market-data feed and operational console | [`match_engine/README.md`](./match_engine/README.md) |
 | ☸️ **k8s_control_plane** | CRD-backed manager, Lease-elected operator, renderer and GUI for single-symbol engine fleets | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | Standalone Aeron/NATS/JSONL consumer serving Binance-style WebSocket market data and TDengine-backed historical bars | [`market_data_system/README.md`](./market_data_system/README.md) |
-| 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine/ledger clients and optional ledger freeze enforcement | [`order_system/README.md`](./order_system/README.md) |
-| 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, gRPC `Submit`/`GetAccount`, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
+| 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine/ledger clients and ledger-only placement (`202` + intent status) | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, coalesced gRPC submits, a claim/lease outbox dispatcher, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
 | 🖥️ **trading_terminal** | Pure React/TS Binance-style spot terminal: book, tape, chart and order ticket behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
@@ -119,8 +120,10 @@ disables the JSON order-write routes once clients have migrated.
 **Runtime notes.** `RAFT_CORE_WORKERS` moves RaftCore and the state-machine worker onto a dedicated
 runtime; leader-consistent reads default to `local_lease` with a `ReadIndex` fallback while `/read`
 stays local; and market-data egress uses a bounded `try_send` off the consensus path, so a slow
-subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
-[Storage](./docs/STORAGE.md).
+subscriber never blocks `apply`. On the order path, the BFF commits a `PlaceIntent` and returns
+`202` as soon as the reservation is durable; the ledger API coalesces concurrent `Submit`s into one
+Raft `Batch` entry, and the outbox dispatcher (replicated claim/lease) is the only engine writer.
+Details live in [Capabilities](#-features) and [Storage](./docs/STORAGE.md).
 
 ## 🧪 Features
 
@@ -154,13 +157,16 @@ subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
 - **Batch writes** at `POST /write_batch`: multiple requests in one Raft entry and one WAL append, with per-request sequences and continuous event ordinals.
 - **P99-aware write admission**: each node caps concurrent JSON and gRPC writes at 1,024 by default, returns `429`/`RESOURCE_EXHAUSTED` on overflow, and exposes current/peak/admitted/rejected counters at `/admission/status`.
 
-**🧾 Asset ledger (early implementation)**
+**🧾 Asset ledger**
 - **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases, transfers and order intents; user available/held buckets can never go negative and each asset sums to zero.
 - **Order intents and an in-ledger outbox**: `PlaceIntent` reserves, creates the intent and appends the submit record in one Raft entry; cancel/amend, bind/reject/expire and fill settlement follow, with scoped idempotency keys and event-id dedupe.
-- **Engine ingestion and batch settlement**: a gRPC/HTTP settlement worker reads engine events in log order, stores the durable cursor in the same Raft entry as the postings, blocks on unknown sequences or overflowed fields, and settles pages atomically; clearing can submit `SettleBatch` instead.
-- **OpenRaft 0.10 replication** with direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and a three-voter leader-kill test.
+- **Coalesced placement (wire 6)**: the API's `Submit` handler enqueues into a bounded channel and a writer drains up to 128 already-queued commands into one `client_write(LedgerCommand::Batch)`, so one WAL append/fsync covers a placement burst. Apply recurses so every sub-command keeps its own sequence and response; no caller sees the wrapper.
+- **Claim/lease dispatcher**: the outbox dispatcher is the sole engine writer and claims pages through a replicated lease, so replicas share recovery work across a leader change. A stale record is quarantined only after a prior claim, so a burst that pushes the queue past the safe window does not destroy healthy intents.
+- **Engine ingestion and batch settlement**: a gRPC/HTTP ingestor reads engine events in log order, stores the durable cursor in the same Raft entry as the postings, blocks on unknown sequences or overflowed fields, and settles pages atomically; clearing can submit `SettleBatch` instead.
+- **OpenRaft 0.10 replication** with direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots (v6 with replicated leases), a three-voter leader-kill test and followers-first rolling upgrades.
 - **Binary internal API**: gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` with versioned postcard payloads, fixed-width IDs and compact error codes; no JSON on the internal command path.
-- **Performance evidence**: a `Reserve` command encodes to 33 B and decodes in ~16.5 ns locally, versus 98 B / ~243 ns for JSON; `cargo bench --bench wire` records the comparison.
+- **Performance evidence**: 8,010 durable `PlaceIntent`s/s at C=64 and 16,258/s at C=256 with every-append fsync, plus 6,752 BFF placements/s at C=128 (8,907/s with two BFF replicas); a `Reserve` command still encodes to 33 B and decodes in ~16.5 ns locally, versus 98 B / ~243 ns for JSON. See [Performance](#-performance) and `cargo bench --bench wire`.
+- **Operable by default**: `/health`, `/ready`, `/metrics` and an embedded console on `--status-addr`; readiness is a known leader plus an applied state machine (not an exact apply barrier), and a 10-minute startup probe covers a slow WAL replay on restart.
 - **Runnable node**: `cargo run --manifest-path ledger/Cargo.toml --bin ledger -- --id 1 --init ...`.
 
 **📊 Operational visibility**
@@ -174,7 +180,7 @@ subscriber never blocks `apply`. Details live in [Capabilities](#-features) and
 - **Zero-impact supervisor mode** — one supervisor container per pod reads `processes.json` and starts/stops individual children; adding, stopping or starting a symbol leaves every other engine's PID, listener and data directory untouched. The OrbStack validation kept all pod UIDs and restart counts unchanged while adding and cycling children.
 - **Explicit containers blast-radius guard** — a non-empty containers shard returns `409 restart_required`; `allowRestart` opts into a one-voter-at-a-time pod roll, so a routine add cannot silently restart the fleet.
 - **Complete lifecycle with storage decisions** — graceful shutdown/start reuses the same deployment, slot/ports and PVC and recovers WAL/snapshot without a new `/init`; an idle shard can be dropped with `retainStorage` keeping the PVCs for restore or deleting them irreversibly.
-- **CRD-backed desired state** — eight `matching.io` CRDs (`TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`, `OrderSystem`, `TradingTerminal`) with status subresources; the manager writes through the Kubernetes API server, rebuilds its cache from informers, uses `resourceVersion` concurrency and rate-limits status writes. etcd persists the CRs; the manager never connects to etcd directly, and engine WAL/events never go there.
+- **CRD-backed desired state** — nine `matching.io` CRDs (`TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`, `OrderSystem`, `LedgerService`, `TradingTerminal`) with status subresources; the manager writes through the Kubernetes API server, rebuilds its cache from informers, uses `resourceVersion` concurrency and rate-limits status writes. etcd persists the CRs; the manager never connects to etcd directly, and engine WAL/events never go there.
 - **Lease-elected cell operator** — watches the CRDs, server-side-applies/prunes the StatefulSet/Services/PDB/NetworkPolicy/ConfigMap, labels the dedicated-shard leader for the leader Service, and writes shard/deployment/route/symbol status and conditions. Watches trigger immediate reconciliation; a Kubernetes Lease serializes replicas.
 - **Desired-state manager, not a hand-run YAML pile** — catalog validation, lowest-free slot and `httpBasePort + slot` allocation, rendered StatefulSet/Services/PDB/NetworkPolicy/ConfigMap, reconcile bootstrap/upgrade plans, audit and an engine-console proxy across many shards and cells.
 - **Production Kubernetes primitives** — four-voter shards, one PVC per pod, PDB, NetworkPolicy, headless gRPC services, health/readiness probes, non-root images and leader-aware routing metadata. The reference manager, supervisor and Lease-elected operator are implemented here; the operator also runs bootstrap/config/membership, quorum-safe containers add/start/stop rolls, PVC retention and cross-shard cutover/rollback.
@@ -252,6 +258,20 @@ balances and holds:
   creates the order intent and appends a submit-outbox record. `CancelIntent`/`AmendIntent`, bind/
   reject/expire and `SettleFill` complete the lifecycle; a fill settles both maker and taker, fees
   and partial fills, and dedupes by `(engine_id, log_index, ordinal)`.
+- **Coalesced placement (wire 6).** The gRPC `Submit` handler queues commands in a bounded channel
+  and one writer drains up to 128 already-queued commands into a single `LedgerCommand::Batch`, so
+  one WAL append/fsync covers an entire placement burst. Apply recurses through the normal command
+  path, giving every sub-command its own sequence and response; clients never see the wrapper. The
+  live gRPC rate is 8,010 durable intents/s at C=64 (16,258/s at C=256) with every-append fsync.
+- **Order-entry contract.** The BFF defaults to ledger-only entry: it commits the intent and returns
+  `202` with an `intent_id` and status URL as soon as the reservation is durable, without waiting for
+  execution. The outbox dispatcher is the sole engine writer; it claims pages through a replicated
+  lease so replicas share recovery across a leader change, and it dedupes a recovery attempt with the
+  inline migration path. A positive `--order-wait-ms` opts back into waiting for the bind.
+- **Burst-safe quarantine.** A Pending record is quarantined only after a prior replicated claim
+  (the `attempts` count), because a burst can push every healthy queued record past the 100k-sequence
+  window. The order becomes `Unknown` with the hold retained for operator reconciliation; a record
+  that was merely queued is dispatched normally.
 - **Engine ingestion and batch settlement.** A settlement ingestor reads the engine's
   `StreamEvents` log in `(log_index, ordinal)` order, converts exact fills to compact events and
   submits one atomic `ApplyEngineEvents` command per page. The engine cursor is stored with the
@@ -260,10 +280,6 @@ balances and holds:
 - **Binary internal API.** gRPC `Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`
   and `PendingOutbox` carry versioned postcard payloads; IDs are fixed-width, success responses have
   no `String`, and JSON stays at the external BFF/UI edge.
-- **Order-entry enforcement.** The order-system BFF can reserve spot funds through `PlaceIntent`,
-  dispatch through the gRPC `MatchEngineApi`, bind the engine sequence and record cancel/amend
-  intents; the ledger event ingestor applies ordered fills and a recovery dispatcher drains committed
-  intents after a BFF crash. Both clients are gRPC.
 - **Database is designed as a projection.** The journal/snapshot is the financial system of record; an async
   PostgreSQL projector is the next slice, not a prerequisite for the order path.
 - **Runnable now.** The node binary serves the Raft and API listeners and initializes a one-node or
@@ -272,9 +288,10 @@ balances and holds:
 The asset-ledger design, the full solution/alternative survey and the code-level Raft plan are in
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) and
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](./docs/LEDGER_RAFT_IMPLEMENTATION.md). The ledger implements
-the intent/outbox lifecycle, engine event ingestion and fill/batch settlement; the order-system BFF
-enforcement and an out-of-process recovery dispatcher are in place, while dispatcher claim/lease, a
-clearing policy service and the PostgreSQL projector are the next milestones.
+the intent/outbox lifecycle, engine event ingestion, fill/batch settlement, the claim/lease
+dispatcher and the ledger-only BFF entry path. Dispatcher-side engine-batch coalescing (one engine
+`Batch` plus one `BindOrders` per claimed page), a clearing policy service and the PostgreSQL
+projector are the next milestones.
 
 ```shell
 cargo test --manifest-path ledger/Cargo.toml
@@ -348,7 +365,7 @@ opt-in.
 The same control plane supports graceful shutdown and start of one symbol, retaining its slot,
 ports and PVC and recovering its WAL/snapshot without a new `/init`. An idle shard can be dropped
 with an explicit choice to keep the PVCs for a later restore or delete them irreversibly. Desired
-state can use the JSON demo store or the CRD backend, which writes the eight `matching.io` CRDs
+state can use the JSON demo store or the CRD backend, which writes the nine `matching.io` CRDs
 through the Kubernetes API server (etcd underneath) and refreshes its cache from informers. A
 Lease-elected operator watches the CRDs, applies/prunes the rendered workloads, labels dedicated
 leader pods, writes shard/deployment/route status, bootstraps/configures each Raft group, rolls
@@ -403,6 +420,27 @@ Headline numbers from the reference machine (Apple M4, Rust 1.93.1, release benc
 rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback voters with WAL fsync
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
+
+**Ledger-only order entry (2026-12-04, OrbStack lab).** Placement no longer pays one WAL fsync per
+order: the ledger API coalesces every `Submit` that queued behind the in-flight write into one
+`Batch` Raft entry. The BFF commits the durable reservation and returns `202`; execution (the
+dispatcher's engine write and bind) is a separate, later step.
+
+| Workload | Result |
+|---|---:|
+| Durable `PlaceIntent` over gRPC, C=1 / 8 / 32 / 64 / 256 | 61.6 / 1,889 / 5,047 / **8,010** / **16,258** intents/s |
+| BFF placements (IOC, in-cluster HTTP), C=1 / 8 / 32 / 64 / 128 | 220 / 844 / 2,795 / 4,244 / **6,752** orders/s |
+| BFF placements, C=128 with two BFF replicas | **8,907** orders/s |
+| Execution drain, one engine write + one bind per record | ~20–25 orders/s against the lab engine's every-append fsync |
+
+The old 465 orders/s ceiling came from one Raft entry per write through a single starved ingress
+controller. The coalescer alone raised the durable C=64 intent rate from 6,945 to 8,010/s (+15%);
+the rest of the headroom is the ingress CPU fix and the fsync amortisation. The `202` contract is a
+durable reservation, not a fill: the dispatcher is still one engine write and one ledger bind per
+outbox record, which is the next batching slice
+([`docs/QUEUE_OF_QUEUES.md`](./docs/QUEUE_OF_QUEUES.md)). These are OrbStack lab numbers with three
+voters and every-append fsync, not the Apple M4 reference machine; method and per-concurrency
+percentiles are in [`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md).
 
 **Standout order-book gains (2026-11-26).** Indexed parked stops, GTD deadlines and pegged orders
 removed three scans that previously ran on every request:
@@ -482,9 +520,12 @@ reconcile/rollout counters. Installation, verification and the other views are i
 - [Match-result delivery](./docs/MATCH_RESULTS.md) — events, cursors and idempotency.
 - [Testing](./docs/TESTING.md) — cluster suite, replay matrix and failure tests.
 - [Performance](./docs/PERFORMANCE.md) — measured baselines and methodology.
+- [Placement benchmark](./docs/ORDER_SYSTEM_BENCH.md) — ledger-only order-entry throughput, fsync modes and execution latency.
+- [Queue-of-queues batching](./docs/QUEUE_OF_QUEUES.md) — the implemented submit coalescer and the dispatcher/ingestor batching design.
 - [Market-data on Kubernetes](./docs/AERON_K8S_MESSAGE_BUS.md) — market-data message bus, multicast constraints and scale-out profiles.
 - [Lab observability](./docs/OBSERVABILITY.md) — metrics-server for HPA CPU, Prometheus bridge, operator metrics, alerts, Grafana dashboard and Loki log shipping.
 - [Ledger service](./ledger/README.md) — Raft-replicated in-memory asset ledger, gRPC API, snapshots and tests.
+- [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
 - [In-memory asset design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
 - [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
 - [Trading terminal](./trading_terminal/README.md) — the React/TS client, deployment proxy and TDengine-seeded chart.
