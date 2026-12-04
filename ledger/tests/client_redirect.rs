@@ -154,6 +154,7 @@ impl LedgerApi for Leader {
                 seq: 7,
                 outcome: LedgerOutcome::Empty,
                 records: Vec::new(),
+                batch: Vec::new(),
             },
             &mut payload,
         )

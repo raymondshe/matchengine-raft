@@ -28,6 +28,7 @@ use tonic::transport::Server;
 
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
+use crate::submit::SubmitBatcher;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
 use crate::types::LedgerOutcome;
@@ -72,14 +73,24 @@ pub struct LedgerApiService {
     /// The uniform API port this cell serves. A follower's redirect carries the
     /// leader's Raft host with this API port, so clients can re-dial the leader.
     api_port: u16,
+    /// Coalesces concurrent writes into one Raft entry. It only runs on this
+    /// node; a follower's batch fails with a leader redirect like any other
+    /// `client_write`.
+    batcher: SubmitBatcher,
 }
 
 impl LedgerApiService {
-    pub fn new(raft: LedgerRaft, state_machine: LedgerStateMachine, api_port: u16) -> Self {
+    pub fn new(
+        raft: LedgerRaft,
+        state_machine: LedgerStateMachine,
+        api_port: u16,
+        batcher: SubmitBatcher,
+    ) -> Self {
         Self {
             raft,
             state_machine,
             api_port,
+            batcher,
         }
     }
 
@@ -153,15 +164,11 @@ impl LedgerApi for LedgerApiService {
         let command = decode_command(request.get_ref().command.as_ref())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
 
-        match self.raft.client_write(command).await {
-            Ok(response) => {
-                let mut buffer = Vec::with_capacity(64);
-                encode_response(&response.data, &mut buffer)
-                    .map_err(|error| Status::internal(error.to_string()))?;
-                Ok(Response::new(SubmitResponse { response: buffer }))
-            }
-            Err(error) => Err(map_client_write_error(error, self.api_port)),
-        }
+        let response = self.batcher.submit(command).await?;
+        let mut buffer = Vec::with_capacity(64);
+        encode_response(&response, &mut buffer)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(SubmitResponse { response: buffer }))
     }
 
     async fn get_account(
@@ -351,7 +358,7 @@ impl LedgerApi for LedgerApiService {
     }
 }
 
-fn map_client_write_error(
+pub(crate) fn map_client_write_error(
     error: RaftError<crate::LedgerTypeConfig, ClientWriteError<crate::LedgerTypeConfig>>,
     api_port: u16,
 ) -> Status {
@@ -419,7 +426,8 @@ pub async fn spawn_at(
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let service = LedgerApiService::new(raft, state_machine, addr.port());
+    let batcher = SubmitBatcher::spawn(raft.clone(), addr.port());
+    let service = LedgerApiService::new(raft, state_machine, addr.port(), batcher);
 
     let join = tokio::spawn(async move {
         Server::builder()

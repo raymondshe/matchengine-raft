@@ -46,3 +46,7 @@ serde_json = "1"
 [[bench]]
 name = "wire"
 harness = false
+
+[[bench]]
+name = "intents"
+harness = false

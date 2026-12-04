@@ -503,6 +503,22 @@ impl LedgerState {
     /// every command, including a rejected one, so the ledger has a total
     /// order independent of success.
     pub fn apply(&mut self, command: &LedgerCommand) -> LedgerResponse {
+        // A batch is one Raft entry, not one state transition: apply every
+        // sub-command exactly as if it had been its own entry, so each keeps
+        // its own sequence and response. The wrapper consumes no sequence.
+        if let LedgerCommand::Batch { commands } = command {
+            let batch: Vec<LedgerResponse> =
+                commands.iter().map(|command| self.apply(command)).collect();
+            return LedgerResponse {
+                seq: self.seq,
+                outcome: LedgerOutcome::Batch {
+                    applied: batch.len() as u32,
+                },
+                records: Vec::new(),
+                batch,
+            };
+        }
+
         let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
 
@@ -519,6 +535,7 @@ impl LedgerState {
                 seq,
                 outcome: LedgerOutcome::OutboxClaimed,
                 records,
+                batch: Vec::new(),
             };
         }
 
@@ -527,11 +544,13 @@ impl LedgerState {
                 seq,
                 outcome,
                 records: Vec::new(),
+                batch: Vec::new(),
             },
             Err(code) => LedgerResponse {
                 seq,
                 outcome: LedgerOutcome::Rejected { code },
                 records: Vec::new(),
+                batch: Vec::new(),
             },
         }
     }
@@ -650,6 +669,8 @@ impl LedgerState {
                 *maker_fee_asset,
                 seq,
             ),
+            // `apply` expands batches before dispatching here.
+            LedgerCommand::Batch { .. } => Ok(LedgerOutcome::Batch { applied: 0 }),
             _ => {
                 let (user, asset) = self.apply_simple(command)?;
                 Ok(LedgerOutcome::Applied {
@@ -2562,6 +2583,55 @@ mod tests {
             external_ref: ext,
         });
         assert!(response.is_ok(), "{response}");
+    }
+
+    #[test]
+    fn batch_applies_each_command_with_its_own_sequence() {
+        let mut state = LedgerState::default();
+        let batch = LedgerCommand::Batch {
+            commands: vec![
+                LedgerCommand::Deposit {
+                    user: 7,
+                    asset: QUOTE,
+                    amount: Fixed::from_units(100),
+                    external_ref: 1,
+                },
+                LedgerCommand::Deposit {
+                    user: 7,
+                    asset: QUOTE,
+                    amount: Fixed::from_units(50),
+                    external_ref: 2,
+                },
+                // A failing sub-command is rejected on its own; it must not
+                // roll back or poison the rest of the entry.
+                LedgerCommand::Deposit {
+                    user: 7,
+                    asset: QUOTE,
+                    amount: Fixed::from_units(1),
+                    external_ref: 1,
+                },
+            ],
+        };
+
+        let response = state.apply(&batch);
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Batch { applied: 3 }
+        ));
+        assert_eq!(response.batch.len(), 3);
+        assert_eq!(response.batch[0].seq, 0);
+        assert_eq!(response.batch[1].seq, 1);
+        assert_eq!(response.batch[2].seq, 2);
+        assert!(response.batch[0].is_ok());
+        assert!(response.batch[1].is_ok());
+        assert_eq!(
+            response.batch[2].outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::DuplicateExternalRef
+            }
+        );
+        assert_eq!(state.seq, 3);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(150));
     }
 
     #[allow(clippy::too_many_arguments)]

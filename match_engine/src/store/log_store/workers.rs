@@ -52,6 +52,13 @@ pub(super) async fn fsync_loop<C: RaftTypeConfig>(
                         tracing::warn!(%error, "periodic WAL fsync task failed");
                     }
                 }
+                // `interval` schedules the next tick from when the previous one
+                // fired, not from when this handler finishes. A sync longer than
+                // the interval would therefore run back-to-back, and on
+                // filesystems where an in-flight fsync blocks writes to the same
+                // file it starves appends. Treat the interval as a gap between
+                // syncs instead: one sync per `interval + sync duration`.
+                ticker.reset();
             }
             _ = &mut stop => return,
         }

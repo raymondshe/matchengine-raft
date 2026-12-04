@@ -437,6 +437,12 @@ pub enum LedgerCommand {
         limit: u32,
         targets: Vec<TargetId>,
     },
+    /// Apply several independent commands in one Raft entry (one WAL append
+    /// and fsync). The API server's submit coalescer builds this from
+    /// concurrent `Submit` calls; every sub-command keeps its own state
+    /// sequence and response, so the batch is only a storage/transport
+    /// optimization. Nested batches are allowed but never produced.
+    Batch { commands: Vec<LedgerCommand> },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -522,6 +528,9 @@ pub struct LedgerResponse {
     pub outcome: LedgerOutcome,
     /// Claimed records for `OutboxClaimed`; empty for every other outcome.
     pub records: Vec<OutboxRecord>,
+    /// Per-command responses for `LedgerCommand::Batch`; empty otherwise.
+    #[serde(default)]
+    pub batch: Vec<LedgerResponse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +572,11 @@ pub enum LedgerOutcome {
         close_only: bool,
     },
     OutboxClaimed,
+    /// One Raft entry carried `applied` sub-commands; `LedgerResponse.batch`
+    /// holds their individual responses in order.
+    Batch {
+        applied: u32,
+    },
 }
 
 impl LedgerResponse {
@@ -571,6 +585,7 @@ impl LedgerResponse {
             seq: 0,
             outcome: LedgerOutcome::Empty,
             records: Vec::new(),
+            batch: Vec::new(),
         }
     }
 
@@ -584,6 +599,7 @@ impl LedgerResponse {
                 | LedgerOutcome::Ingested { .. }
                 | LedgerOutcome::TargetStatus { .. }
                 | LedgerOutcome::OutboxClaimed
+                | LedgerOutcome::Batch { .. }
         )
     }
 }
@@ -678,6 +694,7 @@ impl std::fmt::Display for LedgerCommand {
                 "claim_outbox(worker={worker},limit={limit},targets={})",
                 targets.len()
             ),
+            Self::Batch { commands } => write!(f, "batch(commands={})", commands.len()),
         }
     }
 }
@@ -748,6 +765,9 @@ impl std::fmt::Display for LedgerResponse {
                     self.seq,
                     self.records.len()
                 )
+            }
+            LedgerOutcome::Batch { applied } => {
+                write!(f, "batch(seq={},applied={applied})", self.seq)
             }
         }
     }

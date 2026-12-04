@@ -205,7 +205,9 @@ fn metrics_text(
          ledger_outbox_quarantined {outbox_quarantined}\n\
          ledger_outbox_oldest_lag_seqs {outbox_oldest_lag_seqs}\n\
          ledger_targets_close_only {targets_close_only}\n\
-         ledger_outbox_leases {outbox_leases}\n",
+         ledger_outbox_leases {outbox_leases}\n\
+         ledger_submit_batches {submit_batches}\n\
+         ledger_submit_commands {submit_commands}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
         seq = stats.seq,
@@ -218,6 +220,8 @@ fn metrics_text(
         outbox_oldest_lag_seqs = stats.outbox_oldest_lag_seqs,
         targets_close_only = stats.targets_close_only,
         outbox_leases = stats.outbox_leases,
+        submit_batches = crate::submit::SUBMIT_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        submit_commands = crate::submit::SUBMIT_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 

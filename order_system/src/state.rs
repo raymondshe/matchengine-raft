@@ -746,7 +746,11 @@ impl EngineBackend {
         let intents = prepared.into_iter().map(|(ticket, order)| {
             let symbol = &symbol;
             async move {
-                let fallback = self.market_reference_price(&order, symbol).await?;
+                let fallback = if Self::needs_market_reference(&order) {
+                    self.market_reference_price(&order, symbol).await?
+                } else {
+                    None
+                };
                 let leverage = ticket.leverage.unwrap_or(1);
                 let economics = estimate_ticket_economics(
                     &order, symbol, fallback, product, leverage,
@@ -971,7 +975,11 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, product, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
-        let fallback_price = self.market_reference_price(&order, &symbol).await?;
+        let fallback_price = if Self::needs_market_reference(&order) {
+            self.market_reference_price(&order, &symbol).await?
+        } else {
+            None
+        };
         let economics =
             estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage)
                 .ok_or_else(|| {
@@ -1215,6 +1223,15 @@ impl EngineBackend {
         }
     }
 
+    /// A reference price is only needed when the ticket has no price of its
+    /// own to size the hold: a plain market order. Priced limits, stop-limits
+    /// and stop-markets derive their notional from the order price or trigger.
+    fn needs_market_reference(order: &Order) -> bool {
+        order.live == OrderType::Market
+            && order.price <= Fixed::ZERO
+            && order.stop_price <= Fixed::ZERO
+    }
+
     /// Reference price used to size a ledger hold. A base-volume market order
     /// reserves the worst visible level it can sweep plus a protection buffer;
     /// the last trade alone can be far below the next fill. Limit/stop tickets
@@ -1312,7 +1329,11 @@ impl EngineBackend {
         }
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         let order = ticket.build_order(symbol.symbol_id)?;
-        let fallback_price = self.market_reference_price(&order, &symbol).await?;
+        let fallback_price = if Self::needs_market_reference(&order) {
+            self.market_reference_price(&order, &symbol).await?
+        } else {
+            None
+        };
         let economics =
             estimate_ticket_economics(&order, &symbol, fallback_price, product, leverage);
         let reason = economics.is_none().then(|| {

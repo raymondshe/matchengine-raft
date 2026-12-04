@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use crate::types::LedgerCommand;
 use crate::types::LedgerResponse;
 
-pub const WIRE_VERSION: u8 = 5;
+pub const WIRE_VERSION: u8 = 6;
 
 #[derive(Debug)]
 pub enum WireError {
