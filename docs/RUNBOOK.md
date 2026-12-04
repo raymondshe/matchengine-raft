@@ -37,11 +37,11 @@ docker build -f k8s_control_plane/Dockerfile \
 # Market-data service with the TDengine history tier.
 docker build --platform linux/arm64 \
   -f market_data_system/docker/k8s-history.Dockerfile \
-  -t matchengine-marketdata:history-arm64-v24 .
+  -t matchengine-marketdata:history-arm64-v25 .
 
 # Pure frontend terminal (own Vite build, no Rust).
 docker build --platform linux/arm64 -f trading_terminal/Dockerfile \
-  -t matchengine-trading-terminal:arm64-v8 trading_terminal
+  -t matchengine-trading-terminal:arm64-v12 trading_terminal
 ```
 
 ### 2. Namespaces, CRDs and desired state
@@ -1447,11 +1447,13 @@ ingress controller.
 
 ### Cursor expiry, close-only and quarantined outbox
 
-An ingestor that hits a fatal page error (expired cursor, unknown fill, overflow, invalid event or
-unexpected ledger response) stops without advancing and writes a replicated close-only gate for its
-target. The dispatcher independently checks each cursor against the engine window every
-`--retention-interval-ms` (default 5 s), so a stopped ingestor does not leave the target open. New
-`PlaceIntent`/`AmendIntent` calls then fail with `ledger_rejected: target_closed`; cancels still
+An ingestor that hits a fatal page error (expired cursor, overflow, invalid event or unexpected
+ledger response) stops without advancing and writes a replicated close-only gate for its target. An
+unknown fill sequence is retried for a 5 s bind grace first, because the inline BFF binds the engine
+sequence in a separate ledger entry immediately after the engine write; only a still-unbound fill
+after the grace is fatal. The dispatcher independently checks each cursor against the engine window
+every `--retention-interval-ms` (default 5 s), so a stopped ingestor does not leave the target open.
+New `PlaceIntent`/`AmendIntent` calls then fail with `ledger_rejected: target_closed`; cancels still
 work. Unbound lifecycle events (`Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired`,
 `Amended`) are ignored; only a fill for an unbound sequence blocks. Check the gate and the gap:
 
@@ -1473,6 +1475,12 @@ intents that do not exist on the engine. Then reopen and confirm the cursor adva
 kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
 ```
+
+Rapid successive amends can still hit `amend_mismatch`: the inline BFF confirms an amend in the
+ledger immediately after the engine write, while the ingestor applies the engine's `Amended` event
+asynchronously. A later confirmed amend can therefore make an intermediate event look stale. The
+replay driver waits 0.6 s after each amend; a serialized confirm/ingest or per-order engine
+watermark is tracked as **#45g**.
 
 A dispatcher Pending Submit that falls more than `--quarantine-after-seqs` (default 100,000)
 sequences behind first asks the engine for its retained `submission:<intent-key>` record. If the

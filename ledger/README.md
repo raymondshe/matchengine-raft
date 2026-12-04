@@ -18,7 +18,7 @@ them:
 - a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
   projection, not the order-path authority;
 - a binary internal API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`) and a node binary.
+  `PendingOutbox`, `ClaimOutbox`) and a node binary.
 
 ## Scale-out
 
@@ -54,7 +54,7 @@ clearing policy service and the PostgreSQL projector are the next milestones. Th
 the same `(user, target, client_key)` and identical terms returns the original intent; a changed
 payload is rejected with `duplicate_client_key`. The engine submission is an idempotent outbox saga:
 
-1. the dispatcher claims a `PendingOutbox` page with a short advisory lease, calls the engine with
+1. the dispatcher claims a `PendingOutbox` page with a replicated short lease, calls the engine with
    the same client key and appends `BindOrder`/`BindOrders` (accepted), `BindAndFinish` (a no-fill
    terminal, recording the engine sequence and finishing in one entry) or `RejectOrder` (definite
    failure). An application rejection is a `Rejected` event with `error` unset (FOK unfillable,
@@ -105,11 +105,19 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. Any fatal page error (expired cursor, unknown fill, overflow, invalid event, or an
-  unexpected ledger response) also writes the replicated close-only gate for that target, so new
-  places/amends fail with `target_closed` while cancels continue; `ledger-cli open-target` reopens
-  it only after reconciliation. A reconciler/dispatcher must bind the missing order, fund the
-  account, or repair the target before the stream resumes.
+  lost. An unknown sequence gets a short (5 s) bind grace first: the inline BFF binds the engine
+  sequence in a separate ledger entry just after the engine write, so the ingestor can observe the
+  fill first; a normal late bind retries successfully instead of closing the symbol. Any fatal page
+  error that remains after that grace (unknown fill still unbound, expired cursor, overflow,
+  invalid event, or an unexpected ledger response) writes the replicated close-only gate for that
+  target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
+  open-target` reopens it only after reconciliation. A reconciler/dispatcher must bind the missing
+  order, fund the account, or repair the target before the stream resumes.
+- **Amend ordering.** The BFF confirms an amend immediately after the engine write, while the
+  ingestor applies the engine's `Amended` event asynchronously. Rapid successive amends on one
+  order can therefore outrun ingestion and make an intermediate event look stale (`amend_mismatch`).
+  The replay driver pauses after each amend; a serialized confirm/ingest or per-order engine
+  watermark is tracked as **#45g**.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
@@ -151,10 +159,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `failed_precondition`, the worker asks `NodeStatus` for the new leader and reconnects before
   retrying the page.
 - `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
-  and the worker claims `PendingOutbox` pages with a short, leader-only advisory lease before
-  draining them through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`,
-  `cancel:<order_id>` and `amend:<order_id>` ids. The lease is process-local and not replicated;
-  another replica can reclaim after expiry, and the deterministic ids keep a retry idempotent.
+  and the worker claims `PendingOutbox` pages with a replicated short lease before draining them
+  through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`, `cancel:<order_id>` and
+  `amend:<order_id>` ids. The lease is persisted in snapshot v6, so a leader change cannot hand the
+  same record to another replica until expiry; the deterministic ids keep a retry idempotent.
   `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration,
   `--quarantine-after-seqs` sets the stale-outbox threshold (0 disables it) and
   `--retention-interval-ms` (default 5 s; 0 disables) closes a target whose ledger cursor is older
@@ -187,12 +195,12 @@ the postings, so a crash cannot advance the cursor without settling the page.
 
 Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrder`, `RejectOrder`,
 `CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch`,
-`ApplyEngineEvents`, `QuarantineOutbox` and `SetTargetStatus`.
+`ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus` and `ClaimOutbox`.
 
-The dispatcher lease is deliberately advisory rather than a replicated per-record field: it
-distributes work while a leader is stable, and a leader change or worker restart may briefly
-duplicate a dispatch. Engine client-order ids and ledger idempotency make that safe, and avoiding a
-lease field keeps the snapshot/wire schema unchanged.
+The dispatcher lease is a replicated `ClaimOutbox` write persisted in snapshot v6. It prevents a
+leader change or worker restart from handing the same record to another replica before expiry;
+engine client-order ids and ledger idempotency remain the final barrier if a worker crashes
+mid-call.
 
 Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
 an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
@@ -367,12 +375,13 @@ response. The local baseline is recorded in the implementation doc §8.4.
 
 ## Compatibility
 
-The wire envelope stays 4 (the new commands are appended variants, and old clients only receive
-their existing responses); snapshot v5 adds the quarantined outbox state and the replicated target
-gate, and still reads v4 snapshots. The recovery slice added the complete engine order payload to
-the intent, so a data directory written by the version-3 ingestion slice is rejected. Wipe the
-ledger `--data-dir` when moving a development node across this change. There is no mixed
-wire-version cluster support yet.
+The wire envelope is now 5 and snapshots are v6 (v5/v4 snapshots still load). The new
+`ClaimOutbox` command and `OutboxClaimed` response carry the replicated dispatcher lease, so roll
+workers off, upgrade every voter, then start workers. Snapshot v6 adds the replicated outbox leases;
+v5 adds the quarantined outbox state and the replicated target gate. The recovery slice added the
+complete engine order payload to the intent, so a data directory written by the version-3 ingestion
+slice is rejected. Wipe the ledger `--data-dir` when moving a development node across this change.
+There is no mixed wire-version cluster support yet.
 
 ## Dependency pins
 

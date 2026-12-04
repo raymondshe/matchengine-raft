@@ -552,8 +552,12 @@ function clockStamp(ms) {
 }
 
 function addTrade(data) {
+  // The subscribe replay can overlap the live stream around the boundary;
+  // `t` is the stable Binance trade id.
+  if (state.trades.some((trade) => trade.id === data.t)) return;
   const stamp = clockStamp(data.T || data.E || Date.now());
   state.trades.unshift({
+    id: data.t,
     at: stamp.time,
     atTitle: stamp.title,
     side: data.m ? "SELL" : "BUY",

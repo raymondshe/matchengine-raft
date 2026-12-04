@@ -218,7 +218,8 @@ Clippy/fmt, the terminal build and a Kustomize build; no commit was made for tha
   run, and a second independent review pass.
 - **Verdict:** no blocking findings remain for the #19 scope. Two important regressions and two
   low defects were found during review and fixed; six low trade-offs are accepted and documented
-  below.
+  below. A follow-up (#19a) then closed R6, R7, R8 and R10 and added the missing timing coverage;
+  see **Follow-up after #19a**.
 
 ## Fixed during this review
 
@@ -261,43 +262,91 @@ range against the previous boundary for up to 60 s: a newly expired range may re
 instead of `410`, or a still-retained range may return `410` after an increase. KEEP is a
 migration-time setting, so this is accepted; the alternative is a retention query per request.
 
-**R6 · Cold-cache retention is not single-flight.** Two concurrent cold requests can each issue the
-retention query. Per-key single-flight is intentionally limited to newest-bar probes; holding a lock
-or a query slot across a slow/failed retention query would serialize error paths. The query gate
-still bounds total concurrency.
+**R6 (closed in follow-up) · Cold-cache retention is not single-flight.** Two concurrent cold
+requests can each issue the retention query. Per-key single-flight is intentionally limited to
+newest-bar probes; holding a lock or a query slot across a slow/failed retention query would
+serialize error paths. The query gate still bounds total concurrency.
 
-**R7 · Pipelined joins wait for all siblings.** If one probe fails fast while another is slow, the
-error is returned only after the slow probe finishes (bounded by the 10 s TDengine client timeout).
-The normal path and the all-slow worst case improve; per-failure cancellation was not added because
-it would make error and log attribution nondeterministic.
+**R7 (closed in follow-up) · Pipelined joins wait for all siblings.** If one probe fails fast while
+another is slow, the error is returned only after the slow probe finishes (bounded by the 10 s
+TDengine client timeout). The normal path and the all-slow worst case improve; per-failure
+cancellation was not added because it would make error and log attribution nondeterministic.
 
-**R8 · Held latest values are outside the queue-byte counters.** A pending latest frame is not
-reserved against `QueueBudget` until it is emitted, so `queue_bytes`/`queue_peak` do not include
-held bytes. The held set is one frame per latest-value subscription, bounded by the 16,384-receiver
-budget and the per-connection stream cap, and the payload is the shared broadcast `Bytes`; this is
-a metrics/admission gap rather than unbounded growth. Counting it would require transferring a
-reservation across replacement and flush; deferred.
+**R8 (closed in follow-up) · Held latest values are outside the queue-byte counters.** A pending
+latest frame is not reserved against `QueueBudget` until it is emitted, so
+`queue_bytes`/`queue_peak` do not include held bytes. The held set is one frame per latest-value
+subscription, bounded by the 16,384-receiver budget and the per-connection stream cap, and the
+payload is the shared broadcast `Bytes`; this is a metrics/admission gap rather than unbounded
+growth. Counting it would require transferring a reservation across replacement and flush;
+deferred.
 
 **R9 · `terminal_conflated`/`terminal_throttled` now mean deferred, not dropped.** Both counters
 increment when a latest value is held, and the value is later delivered. Dashboards that read them
 as loss counters will overstate drops. The README documents the new meaning; renaming them is a
 future metrics break.
 
-**R10 · A held frame can race an `UNSUBSCRIBE` acknowledgement.** `Remove` is queued through the
-forwarder while the control ack is sent directly, so a pending frame due at the same instant can
-arrive after the ack. A full `ForwardCommand` queue can also leave a removed subscription alive
-until the session closes (pre-existing). Both are narrow; clients should tolerate in-flight frames.
+**R10 (closed in follow-up) · A held frame can race an `UNSUBSCRIBE` acknowledgement.** `Remove` is
+queued through the forwarder while the control ack is sent directly, so a pending frame due at the
+same instant can arrive after the ack. A full `ForwardCommand` queue can also leave a removed
+subscription alive until the session closes (pre-existing). Both are narrow; clients should
+tolerate in-flight frames.
 
-These accepted items and the remaining test gaps are tracked as **#19a** in `TODO.md`.
+These accepted items and the remaining test gaps were tracked as **#19a** in `TODO.md`; they are
+closed by the follow-up below and recorded in its History.
+
+## Follow-up after #19a (2026-12-04)
+
+**R6 closed · cold retention probes are single-flight.** `HistoryCatalog::retention` now holds its
+cache mutex across a cold probe and re-checks inside the lock. Concurrent readers share one
+`information_schema` query (and one query-admission slot); errors are still never cached, and the
+10 s TDengine timeout bounds a stuck probe.
+`catalog_single_flights_a_cold_retention_probe` runs eight concurrent calls against a cold catalog
+and asserts one KEEP statement.
+
+**R7 closed · pipelined page joins cancel a failed sibling.** The `/klines` page query and
+previous-close carry-in now use `tokio::try_join!`; an early failure drops the other future and
+returns `503` immediately instead of waiting for a slow sibling up to the client timeout. The
+error log records which probe failed.
+
+**R8 closed · held latest values are counted in the queue budget.** A `PendingValue` reserves its
+payload bytes against the connection `QueueBudget` when held, releases the old reservation before
+replacing it, and transfers the reservation to `emit_frame` when flushed (only the combined-frame
+wrapper is newly reserved). `SubMeta` owns the budget handle and releases on drop, so removal,
+replacement and forward-task abort all return the bytes. `queue_bytes`/`queue_bytes_peak` therefore
+include a held final value; the one exception is a value held when the queue is already at its byte
+ceiling, where final-value correctness wins and the (shared, not copied) payload stays unaccounted.
+The unsubscribe regression below and `a_superseded_held_value_returns_its_queue_reservation` cover
+the accounting.
+
+**R9 accepted · deferred-vs-dropped metric names.** `terminal_conflated` and `terminal_throttled`
+keep their names to avoid a metrics break; their field docs and the README now state that they
+count deferrals, and the held value is always delivered.
+
+**R10 closed · unsubscribe is ordered before its acknowledgement.** `ForwardCommand::Remove` carries
+a one-shot acknowledgement; the forwarder drops the receiver and any held value before replying, and
+the control result is sent only after that. Queueing a removal is still bounded (1 s send + 1 s ack)
+so a wedged forwarder cannot stall control handling. A frame that was already accepted by the
+outbound queue before the removal can still arrive after the ack; that is normal in-flight delivery,
+and clients should tolerate it. A full command queue now retries the removal with a bounded async
+send instead of dropping the `try_send`; if the bound expires, session close still releases the
+subscription, so the gap is limited to a closing connection.
+`terminal_unsubscribe_releases_a_held_value_before_the_ack` holds a value at a 1 s conflation
+deadline, unsubscribes, asserts no frame arrives after the ack, and checks `queue_bytes` and
+`streams` return to zero.
+
+The conflation regression now sends both updates before reading the first frame, so it no longer
+depends on the test parsing one frame inside the 1 s window. The remaining decision from #19a is
+R5 (60 s KEEP TTL), retained because KEEP is an operator migration setting. Final verification:
+`cargo test` (104 lib + 33 history + 33 WebSocket), Clippy and fmt pass.
 
 ## Test adjustments
 
 The catalog test was split: a deterministic `with_ttl` test now proves a newest-bar cache hit, while
 the integration test keeps only the coalescing and retention assertions that do not depend on
-finishing inside the 500 ms TTL. The default-range freshness regression has its own test. Two paths
-still have no dedicated timing test — a fresh admitted value superseding a held one, and an
-`UNSUBSCRIBE` racing a due pending frame — and the pre-existing 1 s conflation test still assumes
-its two sends are less than 1 s apart; that risk is unchanged by #19.
+finishing inside the 500 ms TTL. The default-range freshness regression has its own test. The
+#19a follow-up added the unsubscribe-with-pending timing test and the superseded-held-value
+accounting test, and removed the 1 s read gap from the conflation test by sending both updates
+before reading either frame. Cold retention single-flight has its own concurrency test.
 
 ## Report refresh
 
@@ -323,8 +372,9 @@ was re-scoped by the #19 diff.
   `concurrent_subscribes_keep_the_depth_boundary_during_feed_updates` checks eight subscribers
   against a moving delta stream.
 - **Locking:** standard-library mutexes protect only short map/vector operations; the per-key
-  `tokio::sync::Mutex` is held across one SQL query; the handler gate and query gate are acquired in
-  one direction only, and no code waits for the handler gate while holding a query slot.
+  newest-bar lock and the retention cache lock are held across one SQL query; the handler gate and
+  query gate are acquired in one direction only, and no code waits for the handler gate while
+  holding a query slot.
 - **SQL/input safety:** symbol/table identifiers and range values use the existing validated paths;
   the catalog adds no request-controlled SQL.
 - **Zero-copy:** raw frames are `ByteString` over the shared `Bytes`; combined frames still allocate
@@ -333,7 +383,7 @@ was re-scoped by the #19 diff.
 
 ## Verification
 
-- `cargo test` in `market_data_system`: 103 lib, 32 history and 30 WebSocket tests; all test
+- `cargo test` in `market_data_system`: 104 lib, 33 history and 33 WebSocket tests; all test
   binaries pass.
 - `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all -- --check`: pass.
 - `ws_fanout --clients 16 --updates 400 --rate 2000` terminal/default: 48 frames delivered, 0

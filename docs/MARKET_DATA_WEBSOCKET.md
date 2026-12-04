@@ -390,7 +390,15 @@ Subscribing to a stateful stream immediately pushes the cached state before delt
 | `@depthN` | the current top-N partial-depth frame |
 | `@bookTicker` | the current best bid/ask frame |
 | `@kline_<i>` | the current (open) bar, then updates |
-| `@trade`, `@sweep`, `@lifecycle`, `@status` | nothing (pure event streams) |
+| `@trade` (terminal profile) | the last 50 cached prints, oldest first, each marked `"snapshot":true`, then live prints |
+| `@trade` (fast profile), `@sweep`, `@lifecycle`, `@status` | nothing (pure event streams) |
+
+Binance's own `<symbol>@trade` stream is live-only: recent prints are served by the separate
+`trades.recent` WebSocket request (default 500, maximum 1000) or `GET /api/v3/trades`; both are
+chronological, oldest first. The terminal profile replays the last 50 prints on subscribe using
+the same public record shape and order, so the tape is populated without a second request; the
+fast single-symbol profile keeps Binance's live-only stream behaviour. A replay and a live print
+can overlap on the few fills around the subscription boundary, so clients deduplicate by `t`.
 
 Caches come from the assembler (fed by the feed's reset snapshots and deltas), so the engine is
 never contacted per subscription and a burst of subscribers cannot contend with anything.
@@ -545,9 +553,12 @@ newest frame before one `try_send` (a burst collapses to one queue slot); `Seque
 skip. A frame denied by the conflation window or the shared per-connection frame budget is not
 dropped: the forwarder holds the newest payload and a timer flushes it at the conflation deadline or
 the next budget refill. A newer frame replaces the held payload but keeps the earliest deadline, and
-a monotonic pending sequence makes the oldest waiting stream win a refilled budget. Every frame
-reserves bytes against the per-connection and process queue budgets; queue-count or byte overflow
-enqueues a policy `1013` close instead of silently dropping the session.
+a monotonic pending sequence makes the oldest waiting stream win a refilled budget. A held payload
+reserves its bytes against the same per-connection and process queue budgets when it is captured,
+and transfers that reservation to the emitted frame; replacement, unsubscribe and forward-task
+abort release it. Every queued frame counts against the queue budgets, and queue-count or byte
+overflow enqueues a policy `1013` close instead of silently dropping the session. An `UNSUBSCRIBE`
+is acknowledged only after the forwarder has dropped the receiver and any held value.
 `SUBSCRIBE` also pushes the stream's cached snapshot (§4.6) straight onto `out_tx`, under the same
 byte budget. Snapshot inputs are cloned under the shared-state lock and JSON-encoded after it is
 released; raw frames are written as `ByteString` over the broadcast `Bytes` without a copy.
@@ -1015,7 +1026,7 @@ from streams; the durable source is the engine's replicated event log, not the f
 | Sync contract | snapshot + buffered diffs, Binance rules 3–6 as literal test cases, gap → resync + re-snapshot, empty-book snapshot (`lastUpdateId` 0) then first `U == 1` |
 | Payloads | golden JSON for every stream (incl. fee fields, `Fixed` decimal strings); extension fields stable |
 | Limits | ping/pong timeout, 24 h rotation, connection cap, FIFO overflow → 1013, latest-value conflation under burst |
-| End-to-end | `market_data_system/tests/ws.rs` drives snapshots, conflation, combined streams, control errors, two symbols held on one connection and a symbol switch on the same socket; `tests/aeron.rs` (feature `aeron`) publishes engine wire frames over IPC to a `tokio-tungstenite` client. A full place/fill/amend/cancel + forced-gap + leadership-change scenario is still open |
+| End-to-end | `market_data_system/tests/ws.rs` drives snapshots, conflation, final-value deadline/budget flush, queue-byte accounting and unsubscribe ordering, combined streams, control errors, two symbols held on one connection and a symbol switch on the same socket; `tests/aeron.rs` (feature `aeron`) publishes engine wire frames over IPC to a `tokio-tungstenite` client. A full place/fill/amend/cancel + forced-gap + leadership-change scenario is still open |
 | Bench | engine: tap/publication cost with the feed on/off (gates "matching does not regress"); service: `ws_fanout` — N connections × `bookTicker`/`depth@100ms`, serialize-once reuse, per-connection send cost, assembler memory |
 
 ## 15. Performance budget

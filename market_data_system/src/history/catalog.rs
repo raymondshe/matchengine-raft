@@ -7,7 +7,8 @@
 //! range `last_ts` is intentionally *not* cached: it anchors the returned page
 //! and must see a bar written after the probe. A per-key lock coalesces
 //! concurrent newest-bar misses so a burst of readers issues one query instead
-//! of one per request.
+//! of one per request; the retention cache lock is held across a cold probe for
+//! the same reason.
 
 use std::collections::HashMap;
 use std::io;
@@ -129,21 +130,20 @@ impl HistoryCatalog {
     }
 
     /// Verified database retention (`KEEP`). Errors are propagated, never
-    /// cached: an unverifiable retention window must fail closed.
+    /// cached: an unverifiable retention window must fail closed. The cache
+    /// lock is held across a cold probe so concurrent readers share one
+    /// metadata query instead of issuing one each.
     pub async fn retention(&self) -> io::Result<VerifiedRetention> {
         if self.retention_ttl.is_zero() {
             return self.store.verified_retention().await;
         }
+        let mut cache = self.retention.lock().await;
+        if let Some((at, value)) = cache.as_ref()
+            && at.elapsed() < self.retention_ttl
         {
-            let cache = self.retention.lock().await;
-            if let Some((at, value)) = cache.as_ref()
-                && at.elapsed() < self.retention_ttl
-            {
-                return Ok(*value);
-            }
+            return Ok(*value);
         }
         let value = super::with_query_slot(&self.slots, self.store.verified_retention()).await?;
-        let mut cache = self.retention.lock().await;
         *cache = Some((Instant::now(), value));
         Ok(value)
     }

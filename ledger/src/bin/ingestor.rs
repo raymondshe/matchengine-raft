@@ -53,6 +53,10 @@ struct Opt {
     /// Idle wait per engine event request in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]
     idle_wait_ms: u64,
+    /// How long to retry an unknown fill sequence before closing the target,
+    /// covering the normal engine-write/ledger-bind race (0..=60000).
+    #[arg(long, default_value_t = 5_000)]
+    unknown_sequence_grace_ms: u64,
     /// Override the restored cursor, as `log_index:ordinal`.
     #[arg(long)]
     start_after: Option<String>,
@@ -74,6 +78,10 @@ async fn main() -> anyhow::Result<()> {
         "--page-limit must be 1..=1000"
     );
     anyhow::ensure!(opt.idle_wait_ms <= 1000, "--idle-wait-ms must be 0..=1000");
+    anyhow::ensure!(
+        opt.unknown_sequence_grace_ms <= 60_000,
+        "--unknown-sequence-grace-ms must be 0..=60000"
+    );
 
     let ledger = LedgerClient::connect_uri(&opt.ledger_addr)
         .await
@@ -82,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
     let mut config = IngestConfig::new(opt.target, opt.engine_id);
     config.page_limit = opt.page_limit;
     config.idle_wait_ms = opt.idle_wait_ms;
+    config.unknown_sequence_grace = Duration::from_millis(opt.unknown_sequence_grace_ms);
 
     let start_after = opt.start_after.as_deref().map(parse_event_id).transpose()?;
     let start_at_tail = if opt.start_at_tail && start_after.is_none() {

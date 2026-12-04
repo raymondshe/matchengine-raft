@@ -117,6 +117,7 @@ pub struct CanonicalState {
     pub holds: Vec<(HoldId, Hold)>,
     pub orders: Vec<(OrderId, OrderIntent)>,
     pub outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    pub outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
     pub seen_external: Vec<(u8, ExternalRef)>,
     pub seen_fills: Vec<(FillKey, u64)>,
     pub sequence_orders: Vec<((TargetId, u64), OrderId)>,
@@ -124,6 +125,24 @@ pub struct CanonicalState {
     pub seen_settlements: Vec<(SettlementId, u64)>,
     pub target_status: Vec<(TargetId, TargetStatus)>,
     pub seq: u64,
+}
+
+/// Canonical state before the v6 replicated outbox leases. Only the snapshot
+/// decoder uses it: postcard is not self-describing, so a v5 body cannot be
+/// decoded into the extended `CanonicalState` without this explicit shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV5 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
 }
 
 /// Canonical state before the v5 target-status gate. Only the snapshot
@@ -150,12 +169,32 @@ impl From<CanonicalStateV4> for CanonicalState {
             holds: state.holds,
             orders: state.orders,
             outbox: state.outbox,
+            outbox_leases: Vec::new(),
             seen_external: state.seen_external,
             seen_fills: state.seen_fills,
             sequence_orders: state.sequence_orders,
             engine_cursors: state.engine_cursors,
             seen_settlements: state.seen_settlements,
             target_status: Vec::new(),
+            seq: state.seq,
+        }
+    }
+}
+
+impl From<CanonicalStateV5> for CanonicalState {
+    fn from(state: CanonicalStateV5) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: Vec::new(),
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
             seq: state.seq,
         }
     }
@@ -179,6 +218,25 @@ impl From<CanonicalState> for CanonicalStateV4 {
     }
 }
 
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV5 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+        }
+    }
+}
+
 /// All replicated ledger state.
 #[derive(Debug, Clone, Default)]
 pub struct LedgerState {
@@ -187,9 +245,8 @@ pub struct LedgerState {
     orders: FxHashMap<OrderId, OrderIntent>,
     client_orders: FxHashMap<(UserId, TargetId, ClientKey), OrderId>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
-    /// Advisory dispatcher leases. Deliberately excluded from the canonical
-    /// snapshot: a lease is process-local coordination, and a new leader must
-    /// be able to reclaim stuck records immediately after failover.
+    /// Replicated dispatcher leases. They are persisted in snapshot v6 so a
+    /// leader change cannot duplicate a claimed record until the lease expires.
     outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
     seen_external: FxHashSet<(u8, ExternalRef)>,
     /// `event -> payload hash` for fill idempotency.
@@ -205,10 +262,9 @@ pub struct LedgerState {
     seq: u64,
 }
 
-/// A short advisory claim held by one dispatcher. Leases are intentionally not
-/// replicated: they only distribute work while a leader is stable, and every
-/// dispatch is idempotent at the engine and in the ledger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A short advisory claim held by one dispatcher. The lease is replicated and
+/// survives a leader change/snapshot; an expired lease is reclaimable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxLease {
     pub owner: u64,
     pub expires_at_ms: u64,
@@ -366,7 +422,9 @@ impl LedgerState {
     ///
     /// A record is claimable when it has no lease, its lease belongs to the
     /// same worker (renewal), or its lease has expired at `now_ms`. The lease
-    /// expiry is saturated so a hostile `now_ms` cannot overflow it.
+    /// expiry is saturated so a hostile `now_ms` cannot overflow it. Called
+    /// from the replicated `ClaimOutbox` command; the lease is part of the
+    /// snapshot and state hash.
     pub fn claim_outbox(
         &mut self,
         worker: u64,
@@ -409,7 +467,7 @@ impl LedgerState {
     }
 
     /// Returns the current lease for a record, if any. Used by tests and the
-    /// dispatcher status surface; leases never enter the canonical state.
+    /// dispatcher status surface; leases are replicated in snapshot v6.
     pub fn outbox_lease(&self, order_id: OrderId, kind: OutboxKind) -> Option<OutboxLease> {
         self.outbox_leases.get(&(order_id, kind)).copied()
     }
@@ -448,11 +506,32 @@ impl LedgerState {
         let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
 
+        if let LedgerCommand::ClaimOutbox {
+            worker,
+            now_ms,
+            lease_ms,
+            limit,
+            targets,
+        } = command
+        {
+            let records = self.claim_outbox(*worker, *now_ms, *lease_ms, *limit as usize, targets);
+            return LedgerResponse {
+                seq,
+                outcome: LedgerOutcome::OutboxClaimed,
+                records,
+            };
+        }
+
         match self.apply_inner(command, seq) {
-            Ok(outcome) => LedgerResponse { seq, outcome },
+            Ok(outcome) => LedgerResponse {
+                seq,
+                outcome,
+                records: Vec::new(),
+            },
             Err(code) => LedgerResponse {
                 seq,
                 outcome: LedgerOutcome::Rejected { code },
+                records: Vec::new(),
             },
         }
     }
@@ -524,6 +603,9 @@ impl LedgerState {
                 close_only,
                 reason,
             } => self.set_target_status(*target, *close_only, reason, seq),
+            // `apply` intercepts claims so it can return the claimed records;
+            // this arm keeps the command enum exhaustive for direct callers.
+            LedgerCommand::ClaimOutbox { .. } => Ok(LedgerOutcome::OutboxClaimed),
             LedgerCommand::RejectOrder { order_id } => {
                 self.finish_order(*order_id, OrderState::Rejected, seq)
             }
@@ -2198,6 +2280,13 @@ impl LedgerState {
             .collect::<Vec<_>>();
         outbox.sort_unstable_by_key(|(key, _)| *key);
 
+        let mut outbox_leases = self
+            .outbox_leases
+            .iter()
+            .map(|(key, lease)| (*key, *lease))
+            .collect::<Vec<_>>();
+        outbox_leases.sort_unstable_by_key(|(key, _)| *key);
+
         let mut seen_external = self.seen_external.iter().copied().collect::<Vec<_>>();
         seen_external.sort_unstable();
 
@@ -2240,6 +2329,7 @@ impl LedgerState {
             holds,
             orders,
             outbox,
+            outbox_leases,
             seen_external,
             seen_fills,
             sequence_orders,
@@ -2296,6 +2386,7 @@ impl LedgerState {
             state.orders.insert(id, order);
         }
         state.outbox.extend(canonical.outbox);
+        state.outbox_leases.extend(canonical.outbox_leases);
         state.seen_external.extend(canonical.seen_external);
         state.seen_fills.extend(canonical.seen_fills);
         state.sequence_orders.extend(canonical.sequence_orders);

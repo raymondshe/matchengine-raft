@@ -389,6 +389,17 @@ restarts.
 | `resync` notice | sent on a gap/reset before a fresh snapshot (engine extension) |
 | `depthSnapshot` | subscribe-time full book (engine extension; Binance clients would fetch REST depth) |
 
+A terminal-profile `trade` subscription first replays the last 50 cached prints
+(oldest first, then live frames) so the tape is not blank until the next fill.
+Those frames carry the additive `"snapshot": true` field; live prints do not.
+Binance's own `<symbol>@trade` stream is live-only and exposes recent prints
+through the separate `trades.recent` WebSocket request (default 500, maximum
+1000) or `GET /api/v3/trades`; both return chronological, oldest-first records.
+This service matches that record shape and order, with a fixed 50-print cache.
+The fast single-symbol `/ws/<symbol>@trade` profile stays live-only, like
+Binance's stream. If a replay and a live print overlap at the subscription
+boundary, deduplicate by `t` (the terminal and test page do).
+
 Subscribe with Binance control messages:
 
 ```json
@@ -542,9 +553,9 @@ ClusterIP cannot reach, so the manifest moves the adapter to 6042 and adds a
 tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to
 `127.0.0.1:6042`; the Service and the market-data NetworkPolicy stay on 6041.
 The global market-data service is built from `docker/k8s-history.Dockerfile`
-(`matchengine-marketdata:history-arm64-v4`) and receives `--history` plus the
+(`matchengine-marketdata:history-arm64-v25`) and receives `--history` plus the
 DSN from `MarketDataService.spec.history`; the terminal image
-(`matchengine-trading-terminal:arm64-v4`) seeds its chart through the same-origin
+(`matchengine-trading-terminal:arm64-v12`) seeds its chart through the same-origin
 `/md/klines` proxy. That is a lab profile, not the three-dnode `REPLICA 3`
 production topology in §4.7.2 of the design.
 
@@ -632,10 +643,15 @@ the same messages through `jsonl_source`. The terminal final-value regressions
 `terminal_frame_budget_flushes_the_newest_pending_value`) prove a held BBO is
 flushed after a quiet conflation window or budget refill,
 `terminal_budget_flushes_pending_streams_without_starvation` checks two streams
-sharing a one-frame budget, and
-`concurrent_subscribes_keep_the_depth_boundary_during_feed_updates` checks the
-snapshot/diff boundary while the feed is moving. The history suite also asserts
-that `/klines` reuses and coalesces catalog probes. The `aeron` feature adds an
+sharing a one-frame budget, `terminal_unsubscribe_releases_a_held_value_before_the_ack`
+checks removal ordering and queue-byte release,
+`terminal_trade_subscribe_replays_the_last_fifty_trades_oldest_first` covers the
+tape replay and `fast_trade_subscribe_stays_live_only` the fast-profile
+exception, and `concurrent_subscribes_keep_the_depth_boundary_during_feed_updates`
+checks the snapshot/diff boundary while the feed is moving. The history suite
+also asserts that `/klines` reuses and coalesces catalog probes, that a cold KEEP
+probe is single-flight, and that a warm source cache cannot hide a newly written
+bar. The `aeron` feature adds an
 embedded driver test that publishes engine wire frames over IPC and asserts they
 reach the WebSocket client, plus a stream-2010 request round-trip; the engine has
 matching `market_data::aeron` tests for publish/receive, the idle heartbeat and

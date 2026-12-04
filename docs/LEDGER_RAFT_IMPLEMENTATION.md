@@ -1,6 +1,6 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF now uses gRPC and can enforce spot intents inline; a standalone `dispatcher` drains committed intents with a leader-only advisory claim/lease, while the clearing policy service and projector remain.
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF now uses gRPC and can enforce spot intents inline; a standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v6), while the clearing policy service and projector remain.
 
 **Date:** 2026-12-01
 
@@ -24,8 +24,9 @@ confirmation, `SettleFill`/`SettleBatch` for both sides with fees, fill dedupe a
 lifecycle invariant test. The engine ingestor reads gRPC `StreamEvents` or JSON `/events` in log
 order, stores the cursor in the same Raft entry as the postings, blocks on unknown sequences or
 unavailable exact fields, follows a failed-over leader through `NodeStatus`, and supports CL1
-in-process or CL2 clearing-side submission. The dispatcher claims a page with a short, leader-only
-advisory lease so replicas can share recovery work without duplicating engine calls.
+in-process or CL2 clearing-side submission. The dispatcher claims a page with a short replicated
+lease (snapshot v6) so replicas can share recovery work without duplicating engine calls across a
+leader change.
 The clearing policy service, PostgreSQL projector, Raft read policy (`read_index`/lease) and
 per-stream transport counters are the next slices. The admin/membership RPCs, status listener,
 `min_seq` read barrier, quorum-loss fail-closed and log-reversion evidence are implemented.
@@ -423,7 +424,7 @@ The implemented internal API is gRPC:
 | `GetOrderBySequence(uint64 target, uint64 sequence)` | Resolve an engine sequence to the same order view |
 | `GetCursor(uint64 target, uint64 engine)` | Last applied engine event as an `Option<EventId>` payload |
 | `PendingOutbox(uint32 limit)` | Pending outbox records in dispatch order |
-| `ClaimOutbox(worker, now_ms, lease_ms, limit, targets)` | Leader-only advisory lease of a pending page; returns the claimed records |
+| `ClaimOutbox(worker, now_ms, lease_ms, limit, targets)` | Replicated write that leases a pending page and returns the claimed records |
 
 The BFF/clearing-facing gRPC routes for `PlaceIntent`, cancel/amend, holds, journal and settlement
 batches are the next API slice. The external BFF/UI can keep HTTP/JSON; it translates to the binary
@@ -517,13 +518,13 @@ Rules for the hot path:
 
 - `PlaceIntent`/`CancelIntent`/`AmendIntent` write an outbox record in the same Raft entry.
 - The dispatcher asks the ledger leader for a page of pending records (`ClaimOutbox`) and receives
-  a short advisory lease per record. The lease is process-local, not replicated: a new leader or a
-  restarted dispatcher can reclaim immediately, and a stable leader distributes records across
-  replicas so an HPA does not duplicate engine calls.
+  a short lease per record. The lease is submitted through Raft and persisted in snapshot v6, so a
+  leader change or restart cannot hand the same record to a different worker before expiry. A
+  stable leader still distributes records across replicas so an HPA does not duplicate engine calls.
 - A claimant may renew its own lease; another worker can take a record only after expiry. A
   completed bind/reject/cancel/amend clears the lease. The engine's deterministic
   `intent:<id>`/`cancel:<id>`/`amend:<id>` ids and the ledger's idempotent commands remain the
-  correctness barrier if a lease is lost or a worker crashes mid-call.
+  correctness barrier if a worker crashes mid-call.
 - An amend binds the order identity carried by the engine's `Amended` event, never the amend
   request's own `sequence`: a same-price volume reduction keeps the resting sequence, while a price
   move re-inserts under a new one.
@@ -748,7 +749,7 @@ the benchmark is stable.
 
 ### Slice 1 — state machine
 
-- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v5 (v4 read migration); state hash.
+- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v6 (v5/v4 read migration); state hash.
 - Property tests for double-entry and hold invariants.
 
 ### Slice 2 — transport and cluster
@@ -768,7 +769,7 @@ the benchmark is stable.
   feature-gated inline spot dispatcher, `PlaceIntent`/bind and cancel/amend intents; the ledger
   ingestor applies ordered events, and a rejected amend releases its delta.
 - Implemented: a standalone `dispatcher` worker that rebuilds the engine order from the intent and
-  drains `PendingOutbox` with deterministic engine ids and a leader-only advisory claim/lease.
+  drains `PendingOutbox` with deterministic engine ids and a replicated claim/lease.
 - Implemented: the `202` unknown-outcome response and `GET /demo/api/orders/{intent_id}` status
   polling; a fill that races a pending amend is parked and retried.
 - Open: per-target network-identity enforcement (mTLS/mesh identity).
@@ -777,7 +778,8 @@ the benchmark is stable.
 
 - Implemented: `SettleFill`/`SettleBatch` for both maker and taker, fees/rebates, partial fills and
   event-id dedupe; gRPC `StreamEvents` and JSON `/events` ingestion; a replicated cursor; sequence
-  indexing; block-and-retry on unknown fill sequences, overflowed notional/fees and an expired cursor;
+  indexing; a 5 s bind grace before an unknown fill sequence becomes fatal; block-and-retry on
+  overflowed notional/fees and an expired cursor;
   a fill-time hold shortfall funded from the owner's available balance (an unfunded shortfall still
   blocks); CL1 in-process sink and CL2 ledger-client settlement.
 - Open: a separate clearing policy service, an automatic ingestion resync/event archive (the

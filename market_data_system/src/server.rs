@@ -929,7 +929,9 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     }
-    // The page query and the previous-close carry-in are also independent.
+    // The page query and the previous-close carry-in are independent. Use
+    // `try_join!` so an early failure cancels the slow sibling instead of
+    // holding the request (and a query slot) until it finishes.
     let rows = with_query_slot(slots, async {
         if is_materialized(interval_ms) {
             store.bars(interval_ms, &spec.symbol, from_us, to_us).await
@@ -947,18 +949,20 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
             start_ms.saturating_mul(1_000),
         ),
     );
-    let (rows, initial_close) = tokio::join!(rows, initial_close);
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::error!(%error, interval_ms, "historical kline query failed");
-            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
-        }
-    };
-    let initial_close = match initial_close {
-        Ok(close) => close,
-        Err(error) => {
-            tracing::error!(%error, "historical previous-close lookup failed");
+    let (rows, initial_close) = match tokio::try_join!(
+        async {
+            rows.await
+                .map_err(|error| ("historical kline query failed", error))
+        },
+        async {
+            initial_close
+                .await
+                .map_err(|error| ("historical previous-close lookup failed", error))
+        },
+    ) {
+        Ok(values) => values,
+        Err((message, error)) => {
+            tracing::error!(%error, interval_ms, "{}", message);
             return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
         }
     };

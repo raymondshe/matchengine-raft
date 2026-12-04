@@ -65,6 +65,7 @@ fn main() {
             available: Fixed::from_units(8_750),
             held: Fixed::from_units(1_250),
         },
+        records: Vec::new(),
     };
 
     let mut wire = Vec::with_capacity(64);

@@ -281,7 +281,18 @@ fn trade_id(fill: &TradeRecord) -> u64 {
 /// Fees, match errors, log indices and order sequences stay internal: they are
 /// execution details, not part of a public market-data stream.
 pub fn trade_payload(symbol: &SymbolSpec, fill: &TradeRecord) -> Vec<u8> {
-    json!({
+    trade_payload_with(symbol, fill, false)
+}
+
+/// A trade replayed at subscribe time. It is a normal public trade shape with
+/// the additive `snapshot` flag, so a client can seed its tape without folding
+/// the same print into a live bar that already came from history.
+pub fn trade_snapshot_payload(symbol: &SymbolSpec, fill: &TradeRecord) -> Vec<u8> {
+    trade_payload_with(symbol, fill, true)
+}
+
+fn trade_payload_with(symbol: &SymbolSpec, fill: &TradeRecord, snapshot: bool) -> Vec<u8> {
+    let mut payload = json!({
         "e": "trade",
         "E": fill.ts_ms,
         "s": symbol.symbol,
@@ -291,9 +302,11 @@ pub fn trade_payload(symbol: &SymbolSpec, fill: &TradeRecord) -> Vec<u8> {
         "T": fill.ts_ms,
         "m": side_is_maker(fill),
         "M": true,
-    })
-    .to_string()
-    .into_bytes()
+    });
+    if snapshot {
+        payload["snapshot"] = json!(true);
+    }
+    payload.to_string().into_bytes()
 }
 
 /// One taker's fills on `<symbol>@sweep` (engine extension).

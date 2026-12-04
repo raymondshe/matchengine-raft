@@ -2295,6 +2295,36 @@ async fn catalog_empty_latest_expires_before_the_positive_ttl() {
 }
 
 #[tokio::test]
+async fn catalog_single_flights_a_cold_retention_probe() {
+    let mock = MockHistory::start(&[]).await;
+    let config = mock_config(&mock, spool_dir());
+    let catalog = Arc::new(HistoryCatalog::with_ttl(
+        Arc::new(HistoryStore::new(&config.history).unwrap()),
+        Arc::new(tokio::sync::Semaphore::new(8)),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    ));
+    let mut calls = Vec::new();
+    for _ in 0..8 {
+        let catalog = catalog.clone();
+        calls.push(tokio::spawn(async move { catalog.retention().await }));
+    }
+    for call in calls {
+        assert!(call.await.unwrap().is_ok());
+    }
+    let keep_queries = mock
+        .snapshot()
+        .statements
+        .iter()
+        .filter(|sql| sql.starts_with("SELECT CAST(`keep` AS VARCHAR)"))
+        .count();
+    assert_eq!(
+        1, keep_queries,
+        "a cold retention probe must be shared by concurrent readers"
+    );
+}
+
+#[tokio::test]
 async fn default_range_last_ts_is_fresh_after_the_source_cache_is_warm() {
     let base = 1_735_689_600_000;
     let mut minute = BarRow::new(base * 1_000);

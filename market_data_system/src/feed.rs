@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -34,6 +35,7 @@ use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
 use matchengine_raft::market_data::STREAM_LIFECYCLE;
 use matchengine_raft::market_data::STREAM_STATUS;
 use matchengine_raft::market_data::STREAM_TRADE;
+use matchengine_raft::market_data::TradeRecord;
 use matchengine_raft::market_data::flags;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::OrderSide;
@@ -123,6 +125,14 @@ impl DepthBook {
     }
 }
 
+/// Number of recent trades replayed to a terminal `trade` subscriber.
+///
+/// Binance's `<symbol>@trade` stream is live-only; its `trades.recent`
+/// request/REST recent-trades list is the equivalent snapshot. The terminal
+/// service keeps the same public trade shape and chronological order, with a
+/// fixed 50-trade cache rather than a client-selected limit.
+pub const RECENT_TRADE_SNAPSHOT: usize = 50;
+
 /// State shared with WebSocket sessions for subscribe-time snapshots.
 #[derive(Debug, Default)]
 pub struct SharedState {
@@ -133,6 +143,9 @@ pub struct SharedState {
     /// Recent bars per interval, oldest first, replayed to a late subscriber so
     /// a freshly loaded chart starts with the session's candles instead of one.
     pub bar_history: HashMap<u64, Vec<(matchengine_raft::market_data::BarRecord, bool)>>,
+    /// Most recent fills, oldest first, replayed to a terminal `trade`
+    /// subscriber so the tape is populated before the next print.
+    pub recent_trades: VecDeque<TradeRecord>,
     /// Quote volume per `(interval_ms, window_start_ms)`, accumulated from fills.
     pub bar_quote: HashMap<(u64, u64), Fixed>,
     /// History revision per `(interval_ms, window_start_ms)`; 0 until a bar is
@@ -157,6 +170,15 @@ pub struct SharedState {
 }
 
 impl SharedState {
+    /// Records one fill in the bounded tape replayed to terminal `trade`
+    /// subscribers. Fills arrive in deterministic log order.
+    pub fn record_trade(&mut self, trade: &TradeRecord) {
+        if self.recent_trades.len() == RECENT_TRADE_SNAPSHOT {
+            self.recent_trades.pop_front();
+        }
+        self.recent_trades.push_back(trade.clone());
+    }
+
     /// Records a bar in the per-interval history a late subscriber replays.
     ///
     /// Bars arrive in window order from one leader; a repeated window replaces
@@ -323,7 +345,11 @@ pub struct Stats {
     pub connection_rejections: AtomicU64,
     pub fast_connections_rejected: AtomicU64,
     pub terminal_connections_rejected: AtomicU64,
+    /// Latest-value frames deferred by the terminal conflation window. These
+    /// are held and delivered at the deadline, not dropped.
     pub terminal_conflated: AtomicU64,
+    /// Latest-value frames deferred by the terminal frame budget. These are
+    /// held and delivered when the budget refills, not dropped.
     pub terminal_throttled: AtomicU64,
     pub messages: AtomicU64,
     pub published: AtomicU64,
@@ -1359,6 +1385,9 @@ impl Feed {
                     .or_insert(Fixed::ZERO);
                 *entry = entry.saturating_add(fill.quote_volume);
             }
+        }
+        for fill in fills {
+            state.record_trade(fill);
         }
         // Bound the accumulator to the recent windows of each interval.
         let newest = state.last_ts_ms;

@@ -29,6 +29,8 @@ use tonic::transport::Server;
 use crate::LedgerRaft;
 use crate::LedgerStateMachine;
 use crate::types::AccountView;
+use crate::types::LedgerCommand;
+use crate::types::LedgerOutcome;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
@@ -249,24 +251,32 @@ impl LedgerApi for LedgerApiService {
             return Err(self.leader_redirect("not leader".to_string()));
         }
         let request = request.get_ref();
-        let limit = request.limit.clamp(1, 4096) as usize;
+        let limit = request.limit.clamp(1, 4096);
         let lease_ms = request.lease_ms.clamp(1, 300_000);
-        let records = self
-            .state_machine
-            .claim_outbox(
-                request.worker,
-                request.now_ms,
+        let response = self
+            .raft
+            .client_write(LedgerCommand::ClaimOutbox {
+                worker: request.worker,
+                now_ms: request.now_ms,
                 lease_ms,
                 limit,
-                &request.targets,
-            )
-            .await;
-        let seq = self.state_machine.seq().await;
-        let mut buffer = Vec::with_capacity(records.len() * 32);
-        encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+                targets: request.targets.clone(),
+            })
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port))?
+            .data;
+        if !matches!(response.outcome, LedgerOutcome::OutboxClaimed) {
+            return Err(Status::internal(format!(
+                "unexpected claim response: {:?}",
+                response.outcome
+            )));
+        }
+        let mut buffer = Vec::with_capacity(response.records.len() * 32);
+        encode_value(&response.records, &mut buffer)
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OutboxResponse {
             payload: buffer,
-            seq,
+            seq: response.seq,
         }))
     }
 

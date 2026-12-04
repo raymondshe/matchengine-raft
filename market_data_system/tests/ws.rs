@@ -414,6 +414,92 @@ async fn serves_snapshots_streams_and_conflated_depth() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_trade_subscribe_replays_the_last_fifty_trades_oldest_first() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(128);
+    let running = start_single(config, source).await;
+
+    for seq in 1..=60 {
+        tx.send(Ok(trade(seq))).await.unwrap();
+    }
+    // The heartbeat is processed after every queued trade, so its timestamp
+    // proves the cache is complete without racing the feed task.
+    tx.send(Ok(heartbeat(61))).await.unwrap();
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect");
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["eurusd@trade"],"id":1}"#,
+    ))
+    .await
+    .unwrap();
+
+    // Replayed trades precede the control result and are chronological, the
+    // same ordering as Binance's `trades.recent`.
+    let mut ids = Vec::new();
+    loop {
+        let frame = next_json(&mut ws).await;
+        if frame["id"] == 1 {
+            break;
+        }
+        if frame["e"] == "trade" {
+            assert_eq!("1.085", frame["p"]);
+            assert_eq!("4", frame["q"]);
+            assert_eq!(true, frame["snapshot"]);
+            ids.push(frame["t"].as_u64().expect("trade id"));
+        }
+    }
+    assert_eq!(50, ids.len(), "{ids:?}");
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    // trade(seq) has log_index seq + 1, so the oldest cached id is 12e9.
+    assert_eq!(12_000_000_000, ids[0]);
+    assert_eq!(61_000_000_000, *ids.last().unwrap());
+
+    // A live print still follows the replay.
+    tx.send(Ok(trade(61))).await.unwrap();
+    let live = next_json(&mut ws).await;
+    assert_eq!("trade", live["e"]);
+    assert_eq!(62_000_000_000, live["t"].as_u64().unwrap());
+    assert!(live["snapshot"].is_null(), "{live}");
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_trade_subscribe_stays_live_only() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(128);
+    let running = start_single(config, source).await;
+
+    for seq in 1..=60 {
+        tx.send(Ok(trade(seq))).await.unwrap();
+    }
+    // The heartbeat is processed after every queued trade, so its timestamp
+    // proves the cache is complete without racing the feed task.
+    tx.send(Ok(heartbeat(61))).await.unwrap();
+    wait_last_ts(&running.addr, "eurusd", 1_500).await;
+
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@trade", running.addr))
+            .await
+            .expect("connect");
+    ws.send(Message::text(r#"{"method":"LIST_SUBSCRIPTIONS","id":2}"#))
+        .await
+        .unwrap();
+    assert_eq!(2, wait_result(&mut ws, 2).await["id"]);
+
+    tx.send(Ok(trade(61))).await.unwrap();
+    let live = next_json(&mut ws).await;
+    assert_eq!("trade", live["e"]);
+    assert_eq!(62_000_000_000, live["t"].as_u64().unwrap());
+    assert!(live["snapshot"].is_null(), "{live}");
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_depth_messages_advance_contiguity_without_a_frame() {
     let config = Config::for_test("127.0.0.1:0");
     let (tx, source) = channel_source(16);
@@ -897,12 +983,14 @@ async fn terminal_conflates_latest_value_streams_but_fast_does_not() {
     // cached snapshot frame; drop it so the timed assertions below see only
     // live frames.
     let _ = tokio::time::timeout(Duration::from_millis(50), terminal.next()).await;
+    // Send both updates before reading so the conflation check cannot depend on
+    // how long the test takes to process the first frame.
     tx.send(Ok(bbo(2))).await.unwrap();
+    tx.send(Ok(bbo(3))).await.unwrap();
     let first = next_json(&mut terminal).await;
     // The feed's BBO update id is market_seq + 1, matching the other tests.
     assert_eq!(3, first["data"]["u"], "{first}");
 
-    tx.send(Ok(bbo(3))).await.unwrap();
     let early = tokio::time::timeout(Duration::from_millis(200), terminal.next()).await;
     assert!(
         early.is_err(),
@@ -1026,6 +1114,68 @@ async fn terminal_budget_flushes_pending_streams_without_starvation() {
         seen.contains(&2) && seen.contains(&3),
         "both streams must arrive once: {first} {second}"
     );
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_unsubscribe_releases_a_held_value_before_the_ack() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.terminal_conflation_ms = 1_000;
+    let (tx, source) = channel_source(16);
+    let running = start_single(config, source).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/stream?streams=eurusd@bookTicker",
+        running.addr
+    ))
+    .await
+    .expect("connect");
+    wait_for_streams(&running.addr, 1).await;
+    let _ = tokio::time::timeout(Duration::from_millis(50), ws.next()).await;
+
+    // The first update is admitted; the second is held for the conflation
+    // window and must reserve its bytes while it waits.
+    tx.send(Ok(bbo(2))).await.unwrap();
+    assert_eq!(3, next_json(&mut ws).await["data"]["u"]);
+    tx.send(Ok(bbo(3))).await.unwrap();
+    let mut held = Value::Null;
+    for _ in 0..200 {
+        let (_, body) = http_get(&running.addr, "/metrics").await;
+        let metrics: Value = serde_json::from_str(&body).unwrap();
+        if metrics["terminal_conflated"].as_u64().unwrap_or(0) >= 1
+            && metrics["queue_bytes"].as_u64().unwrap_or(0) > 0
+        {
+            held = metrics;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        held["queue_bytes"].as_u64().unwrap_or(0) > 0,
+        "a held latest value must be counted in queue_bytes: {held}"
+    );
+
+    ws.send(Message::text(
+        r#"{"method":"UNSUBSCRIBE","params":["eurusd@bookTicker"],"id":2}"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(2, wait_result(&mut ws, 2).await["id"]);
+
+    // Removal is acknowledged only after the forwarder dropped the held value.
+    // Its conflation deadline passes inside this window, so a late frame would
+    // mean the unsubscribe raced the pending flush.
+    let late = tokio::time::timeout(Duration::from_millis(1_300), ws.next()).await;
+    assert!(
+        late.is_err(),
+        "held frame arrived after the unsubscribe acknowledgement"
+    );
+
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(0, metrics["queue_bytes"], "{metrics}");
+    assert_eq!(0, metrics["streams"], "{metrics}");
 
     running.shutdown().await;
 }

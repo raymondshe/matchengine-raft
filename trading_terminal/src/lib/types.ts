@@ -58,6 +58,8 @@ export interface TradeFrame {
   T: number;
   m: boolean;
   M: boolean;
+  /** Additive engine flag on trades replayed when the terminal subscribes. */
+  snapshot?: boolean;
 }
 
 /** `[price, volume]` pairs as strings. */

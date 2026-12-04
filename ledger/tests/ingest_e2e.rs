@@ -270,6 +270,7 @@ async fn real_engine_fills_are_ingested_and_settled_once() {
             idle_wait_ms: 0,
             retry_initial: Duration::from_millis(10),
             retry_max: Duration::from_millis(50),
+            unknown_sequence_grace: Duration::from_secs(5),
         },
     )
     .await

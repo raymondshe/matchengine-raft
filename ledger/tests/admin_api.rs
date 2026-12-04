@@ -16,6 +16,8 @@ use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::RaftServerHandle;
 use matchengine_ledger::network::grpc::spawn_server;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
 use openraft::async_runtime::WatchReceiver;
 
 struct TestNode {
@@ -126,6 +128,49 @@ async fn admin_bootstraps_adds_a_learner_changes_membership_and_transfers() {
         external_ref: 1,
     };
     client.submit(&deposit).await.unwrap();
+    client
+        .submit(&LedgerCommand::Deposit {
+            user: 1,
+            asset: 2,
+            amount: Fixed::from_units(1_000),
+            external_ref: 3,
+        })
+        .await
+        .unwrap();
+
+    // Create a pending outbox record and claim it before the leadership
+    // transfer. The lease must be replicated so the new leader cannot hand the
+    // same record to a different dispatcher.
+    let mut engine_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    engine_order.symbol_id = 1;
+    client
+        .submit(&LedgerCommand::PlaceIntent {
+            order_id: 100,
+            client_key: 100,
+            user: 1,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 101,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(100),
+            engine_order,
+        })
+        .await
+        .unwrap();
+    let claimed = client
+        .claim_outbox(11, 1_000, 5_000, 10, &[1])
+        .await
+        .unwrap();
+    assert_eq!(1, claimed.len(), "{claimed:?}");
 
     client
         .admin_add_learner(2, &n2.server.addr.to_string(), true)
@@ -148,6 +193,23 @@ async fn admin_bootstraps_adds_a_learner_changes_membership_and_transfers() {
     let mut leader_client = LedgerClient::connect_uri(&format!("http://{}", n2.api.addr))
         .await
         .unwrap();
+    assert!(
+        leader_client
+            .claim_outbox(12, 1_100, 5_000, 10, &[1])
+            .await
+            .unwrap()
+            .is_empty(),
+        "a replicated lease must block a different worker after failover"
+    );
+    assert_eq!(
+        1,
+        leader_client
+            .claim_outbox(11, 1_100, 5_000, 10, &[1])
+            .await
+            .unwrap()
+            .len(),
+        "the lease owner must be able to renew after failover"
+    );
     let second = leader_client
         .submit(&LedgerCommand::Deposit {
             user: 1,

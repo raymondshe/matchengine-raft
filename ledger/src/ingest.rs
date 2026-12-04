@@ -334,6 +334,13 @@ pub struct IngestConfig {
     pub idle_wait_ms: u64,
     pub retry_initial: Duration,
     pub retry_max: Duration,
+    /// How long an `UnknownSequence` page may be retried before the target is
+    /// closed. The inline BFF binds the engine sequence in a separate ledger
+    /// entry immediately after the engine write, so the ingestor can observe a
+    /// fill before that bind lands. A short grace turns that normal race into a
+    /// retry instead of a close-only incident; a genuinely unbound fill still
+    /// closes the target once the grace expires.
+    pub unknown_sequence_grace: Duration,
 }
 
 impl IngestConfig {
@@ -345,6 +352,7 @@ impl IngestConfig {
             idle_wait_ms: 250,
             retry_initial: Duration::from_millis(100),
             retry_max: Duration::from_secs(2),
+            unknown_sequence_grace: Duration::from_secs(5),
         }
     }
 }
@@ -376,6 +384,11 @@ pub struct Ingestor<S, L> {
     /// retry cadence re-publishes it if an operator reopens the target before
     /// the cursor is restored.
     close_only_marked_at: Option<Instant>,
+    /// Page anchor and start time for a retryable `UnknownSequence` rejection.
+    /// The anchor is the cursor the failed page was fetched after; a late BFF
+    /// bind makes the next retry succeed before the grace expires.
+    unknown_sequence_anchor: Option<Option<EventId>>,
+    unknown_sequence_since: Option<Instant>,
 }
 
 impl<S, L> Ingestor<S, L>
@@ -393,6 +406,8 @@ where
             cursor,
             stats: IngestStats::default(),
             close_only_marked_at: None,
+            unknown_sequence_anchor: None,
+            unknown_sequence_since: None,
         })
     }
 
@@ -460,6 +475,8 @@ where
 
         if page.events.is_empty() {
             self.stats.pages = self.stats.pages.saturating_add(1);
+            self.unknown_sequence_anchor = None;
+            self.unknown_sequence_since = None;
             if let Some(next) = page.next_after
                 && self.cursor.is_none_or(|cursor| next > cursor)
             {
@@ -510,7 +527,31 @@ where
             crate::types::LedgerOutcome::Rejected { code } => {
                 self.stats.failures = self.stats.failures.saturating_add(1);
                 let error = IngestError::Rejected(code);
-                self.mark_close_only(&error.to_string()).await;
+                if code == LedgerErrorCode::UnknownSequence {
+                    // The BFF binds the engine sequence in a separate ledger
+                    // entry immediately after the engine write. Retry the same
+                    // page for a short grace so that normal bind/ingest race is
+                    // not escalated to a close-only incident. A genuinely
+                    // unbound fill still closes the target when the grace
+                    // expires.
+                    let now = Instant::now();
+                    let expired = if self.unknown_sequence_anchor == Some(after) {
+                        self.unknown_sequence_since.is_some_and(|since| {
+                            since.elapsed() >= self.config.unknown_sequence_grace
+                        })
+                    } else {
+                        self.unknown_sequence_anchor = Some(after);
+                        self.unknown_sequence_since = Some(now);
+                        false
+                    };
+                    if expired || self.config.unknown_sequence_grace.is_zero() {
+                        self.mark_close_only(&error.to_string()).await;
+                    }
+                } else {
+                    self.unknown_sequence_anchor = None;
+                    self.unknown_sequence_since = None;
+                    self.mark_close_only(&error.to_string()).await;
+                }
                 return Err(error);
             }
             other => {
@@ -522,6 +563,8 @@ where
         };
 
         self.cursor = Some(cursor);
+        self.unknown_sequence_anchor = None;
+        self.unknown_sequence_since = None;
         self.stats.pages = self.stats.pages.saturating_add(1);
         self.stats.events = self.stats.events.saturating_add(page.events.len() as u64);
         self.stats.applied = self.stats.applied.saturating_add(u64::from(applied));
@@ -975,7 +1018,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_sequence_is_a_retryable_rejection() {
+    async fn unknown_sequence_waits_for_the_bind_grace_then_closes() {
         let sink = FakeSink {
             state: seeded_state(),
         };
@@ -983,9 +1026,12 @@ mod tests {
             page: page(vec![fill_event(1, 0, 10, 999)]),
             last_after: None,
         };
-        let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
-            .await
-            .unwrap();
+        let mut config = IngestConfig::new(1, 7);
+        config.unknown_sequence_grace = Duration::from_millis(50);
+        let mut ingestor = Ingestor::new(source, sink, config).await.unwrap();
+
+        // The inline BFF binds just after the engine write; the first rejection
+        // must not close the target.
         let error = ingestor.run_once().await.unwrap_err();
         assert!(matches!(
             error,
@@ -996,12 +1042,29 @@ mod tests {
             ingestor.ledger.state.held(7, QUOTE),
             Fixed::from_units(1_000)
         );
+        assert!(
+            !ingestor
+                .ledger
+                .state
+                .target_status()
+                .get(&1)
+                .is_some_and(|status| status.close_only),
+            "the grace must keep the target open"
+        );
+
+        // A genuinely unbound fill still closes after the grace expires.
+        sleep(Duration::from_millis(80)).await;
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::UnknownSequence)
+        ));
         let status = ingestor
             .ledger
             .state
             .target_status()
             .get(&1)
-            .expect("fatal ingest errors close the target");
+            .expect("an expired grace closes the target");
         assert!(status.close_only);
         assert!(status.reason.contains("unknown_sequence"));
     }

@@ -153,6 +153,7 @@ impl LedgerApi for Leader {
             &LedgerResponse {
                 seq: 7,
                 outcome: LedgerOutcome::Empty,
+                records: Vec::new(),
             },
             &mut payload,
         )

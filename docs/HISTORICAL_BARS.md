@@ -1283,10 +1283,12 @@ GET /klines?symbol&interval&startTime&endTime&limit
   slot, so pipelining does not widen the TDengine admission bound; `read_state`'s legacy fallback
   runs its two sequential statements under the same slot. `HistoryCatalog` reuses the newest bar
   per `(symbol, interval)` for 500 ms for rollup-source selection and the verified database `KEEP`
-  for 60 s, with a per-key lock coalescing concurrent source-probe misses. Empty latest-bar
+  for 60 s; a per-key lock coalesces concurrent source-probe misses and the retention cache lock is
+  held across a cold probe so concurrent readers share one metadata query. Empty latest-bar
   results are cached for only 50 ms so a symbol's first source becomes visible promptly.
   Default-range `last_ts` is a fresh point lookup, not a cached row, so a bar written after the
-  source probe cannot disappear from the next page. The page query itself is never cached.
+  source probe cannot disappear from the next page. The page query itself is never cached, and the
+  page/previous-close pair uses `try_join!` so an early failure cancels the slow sibling.
 
 The `CAST` columns are the exactness boundary (§7.2); no other read path decodes a decimal.
 

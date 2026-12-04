@@ -22,7 +22,7 @@ the wire contracts:
 
 | Concern | Backend | Contract |
 | --- | --- | --- |
-| Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade`, `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
+| Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
 | Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
 
 The browser never talks to the matching engine directly; the order path is
@@ -103,6 +103,16 @@ live trade/kline frames only update the open window. The chart header reports
 the number of seeded bars (`HISTORY 500` in the screenshot), so a cold load is
 visibly backed by the store rather than by an empty tape.
 
+### Trade tape
+
+On a terminal subscription the market-data service replays its last 50 cached
+prints (oldest first) before the live `trade` stream, so switching to a quiet
+symbol shows a populated tape immediately. Replayed frames carry
+`"snapshot": true`, are deduplicated by the stable Binance trade id `t`, and
+are not folded into `BarStore` once history has seeded the chart; before that
+(or when history is unavailable) they still seed the derived bars. The fast
+single-symbol stream remains live-only, matching Binance's `<symbol>@trade`.
+
 ## Development
 
 ```sh
@@ -117,11 +127,11 @@ npm run build        # dist/
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v8 .
+docker build -t matchengine-trading-terminal:arm64-v12 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v8","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v12","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

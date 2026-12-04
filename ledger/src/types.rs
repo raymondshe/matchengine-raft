@@ -427,6 +427,16 @@ pub enum LedgerCommand {
         close_only: bool,
         reason: String,
     },
+    /// Claim up to `limit` pending outbox records for one dispatcher. This is a
+    /// replicated write: the lease lives in the ledger state and survives
+    /// leader change/restart until its expiry.
+    ClaimOutbox {
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        targets: Vec<TargetId>,
+    },
 }
 
 /// Replicated close-only gate for one engine target.
@@ -506,10 +516,12 @@ impl LedgerErrorCode {
 }
 
 /// A successful state-machine result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerResponse {
     pub seq: u64,
     pub outcome: LedgerOutcome,
+    /// Claimed records for `OutboxClaimed`; empty for every other outcome.
+    pub records: Vec<OutboxRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +562,7 @@ pub enum LedgerOutcome {
         target: TargetId,
         close_only: bool,
     },
+    OutboxClaimed,
 }
 
 impl LedgerResponse {
@@ -557,6 +570,7 @@ impl LedgerResponse {
         Self {
             seq: 0,
             outcome: LedgerOutcome::Empty,
+            records: Vec::new(),
         }
     }
 
@@ -569,6 +583,7 @@ impl LedgerResponse {
                 | LedgerOutcome::BatchSettled { .. }
                 | LedgerOutcome::Ingested { .. }
                 | LedgerOutcome::TargetStatus { .. }
+                | LedgerOutcome::OutboxClaimed
         )
     }
 }
@@ -653,6 +668,16 @@ impl std::fmt::Display for LedgerCommand {
                 f,
                 "set_target_status(target={target},close_only={close_only})"
             ),
+            Self::ClaimOutbox {
+                worker,
+                limit,
+                targets,
+                ..
+            } => write!(
+                f,
+                "claim_outbox(worker={worker},limit={limit},targets={})",
+                targets.len()
+            ),
         }
     }
 }
@@ -716,6 +741,14 @@ impl std::fmt::Display for LedgerResponse {
                 "target_status(seq={},target={target},close_only={close_only})",
                 self.seq
             ),
+            LedgerOutcome::OutboxClaimed => {
+                write!(
+                    f,
+                    "outbox_claimed(seq={},records={})",
+                    self.seq,
+                    self.records.len()
+                )
+            }
         }
     }
 }

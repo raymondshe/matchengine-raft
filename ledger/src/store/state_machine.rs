@@ -28,6 +28,7 @@ use tokio::sync::Mutex;
 use crate::LedgerTypeConfig;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV4;
+use crate::state::CanonicalStateV5;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -39,9 +40,11 @@ use crate::types::TargetId;
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// v5 adds `OutboxState::Quarantined` and the replicated target close-only
-/// gate. v4 bodies use `CanonicalStateV4` because postcard has no field
-/// defaults; the migration sets the target map to empty.
-const SNAPSHOT_VERSION: u32 = 5;
+/// gate. v6 adds the replicated dispatcher outbox leases. v4 bodies use
+/// `CanonicalStateV4` and v5 bodies use `CanonicalStateV5` because postcard has
+/// no field defaults; the migrations set the newer fields empty.
+const SNAPSHOT_VERSION: u32 = 6;
+const SNAPSHOT_VERSION_V5: u32 = 5;
 const SNAPSHOT_VERSION_V4: u32 = 4;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
@@ -71,6 +74,13 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV5<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV5,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -171,23 +181,6 @@ impl LedgerStateMachine {
     /// Applied ledger sequence. Monotonic; used as a coarse staleness clock.
     pub async fn seq(&self) -> u64 {
         self.inner.lock().await.state.seq()
-    }
-
-    /// Claims pending outbox records for one dispatcher. Lease state lives only
-    /// in this process and is intentionally absent from snapshots.
-    pub async fn claim_outbox(
-        &self,
-        worker: u64,
-        now_ms: u64,
-        lease_ms: u64,
-        limit: usize,
-        targets: &[TargetId],
-    ) -> Vec<OutboxRecord> {
-        self.inner
-            .lock()
-            .await
-            .state
-            .claim_outbox(worker, now_ms, lease_ms, limit, targets)
     }
 
     async fn build_snapshot_inner(
@@ -403,7 +396,10 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .try_into()
             .expect("slice length checked"),
     );
-    if version != SNAPSHOT_VERSION && version != SNAPSHOT_VERSION_V4 {
+    if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V5
+        && version != SNAPSHOT_VERSION_V4
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported ledger snapshot version {version}"),
@@ -426,6 +422,13 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
 
     let (meta, state) = if version == SNAPSHOT_VERSION_V4 {
         let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V5 {
+        let payload: SnapshotFileV5<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
             payload.meta,
@@ -463,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_snapshot_round_trips_a_quarantined_outbox() {
+    fn v6_snapshot_round_trips_a_quarantined_outbox_and_lease() {
         let mut state = LedgerState::default();
         assert!(
             state
@@ -511,6 +514,44 @@ mod tests {
                 .is_ok()
         );
 
+        // A second pending order is claimed so the v6 snapshot carries a lease.
+        let mut pending = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        pending.symbol_id = 1;
+        assert!(
+            state
+                .apply(&LedgerCommand::PlaceIntent {
+                    order_id: 20,
+                    client_key: 21,
+                    user: 7,
+                    target: 1,
+                    side: crate::types::OrderSide::Buy,
+                    base_asset: 1,
+                    quote_asset: 2,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    hold_id: 22,
+                    hold_asset: 2,
+                    hold_amount: Fixed::from_units(100),
+                    engine_order: pending,
+                })
+                .is_ok()
+        );
+        let claim = state.apply(&LedgerCommand::ClaimOutbox {
+            worker: 9,
+            now_ms: 1_000,
+            lease_ms: 5_000,
+            limit: 10,
+            targets: Vec::new(),
+        });
+        assert!(claim.is_ok(), "{claim}");
+        assert_eq!(1, claim.records.len());
+        assert!(state.outbox_lease(20, OutboxKind::Submit).is_some());
+
         let body = encode_snapshot(&meta(), &state).unwrap();
         let loaded = decode_snapshot::<LedgerTypeConfig>(&body).unwrap();
         assert_eq!(loaded.order(10).unwrap().state, OrderState::Unknown);
@@ -522,13 +563,57 @@ mod tests {
                 .state,
             OutboxState::Quarantined
         );
-        assert!(loaded.pending_outbox(10).is_empty());
-        assert_eq!(loaded.held(7, 2), Fixed::from_units(100));
+        assert!(
+            loaded
+                .pending_outbox(10)
+                .iter()
+                .all(|record| record.order_id != 10)
+        );
+        assert_eq!(loaded.held(7, 2), Fixed::from_units(200));
+        let lease = loaded
+            .outbox_lease(20, OutboxKind::Submit)
+            .expect("v6 snapshot must preserve the replicated lease");
+        assert_eq!(9, lease.owner);
+        assert_eq!(6_000, lease.expires_at_ms);
         loaded.validate().unwrap();
     }
 
     #[test]
-    fn reads_a_v4_snapshot_body_with_the_v5_decoder() {
+    fn reads_a_v5_snapshot_body_with_the_v6_decoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = LedgerState::default();
+        let body = postcard::to_allocvec(&SnapshotFileV5::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: state.canonical().into(),
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V5.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (meta, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        assert!(meta.last_log_id.is_none());
+        assert_eq!(loaded.seq(), state.seq());
+        loaded.validate().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_a_v4_snapshot_body_with_the_v6_decoder() {
         let dir = std::env::temp_dir().join(format!(
             "matchengine-ledger-snapshot-v4-{}-{}",
             std::process::id(),

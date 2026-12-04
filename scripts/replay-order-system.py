@@ -217,6 +217,22 @@ def host_for(user_id, hosts, users):
     return hosts[users.index(user_id)] if user_id in users else hosts[0]
 
 
+def result_order_sequence(body):
+    """Resting order identity from a BFF response.
+
+    `OrderResult.sequence` is the engine sequence consumed by the request; for
+    an amend that is the amend request's sequence, not the (possibly reinserted)
+    order sequence. The event's `order_sequence` is the order identity the next
+    amend/cancel must use.
+    """
+    for event in body.get("events") or []:
+        sequence = event.get("order_sequence")
+        if isinstance(sequence, int):
+            return sequence
+    sequence = body.get("sequence")
+    return sequence if isinstance(sequence, int) else None
+
+
 def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
     path = ROOT / "match_engine" / "tests" / "replay" / case / "orders.jsonl"
     lines = [line.strip() for line in path.read_text().splitlines()]
@@ -224,6 +240,11 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
     offset = book_sequence(base, options.target)
     host = host_for(user_id, hosts, users)
     sent = 0
+    # The fixture sequences are relative to a fresh engine. Track the real
+    # sequence per order id from the BFF responses; amend/cancel must address
+    # the sequence the engine actually assigned, especially after a price move
+    # re-inserts the order under a new sequence.
+    sequences = {}
 
     for index, line in enumerate(lines):
         request = json.loads(line)
@@ -236,15 +257,17 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
             )
             path_name = "/demo/api/orders"
         elif key == "Cancel":
-            ticket = cancel_ticket(
-                payload["order"], user_id, options.target,
-                int(payload["order"].get("sequence", 0)) + offset, options,
-            )
+            order = payload["order"]
+            fallback = int(order.get("sequence", 0)) + offset
+            sequence = sequences.get(order.get("id"), fallback)
+            ticket = cancel_ticket(order, user_id, options.target, sequence, options)
             path_name = "/demo/api/orders/cancel"
         elif key == "Amend":
+            order = payload["order"]
+            fallback = int(order.get("sequence", 0)) + offset
+            sequence = sequences.get(order.get("id"), fallback)
             ticket = amend_ticket(
-                payload, user_id, options.target,
-                int(payload["order"].get("sequence", 0)) + offset, options,
+                payload, user_id, options.target, sequence, options
             )
             path_name = "/demo/api/orders/amend"
         else:
@@ -261,6 +284,17 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
         detail = describe(status, body)
         if status != 200 or body.get("error"):
             stats["http_errors"] += 1
+        else:
+            events = body.get("events") or []
+            rejected = any(event.get("kind") == "rejected" for event in events)
+            order_id = payload.get("order", {}).get("id")
+            sequence = result_order_sequence(body)
+            if not rejected and key == "Place" and order_id is not None and sequence is not None:
+                sequences[order_id] = sequence
+            elif not rejected and key == "Amend" and order_id is not None and sequence is not None:
+                sequences[order_id] = sequence
+            elif key == "Cancel" and order_id is not None:
+                sequences.pop(order_id, None)
         for event in body.get("events") or []:
             if event.get("kind") == "rejected":
                 stats["rejections"] += 1
@@ -272,6 +306,8 @@ def replay_case(base, case, user_id, hosts, users, options, run_id, stats):
         sent += 1
         if options.delay > 0:
             time.sleep(options.delay)
+        if key == "Amend" and options.amend_delay > 0:
+            time.sleep(options.amend_delay)
 
     return sent
 
@@ -299,6 +335,12 @@ def main():
     parser.add_argument("--price-offset", type=float, default=0.0)
     parser.add_argument("--price-decimals", type=int, default=5)
     parser.add_argument("--delay", type=float, default=0.03)
+    parser.add_argument(
+        "--amend-delay",
+        type=float,
+        default=0.6,
+        help="pause after each amend so the ledgers ingest the amended event before the next amend",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print tickets only")
     parser.add_argument(
         "--keep-book",

@@ -410,9 +410,10 @@ impl Dispatcher {
         })
     }
 
-    /// Overrides the advisory lease identity and duration. A lease must outlive
-    /// one dispatch attempt (bounded by the engine RPC timeout and retries) or
-    /// another replica can duplicate the call before the first one completes.
+    /// Overrides the replicated lease identity and duration. A lease must
+    /// outlive one dispatch attempt (bounded by the engine RPC timeout and
+    /// retries) or another replica can duplicate the call before the first one
+    /// completes.
     pub fn with_lease(mut self, worker_id: u64, lease_ms: u64) -> Self {
         self.worker_id = worker_id.max(1);
         self.lease_ms = lease_ms.max(1);
@@ -542,10 +543,10 @@ impl Dispatcher {
 
     /// Claims one page of pending outbox records and dispatches them.
     ///
-    /// The claim distributes records across dispatcher replicas; it is not a
-    /// correctness barrier. If a worker dies, its leases expire and another
-    /// replica retries the same records. The engine client-order id and the
-    /// ledger bind/reject commands make the retry idempotent.
+    /// The replicated lease prevents another dispatcher replica from claiming
+    /// the same record until it expires or the owner completes it. The engine
+    /// client-order id and the ledger bind/reject commands remain the final
+    /// idempotency barrier if a worker dies mid-call.
     pub async fn run_once(&mut self) -> Result<usize, DispatchError> {
         let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
         targets.sort_unstable();

@@ -497,7 +497,7 @@ impl LedgerClient {
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims
-    /// are leader-only and advisory; the client follows one leader hint.
+    /// are replicated writes; the client follows one leader hint.
     pub async fn claim_outbox(
         &self,
         worker: u64,

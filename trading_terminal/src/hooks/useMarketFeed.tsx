@@ -85,7 +85,6 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const bookRef = useRef(new DepthBook());
   const bboRef = useRef<Bbo>({ bid: null, bidSize: null, ask: null, askSize: null });
   const tradesRef = useRef<TapeEntry[]>([]);
-  const tradeSeq = useRef(0);
   const statusRef = useRef<StatusFrame | null>(null);
   const noteRef = useRef("Waiting for depth.");
   const symbolRef = useRef<string | null>(null);
@@ -94,6 +93,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   // Bars come from the trade stream (always flowing) with server kline frames
   // layered on top; see `lib/bars.ts` for why the tape is the primary source.
   const barsRef = useRef(new BarStore());
+  const historyReadyRef = useRef(false);
   const barHandlers = useRef(new Set<{ interval: BarInterval; handler: (bars: Bar[]) => void }>());
 
   const [bbo, setBbo] = useState<Bbo>(bboRef.current);
@@ -179,11 +179,16 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         // bug, not something to paper over with `Date.now()`.
         const ts = Number(trade.T ?? trade.E ?? 0);
         if (!Number.isFinite(ts) || ts <= 0) return;
+        const id = Number(trade.t);
+        if (!Number.isFinite(id) || id <= 0) return;
+        // A subscribe replay and the live broadcast can overlap on the few
+        // prints around the subscription boundary. `t` is the stable trade id,
+        // so the same print is never shown twice.
+        if (tradesRef.current.some((entry) => entry.id === id)) return;
         const stamp = new Date(ts);
-        tradeSeq.current += 1;
         tradesRef.current = [
           {
-            id: tradeSeq.current,
+            id,
             time: stamp.toLocaleTimeString([], {
               hour: "2-digit",
               minute: "2-digit",
@@ -198,7 +203,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
           },
           ...tradesRef.current,
         ].slice(0, MAX_TRADES);
-        barsRef.current.addTrade(ts, Number(trade.p), Number(trade.q));
+        // Replayed prints seed the tape only when history already covers the
+        // chart: folding them into a history-seeded bar would count their
+        // volume twice. Before history arrives (or with history disabled) the
+        // replay still seeds the derived bars.
+        if (!trade.snapshot || !historyReadyRef.current) {
+          barsRef.current.addTrade(ts, Number(trade.p), Number(trade.q));
+        }
         return;
       }
       if (kind === "kline") {
@@ -269,6 +280,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     bboRef.current = { bid: null, bidSize: null, ask: null, askSize: null };
     tradesRef.current = [];
     barsRef.current.reset();
+    historyReadyRef.current = false;
     statusRef.current = null;
     noteRef.current = "Waiting for depth.";
     frameCounter.current = 0;
@@ -285,6 +297,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   // the next trade. Live frames and the trade tape then overwrite the open bar.
   useEffect(() => {
     if (!symbol) return;
+    historyReadyRef.current = false;
     const controller = new AbortController();
     (async () => {
       try {
@@ -315,6 +328,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
           });
         }
         barsRef.current.applyHistoryBars(interval_, bars);
+        historyReadyRef.current = bars.length > 0;
         setHistoryCount(bars.length);
         setHistoryError(null);
         for (const entry of barHandlers.current) {

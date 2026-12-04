@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 use matchengine_raft::market_data::BarRecord;
 use matchengine_raft::market_data::BboRecord;
+use matchengine_raft::market_data::TradeRecord;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::OrderSide;
 
@@ -56,6 +57,9 @@ pub(crate) enum ForwardCommand {
     },
     Remove {
         key: String,
+        /// Confirms the forwarder dropped the subscriber (and any held latest
+        /// value) before the control acknowledgement is sent.
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
     },
 }
 
@@ -404,7 +408,7 @@ pub async fn run(
                     rate_violations = 0;
                     match message {
                         Message::Text(text) => {
-                            handle_control(&ctx, &text, &out_tx, &mut subscriptions);
+                            handle_control(&ctx, &text, &out_tx, &mut subscriptions).await;
                         }
                         Message::Pong(_) => last_pong = Instant::now(),
                         Message::Ping(payload) => {
@@ -461,7 +465,7 @@ pub async fn run(
     let _ = tokio::time::timeout(write_timeout, session.close(Some(reason))).await;
 }
 
-fn handle_control(
+async fn handle_control(
     ctx: &SessionCtx,
     text: &str,
     out_tx: &mpsc::Sender<Outbound>,
@@ -530,7 +534,7 @@ fn handle_control(
                     Err(()) => {
                         // Roll back only the keys added by this request.
                         for key in added {
-                            remove_subscription(ctx, &key, subscriptions);
+                            remove_subscription(ctx, &key, subscriptions).await;
                         }
                         send_control(
                             ctx,
@@ -554,7 +558,7 @@ fn handle_control(
                 let key = protocol::parse_stream(ctx.config.as_ref(), name)
                     .map(|spec| spec.key)
                     .unwrap_or_else(|_| name.clone());
-                remove_subscription(ctx, &key, subscriptions);
+                remove_subscription(ctx, &key, subscriptions).await;
             }
             send_control(ctx, out_tx, protocol::control_result(&id));
         }
@@ -567,14 +571,24 @@ fn handle_control(
 }
 
 /// Removes a registry subscription and tells the multiplexed forwarder to drop
-/// its receiver. A full command queue is left for session close to clean up.
-fn remove_subscription(ctx: &SessionCtx, key: &str, subscriptions: &mut HashSet<String>) {
-    if subscriptions.remove(key)
-        && let Some(tx) = &ctx.forward_tx
-    {
-        let _ = tx.try_send(ForwardCommand::Remove {
-            key: key.to_string(),
-        });
+/// its receiver and any held latest value. The acknowledgement is bounded: a
+/// wedged forwarder must not stall control handling, and session close releases
+/// whatever is left.
+async fn remove_subscription(ctx: &SessionCtx, key: &str, subscriptions: &mut HashSet<String>) {
+    if !subscriptions.remove(key) {
+        return;
+    }
+    let Some(tx) = &ctx.forward_tx else {
+        return;
+    };
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let command = ForwardCommand::Remove {
+        key: key.to_string(),
+        ack: Some(ack_tx),
+    };
+    let queued = tokio::time::timeout(Duration::from_secs(1), tx.send(command)).await;
+    if matches!(queued, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
     }
 }
 
@@ -655,6 +669,7 @@ fn subscribe(
             spec.kind,
             ctx.config.snapshot_levels,
             ctx.config.history.snapshot_bars,
+            ctx.profile.is_terminal(),
         );
         (needs_snapshot, snapshot)
     };
@@ -735,15 +750,22 @@ struct PendingValue {
     /// Creation order of this held value. Older pending values win a
     /// refilled budget so one busy stream cannot starve the others.
     sequence: u64,
+    /// Payload bytes reserved against the connection `QueueBudget`. Zero when
+    /// the queue was already at its byte ceiling: final-value correctness wins
+    /// over accounting for the one held frame, and the payload is the shared
+    /// broadcast `Bytes` rather than a copy.
+    reserved: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
 struct SubMeta {
     _guard: SubscriptionGuard,
     latest_value: bool,
     conflation: Option<Duration>,
     last_sent: Option<Instant>,
     budget: Option<Arc<FrameBudget>>,
+    /// Connection queue budget, shared with the held-value reservation so an
+    /// aborted or replaced subscription returns its bytes on drop.
+    queue_budget: Arc<QueueBudget>,
     /// Newest latest-value frame held back by conflation or the frame budget.
     /// A newer frame replaces the payload but keeps the earliest deadline, so
     /// the terminal sees the final value at the deadline instead of losing it.
@@ -756,19 +778,54 @@ impl SubMeta {
     }
 
     fn hold(&mut self, payload: Bytes, deadline: Instant, sequence: u64) {
+        let bytes = payload.len() as u64;
         match &mut self.pending {
             Some(pending) => {
+                // Same-size replacements are the common terminal case; keep the
+                // existing reservation instead of churning two atomics.
+                if pending.reserved != bytes {
+                    self.queue_budget.release(pending.reserved);
+                    pending.reserved = if self.queue_budget.try_reserve(bytes) {
+                        bytes
+                    } else {
+                        0
+                    };
+                }
                 pending.payload = payload;
                 pending.deadline = pending.deadline.min(deadline);
             }
             None => {
+                let reserved = if self.queue_budget.try_reserve(bytes) {
+                    bytes
+                } else {
+                    0
+                };
                 self.pending = Some(PendingValue {
                     payload,
                     deadline,
                     sequence,
+                    reserved,
                 });
             }
         }
+    }
+
+    /// Takes a due value and its budget reservation for the emit path.
+    fn take_pending(&mut self) -> Option<PendingValue> {
+        self.pending.take()
+    }
+
+    /// Drops a superseded or unsubscribed value and returns its reservation.
+    fn release_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.queue_budget.release(pending.reserved);
+        }
+    }
+}
+
+impl Drop for SubMeta {
+    fn drop(&mut self) {
+        self.release_pending();
     }
 }
 
@@ -804,6 +861,8 @@ async fn forward_mux(
                     budget,
                 }) => {
                     streams.insert(key.clone(), tokio_stream::wrappers::BroadcastStream::new(receiver));
+                    // A replacing entry (for example after a timed-out remove)
+                    // must return its held reservation on drop.
                     meta.insert(
                         key,
                         SubMeta {
@@ -812,13 +871,18 @@ async fn forward_mux(
                             conflation,
                             last_sent: None,
                             budget,
+                            queue_budget: queue_budget.clone(),
                             pending: None,
                         },
                     );
                 }
-                Some(ForwardCommand::Remove { key }) => {
+                Some(ForwardCommand::Remove { key, ack }) => {
                     streams.remove(&key);
+                    // Dropping the entry releases any held latest value.
                     meta.remove(&key);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
                 }
                 None => break,
             },
@@ -853,13 +917,14 @@ async fn forward_mux(
                         }
                         // A fresh value supersedes any value held earlier.
                         entry.last_sent = Some(now);
-                        entry.pending = None;
+                        entry.release_pending();
                     }
                     if !emit_frame(
                         &out,
                         combined,
                         &key,
                         payload,
+                        0,
                         &stats,
                         &queue_budget,
                         queue_capacity,
@@ -921,13 +986,14 @@ async fn forward_mux(
                         }
                         continue;
                     }
-                    let pending = entry.pending.take().expect("pending checked");
+                    let pending = entry.take_pending().expect("pending checked");
                     entry.last_sent = Some(now);
                     if !emit_frame(
                         &out,
                         combined,
                         &key,
                         pending.payload,
+                        pending.reserved,
                         &stats,
                         &queue_budget,
                         queue_capacity,
@@ -949,6 +1015,7 @@ async fn emit_frame(
     combined: bool,
     key: &str,
     payload: Bytes,
+    held: u64,
     stats: &Stats,
     queue_budget: &QueueBudget,
     queue_capacity: usize,
@@ -963,7 +1030,10 @@ async fn emit_frame(
     stats.queue_depth.store(used, Ordering::Relaxed);
     stats.queue_peak.fetch_max(used, Ordering::Relaxed);
     let bytes = frame.len() as u64;
-    if !queue_budget.try_reserve(bytes) {
+    // The held payload is already reserved; only the wrapper (if any) is new.
+    let extra = bytes.saturating_sub(held);
+    if !queue_budget.try_reserve(extra) {
+        queue_budget.release(held);
         stats.slow_closes.fetch_add(1, Ordering::Relaxed);
         stats.close_code_1013.fetch_add(1, Ordering::Relaxed);
         send_close(out, "queue byte limit").await;
@@ -1011,6 +1081,7 @@ fn wrap(key: &str, payload: &[u8]) -> Bytes {
 /// [`render_snapshot`] after the lock is released.
 enum SnapshotBatch {
     Resync(&'static str),
+    ResyncTrades(Vec<TradeRecord>),
     BookTicker {
         bbo: BboRecord,
         update_id: u64,
@@ -1027,6 +1098,7 @@ enum SnapshotBatch {
         asks: Vec<(Fixed, Fixed, u32)>,
     },
     Klines(Vec<KlineSnapshot>),
+    Trades(Vec<TradeRecord>),
     Empty,
 }
 
@@ -1038,15 +1110,19 @@ struct KlineSnapshot {
 }
 
 /// Captures the frames a new subscription needs while holding `state` briefly.
-/// At most one frame for depth/BBO, one per retained bar for klines, none for
-/// pure event streams.
+/// At most one frame for depth/BBO, one per retained bar for klines, up to 50
+/// terminal trade prints, none for the other pure event streams.
 fn snapshot_input(
     state: &SharedState,
     kind: StreamKind,
     snapshot_levels: usize,
     history_snapshot_bars: usize,
+    include_trades: bool,
 ) -> SnapshotBatch {
     if state.depth_stale && !matches!(kind, StreamKind::BookTicker) {
+        if matches!(kind, StreamKind::Trade) && include_trades {
+            return SnapshotBatch::ResyncTrades(state.recent_trades.iter().cloned().collect());
+        }
         return SnapshotBatch::Resync("awaiting_snapshot");
     }
     match kind {
@@ -1099,6 +1175,9 @@ fn snapshot_input(
                 )
             })
             .unwrap_or(SnapshotBatch::Empty),
+        StreamKind::Trade if include_trades => {
+            SnapshotBatch::Trades(state.recent_trades.iter().cloned().collect())
+        }
         StreamKind::Trade | StreamKind::Sweep | StreamKind::Status | StreamKind::Lifecycle => {
             SnapshotBatch::Empty
         }
@@ -1109,6 +1188,16 @@ fn snapshot_input(
 fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
     match batch {
         SnapshotBatch::Resync(reason) => vec![protocol::resync_payload(symbol, reason, 0)],
+        SnapshotBatch::ResyncTrades(trades) => {
+            let mut frames = Vec::with_capacity(trades.len() + 1);
+            frames.push(protocol::resync_payload(symbol, "awaiting_snapshot", 0));
+            frames.extend(
+                trades
+                    .iter()
+                    .map(|trade| protocol::trade_snapshot_payload(symbol, trade)),
+            );
+            frames
+        }
         SnapshotBatch::BookTicker { bbo, update_id } => {
             vec![protocol::book_ticker_payload(symbol, &bbo, update_id)]
         }
@@ -1150,6 +1239,10 @@ fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
                     snapshot.rev,
                 )
             })
+            .collect(),
+        SnapshotBatch::Trades(trades) => trades
+            .iter()
+            .map(|trade| protocol::trade_snapshot_payload(symbol, trade))
             .collect(),
         SnapshotBatch::Empty => Vec::new(),
     }
@@ -1246,6 +1339,39 @@ mod tests {
         first.release(10);
         assert!(second.try_reserve(6));
         assert_eq!(6, stats.queue_bytes.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_superseded_held_value_returns_its_queue_reservation() {
+        let stats = Arc::new(Stats::default());
+        let budget = Arc::new(QueueBudget::new(64, 128, stats.clone()));
+        let mut meta = SubMeta {
+            _guard: SubscriptionGuard {
+                key: "eurusd@bookTicker".to_string(),
+                registry: Arc::new(Mutex::new(Registry::default())),
+                receiver: None,
+            },
+            latest_value: true,
+            conflation: None,
+            last_sent: None,
+            budget: None,
+            queue_budget: budget.clone(),
+            pending: None,
+        };
+        let now = Instant::now();
+        meta.hold(Bytes::from_static(b"old"), now, 1);
+        assert_eq!(3, stats.queue_bytes.load(Ordering::Relaxed));
+        meta.hold(Bytes::from_static(b"newer"), now, 2);
+        assert_eq!(5, stats.queue_bytes.load(Ordering::Relaxed));
+        meta.release_pending();
+        assert_eq!(0, stats.queue_bytes.load(Ordering::Relaxed));
+
+        // Taking a value transfers the reservation to the emit path.
+        meta.hold(Bytes::from_static(b"due"), now, 3);
+        let pending = meta.take_pending().expect("held value");
+        assert_eq!(3, pending.reserved);
+        budget.release(pending.reserved);
+        assert_eq!(0, stats.queue_bytes.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -325,11 +325,15 @@ The blockers and MDS-I18/MDS-SQL05 are **fixed in commit `eedf9e1`**; MDS-I01, M
   `Bytes` (no `to_vec`/`String` copy). Subscribe-time snapshots clone only the selected depth/BBO/
   kline inputs under `SharedState` and JSON-encode in `render_snapshot` after the lock is released.
   A combined text frame still needs one contiguous per-subscriber envelope for WebSocket framing,
-  but it no longer pays a second write copy. `/klines` now pipelines independent TDengine probes
-  (state + source selection, gaps + range source + retention, page + previous close) and reuses a
-  short-lived `HistoryCatalog` snapshot for retention (60 s) and newest-bar source selection
-  (500 ms; empty miss 50 ms), with a per-key lock coalescing concurrent source-probe misses.
-  Default-range `last_ts` is not cached, so a fresh bar is never hidden by a warm source probe.
+  but it no longer pays a second write copy. Held latest values reserve their bytes against the
+  connection queue budget and the deferred counters are documented as deferrals, not drops. An
+  unsubscribe drops the receiver and held value before its control ack. `/klines` now pipelines
+  independent TDengine probes (state + source selection, gaps + range source + retention, page +
+  previous close) and reuses a short-lived `HistoryCatalog` snapshot for retention (60 s) and
+  newest-bar source selection (500 ms; empty miss 50 ms); a per-key lock coalesces source-probe
+  misses and the retention cache lock single-flights a cold KEEP probe. The page/previous-close
+  join cancels a failed sibling. Default-range `last_ts` is not cached, so a fresh bar is never
+  hidden by a warm source probe.
 - **Regression test:** `concurrent_subscribes_keep_the_depth_boundary_during_feed_updates` runs
   eight subscribers against a live delta stream and asserts every first advancing diff starts at
   or before `snapshot.lastUpdateId + 1`; the snapshot and kline replay tests keep payload parity.
