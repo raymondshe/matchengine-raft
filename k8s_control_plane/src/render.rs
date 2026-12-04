@@ -3500,6 +3500,16 @@ pub fn render_ledger_service(
             "spec.image is required",
         ));
     }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        // A per-pod digest join (three references separated by newlines) is
+        // not a container image; reject it here instead of letting the
+        // kubelet fail every voter with InvalidImageName.
+        return Err(market_data_error(
+            "ledger_service_image",
+            name,
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
     if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 {
         return Err(market_data_error(
             "ledger_service_replicas",
@@ -6284,5 +6294,20 @@ mod tests {
             .map(|arg| arg.as_str().unwrap())
             .collect();
         assert!(args.contains(&"11=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=0"));
+
+        // A per-pod digest join must be rejected at render time instead of
+        // producing voters the kubelet cannot start (InvalidImageName).
+        let mut broken = catalog.clone();
+        broken
+            .ledger_services
+            .get_mut("ledger-ha")
+            .unwrap()
+            .spec
+            .image =
+            "matchengine-ledger@sha256:aaaa\nmatchengine-ledger@sha256:bbbb\nmatchengine-ledger@sha256:cccc"
+                .to_string();
+        let error = render_ledger_service(&broken, "ledger-ha", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "ledger_service_image");
+        assert!(error.issues[0].message.contains("whitespace"));
     }
 }

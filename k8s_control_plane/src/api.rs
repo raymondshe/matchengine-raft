@@ -2030,6 +2030,12 @@ fn validate_ledger_service_spec(service: &LedgerService) -> Result<(), ApiError>
             "spec.image is required",
         ));
     }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "invalid_image",
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
     if service.spec.replicas == 0
         || service.spec.replicas.is_multiple_of(2)
         || service.spec.replicas > 9
