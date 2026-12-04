@@ -76,7 +76,9 @@ struct Opt {
     order_entry: String,
 
     /// How long the BFF waits for the ledger dispatcher to bind a mutation
-    /// before returning `202` with the intent status URL.
+    /// before returning `202` with the intent status URL. `0` returns as soon
+    /// as the durable intent exists: placement ends at the reservation, and
+    /// the dispatcher's engine write is execution.
     #[arg(long, env = "ORDER_WAIT_MS", default_value_t = DEFAULT_ORDER_WAIT_MS)]
     order_wait_ms: u64,
 }
@@ -103,8 +105,8 @@ async fn main() -> anyhow::Result<()> {
         "ledger" => OrderEntryMode::Ledger,
         other => anyhow::bail!("invalid --order-entry {other}; expected auto, inline or ledger"),
     };
-    if !(1..=300_000).contains(&opt.order_wait_ms) {
-        anyhow::bail!("--order-wait-ms must be 1..=300000");
+    if !(0..=300_000).contains(&opt.order_wait_ms) {
+        anyhow::bail!("--order-wait-ms must be 0..=300000 (0 returns after the intent)");
     }
     let targets = if let Some(path) = &opt.targets {
         if opt.ledger_addr.is_some() || opt.ledger_target.is_some() {

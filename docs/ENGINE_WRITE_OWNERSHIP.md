@@ -13,11 +13,12 @@ order entry, the BFF talks to the ledger only:
    replicated lease and calls the engine with the deterministic `intent:<id>`, `cancel:<id>` or
    `amend:<id>` key.
 4. The dispatcher binds the engine sequence or records the rejection/terminal state.
-5. The BFF waits briefly for the bound/terminal state. If the dispatcher has not finished, the BFF
-   returns `202 Accepted` with the intent location and the client polls.
+5. The BFF returns `202 Accepted` with the intent location as soon as the durable intent exists.
+   The dispatcher's engine write and the ingestor's settlement are **execution**, not placement;
+   a client that needs the engine sequence synchronously opts into waiting with
+   `--order-wait-ms`.
 
-This is the **hybrid single-writer** path: one durable engine writer, with a best-effort
-synchronous response for the common low-latency case.
+This is the **single-writer** path: one durable engine writer, and placement is the reservation.
 
 ## Why
 
@@ -63,16 +64,19 @@ BFF                         Ledger                         Dispatcher           
 
 - `PlaceIntent` is idempotent by `(user, target, client_order_id)`. A retry returns the original
   intent; it never creates a second hold or a second engine order.
-- The BFF waits up to `--order-wait-ms` (default 1000 ms, poll interval 10 ms) for `Open`,
-  `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`.
-- `PendingSubmit` at the deadline returns `202` with `Location: /demo/api/orders/{intent_id}`.
+- The BFF returns `202` immediately after `PlaceIntent` commits (`--order-wait-ms 0`, the
+  default). A positive `--order-wait-ms` (poll interval 10 ms) opts into waiting up to that
+  deadline for `Open`, `PartiallyFilled`, `Filled`, `Cancelled`, `Expired` or `Rejected`.
+- A still-`PendingSubmit` intent returns `Location: /demo/api/orders/{intent_id}` for polling.
 - The BFF never turns a timeout into a new intent or a direct engine write.
 
 ### Cancel and amend
 
-`CancelIntent` and `AmendIntent` use the same outbox and dispatcher. The BFF waits for the
-terminal/open state in the same way. An amend that re-inserts under a new sequence is bound by the
-dispatcher from the engine's `Amended` event; the BFF does not bind it.
+`CancelIntent` and `AmendIntent` use the same outbox and dispatcher. By default the BFF returns the
+`pending_cancel` / `pending_amend` state as soon as the intent commits. With a positive
+`--order-wait-ms` it waits for the terminal/open state in the same way. An amend that re-inserts
+under a new sequence is bound by the dispatcher from the engine's `Amended` event; the BFF does not
+bind it.
 
 ### Reads
 
@@ -85,13 +89,13 @@ for holds, intents and settlement.
 - `order_system` resolves `auto` to `Ledger` whenever the target has a `ledgerAddr`, so the
   default is ledger-only entry. `--order-entry inline` (or per-target `"orderEntry":"inline"`)
   restores the migration path.
-- `place_ledger` waits on `GetOrder` for the dispatcher bind; `cancel` and `amend` wait for their
-  outbox records. A still-pending cancel/amend returns `200` with `state=pending_cancel` /
-  `pending_amend` because those routes predate the `202` shape; placement returns `202` with the
-  status URL.
-- `place_batch` reserves all intents, waits for the dispatcher, and returns a per-item result; a
-  pending item reports its `pending_submit` state and `intent_id` for polling. It does not submit a
-  BFF engine batch.
+- `place_ledger` returns `202` once `PlaceIntent` commits; it does not wait for the dispatcher by
+  default. A positive `--order-wait-ms` waits on `GetOrder` for the bind. Cancel/amend return
+  `state=pending_cancel` / `pending_amend` on the same rule; a positive wait makes them block for
+  the outbox result.
+- `place_batch` reserves all intents concurrently and returns a per-item `pending_submit` result;
+  with a positive wait it returns each item's bound or rejected result. It does not submit a BFF
+  engine batch.
 - The dispatcher defaults to `--grace-ms 0` and `--poll-ms 25`. `run_once` checks the local pending
   page before appending a replicated `ClaimOutbox`, so an idle dispatcher does not write a Raft
   entry on every poll.
@@ -155,8 +159,12 @@ for holds, intents and settlement.
 
 - **Keep the inline BFF write.** Lowest latency, but keeps two engine writers and the bind/ingest
   race. Acceptable only as a temporary migration path.
-- **Pure asynchronous ledger-only entry without a wait.** Simplest, but every order returns `202`
-  and clients must poll. Keep as the fallback when the wait deadline expires, not the default.
+- **Synchronous bind in the BFF.** Lowest per-request client complexity, but it makes placement
+  latency include the dispatcher's serialized engine write. Opt in with
+  `--order-wait-ms`; it is not the default.
+- **Wait for the dispatcher in the default path.** Rejected on 2026-12-04: the reservation is the
+  placement, and the dispatcher bind plus settlement is execution. Waiting conflates the two and
+  caps placement throughput at the single dispatcher's rate.
 - **Call the engine from ledger `apply`.** Rejected: Raft apply must be deterministic and performs
   no external I/O.
 - **A third order-entry service.** Rejected for now: the ledger outbox already provides the durable

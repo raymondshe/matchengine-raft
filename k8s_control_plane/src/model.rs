@@ -1577,6 +1577,11 @@ pub struct LedgerServiceSpec {
     pub targets: Vec<LedgerTarget>,
     #[serde(default)]
     pub workers: LedgerWorkers,
+    /// Fsync the ledger WAL every N ms instead of on every append. Omitted or
+    /// `0` keeps the durable every-append default; a positive value bounds the
+    /// crash window to N ms and removes the per-append fsync wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_fsync_ms: Option<u64>,
     /// Optional external host for the embedded operational console. The
     /// renderer creates one Ingress when this is set.
     #[serde(default)]

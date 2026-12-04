@@ -6059,6 +6059,7 @@ mod tests {
                 instance_prefix: "ledger".to_string(),
                 targets: Vec::new(),
                 workers: LedgerWorkers::default(),
+                wal_fsync_ms: None,
                 resources: None,
                 paused: false,
             },

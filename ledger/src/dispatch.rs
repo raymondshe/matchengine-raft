@@ -38,6 +38,7 @@ use crate::client::ClientError;
 use crate::client::LedgerClient;
 use crate::types::LedgerCommand;
 use crate::types::OrderIntent;
+use crate::types::OrderState;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
@@ -119,6 +120,28 @@ fn amend_rejected(result: &EngineWriteResult) -> bool {
         .events
         .iter()
         .any(|event| event.kind == MatchEventKind::Rejected)
+}
+
+/// A no-fill market/IOC placement is cancelled or expired inside the same
+/// engine entry. The ingestor ignores terminal events for an unbound sequence,
+/// so binding it separately can leave an open order with a retained hold; bind
+/// and finish in one ledger entry instead. A terminal event with a fill still
+/// takes the normal bind path so the ingestor can settle it.
+fn terminal_without_fill(result: &EngineWriteResult, sequence: u64) -> Option<OrderState> {
+    let mut terminal = None;
+    let mut filled = false;
+    for event in &result.response.events {
+        if event.order_sequence != sequence {
+            continue;
+        }
+        match event.kind {
+            MatchEventKind::Fill => filled = true,
+            MatchEventKind::Cancelled => terminal = Some(OrderState::Cancelled),
+            MatchEventKind::Expired => terminal = Some(OrderState::Expired),
+            _ => {}
+        }
+    }
+    if filled { None } else { terminal }
 }
 
 /// One engine address for a ledger target.
@@ -773,14 +796,20 @@ impl Dispatcher {
                     return Ok(());
                 }
                 if let Some(sequence) = result.response.sequence {
-                    let _ = self
-                        .ledger
-                        .submit(&LedgerCommand::BindOrder {
+                    let command = match terminal_without_fill(&result, sequence) {
+                        Some(state) => LedgerCommand::BindAndFinish {
                             order_id: intent.id,
                             engine_id: target.target.engine_id,
                             engine_sequence: sequence,
-                        })
-                        .await;
+                            state,
+                        },
+                        None => LedgerCommand::BindOrder {
+                            order_id: intent.id,
+                            engine_id: target.target.engine_id,
+                            engine_sequence: sequence,
+                        },
+                    };
+                    let _ = self.ledger.submit(&command).await;
                 }
                 self.stats.submitted = self.stats.submitted.saturating_add(1);
                 Ok(())
@@ -1009,6 +1038,29 @@ mod tests {
         let accepted = result_with(Vec::new(), 7);
         assert!(!place_rejected(&accepted));
         assert!(!amend_rejected(&accepted));
+    }
+
+    #[test]
+    fn no_fill_terminal_events_bind_and_finish() {
+        let mut cancelled = amended_event(7, 7);
+        cancelled.kind = MatchEventKind::Cancelled;
+        let result = result_with(vec![cancelled], 7);
+        assert_eq!(
+            Some(OrderState::Cancelled),
+            terminal_without_fill(&result, 7)
+        );
+        assert_eq!(None, terminal_without_fill(&result, 8));
+
+        let mut expired = amended_event(7, 7);
+        expired.kind = MatchEventKind::Expired;
+        let result = result_with(vec![expired], 7);
+        assert_eq!(Some(OrderState::Expired), terminal_without_fill(&result, 7));
+
+        // A fill keeps the normal bind path so the ingestor can settle it.
+        let mut filled = amended_event(7, 7);
+        filled.kind = MatchEventKind::Fill;
+        let result = result_with(vec![filled], 7);
+        assert_eq!(None, terminal_without_fill(&result, 7));
     }
 
     #[test]

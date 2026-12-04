@@ -54,10 +54,12 @@ use crate::ledger_flow::LedgerIntent;
 pub const MAX_STATE_ORDERS: usize = 200;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 2;
-/// Default BFF deadline for the ledger dispatcher to bind a single mutation.
-/// The dispatcher polls immediately and the engine write is local; 1 s leaves
-/// room for one slow Raft round trip before the BFF returns `202`.
-pub const DEFAULT_ORDER_WAIT_MS: u64 = 1_000;
+/// Default BFF wait after a ledger intent. `0` returns as soon as
+/// `PlaceIntent`/`CancelIntent`/`AmendIntent` is durable: placement is the
+/// reservation, and the dispatcher's engine write plus settlement is
+/// execution. A positive value opts into waiting for the dispatcher bind and
+/// returns the engine sequence synchronously.
+pub const DEFAULT_ORDER_WAIT_MS: u64 = 0;
 const PERPETUAL_POLICY_HINT: &str =
     "linear perpetual requires fee_asset_policy=quote; configure the symbol before trading";
 /// A 1 Hz desk poll must not clone the whole engine book on every request.
@@ -801,6 +803,25 @@ impl EngineBackend {
         }
 
         if self.order_entry == OrderEntryMode::Ledger {
+            if self.order_wait.is_zero() {
+                let results = ready
+                    .into_iter()
+                    .map(|(_, intent)| BatchOrderResult {
+                        intent_id: intent.order_id.to_string(),
+                        result: self.ledger_pending_result(intent.order_id, None, "pending_submit"),
+                    })
+                    .collect();
+                return Ok(PlaceBatchOutcome {
+                    schema_version: SCHEMA_VERSION,
+                    target: self.id.clone(),
+                    product,
+                    results,
+                    bind_error: Some(
+                        "intents are durable; the dispatcher submits them asynchronously"
+                            .to_string(),
+                    ),
+                });
+            }
             // The dispatcher submits each reserved intent. Wait for all of
             // them, but keep the batch response shape: an item that is still
             // pending reports its intent id and state, and the client polls
@@ -998,6 +1019,17 @@ impl EngineBackend {
         // observes the replicated bind/reject through `GetOrder`; a timeout is
         // a `202`, never a second engine write.
         if self.order_entry == OrderEntryMode::Ledger {
+            if self.order_wait.is_zero() {
+                // Placement is the durable reservation. The dispatcher's engine
+                // write and the ingestor's settlement are execution, so the
+                // ticket returns without waiting for either.
+                return Ok(self.pending_order(
+                    &intent,
+                    None,
+                    "pending_submit",
+                    "the intent is durable; the dispatcher submits it asynchronously",
+                ));
+            }
             let view = match ledger
                 .wait_for_submit(intent.order_id, self.order_wait)
                 .await
@@ -1341,6 +1373,13 @@ impl EngineBackend {
             order.price = intent.price;
             if self.order_entry == OrderEntryMode::Ledger {
                 ledger.cancel_intent(intent.id).await?;
+                if self.order_wait.is_zero() {
+                    return Ok(self.ledger_pending_result(
+                        intent.id,
+                        intent.engine_sequence,
+                        "pending_cancel",
+                    ));
+                }
                 let view = match ledger.wait_for_cancel(intent.id, self.order_wait).await {
                     Ok(view) => view,
                     Err(_) => {
@@ -1442,6 +1481,14 @@ impl EngineBackend {
             // commits ConfirmAmend/RejectAmend (plus a bind when the reprice
             // gets a new sequence). The BFF only observes the durable result.
             if self.order_entry == OrderEntryMode::Ledger {
+                if self.order_wait.is_zero() {
+                    let result = self.ledger_pending_result(
+                        intent.id,
+                        intent.engine_sequence,
+                        "pending_amend",
+                    );
+                    return self.finish_amend(old_sequence, None, Ok(result));
+                }
                 let view = match ledger.wait_for_amend(intent.id, self.order_wait).await {
                     Ok(view) => view,
                     Err(_) => {

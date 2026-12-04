@@ -3087,8 +3087,14 @@ fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
         .collect::<Vec<_>>()
         .join(",");
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --members \"${{members}}\"\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --members \"${{members}}\"{wal_fsync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
+        wal_fsync = ctx
+            .service
+            .spec
+            .wal_fsync_ms
+            .map(|ms| format!(" \\\n  --wal-fsync-ms {ms}"))
+            .unwrap_or_default(),
     );
     json!({
         "apiVersion": "apps/v1",
@@ -6095,6 +6101,7 @@ mod tests {
                     start_at_tail: true,
                 }],
                 workers: LedgerWorkers::default(),
+                wal_fsync_ms: Some(2),
                 resources: None,
                 paused: false,
             },
@@ -6116,6 +6123,13 @@ mod tests {
         assert_eq!(
             stateful_set["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"],
             "1Gi"
+        );
+        let script = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"][0]
+            .as_str()
+            .expect("startup script");
+        assert!(
+            script.contains("--wal-fsync-ms 2"),
+            "periodic fsync must reach the voter args: {script}"
         );
         assert_eq!(
             stateful_set["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"],

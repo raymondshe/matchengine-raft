@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -50,6 +51,11 @@ struct Opt {
     /// deliberately non-durable lab run; the default keeps crash durability.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     wal_sync: bool,
+    /// Fsync the ledger WAL every N ms instead of on every append. Omitted or
+    /// `0` keeps the durable every-append default; a positive value bounds the
+    /// crash window to N ms and removes the per-append fsync wait.
+    #[arg(long, env = "LEDGER_WAL_FSYNC_MS", conflicts_with = "wal_sync")]
+    wal_fsync_ms: Option<u64>,
     /// Optional CL1 engine event source, for example 127.0.0.1:21001.
     #[arg(long)]
     engine_addr: Option<String>,
@@ -81,12 +87,23 @@ async fn main() -> anyhow::Result<()> {
         .data_dir
         .join(format!("{}-{}", opt.instance_prefix, opt.id));
     std::fs::create_dir_all(&node_dir).with_context(|| format!("create {}", node_dir.display()))?;
-    let log = LedgerLogStore::open_with_segment_size_and_sync(
+    let fsync = if opt.wal_sync {
+        Some(Duration::from_millis(opt.wal_fsync_ms.unwrap_or(0)))
+    } else {
+        anyhow::ensure!(
+            opt.wal_fsync_ms.is_none(),
+            "--wal-sync=false conflicts with --wal-fsync-ms"
+        );
+        None
+    };
+    let log = LedgerLogStore::open_with_segment_size_and_fsync(
         node_dir.join("log"),
         64 * 1024 * 1024,
-        opt.wal_sync,
+        fsync,
     )
     .with_context(|| format!("open WAL in {}", node_dir.display()))?;
+    log.start_fsync_worker()
+        .with_context(|| format!("start WAL fsync task in {}", node_dir.display()))?;
     let state_machine = LedgerStateMachine::open(node_dir.join("snapshot"))
         .with_context(|| format!("open snapshot in {}", node_dir.display()))?;
 

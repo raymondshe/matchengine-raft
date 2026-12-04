@@ -76,15 +76,16 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 - `--perp-engine`: optional HTTP/member address of a **second** engine for the legacy Perpetual target.
 - `--perp-engine-id`: the perpetual node's Raft id (default 1).
 - `--ledger-addr`: optional ledger API address. When set on a spot target, the BFF uses ledger-only
-  order entry by default: it creates the intent and waits for the ledger dispatcher to bind the
-  engine order. `--ledger-target` sets the stable ledger target id; pass the same value to the
-  clearing worker's `--target` (the default is a hash of the target id). The client follows a
-  follower's leader hint for writes.
+  order entry by default: it creates the intent and returns `202` with the intent status URL; the
+  ledger dispatcher performs the engine write asynchronously. `--ledger-target` sets the stable
+  ledger target id; pass the same value to the clearing worker's `--target` (the default is a hash
+  of the target id). The client follows a follower's leader hint for writes.
 - `--order-entry`: `auto` (default; ledger when `--ledger-addr` is set), `ledger` (force the
   single-writer dispatcher path) or `inline` (migration fallback that writes the engine from the
   BFF).
-- `--order-wait-ms`: BFF deadline for the dispatcher to bind a mutation before returning `202`
-  (default 1000 ms).
+- `--order-wait-ms`: optional wait for the dispatcher to bind a mutation (default `0`). `0` returns
+  as soon as the ledger intent is durable; a positive value waits up to that deadline for the
+  engine sequence and `202`s on timeout.
 - User-ID ranges are no longer enforced in the process. Deployments are stateless and any replica
   serves any user; per-user state would live in a sharded store (design-level, see
   `docs/GATEWAY_ROUTING.md`).
@@ -192,16 +193,17 @@ this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
 When `ledgerAddr`/`--ledger-addr` is set for a spot target, the default is ledger-only order entry:
 the BFF calls `PlaceIntent`/`CancelIntent`/`AmendIntent` and never writes the engine. The ledger
 dispatcher is the sole engine writer; it submits with the deterministic `intent:<id>` key and binds,
-confirms or rejects in the ledger. The BFF waits `--order-wait-ms` (default 1 s) for the bound or
-terminal state and returns `202 Accepted` with `intent_id` and `status_url` when the dispatcher has
-not finished. Poll `GET /demo/api/orders/{intent_id}?target=<target>` until the ledger reports a
-terminal or open state. Retry with the same `client_order_id`; never use a new key after a durable
-reserve. The ledger event ingestor must be running because it applies ordered fills and terminal
-cancel events, and the ledger `dispatcher` drains a committed intent if the BFF dies.
+confirms or rejects in the ledger. Placement ends at the durable reservation: the BFF returns
+`202 Accepted` with `intent_id` and `status_url` without waiting for the engine write. Poll
+`GET /demo/api/orders/{intent_id}?target=<target>` until the ledger reports a terminal or open
+state. `--order-wait-ms N` opts into waiting up to N ms for the bound result. Retry with the same
+`client_order_id`; never use a new key after a durable reserve. The ledger event ingestor must be
+running because it applies ordered fills and terminal cancel events, and the ledger `dispatcher`
+drains a committed intent if the BFF dies.
 
-`POST /demo/api/orders/batch` reserves up to 64 same-target intents concurrently and waits for the
-dispatcher; each item reports its intent id and may still be `pending_submit`. Batch dispatch is one
-engine order per intent until ledger batching lands.
+`POST /demo/api/orders/batch` reserves up to 64 same-target intents concurrently and returns a
+per-item `pending_submit` result; with a positive `--order-wait-ms` it waits for the dispatcher.
+Batch dispatch is one engine order per intent until ledger batching lands.
 
 **Migration fallback:** `--order-entry inline` (or `"orderEntry":"inline"` on one target) restores the
 older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the ledger whenever

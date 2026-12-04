@@ -285,6 +285,11 @@ were no stuck holds for user 9001 (1B USD/EUR, 0 held).
 
 ## Ledger-only dispatcher path (2026-12-04)
 
+> Measured with the then-default `ORDER_WAIT_MS=1000`, i.e. the BFF waited for
+> the dispatcher bind. The default is now `0` (return after the intent); the
+> intent-only numbers are in the next section. The two sections share the same
+> environment and target.
+
 The default entry mode for a target with `ledgerAddr` is now **ledger-only**: the
 BFF writes `PlaceIntent`/`CancelIntent`/`AmendIntent` and waits for the
 standalone dispatcher to perform the engine write and bind. The BFF no longer
@@ -369,10 +374,74 @@ per-item dispatcher submissions.
 - Dispatch a claimed page concurrently (bounded) and/or send one engine `Batch`
   plus one `BindOrders` per page; this is the main throughput lever now.
 - Use `BindAndFinish` in the dispatcher's submit path for terminal-without-fill
-  results.
+  results (done in ledger `arm64-v34`). The recovery path that binds an intent
+  already found in the engine still binds without a terminal check; it needs the
+  same decision when the engine can report the order's terminal state.
 - Batch `PlaceIntent` so a batch costs one ledger write for the reservation.
 - Re-run on a quiet host and on the ingress before publishing a production
   sizing number.
+
+## Intent-only placement (2026-12-04)
+
+Placement is the durable reservation: the BFF writes `PlaceIntent` (or
+`CancelIntent`/`AmendIntent`) and returns `202` with `intent_id` and
+`status_url`. The dispatcher's engine write and the ingestor's settlement are
+**execution**, measured separately. `ORDER_WAIT_MS=0` is now the default; a
+positive value restores the synchronous bind above.
+
+Same lab and client path, but through the ingress (`http://orders.match-eu-1.example`)
+because it was the lower-latency proxy. Every response was `202`.
+
+### Placement-only IOC (200 requests per step, warm-up 20)
+
+| Concurrency | RPS | p50 ms | p95 ms | p99 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 33.4 | 19.9 | 76.2 | 164.5 |
+| 8 | 241.1 | 27.6 | 53.1 | 58.5 |
+| 32 | 129.2 | 177.0 | 574.8 | 670.5 |
+| 64 | 113.8 | 377.3 | 1310.5 | 1563.2 |
+
+- C=8 placement is **241 orders/s at 27.6 ms p50**, versus 86.7 orders/s at
+  85.9 ms for the wait-for-bind path: 2.8x the rate and 3x lower latency.
+- C=1 is 33/s (~30 ms per request): the request still reads the symbol config
+  and reference price from the engine, sizes the hold, and commits one ledger
+  entry, but it no longer waits up to 1 s for the dispatcher.
+- The C=32/64 collapse (129/s then 114/s, p99 above 0.5 s) is the same shape the
+  inline baseline showed; the ceiling is now the ledger placement path, not the
+  single dispatcher.
+
+### CPU is not the bottleneck
+
+2,000 IOC placements at C=8 (472 orders/s, every response `202`) with cgroup
+`cpu.stat` deltas over the 4.23 s run:
+
+| Component | CPU s | Cores | % of one core | Throttled |
+|---|---:|---:|---:|---:|
+| Order BFF | 0.40 | 0.10 | 9.5% | 0 |
+| Ledger leader | 1.30 | 0.31 | 30.6% | 0 |
+| Ledger follower A | 0.86 | 0.20 | 20.2% | 0 |
+| Ledger follower B | 0.87 | 0.20 | 20.5% | 0 |
+| Dispatcher | 0.21 | 0.05 | 5.0% | 0 |
+| Engine leader | 0.41 | 0.10 | 9.7% | 0 |
+
+The whole cell used about one core for 472 orders/s; the ledger has a 2-core
+limit, the BFF 1 core, and `nr_throttled` stayed zero everywhere. The ceiling is
+the ledger's synchronous WAL fsync, not CPU. A fresh single-node ledger measured
+**4.9 ms per write with `--wal-sync true` and 0.8 ms with fsync off** (200
+deposits per run), and each placement is still two ledger writes.
+
+### Execution after the 202
+
+For 20 sequential IOC placements, the ledger order reached a terminal state
+(`cancelled`) in **451 ms p50 / 665 ms p95** after the placement response. That
+is the dispatcher poll plus engine write plus bind — execution, not placement.
+
+The same run also showed the terminal/bind race in the pre-v34 dispatcher:
+**7 of 20** IOC orders stayed `open` with their holds retained because the
+ingestor applied the engine's `cancelled` event before the dispatcher bound the
+sequence. The dispatcher now sends `BindAndFinish` for a no-fill terminal event
+(ledger `arm64-v34`); the post-fix check resolved **20 of 20** IOC orders as
+`cancelled` (execution p50 344 ms, p95 440 ms) with no stuck holds.
 
 ## Still open
 
