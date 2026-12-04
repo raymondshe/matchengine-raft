@@ -212,6 +212,16 @@ struct RotatingLog {
     size: u64,
 }
 
+/// Mutable state owned by the supervisor's poll loop.
+#[derive(Default)]
+struct SupervisorState {
+    desired: Vec<ProcessSpec>,
+    children: BTreeMap<String, Managed>,
+    backoff: BTreeMap<String, Instant>,
+    restart_counts: BTreeMap<String, u32>,
+    last_config_error: Option<String>,
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -239,16 +249,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         opt.pod_fqdn.clone(),
     ));
 
-    let mut desired: Vec<ProcessSpec> = Vec::new();
-    let mut children: BTreeMap<String, Managed> = BTreeMap::new();
-    let mut backoff: BTreeMap<String, Instant> = BTreeMap::new();
-    let mut restart_counts: BTreeMap<String, u32> = BTreeMap::new();
-    let mut last_config_error: Option<String> = None;
     let state_dir = opt
         .state_dir
         .clone()
         .unwrap_or_else(|| opt.data_dir.join(".supervisor"));
     cleanup_orphans(&state_dir, &opt.engine_bin).await;
+    let mut state = SupervisorState::default();
     let mut shutdown = Box::pin(shutdown_signal());
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.poll_interval_ms.max(100)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -262,227 +268,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = ticker.tick() => {}
         }
 
-        // A failed or transiently missing ConfigMap must never stop running children.
-        match read_config(&opt.config) {
-            Ok(next) => {
-                if next != desired {
-                    if next.len() > opt.max_processes {
-                        warn!(
-                            desired = next.len(),
-                            max_processes = opt.max_processes,
-                            "process list exceeds the supervisor cap; excess processes stay stopped"
-                        );
-                    }
-                    info!(
-                        processes = next.len(),
-                        names = ?next.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-                        "process list updated"
-                    );
-                    desired = next;
-                }
-                if last_config_error.take().is_some() {
-                    info!(config = %opt.config.display(), "process list is readable again");
-                }
-            }
-            Err(error) => {
-                let message = format!("{}: {error}", opt.config.display());
-                if last_config_error.as_deref() != Some(message.as_str()) {
-                    warn!(%message, "cannot read process list; keeping current children");
-                    last_config_error = Some(message);
-                }
-            }
-        }
-
-        let allowed = allowed_names(&desired, opt.max_processes);
-        let rejected = rejected_processes(&desired, opt.max_processes);
-        let desired_names: BTreeSet<String> =
-            desired.iter().map(|spec| spec.name.clone()).collect();
-
-        // Stop children that are no longer desired or exceed the current cap.
-        let removed: Vec<String> = children
-            .keys()
-            .filter(|name| !desired_names.contains(*name) || !allowed.contains(*name))
-            .cloned()
-            .collect();
-        for name in removed {
-            if let Some(mut managed) = children.remove(&name) {
-                info!(process = %name, pid = managed.child.id(), "stopping removed process");
-                terminate(&mut managed.child).await;
-                for task in managed.logs.drain(..) {
-                    task.abort();
-                }
-            }
-            backoff.remove(&name);
-            restart_counts.remove(&name);
-            remove_pid_file(&state_dir, &name);
-        }
-
-        // Reap crashed children. They are restarted on a later tick with backoff.
-        let exited: Vec<(String, Option<std::process::ExitStatus>)> = children
-            .iter_mut()
-            .filter_map(|(name, managed)| match managed.child.try_wait() {
-                Ok(Some(status)) => Some((name.clone(), Some(status))),
-                Ok(None) => None,
-                Err(error) => {
-                    warn!(process = %name, %error, "try_wait failed");
-                    None
-                }
-            })
-            .collect();
-        for (name, status) in exited {
-            if let Some(mut managed) = children.remove(&name) {
-                for task in managed.logs.drain(..) {
-                    task.abort();
-                }
-            }
-            remove_pid_file(&state_dir, &name);
-            let attempts = {
-                let attempts = restart_counts.entry(name.clone()).or_insert(0);
-                *attempts += 1;
-                *attempts
-            };
-            let delay = restart_delay(opt.restart_base_ms, opt.restart_max_ms, attempts);
-            warn!(
-                process = %name,
-                ?status,
-                attempts,
-                delay_ms = delay.as_millis(),
-                "child exited; restarting with exponential backoff"
-            );
-            backoff.insert(name, Instant::now() + delay);
-        }
-
-        // Reset the backoff exponent after a child has stayed up long enough.
-        for (name, managed) in &children {
-            if managed.started.elapsed() >= Duration::from_millis(opt.restart_stable_ms)
-                && restart_counts.get(name).is_some_and(|count| *count > 0)
-            {
-                restart_counts.insert(name.clone(), 0);
-                info!(process = %name, "child stable; restart backoff reset");
-            }
-        }
-
-        // Detect a changed slot/port for an existing name without touching it.
-        for spec in &desired {
-            if let Some(managed) = children.get(&spec.name)
-                && (managed.spec.http_port != spec.http_port || managed.spec.slot != spec.slot)
-            {
-                warn!(
-                    process = %spec.name,
-                    running_http = managed.spec.http_port,
-                    desired_http = spec.http_port,
-                    "process placement changed; keeping the running child (operator must remove/re-add it)"
-                );
-            }
-        }
-
-        // A changed market-data configuration is part of the child command line.
-        // Restart the affected child so it starts publishing without a manual
-        // removal/re-add; leave children whose placement changed untouched.
-        let mut market_data_restarts = Vec::new();
-        for spec in &desired {
-            if let Some(managed) = children.get(&spec.name)
-                && managed.spec.market_data != spec.market_data
-            {
-                info!(
-                    process = %spec.name,
-                    "market-data configuration changed; restarting child"
-                );
-                market_data_restarts.push(spec.name.clone());
-            }
-        }
-        for name in market_data_restarts {
-            if let Some(mut managed) = children.remove(&name) {
-                terminate(&mut managed.child).await;
-                for task in managed.logs.drain(..) {
-                    task.abort();
-                }
-            }
-            remove_pid_file(&state_dir, &name);
-            backoff.remove(&name);
-            restart_counts.remove(&name);
-        }
-
-        // Start missing children, up to the cap.
-        for spec in desired.iter().filter(|spec| allowed.contains(&spec.name)) {
-            if children.contains_key(&spec.name) {
-                continue;
-            }
-            if let Some(until) = backoff.get(&spec.name)
-                && Instant::now() < *until
-            {
-                continue;
-            }
-            match spawn_child(&opt, spec).await {
-                Ok(spawned) => {
-                    let pid = spawned.child.id().unwrap_or_default();
-                    write_pid_file(&state_dir, &spec.name, pid);
-                    let restarts = restart_counts.get(&spec.name).copied().unwrap_or(0);
-                    info!(
-                        process = %spec.name,
-                        slot = spec.slot,
-                        http_port = spec.http_port,
-                        raft_port = spec.raft_port,
-                        pid,
-                        restarts,
-                        isolation_error = ?spawned.isolation_error,
-                        "child started"
-                    );
-                    children.insert(
-                        spec.name.clone(),
-                        Managed {
-                            spec: spec.clone(),
-                            child: spawned.child,
-                            started: Instant::now(),
-                            restarts,
-                            logs: spawned.logs,
-                            isolation_error: spawned.isolation_error,
-                        },
-                    );
-                    backoff.remove(&spec.name);
-                }
-                Err(error) => {
-                    let attempts = {
-                        let attempts = restart_counts.entry(spec.name.clone()).or_insert(0);
-                        *attempts += 1;
-                        *attempts
-                    };
-                    let delay = restart_delay(opt.restart_base_ms, opt.restart_max_ms, attempts);
-                    warn!(
-                        process = %spec.name,
-                        %error,
-                        attempts,
-                        delay_ms = delay.as_millis(),
-                        "failed to start child"
-                    );
-                    backoff.insert(spec.name.clone(), Instant::now() + delay);
-                }
-            }
-        }
-
-        let running: Vec<RunningProcess> = children
-            .iter()
-            .map(|(name, managed)| RunningProcess {
-                name: name.clone(),
-                slot: managed.spec.slot,
-                http_port: managed.spec.http_port,
-                raft_port: managed.spec.raft_port,
-                pid: managed.child.id().unwrap_or_default(),
-                uptime_secs: managed.started.elapsed().as_secs(),
-                restarts: managed.restarts,
-                isolation_error: managed.isolation_error.clone(),
-            })
-            .collect();
-        *status.lock().await = StatusSnapshot {
-            desired: desired.clone(),
-            running,
-            rejected,
-            config_error: last_config_error.clone(),
-            supervisor_uptime_secs: started.elapsed().as_secs(),
-        };
+        refresh_desired(&opt, &mut state);
+        stop_removed_children(&mut state, &opt, &state_dir).await;
+        reap_exited_children(&mut state, &opt, &state_dir).await;
+        reset_stable_backoffs(&mut state, &opt);
+        warn_placement_changes(&state);
+        restart_market_data_children(&mut state, &state_dir).await;
+        start_missing_children(&mut state, &opt, &state_dir).await;
+        *status.lock().await = build_status(&state, &opt, started);
     }
 
-    for (name, mut managed) in children {
+    for (name, mut managed) in std::mem::take(&mut state.children) {
         info!(process = %name, pid = managed.child.id(), "stopping child for shutdown");
         terminate(&mut managed.child).await;
         for task in managed.logs.drain(..) {
@@ -492,6 +288,264 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     http.abort();
     Ok(())
+}
+
+/// Re-reads the rendered process list without disturbing running children.
+fn refresh_desired(opt: &Opt, state: &mut SupervisorState) {
+    match read_config(&opt.config) {
+        Ok(next) => {
+            if next != state.desired {
+                if next.len() > opt.max_processes {
+                    warn!(
+                        desired = next.len(),
+                        max_processes = opt.max_processes,
+                        "process list exceeds the supervisor cap; excess processes stay stopped"
+                    );
+                }
+                info!(
+                    processes = next.len(),
+                    names = ?next.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                    "process list updated"
+                );
+                state.desired = next;
+            }
+            if state.last_config_error.take().is_some() {
+                info!(config = %opt.config.display(), "process list is readable again");
+            }
+        }
+        Err(error) => {
+            let message = format!("{}: {error}", opt.config.display());
+            if state.last_config_error.as_deref() != Some(message.as_str()) {
+                warn!(%message, "cannot read process list; keeping current children");
+                state.last_config_error = Some(message);
+            }
+        }
+    }
+}
+
+/// Stops children that are no longer desired or exceed the configured cap.
+async fn stop_removed_children(state: &mut SupervisorState, opt: &Opt, state_dir: &Path) {
+    let removed = {
+        let allowed = allowed_names(&state.desired, opt.max_processes);
+        let desired_names: BTreeSet<String> =
+            state.desired.iter().map(|spec| spec.name.clone()).collect();
+        state
+            .children
+            .keys()
+            .filter(|name| !desired_names.contains(*name) || !allowed.contains(*name))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for name in removed {
+        if let Some(mut managed) = state.children.remove(&name) {
+            info!(process = %name, pid = managed.child.id(), "stopping removed process");
+            terminate(&mut managed.child).await;
+            for task in managed.logs.drain(..) {
+                task.abort();
+            }
+        }
+        state.backoff.remove(&name);
+        state.restart_counts.remove(&name);
+        remove_pid_file(state_dir, &name);
+    }
+}
+
+/// Reaps crashed children and schedules a backoff restart.
+async fn reap_exited_children(state: &mut SupervisorState, opt: &Opt, state_dir: &Path) {
+    let exited: Vec<(String, Option<std::process::ExitStatus>)> = state
+        .children
+        .iter_mut()
+        .filter_map(|(name, managed)| match managed.child.try_wait() {
+            Ok(Some(status)) => Some((name.clone(), Some(status))),
+            Ok(None) => None,
+            Err(error) => {
+                warn!(process = %name, %error, "try_wait failed");
+                None
+            }
+        })
+        .collect();
+    for (name, status) in exited {
+        if let Some(mut managed) = state.children.remove(&name) {
+            for task in managed.logs.drain(..) {
+                task.abort();
+            }
+        }
+        remove_pid_file(state_dir, &name);
+        let attempts = {
+            let attempts = state.restart_counts.entry(name.clone()).or_insert(0);
+            *attempts += 1;
+            *attempts
+        };
+        let delay = restart_delay(opt.restart_base_ms, opt.restart_max_ms, attempts);
+        warn!(
+            process = %name,
+            ?status,
+            attempts,
+            delay_ms = delay.as_millis(),
+            "child exited; restarting with exponential backoff"
+        );
+        state.backoff.insert(name, Instant::now() + delay);
+    }
+}
+
+/// Resets the backoff exponent after a child has stayed up long enough.
+fn reset_stable_backoffs(state: &mut SupervisorState, opt: &Opt) {
+    let stable = Duration::from_millis(opt.restart_stable_ms);
+    let names: Vec<String> = state
+        .children
+        .iter()
+        .filter(|(name, managed)| {
+            managed.started.elapsed() >= stable
+                && state
+                    .restart_counts
+                    .get(*name)
+                    .is_some_and(|count| *count > 0)
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in names {
+        state.restart_counts.insert(name.clone(), 0);
+        info!(process = %name, "child stable; restart backoff reset");
+    }
+}
+
+/// Reports a changed slot/port for an existing name without touching it.
+fn warn_placement_changes(state: &SupervisorState) {
+    for spec in &state.desired {
+        if let Some(managed) = state.children.get(&spec.name)
+            && (managed.spec.http_port != spec.http_port || managed.spec.slot != spec.slot)
+        {
+            warn!(
+                process = %spec.name,
+                running_http = managed.spec.http_port,
+                desired_http = spec.http_port,
+                "process placement changed; keeping the running child (operator must remove/re-add it)"
+            );
+        }
+    }
+}
+
+/// Restarts children whose market-data configuration changed.
+async fn restart_market_data_children(state: &mut SupervisorState, state_dir: &Path) {
+    let restarts: Vec<String> = state
+        .desired
+        .iter()
+        .filter(|spec| {
+            state
+                .children
+                .get(&spec.name)
+                .is_some_and(|managed| managed.spec.market_data != spec.market_data)
+        })
+        .map(|spec| spec.name.clone())
+        .collect();
+    for name in restarts {
+        info!(
+            process = %name,
+            "market-data configuration changed; restarting child"
+        );
+        if let Some(mut managed) = state.children.remove(&name) {
+            terminate(&mut managed.child).await;
+            for task in managed.logs.drain(..) {
+                task.abort();
+            }
+        }
+        remove_pid_file(state_dir, &name);
+        state.backoff.remove(&name);
+        state.restart_counts.remove(&name);
+    }
+}
+
+/// Starts missing children, up to the configured cap and outside backoff.
+async fn start_missing_children(state: &mut SupervisorState, opt: &Opt, state_dir: &Path) {
+    let allowed = allowed_names(&state.desired, opt.max_processes);
+    let now = Instant::now();
+    let to_start: Vec<ProcessSpec> = state
+        .desired
+        .iter()
+        .filter(|spec| allowed.contains(&spec.name))
+        .filter(|spec| !state.children.contains_key(&spec.name))
+        .filter(|spec| {
+            state
+                .backoff
+                .get(&spec.name)
+                .is_none_or(|until| now >= *until)
+        })
+        .cloned()
+        .collect();
+    for spec in to_start {
+        match spawn_child(opt, &spec).await {
+            Ok(spawned) => {
+                let pid = spawned.child.id().unwrap_or_default();
+                write_pid_file(state_dir, &spec.name, pid);
+                let restarts = state.restart_counts.get(&spec.name).copied().unwrap_or(0);
+                info!(
+                    process = %spec.name,
+                    slot = spec.slot,
+                    http_port = spec.http_port,
+                    raft_port = spec.raft_port,
+                    pid,
+                    restarts,
+                    isolation_error = ?spawned.isolation_error,
+                    "child started"
+                );
+                state.children.insert(
+                    spec.name.clone(),
+                    Managed {
+                        spec: spec.clone(),
+                        child: spawned.child,
+                        started: Instant::now(),
+                        restarts,
+                        logs: spawned.logs,
+                        isolation_error: spawned.isolation_error,
+                    },
+                );
+                state.backoff.remove(&spec.name);
+            }
+            Err(error) => {
+                let attempts = {
+                    let attempts = state.restart_counts.entry(spec.name.clone()).or_insert(0);
+                    *attempts += 1;
+                    *attempts
+                };
+                let delay = restart_delay(opt.restart_base_ms, opt.restart_max_ms, attempts);
+                warn!(
+                    process = %spec.name,
+                    %error,
+                    attempts,
+                    delay_ms = delay.as_millis(),
+                    "failed to start child"
+                );
+                state
+                    .backoff
+                    .insert(spec.name.clone(), Instant::now() + delay);
+            }
+        }
+    }
+}
+
+/// Builds the status snapshot served by `/health` and `/ready`.
+fn build_status(state: &SupervisorState, opt: &Opt, started: Instant) -> StatusSnapshot {
+    let running: Vec<RunningProcess> = state
+        .children
+        .iter()
+        .map(|(name, managed)| RunningProcess {
+            name: name.clone(),
+            slot: managed.spec.slot,
+            http_port: managed.spec.http_port,
+            raft_port: managed.spec.raft_port,
+            pid: managed.child.id().unwrap_or_default(),
+            uptime_secs: managed.started.elapsed().as_secs(),
+            restarts: managed.restarts,
+            isolation_error: managed.isolation_error.clone(),
+        })
+        .collect();
+    StatusSnapshot {
+        desired: state.desired.clone(),
+        running,
+        rejected: rejected_processes(&state.desired, opt.max_processes),
+        config_error: state.last_config_error.clone(),
+        supervisor_uptime_secs: started.elapsed().as_secs(),
+    }
 }
 
 fn allowed_names(desired: &[ProcessSpec], max: usize) -> BTreeSet<String> {

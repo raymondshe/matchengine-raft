@@ -82,16 +82,19 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 ## 🏗️ 架构
 
 本项目扩展了 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv)，
-增加了持久化存储、gRPC 传输和实时行情链路。下面是软件架构，以及三投票成员引擎集群、按用户 ID
-共享的订单系统层和行情分发的运行时架构。可交互、带源码引用的引擎内部架构见
+增加了持久化存储、gRPC 传输和实时行情链路。下图是总体架构：订单入口只写 ledger，outbox
+dispatcher 是唯一的引擎写入者，ledger 与每个 symbol engine 各自运行 Raft group。随后是三投票
+成员引擎集群、按用户 ID 共享的订单系统层和行情分发的运行时部署视图。可交互、带源码引用的总体架构见
 [交互式架构图](./docs/matchengine-raft-architecture.html)，部署拓扑见
 [交互式运行时架构图](./docs/matchengine-raft-runtime.html)。
 
-<p align="center"><strong>软件架构</strong></p>
+<p align="center"><strong>总体架构</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft 软件架构" width="1000">
+  <a href="./docs/matchengine-raft-architecture.html"><img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft 总体架构：ledger-only 下单、ledger 与 symbol Raft group、行情数据平面" width="1000"></a>
 </p>
+
+<p align="center"><em>订单入口只写 ledger；ledger 与 symbol engine 各自运行 Raft group；outbox dispatcher 是唯一引擎写入者；右侧是行情与历史数据平面。</em></p>
 
 <p align="center"><strong>运行时架构</strong></p>
 

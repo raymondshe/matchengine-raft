@@ -87,18 +87,21 @@ black boxes, no hidden state and no guessing about what the engine did.
 
 This project extends the
 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv) with
-persistent storage, a gRPC transport and a live market-data path. The software architecture is
-shown first, followed by the runtime architecture with the three-voter engine cluster, the
-order-desk tier shared by user ID, and the market-data fan-out. For an interactive, source-linked
-view of the engine internals, open the
+persistent storage, a gRPC transport and a live market-data path. The overall architecture is
+shown first: order entry is ledger-only, the outbox dispatcher is the sole engine writer, and the
+ledger and each symbol engine run their own Raft group. The runtime deployment view follows, with
+the three-voter engine cluster, the order-desk tier shared by user ID, and the market-data fan-out.
+For an interactive, source-linked view of the overall system, open the
 [interactive architecture diagram](./docs/matchengine-raft-architecture.html); the
 [interactive runtime diagram](./docs/matchengine-raft-runtime.html) covers the deployment topology.
 
-<p align="center"><strong>Software architecture</strong></p>
+<p align="center"><strong>Overall architecture</strong></p>
 
 <p align="center">
-  <img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft software architecture" width="1000">
+  <a href="./docs/matchengine-raft-architecture.html"><img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft overall architecture: ledger-only order entry, ledger and symbol Raft groups, and the market-data plane" width="1000"></a>
 </p>
+
+<p align="center"><em>Ledger-only order entry, the ledger and symbol-engine Raft groups, the outbox dispatcher as the sole engine writer, and the market-data/history plane.</em></p>
 
 <p align="center"><strong>Runtime architecture</strong></p>
 

@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark light">
   <meta name="generator" content="archify 3.3.4">
   <meta name="archify-reader-contract" content="declared-wide-v1">
-  <title>matchengine-raft architecture Diagram</title>
+  <title>matchengine-raft — Trading Cell Architecture Diagram</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -6260,19 +6260,19 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
            data-preset-badge-blueprint="BLUEPRINT / REV 01"
            data-preset-badge-editorial="EDITORIAL / FIELD NOTE">
         <div class="pulse-dot"></div>
-        <h1>matchengine-raft architecture</h1>
+        <h1>matchengine-raft — Trading Cell Architecture</h1>
       </div>
     </div>
 
 
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"git@github.com:raymondshe/matchengine-raft","revision":"8ed6108eb4f0c1676baa9c9c11f6ed1dc89591d4","shortRevision":"8ed6108","label":"raymondshe/matchengine-raft","linkMode":"local-only"},"referenceCount":13,"nodes":{"eventsbridge":[{"path":"match_engine/src/bin/events_bridge.rs","line":1,"endLine":30}],"console":[{"path":"match_engine/src/network/console.rs","line":1,"endLine":35}],"api":[{"path":"match_engine/src/lib.rs","line":552,"endLine":610}],"grpc":[{"path":"match_engine/src/network/grpc/client.rs","line":410,"endLine":470},{"path":"match_engine/src/network/grpc/client.rs","line":525,"endLine":600},{"path":"match_engine/src/network/grpc/server.rs","line":243,"endLine":300}],"raft":[{"path":"match_engine/src/lib.rs","line":552,"endLine":610}],"wal":[{"path":"match_engine/src/store/log_store.rs","line":1,"endLine":40}],"state":[{"path":"match_engine/src/store/state_machine.rs","line":1,"endLine":40}],"snapshot":[{"path":"match_engine/src/store/state_machine.rs","line":1,"endLine":40}],"feed":[{"path":"match_engine/src/market_data/mod.rs","line":731,"endLine":800}],"marketdata":[{"path":"market_data_system/src/server.rs","line":184,"endLine":230},{"path":"market_data_system/src/feed.rs","line":1,"endLine":20}]}}</script>
+    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"git@github.com:raymondshe/matchengine-raft","revision":"2e91737da374121965e9f4dfa15e20717b98a7e7","shortRevision":"2e91737","label":"raymondshe/matchengine-raft","linkMode":"local-only"},"referenceCount":31,"nodes":{"terminal":[{"path":"trading_terminal/src/lib/feed.ts","line":1,"endLine":20,"label":"WS client"},{"path":"trading_terminal/src/lib/desk.ts","line":61,"endLine":68,"label":"desk API"}],"bff":[{"path":"order_system/src/main.rs","line":55,"endLine":63,"label":"ledger target"},{"path":"order_system/src/ledger_flow.rs","line":110,"endLine":171,"label":"PlaceIntent"},{"path":"order_system/src/ledger_flow.rs","line":305,"endLine":340,"label":"waits for dispatch"}],"ledger":[{"path":"ledger/src/lib.rs","line":1,"endLine":8,"label":"in-memory ledger"},{"path":"ledger/src/state.rs","line":115,"endLine":124,"label":"canonical state"},{"path":"ledger/src/types.rs","line":428,"endLine":441,"label":"ClaimOutbox"}],"dispatcher":[{"path":"ledger/src/bin/dispatcher.rs","line":33,"endLine":51,"label":"grace + lease"},{"path":"ledger/src/dispatch.rs","line":544,"endLine":573,"label":"claim page"}],"engine":[{"path":"match_engine/src/lib.rs","line":552,"endLine":575,"label":"node composition"},{"path":"match_engine/src/network/api.rs","line":386,"endLine":410,"label":"leader write"},{"path":"match_engine/src/order_book/mod.rs","line":1691,"endLine":1725,"label":"execute order"}],"engine_state":[{"path":"match_engine/src/store/state_machine.rs","line":1818,"endLine":1855,"label":"one apply lane"},{"path":"match_engine/src/store/state_machine.rs","line":224,"endLine":232,"label":"bounded window"},{"path":"match_engine/src/store/log_store.rs","line":1,"endLine":27,"label":"fsync tradeoff"}],"ingestor":[{"path":"ledger/src/ingest.rs","line":1,"endLine":19,"label":"ordered pages"},{"path":"ledger/src/ingest.rs","line":340,"endLine":356,"label":"grace default"},{"path":"ledger/src/bin/ingestor.rs","line":1,"endLine":7,"label":"worker role"}],"aeron":[{"path":"match_engine/src/market_data/mod.rs","line":731,"endLine":805,"label":"try_send + GAP"},{"path":"match_engine/src/market_data/mod.rs","line":787,"endLine":805,"label":"leader gate"}],"mds":[{"path":"market_data_system/src/main.rs","line":300,"endLine":330,"label":"symbol startup"},{"path":"market_data_system/src/server.rs","line":1413,"endLine":1432,"label":"WS routes"}],"tdengine":[{"path":"k8s_control_plane/deploy/tdengine.yaml","line":1,"endLine":5,"label":"lab vs prod"},{"path":"k8s_control_plane/deploy/tdengine.yaml","line":500,"endLine":507,"label":"1 replica"},{"path":"market_data_system/src/history/lease.rs","line":1,"endLine":8,"label":"single writer"}],"manager":[{"path":"k8s_control_plane/src/main.rs","line":1,"endLine":5,"label":"manager role"},{"path":"k8s_control_plane/src/main.rs","line":918,"endLine":945,"label":"serve"}],"operator":[{"path":"k8s_control_plane/src/operator.rs","line":1,"endLine":7,"label":"operator role"},{"path":"k8s_control_plane/src/operator.rs","line":97,"endLine":121,"label":"leader lease"}],"crds":[{"path":"k8s_control_plane/src/crd.rs","line":26,"endLine":60,"label":"kinds"}]}}</script>
     <script id="archify-i18n-data" type="application/json">{"locale":"en","messages":{"viewer.kind.frontend":"Frontend","viewer.kind.backend":"Backend","viewer.kind.database":"Database","viewer.kind.cloud":"Cloud","viewer.kind.security":"Security","viewer.kind.messagebus":"Message bus","viewer.kind.external":"External","viewer.kind.neutral":"Neutral","viewer.kind.node":"Node","viewer.kind.start":"Start","viewer.kind.active":"Active","viewer.kind.waiting":"Waiting","viewer.kind.decision":"Decision","viewer.kind.success":"Success","viewer.kind.failure":"Failure","viewer.toolbar.actions":"Diagram actions","viewer.diagnosis.button":"Code Analysis","viewer.diagnosis.title":"Architecture Diagnosis","viewer.diagnosis.local":"Built into Archify, runs locally","viewer.diagnosis.starMapTitle":"Radial star map","viewer.diagnosis.starMap":"Explore dependencies across files and functions in a radial star map.","viewer.diagnosis.modelTitle":"Rotatable 3D model","viewer.diagnosis.model":"Rotate a 3D model to see how modules connect.","viewer.diagnosis.countsTitle":"Issues per component","viewer.diagnosis.counts":"See issue counts on each component in this diagram, including the most crowded areas, dependency cycles, and dependencies the diagram doesn’t show.","viewer.diagnosis.findingsTitle":"Source and AI fixes","viewer.diagnosis.findings":"Open the source behind each finding and hand it to an AI as a fix task.","viewer.diagnosis.ask":"Ask your AI assistant:","viewer.diagnosis.prompt":"Use Archify to create an architecture diagram for this project and start Architecture Diagnosis.","viewer.diagnosis.copy":"Copy prompt","viewer.theme.toggle.title":"Toggle theme (T)","viewer.theme.toggle":"Toggle color theme","viewer.theme.dark":"Dark","viewer.theme.light":"Light","viewer.preset.choose.title":"Choose visual style (S cycles)","viewer.preset.choose":"Choose visual style","viewer.preset.style":"Style","viewer.preset.menu":"Visual style","viewer.preset.identity":"Visual identity","viewer.preset.cycles":"to cycle","viewer.preset.classic":"Classic","viewer.preset.classic.short":"Classic","viewer.preset.classic.hint":"Stable technical default","viewer.preset.flow":"Signal Flow","viewer.preset.flow.short":"Flow","viewer.preset.flow.hint":"Motion-forward presentation","viewer.preset.blueprint":"Blueprint","viewer.preset.blueprint.hint":"Engineering review","viewer.preset.editorial":"Editorial","viewer.preset.editorial.hint":"Publication and launch notes","viewer.preset.badge.signalFlow":"SIGNAL FLOW","viewer.preset.badge.blueprint":"BLUEPRINT / REV 01","viewer.preset.badge.editorial":"EDITORIAL / FIELD NOTE","viewer.preset.badge.editorialPlate":"ARCHIFY / PLATE 04","viewer.preset.current":"Visual style: {style}. Choose visual style","viewer.motion.live":"Live","viewer.motion.still":"Still","viewer.motion.pause":"Pause motion","viewer.motion.resume":"Resume motion","viewer.motion.reduced":"Motion paused by reduced-motion preference","viewer.motion.hidden":"Motion paused while this page is hidden","viewer.motion.yielding":"Pause motion; currently yielding to {owner}","viewer.motion.yielding.title":"Live preview enabled · yielding to {owner}","viewer.owner.route":"Route Probe","viewer.owner.lens":"Semantic Lens","viewer.owner.relationship":"Relationship Preview","viewer.owner.intent":"Intent Trace","viewer.owner.focus":"semantic focus","viewer.owner.legend":"legend preview","viewer.owner.reader":"reader interaction","viewer.present.enter":"Enter presentation stage","viewer.present.enter.title":"Presentation stage (F)","viewer.present.exit":"Exit presentation stage","viewer.present.exit.title":"Exit presentation stage (F or Escape)","viewer.present.present":"Present","viewer.present.exit.label":"Exit","viewer.export.button":"Export","viewer.export.button.title":"Export diagram (E)","viewer.export.diagram":"Export diagram","viewer.export.menu":"Export","viewer.export.subtitle":"Portable, clean outputs","viewer.export.share":"Share","viewer.export.shareCard":"Share Card","viewer.export.routeShareCard":"Route Share Card","viewer.export.reachShareCard":"Reach Share Card","viewer.export.copyDiagram":"Copy diagram","viewer.export.clipboardPng":"PNG to clipboard","viewer.export.raster":"Raster images","viewer.export.image":"Image","viewer.export.lossless":"Lossless image","viewer.export.compact":"Compact image","viewer.export.modern":"Modern image","viewer.export.vectorMotion":"Vector and motion","viewer.export.vectorMotion.heading":"Vector \u0026 motion","viewer.export.editable":"Editable vector","viewer.export.svg.auto":"SVG · Auto","viewer.export.svg.auto.hint":"Matches host theme","viewer.export.svg.light":"SVG · Light","viewer.export.svg.light.hint":"Always light","viewer.export.svg.dark":"SVG · Dark","viewer.export.svg.dark.hint":"Always dark","viewer.export.motion6s":"6s motion","viewer.export.unsupported":"Not supported by this browser","viewer.export.clipboardUnsupported":"Clipboard image write not supported by this browser","viewer.export.clipboardUnsupported.short":"Clipboard image write not supported in this browser.","viewer.export.motionUnavailable":"Motion capture unavailable in this browser","viewer.export.webmUnavailable":"WebM unavailable in this browser","viewer.export.failed":"Export failed: {message}","viewer.export.unknownVariant":"Unknown Share Card variant: {variant}","viewer.export.routeRequired":"Trace a route before exporting a Route Share Card","viewer.export.reachRequired":"Trace authored reach before exporting a Reach Share Card","viewer.export.unknown":"unknown","viewer.export.routeFailed":"Route Share Card export failed: {message}","viewer.export.reachFailed":"Reach Share Card export failed: {message}","viewer.export.copyFailed":"Copy failed: {message}","viewer.export.copiedPng":"Copied PNG to clipboard","viewer.export.downloadedRoute":"Downloaded Route Share Card","viewer.export.downloadedReach":"Downloaded Reach Share Card","viewer.export.downloadedWebm":"Downloaded WebM","viewer.export.recording":"Recording 6 seconds of motion…","viewer.export.card.routeSummary.one":"Path: {source} → {target} · {count} step","viewer.export.card.routeSummary.other":"Path: {source} → {target} · {count} steps","viewer.export.card.reachSummary":"Authored {direction} from {origin} · {nodes} · {links} · max {hops}","viewer.export.card.node.one":"{count} node","viewer.export.card.node.other":"{count} nodes","viewer.export.card.link.one":"{count} link","viewer.export.card.link.other":"{count} links","viewer.export.card.hop.one":"{count} hop","viewer.export.card.hop.other":"{count} hops","viewer.export.card.routeBadge":"ARCHIFY · ROUTE · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction} REACH","viewer.export.direction.upstream":"Upstream","viewer.export.direction.downstream":"Downstream","viewer.export.error.canvasUnavailable":"Canvas unavailable for {label}","viewer.export.error.contextUnavailable":"2D canvas context unavailable for {label}","viewer.export.error.toBlobUnavailable":"canvas.toBlob unavailable for {label}","viewer.export.error.toBlobNull":"canvas.toBlob returned no data for {label}","viewer.export.error.variantsCombined":"Share Card variants cannot be combined","viewer.export.error.viewerState":"Share Card export could not remove temporary viewer state","viewer.export.error.routeState":"Route Card export could not preserve the resolved route safely","viewer.export.error.reachState":"Reach Card export could not preserve authored reach safely","viewer.export.error.webmRequirements":"WebM motion export requires a trace animation and browser MediaRecorder support","viewer.export.error.mediaRecorder":"MediaRecorder failed","viewer.export.error.emptyWebm":"MediaRecorder produced an empty WebM","viewer.export.error.webmBackground":"SVG background could not be loaded for WebM export","viewer.guide.title":"Explore this system","viewer.focus.selectedNodes":"{count} selected nodes","viewer.guide.eyebrow":"Diagram guide","viewer.guide.close":"Close diagram guide","viewer.guide.inspecting":"Inspecting compiled semantics","viewer.guide.actions":"Diagram exploration actions","viewer.guide.find":"Find any node","viewer.guide.find.hint":"Search labels, responsibilities, kinds, and stable IDs.","viewer.guide.route":"Trace a route","viewer.guide.route.aria":"Trace a directed route","viewer.guide.route.hint":"Ask how two semantic nodes connect in authored direction.","viewer.guide.map":"See the whole system","viewer.guide.map.hint":"Open Semantic Radar with a live viewport and stable nodes.","viewer.guide.lens":"Compare semantic kinds","viewer.guide.lens.hint":"Count roles, reveal their traffic, and compare direct authored links.","viewer.guide.present":"Enter Presentation Stage","viewer.guide.present.hint":"Give the live diagram the viewport without changing export.","viewer.guide.shortcuts":"Additional keyboard shortcuts","viewer.guide.shortcut.export":"Export","viewer.guide.shortcut.theme":"Theme","viewer.guide.shortcut.style":"Style","viewer.guide.shortcut.reset":"Reset","viewer.guide.shortcut.zoomIn":"Zoom in","viewer.guide.shortcut.zoomOut":"Zoom out","viewer.guide.shortcut.close":"Close","viewer.guide.credit":"Find Archify useful? A star on GitHub helps","viewer.guide.star":"Star","viewer.feedback.label":"Feedback and support","viewer.feedback.tagline":"Turn anything you want to understand, plan, or share into an interactive visual.","viewer.feedback.trigger":"Feedback","viewer.feedback.issue":"Open an issue","viewer.feedback.issueHint":"Bug report or suggestion","viewer.feedback.email":"Send email","viewer.feedback.copyEmail":"Copy email address","viewer.feedback.starPrompt":"If Archify helped you","viewer.feedback.star":"Star","viewer.feedback.starLabel":"Star Archify on GitHub","viewer.feedback.starTitle":"Support Archify on GitHub","viewer.feedback.starBody":"Every star helps us keep building and sharing it openly.","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} semantic node","viewer.guide.fact.node.other":"{count} semantic nodes","viewer.guide.fact.relationship.one":"{count} relationship","viewer.guide.fact.relationship.other":"{count} relationships","viewer.guide.open":"Open diagram guide","viewer.finder.title":"Find a node","viewer.finder.close":"Close node finder","viewer.finder.placeholder":"Search labels or IDs","viewer.finder.search":"Search diagram nodes","viewer.finder.results":"Diagram nodes","viewer.finder.empty":"No matching nodes","viewer.finder.result.focus":"Focus {label}","viewer.finder.result.routeStart":"Choose {label} as route start","viewer.finder.result.routeTarget":"Choose {label} as route destination, {links}","viewer.finder.status.empty":"No matching nodes","viewer.finder.status.count.one":"{count} matching node","viewer.finder.status.count.other":"{count} matching nodes","viewer.finder.noun.nodes":"nodes","viewer.finder.link.one":"{count} link","viewer.finder.link.other":"{count} links","viewer.finder.result.focus.one":"Focus {label}, {count} related connection","viewer.finder.result.focus.other":"Focus {label}, {count} related connections","viewer.finder.status.filtered":"{visible} of {available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"Semantic passport","viewer.passport.metadata":"Node metadata","viewer.passport.evidence":"Verified source evidence","viewer.passport.verified":"Verified source","viewer.passport.verificationScope":"Verified against local Git at the pinned revision. Remote access has not been checked.","viewer.passport.payload":"Payload","viewer.passport.payload.role.request":"Request","viewer.passport.payload.role.response":"Response","viewer.passport.payload.role.flow":"Flow","viewer.passport.payload.diff":"{added} added · {removed} removed · {modified} changed · {unchanged} unchanged","viewer.passport.payload.unchanged":"{count} unchanged fields","viewer.passport.payload.sample":"Sample payload (read-only)","viewer.passport.payload.after":"Payload after this change (read-only)","viewer.passport.payload.before":"Payload before this change (read-only)","viewer.passport.payload.field.added":"Added {path}: {after}","viewer.passport.payload.field.removed":"Removed {path}: {before}","viewer.passport.payload.field.modified":"Changed {path}: {before} → {after}","viewer.passport.payload.field.unchanged":"{path}: {after}","viewer.passport.reach":"Authored reach","viewer.passport.reach.trace":"Trace authored reachability","viewer.passport.upstream":"Upstream","viewer.passport.downstream":"Downstream","viewer.passport.upstream.trace":"Trace upstream authored reachability","viewer.passport.downstream.trace":"Trace downstream authored reachability","viewer.passport.close":"Close semantic passport","viewer.passport.move":"Move semantic passport. Drag, use arrow keys, or press Home to reset.","viewer.passport.copy":"Copy link","viewer.passport.copy.focus":"Copy link to focused node","viewer.passport.relations":"Relations","viewer.passport.relations.show":"Show connected relationships","viewer.passport.relations.hide":"Hide connected relationships","viewer.passport.relations.list":"Connected relationships","viewer.passport.copyRelation":"Copy relation","viewer.passport.copyNode":"Copy node","viewer.passport.copyPinned":"Copy link to pinned relationship","viewer.passport.copySource":"Copy link to source node","viewer.passport.copy.focused.success":"Focused node link copied","viewer.passport.copy.pinned.success":"Pinned relationship link copied","viewer.passport.copy.focused.failed":"Could not copy focused node link","viewer.passport.copy.pinned.failed":"Could not copy pinned relationship link","viewer.passport.relationship.none":"No connected relationships","viewer.passport.relationship.count.one":"{count} relation","viewer.passport.relationship.count.other":"{count} relations","viewer.passport.relationship.show.one":"Show {count} connected relationship","viewer.passport.relationship.show.other":"Show {count} connected relationships","viewer.passport.relationship.summary":"{out} outgoing · {in} incoming{loops}","viewer.passport.relationship.loops":" · {count} loop","viewer.passport.relationship.explorer":"Direct relationship explorer","viewer.passport.relationship.help":"Use arrow keys to explore relationships. Press Enter or Space to pin details; Escape clears.","viewer.passport.relationship.loopsBack":"loops back","viewer.passport.relationship.connectsTo":"connects to","viewer.passport.relationship.connectsFrom":"connects from","viewer.passport.relationship.pinned":"Pinned relationship · {from} → {to} · {label}","viewer.passport.relationship.inspect":"Inspect relationship {index} of {total}: {from} to {to}, {label}. Press Enter for details.","viewer.passport.relationship.group.out":"Outgoing","viewer.passport.relationship.group.in":"Incoming","viewer.passport.relationship.group.loop":"Self loops","viewer.passport.relationship.row":"{group}: {relationship}, {neighbor}","viewer.passport.relationship.direction.out":"OUT →","viewer.passport.relationship.direction.in":"← IN","viewer.passport.relationship.direction.loop":"LOOP","viewer.passport.sourceCount.one":"{count} verified source reference","viewer.passport.sourceCount.other":"{count} verified source references","viewer.passport.repository.open":"Open verified repository revision {revision}","viewer.passport.source.open":"Open verified source {path} at revision {revision}","viewer.passport.source.openLink":"Open ↗","viewer.passport.reach.upstream.one":"Trace {count} upstream authored node","viewer.passport.reach.upstream.other":"Trace {count} upstream authored nodes","viewer.passport.reach.downstream.one":"Trace {count} downstream authored node","viewer.passport.reach.downstream.other":"Trace {count} downstream authored nodes","viewer.passport.reach.noUpstream":"No upstream authored nodes","viewer.passport.reach.noDownstream":"No downstream authored nodes","viewer.passport.reach.status":"{direction} · {nodes} nodes · {links} links · max {hops} hops","viewer.route.eyebrow":"Path","viewer.route.start":"Click where the path starts","viewer.route.start.find":"Find start","viewer.route.start.find.aria":"Find a route start","viewer.route.copy":"Copy link","viewer.route.copy.aria":"Copy link to traced route","viewer.route.clear":"Clear","viewer.route.clear.aria":"Clear route probe","viewer.route.traced":"Path","viewer.route.pickTwo":"Click two nodes on the diagram","viewer.route.pickOne":"Click a node on the diagram","viewer.route.controls":"Route journey controls","viewer.route.previous":"Previous route position","viewer.route.play":"Play route journey","viewer.route.pause":"Pause route journey","viewer.route.replay":"Replay route journey","viewer.route.next":"Next route position","viewer.route.journey":"Journey","viewer.route.pause.label":"Pause","viewer.route.replay.label":"Replay","viewer.route.overview":"Overview","viewer.route.overview.aria":"Show complete route overview","viewer.route.instructions":"Click a start, then an end. Paths follow the arrows.","viewer.route.destination":"Where does the path from {label} end?","viewer.route.destination.find":"Find target","viewer.route.destination.find.aria":"Find a reachable route destination","viewer.route.differentDestination":"Choose a different destination","viewer.route.distinct":"Pick two different nodes.","viewer.route.unreachable":"Cannot reach {label} from here","viewer.route.unreachable.detail":"{target} cannot be reached from {source} along the arrows. Pick a highlighted node.","viewer.route.start.instructions":"Next, pick the end. Only nodes you can reach will light up.","viewer.route.copy.success":"Traced route link copied","viewer.route.copy.failed":"Could not copy traced route link","viewer.route.position":"Route position {index} of {total}: {label}","viewer.route.step":"Step {index} of {total} · {phase} · {label}","viewer.route.motionRequired":"Automatic journey requires Live motion","viewer.route.trigger.clear":"Clear traced route","viewer.route.overview.status":"{nodes} · {hops} · shortest path","viewer.route.overview.node.one":"{count} node","viewer.route.overview.node.other":"{count} nodes","viewer.route.overview.hop.one":"{count} step","viewer.route.overview.hop.other":"{count} steps","viewer.route.phase.playing":"Playing","viewer.route.phase.complete":"Complete","viewer.route.phase.inspecting":"Inspecting","viewer.route.destination.count.one":"{count} reachable node is highlighted. Click it.","viewer.route.destination.count.other":"{count} reachable nodes are highlighted. Click one.","viewer.route.noOutgoing":"No arrows lead out of this node. Clear it and pick another start.","viewer.route.result.title":"{source} to {target}","viewer.route.finder.source.title":"Choose route start","viewer.route.finder.source.placeholder":"Search route sources","viewer.route.finder.source.empty":"No matching route sources","viewer.route.finder.source.results":"Nodes that can start a route","viewer.route.finder.source.noun":"route sources","viewer.route.finder.source.badge":"start","viewer.route.finder.target.title":"Destination from {label}","viewer.route.finder.target.placeholder":"Search reachable destinations","viewer.route.finder.target.empty":"No matching reachable destinations","viewer.route.finder.target.results":"Reachable route destinations","viewer.route.finder.target.noun":"reachable destinations","viewer.route.hop.one":"{count} hop","viewer.route.hop.other":"{count} hops","viewer.lens.eyebrow":"Semantic lens","viewer.lens.title":"Compare system roles","viewer.lens.close":"Close semantic lens","viewer.lens.instruction":"Choose up to two semantic kinds. One reveals its real traffic; two compare only direct authored relationships.","viewer.lens.kinds":"Semantic kinds","viewer.lens.choose":"Choose a kind to inspect its nodes and touching relationships.","viewer.lens.copy":"Copy link to semantic lens","viewer.lens.clear":"Clear semantic lens","viewer.lens.open":"Open semantic lens","viewer.lens.openActive":"Open active semantic lens","viewer.lens.legend":"Semantic legend","viewer.lens.legend.inspect.one":"Inspect {label}, {count} node","viewer.lens.legend.inspect.other":"Inspect {label}, {count} nodes","viewer.lens.kind.count.one":"{label}, {count} node","viewer.lens.kind.count.other":"{label}, {count} nodes","viewer.lens.compare.one":"{first} → {second}: {forward} · {second} → {first}: {reverse} · {count} direct relationship","viewer.lens.compare.other":"{first} → {second}: {forward} · {second} → {first}: {reverse} · {count} direct relationships","viewer.lens.single":"{nodes} · {relationships} · connected peers remain visible","viewer.lens.node.one":"{count} {label} node","viewer.lens.node.other":"{count} {label} nodes","viewer.lens.relationship.one":"{count} touching relationship","viewer.lens.relationship.other":"{count} touching relationships","viewer.radar.title":"Semantic radar","viewer.radar.building":"Building overview","viewer.radar.openFull":"Open full semantic radar","viewer.radar.open":"Open radar","viewer.radar.close":"Close semantic radar","viewer.radar.surface":"Diagram overview. Click a node to focus it, or use arrow keys to pan.","viewer.radar.click":"Click node","viewer.radar.drag":"Drag to pan","viewer.radar.space":"Semantic radar needs more MAP space.","viewer.radar.nodes":"Semantic diagram radar nodes","viewer.radar.focus":"Focus {label} from Semantic Radar","viewer.radar.status":"{count} nodes · {viewport}","viewer.radar.fullMap":"{count} nodes · full map","viewer.radar.compacted":"Radar compacted to avoid covering the Semantic Passport or MAP controls.","viewer.radar.cancelWaiting":"Cancel semantic radar waiting for more MAP space","viewer.radar.needsSpace":"Semantic radar needs more visible MAP space","viewer.radar.viewport.full":"full map","viewer.radar.viewport.width":"{percent}% width","viewer.radar.viewport.scale":"{percent}% viewport","viewer.nav.controls":"Diagram view controls","viewer.nav.route":"Trace a directed route","viewer.nav.route.title":"Trace route (R)","viewer.nav.route.short":"ROUTE","viewer.nav.radar":"Open semantic radar","viewer.nav.radar.title":"Semantic radar (M)","viewer.nav.radar.short":"MAP","viewer.nav.lens":"Open semantic lens","viewer.nav.lens.title":"Semantic lens (L)","viewer.nav.lens.short":"LENS","viewer.nav.find":"Find a node","viewer.nav.find.title":"Find a node (/)","viewer.outline.title":"Node index","viewer.rail.show":"Notes \u0026 index","viewer.rail.controls":"Side panel","viewer.rail.collapse":"Collapse side panel","viewer.rail.bottom":"Move panel below the diagram","viewer.rail.right":"Move panel beside the diagram","viewer.nav.guide":"Open diagram guide","viewer.nav.guide.title":"Diagram guide (?)","viewer.nav.zoomOut":"Zoom out","viewer.nav.zoomOut.title":"Zoom out (-)","viewer.nav.reset":"Reset diagram view","viewer.nav.reset.title":"Reset view (0)","viewer.nav.read":"READ","viewer.nav.zoomIn":"Zoom in","viewer.nav.zoomIn.title":"Zoom in (+)","viewer.nav.camera":"{hint}. Reset diagram view","viewer.nav.camera.title":"{semantic}{hint} · reset view (0)","viewer.nav.camera.semantic":"Semantic camera active · ","viewer.nav.level.map":"MAP","viewer.nav.level.read":"READ","viewer.nav.level.full":"FULL","viewer.nav.level.auto":"AUTO","viewer.nav.detail.map":"Zoom in to reveal relationship labels and node context","viewer.nav.detail.read":"Zoom in again to reveal tags and annotations","viewer.nav.detail.full":"Full diagram detail","viewer.intent.summary":"{label}. {out} outgoing, {in} incoming{loops}. {total} connections. Press Enter for details.","viewer.intent.loops":", {count} self loop","viewer.common.copied":"Copied","viewer.common.copyFailed":"Copy failed","viewer.common.copyLink":"Copy link","viewer.common.clear":"Clear","viewer.common.close":"Close","viewer.passport.explain":"Explain","viewer.passport.explain.show":"Show the explanation for this node","viewer.passport.explanation":"Explanation","viewer.passport.explanation.back":"{label} explanation. Activate to return to the passport","viewer.passport.explanation.backLink":"Back to passport","viewer.passport.drilldowns":"Child diagrams","viewer.passport.drilldowns.list":"Open a child diagram","viewer.passport.drilldowns.hint":"Ctrl+click or double-click opens the first entry","viewer.passport.drilldowns.open":"Open {label}","viewer.passport.back":"Back to parent","viewer.passport.back.aria":"Return to the parent diagram","viewer.nav.back":"Back","viewer.nav.back.title":"Return to the parent diagram"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
-      <svg viewBox="0 0 988 948" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
-        <title id="archify-diagram-title">matchengine-raft architecture</title>
+      <svg viewBox="0 0 1141 840" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
+        <title id="archify-diagram-title">matchengine-raft — Trading Cell Architecture</title>
         <desc id="archify-diagram-description">An architecture diagram generated by Archify.</desc>
         <!-- Definitions -->
         <defs>
@@ -6318,291 +6318,340 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Boundaries (behind everything) -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="Raft node process" x="202" y="112" width="746" height="468" rx="12" class="c-region" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="Control plane" x="22" y="16" width="685" height="116" rx="12" class="c-region" stroke-width="1"/>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="1" data-composition-frame-label="Ledger Raft group · 3 voters" x="24" y="156" width="211" height="116" rx="12" class="c-region" stroke-width="1"/>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="2" data-composition-frame-label="Symbol Raft group · 3–4 voters" x="624" y="156" width="477" height="116" rx="12" class="c-region" stroke-width="1"/>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="3" data-composition-frame-label="Market data plane" x="884" y="336" width="217" height="436" rx="12" class="c-region" stroke-width="1"/>
 
         <!-- Connection paths (before components for correct z-order) -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 160 350 L 230 350" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="clients" data-edge-to="api" data-edge-label="HTTP" data-edge-key="0" data-edge-id="clients-api" data-composition-points="160,350;230,350" data-composition-crossover="halo" data-composition-independent="true" d="M 160 350 L 230 350" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 204 405.1 L 300 405.1" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="terminal" data-edge-to="bff" data-edge-label="order ticket" data-edge-key="0" data-edge-id="terminal-bff" data-composition-points="204,405.1;300,405.1" data-composition-crossover="halo" data-composition-independent="true" d="M 204 405.1 L 300 405.1" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 290 200 L 290 320" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="console" data-edge-to="api" data-edge-label="actions" data-edge-key="1" data-edge-id="console-api" data-composition-points="290,200;290,320" data-composition-crossover="halo" data-composition-independent="true" d="M 290 200 L 290 320" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 316 360 L 316 244 Q 316 236 308 236 L 219 236" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="bff" data-edge-to="ledger" data-edge-label="intent · Raft write" data-edge-key="1" data-edge-id="bff-ledger" data-composition-points="316,360;316,236;219,236" data-composition-crossover="halo" data-composition-independent="true" d="M 316 360 L 316 244 Q 316 236 308 236 L 219 236" class="a-emphasis" data-animate="edge" style="--step:1" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 350 350 L 430 350" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="api" data-edge-to="raft" data-edge-label="writes" data-edge-key="2" data-edge-id="api-raft" data-composition-points="350,350;430,350" data-composition-crossover="halo" data-composition-independent="true" d="M 350 350 L 430 350" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 219 206.9 L 360 206.9" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ledger" data-edge-to="dispatcher" data-edge-label="outbox page + claim" data-edge-key="2" data-edge-id="ledger-dispatcher" data-composition-points="219,206.9;360,206.9" data-composition-crossover="halo" data-composition-independent="true" d="M 219 206.9 L 360 206.9" class="a-emphasis" data-animate="edge" style="--step:2" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 550 350 L 630 350" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="raft" data-edge-to="state" data-edge-label="apply" data-edge-key="3" data-edge-id="raft-state" data-composition-points="550,350;630,350" data-composition-crossover="halo" data-composition-independent="true" d="M 550 350 L 630 350" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 531 216 L 640 216" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="sole engine write" data-edge-key="3" data-edge-id="dispatcher-engine" data-composition-points="531,216;640,216" data-composition-crossover="halo" data-composition-independent="true" d="M 531 216 L 640 216" class="a-emphasis" data-animate="edge" style="--step:3" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 490 380 L 490 500" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="raft" data-edge-to="wal" data-edge-label="append + fsync" data-edge-key="4" data-edge-id="raft-wal" data-composition-points="490,380;490,500" data-composition-crossover="halo" data-composition-independent="true" d="M 490 380 L 490 500" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 723 252 L 723 520" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="engine" data-edge-to="ingestor" data-edge-label="StreamEvents" data-edge-key="4" data-edge-id="engine-ingestor" data-composition-points="723,252;723,520" data-composition-crossover="halo" data-composition-independent="true" d="M 723 252 L 723 520" class="a-dashed" data-animate="edge" style="--step:4" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
-        <g data-graph-role="automatic-crossover" style="--step:5">
-          <path data-graph-role="automatic-crossover-underlay" d="M 690 380 L 690 500" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="state" data-edge-to="snapshot" data-edge-label="build / install" data-edge-key="5" data-edge-id="state-snapshot" data-composition-points="690,380;690,500" data-composition-crossover="halo" data-composition-independent="true" d="M 690 380 L 690 500" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        </g>
+        <path data-edge-from="ingestor" data-edge-to="ledger" data-edge-label="settle page · Raft write" data-edge-key="5" data-edge-id="ingestor-ledger" data-composition-points="700,556;700,556;20,556;20,216;40,216" d="M 700 556 L 700 556 L 28 556 Q 20 556 20 548 L 20 224 Q 20 216 28 216 L 40 216" class="a-dashed" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         <g data-graph-role="automatic-crossover" style="--step:6">
-          <path data-graph-role="automatic-crossover-underlay" d="M 490 320 L 490 200" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="raft" data-edge-to="grpc" data-edge-label="replicate" data-edge-key="6" data-edge-id="raft-grpc" data-composition-points="490,320;490,200" data-composition-crossover="halo" data-composition-independent="true" d="M 490 320 L 490 200" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 790 252 L 790 368 Q 790 376 798 376 L 900 376" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="engine" data-edge-to="aeron" data-edge-label="depth / trade frames" data-edge-key="6" data-edge-id="engine-aeron" data-composition-points="790,252;790,376;900,376" data-composition-crossover="halo" data-composition-independent="true" d="M 790 252 L 790 368 Q 790 376 798 376 L 900 376" class="a-dashed" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:7">
-          <path data-graph-role="automatic-crossover-underlay" d="M 550 156 L 768 156 Q 776 156 776 148 L 776 100" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="grpc" data-edge-to="peers" data-edge-label="AppendStream" data-edge-key="7" data-edge-id="grpc-peers" data-composition-points="550,156;776,156;776,100" data-composition-crossover="halo" data-composition-independent="true" d="M 550 156 L 768 156 Q 776 156 776 148 L 776 100" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 999.5 432 L 999.5 520" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="aeron" data-edge-to="mds" data-edge-label="Aeron / NATS" data-edge-key="7" data-edge-id="aeron-mds" data-composition-points="999.5,432;999.5,520" data-composition-crossover="halo" data-composition-independent="true" d="M 999.5 432 L 999.5 520" class="a-dashed" data-animate="edge" style="--step:7" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
-        <path data-edge-from="state" data-edge-to="feed" data-edge-label="tap" data-edge-key="8" data-edge-id="state-feed" data-composition-points="750,350;800,350" d="M 750 350 L 800 350" class="a-dashed" data-animate="edge" style="--step:8" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        <g data-graph-role="automatic-crossover" style="--step:8">
+          <path data-graph-role="automatic-crossover-underlay" d="M 985.5 520 L 985.5 504 Q 985.5 496 977.5 496 L 130 496 Q 122 496 122 488 L 122 432" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="mds" data-edge-to="terminal" data-edge-label="WS book / trade / kline" data-edge-key="8" data-edge-id="mds-terminal" data-composition-points="985.5,520;985.5,496;122,496;122,432" data-composition-crossover="halo" data-composition-independent="true" d="M 985.5 520 L 985.5 504 Q 985.5 496 977.5 496 L 130 496 Q 122 496 122 488 L 122 432" class="a-dashed" data-animate="edge" style="--step:8" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
         <g data-graph-role="automatic-crossover" style="--step:9">
-          <path data-graph-role="automatic-crossover-underlay" d="M 860 380 L 860 660" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="feed" data-edge-to="marketdata" data-edge-label="Aeron" data-edge-key="9" data-edge-id="feed-marketdata" data-composition-points="860,380;860,660" data-composition-crossover="halo" data-composition-independent="true" d="M 860 380 L 860 660" class="a-dashed" data-animate="edge" style="--step:9" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 992.5 592 L 992.5 680" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="mds" data-edge-to="tdengine" data-edge-label="bars · Lease writer" data-edge-key="9" data-edge-id="mds-tdengine" data-composition-points="992.5,592;992.5,680" data-composition-crossover="halo" data-composition-independent="true" d="M 992.5 592 L 992.5 680" class="a-dashed" data-animate="edge" style="--step:9" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:10">
-          <path data-graph-role="automatic-crossover-underlay" d="M 860 720 L 860 820" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="marketdata" data-edge-to="wsclients" data-edge-label="WebSocket" data-edge-key="10" data-edge-id="marketdata-wsclients" data-composition-points="860,720;860,820" data-composition-crossover="halo" data-composition-independent="true" d="M 860 720 L 860 820" class="a-emphasis" data-animate="edge" style="--step:10" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 240 76 L 340 76" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="manager" data-edge-to="crds" data-edge-label="write desired state" data-edge-key="10" data-edge-id="manager-crds" data-composition-points="240,76;340,76" data-composition-crossover="halo" data-composition-independent="true" d="M 240 76 L 340 76" class="a-default" data-animate="edge" style="--step:10" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:11">
-          <path data-graph-role="automatic-crossover-underlay" d="M 280 660 L 280 380" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="eventsbridge" data-edge-to="api" data-edge-label="long-poll /events" data-edge-key="11" data-edge-id="eventsbridge-api" data-composition-points="280,660;280,380" data-composition-crossover="halo" data-composition-independent="true" d="M 280 660 L 280 380" class="a-dashed" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 540 76 L 460 76" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="operator" data-edge-to="crds" data-edge-label="watch" data-edge-key="11" data-edge-id="operator-crds" data-composition-points="540,76;460,76" data-composition-crossover="halo" data-composition-independent="true" d="M 540 76 L 460 76" class="a-default" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:12">
+          <path data-graph-role="automatic-crossover-underlay" d="M 656 112 L 656 180" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="operator" data-edge-to="engine" data-edge-label="deploy + init + configure" data-edge-key="12" data-edge-id="operator-engine" data-composition-points="656,112;656,180" data-composition-crossover="halo" data-composition-independent="true" d="M 656 112 L 656 180" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:13">
+          <path data-graph-role="automatic-crossover-underlay" d="M 607.5 112 L 607.5 138 Q 607.5 146 599.5 146 L 137.5 146 Q 129.5 146 129.5 154 L 129.5 180" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="operator" data-edge-to="ledger" data-edge-label="deploy + membership" data-edge-key="13" data-edge-id="operator-ledger" data-composition-points="607.5,112;607.5,146;129.5,146;129.5,180" data-composition-crossover="halo" data-composition-independent="true" d="M 607.5 112 L 607.5 138 Q 607.5 146 599.5 146 L 137.5 146 Q 129.5 146 129.5 154 L 129.5 180" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:14">
+          <path data-graph-role="automatic-crossover-underlay" d="M 806 209 L 900 209" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="engine" data-edge-to="engine_state" data-edge-label="apply" data-edge-key="14" data-edge-id="engine-state" data-composition-points="806,209;900,209" data-composition-crossover="halo" data-composition-independent="true" d="M 806 209 L 900 209" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
 
         <!-- Components -->
-        <g id="node-clients" data-node-id="clients" data-node-label="Trading clients" tabindex="0" role="button" aria-label="Focus Trading clients, HTTP JSON, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="HTTP JSON" data-node-context="Architecture component">
-          <title>Trading clients · HTTP JSON · Architecture component</title>
-          <rect x="40" y="320" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="40" y="320" width="120" height="60" rx="8" class="c-external" data-animate="node" style="--step:0" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(46 326) scale(0.6875)">
-            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
-            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="100" y="348" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Trading clients</text>
-        <text data-detail="context" x="100" y="364" class="t-muted" font-size="10.5" text-anchor="middle">HTTP JSON</text>
-        </g>
-
-        <g id="node-eventsbridge" data-node-id="eventsbridge" data-node-label="Events bridge" tabindex="0" role="button" aria-label="Focus Events bridge, cursor → JSONL / MQ, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="cursor → JSONL / MQ" data-node-tag="sidecar" data-node-context="Architecture component">
-          <title>Events bridge · cursor → JSONL / MQ · Architecture component · sidecar</title>
-          <rect x="220" y="660" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="220" y="660" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:11" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(226 666) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="280" y="688" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Events bridge</text>
-        <text data-detail="context" x="280" y="704" class="t-muted" font-size="9" text-anchor="middle">cursor → JSONL / MQ</text>
-        <text data-detail="fine" x="280" y="712" class="t-backend" font-size="7" text-anchor="middle">sidecar</text>
-        </g>
-
-        <g id="node-console" data-node-id="console" data-node-label="Operational console" tabindex="0" role="button" aria-label="Focus Operational console, embedded /console, Raft node process" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="embedded /console" data-node-tag="guarded actions" data-node-context="Raft node process">
-          <title>Operational console · embedded /console · Raft node process · guarded actions</title>
-          <rect x="230" y="140" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="230" y="140" width="120" height="60" rx="8" class="c-frontend" data-animate="node" style="--step:1" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(236 146) scale(0.6875)">
+        <g id="node-terminal" data-node-id="terminal" data-node-label="Trading terminal" tabindex="0" role="button" aria-label="Focus Trading terminal, React · WS + REST, Architecture component" aria-pressed="false" data-node-kind="frontend" data-node-sublabel="React · WS + REST" data-node-tag="Binance-style" data-node-context="Architecture component">
+          <title>Trading terminal · React · WS + REST · Architecture component · Binance-style</title>
+          <rect x="40" y="360" width="164" height="72" rx="8" class="c-mask"/>
+          <rect x="40" y="360" width="164" height="72" rx="8" class="c-frontend" data-animate="node" style="--step:0" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-frontend" transform="translate(46 366) scale(0.6875)">
             <rect x="2" y="3" width="12" height="10" rx="2"/>
             <path d="M2 6.5h12"/>
             <circle cx="4.1" cy="4.8" r=".7" class="sigil-fill"/>
             <circle cx="6.3" cy="4.8" r=".7" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="290" y="168" class="t-primary" font-size="9.8" font-weight="600" text-anchor="middle">Operational console</text>
-        <text data-detail="context" x="290" y="184" class="t-muted" font-size="9" text-anchor="middle">embedded /console</text>
-        <text data-detail="fine" x="290" y="192" class="t-frontend" font-size="7" text-anchor="middle">guarded actions</text>
+          <text data-node-label="" data-detail-anchor="" x="122" y="394" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Trading terminal</text>
+        <text data-detail="context" x="122" y="410" class="t-muted" font-size="10.5" text-anchor="middle">React · WS + REST</text>
+        <text data-detail="fine" x="122" y="424" class="t-frontend" font-size="7" text-anchor="middle">Binance-style</text>
         </g>
 
-        <g id="node-api" data-node-id="api" data-node-label="HTTP API" tabindex="0" role="button" aria-label="Focus HTTP API, Actix-web · JSON, Raft node process" aria-pressed="false" data-node-kind="backend" data-node-sublabel="Actix-web · JSON" data-node-tag="bounded bodies" data-node-context="Raft node process">
-          <title>HTTP API · Actix-web · JSON · Raft node process · bounded bodies</title>
-          <rect x="230" y="320" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="230" y="320" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(236 326) scale(0.6875)">
+        <g id="node-bff" data-node-id="bff" data-node-label="Order BFF" tabindex="0" role="button" aria-label="Focus Order BFF, order_system · spot desk, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="order_system · spot desk" data-node-tag="ledger-only entry" data-node-context="Architecture component">
+          <title>Order BFF · order_system · spot desk · Architecture component · ledger-only entry</title>
+          <rect x="300" y="360" width="160" height="72" rx="8" class="c-mask"/>
+          <rect x="300" y="360" width="160" height="72" rx="8" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(306 366) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="290" y="348" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">HTTP API</text>
-        <text data-detail="context" x="290" y="364" class="t-muted" font-size="9" text-anchor="middle">Actix-web · JSON</text>
-        <text data-detail="fine" x="290" y="372" class="t-backend" font-size="7" text-anchor="middle">bounded bodies</text>
+          <text data-node-label="" data-detail-anchor="" x="380" y="394" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Order BFF</text>
+        <text data-detail="context" x="380" y="410" class="t-muted" font-size="10.5" text-anchor="middle">order_system · spot desk</text>
+        <text data-detail="fine" x="380" y="424" class="t-backend" font-size="7" text-anchor="middle">ledger-only entry</text>
         </g>
 
-        <g id="node-grpc" data-node-id="grpc" data-node-label="gRPC transport" tabindex="0" role="button" aria-label="Focus gRPC transport, raft RPCs · follower reads, Raft node process" aria-pressed="false" data-node-kind="backend" data-node-sublabel="raft RPCs · follower reads" data-node-tag="per-peer channels" data-node-context="Raft node process">
-          <title>gRPC transport · raft RPCs · follower reads · Raft node process · per-peer channels</title>
-          <rect x="430" y="140" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="430" y="140" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:7" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(436 146) scale(0.6875)">
+        <g id="node-ledger" data-node-id="ledger" data-node-label="Ledger voters" tabindex="0" role="button" aria-label="Focus Ledger voters, OpenRaft · accounts + outbox, Ledger Raft group · 3 voters" aria-pressed="false" data-node-kind="backend" data-node-sublabel="OpenRaft · accounts + outbox" data-node-tag="quorum 2/3" data-node-context="Ledger Raft group · 3 voters" data-emphasis="">
+          <title>Ledger voters · OpenRaft · accounts + outbox · Ledger Raft group · 3 voters · quorum 2/3</title>
+          <rect x="40" y="180" width="179" height="72" rx="8" class="c-mask"/>
+          <rect x="40" y="180" width="179" height="72" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(46 186) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="490" y="168" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">gRPC transport</text>
-        <text data-detail="context" x="490" y="184" class="t-muted" font-size="7.1" text-anchor="middle">raft RPCs · follower reads</text>
-        <text data-detail="fine" x="490" y="192" class="t-backend" font-size="7" text-anchor="middle">per-peer channels</text>
+          <text data-node-label="" data-detail-anchor="" x="129.5" y="214" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Ledger voters</text>
+        <text data-detail="context" x="129.5" y="230" class="t-muted" font-size="10.1" text-anchor="middle">OpenRaft · accounts + outbox</text>
+        <text data-detail="fine" x="129.5" y="244" class="t-backend" font-size="7" text-anchor="middle">quorum 2/3</text>
         </g>
 
-        <g id="node-raft" data-node-id="raft" data-node-label="OpenRaft core" tabindex="0" role="button" aria-label="Focus OpenRaft core, leader · replication, Raft node process" aria-pressed="false" data-node-kind="backend" data-node-sublabel="leader · replication" data-node-tag="Pre-Vote" data-node-context="Raft node process">
-          <title>OpenRaft core · leader · replication · Raft node process · Pre-Vote</title>
-          <rect x="430" y="320" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="430" y="320" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(436 326) scale(0.6875)">
+        <g id="node-dispatcher" data-node-id="dispatcher" data-node-label="Outbox dispatcher" tabindex="0" role="button" aria-label="Focus Outbox dispatcher, sole engine writer, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="sole engine writer" data-node-tag="30 s lease" data-node-context="Architecture component">
+          <title>Outbox dispatcher · sole engine writer · Architecture component · 30 s lease</title>
+          <rect x="360" y="180" width="171" height="72" rx="8" class="c-mask"/>
+          <rect x="360" y="180" width="171" height="72" rx="8" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(366 186) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="490" y="348" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">OpenRaft core</text>
-        <text data-detail="context" x="490" y="364" class="t-muted" font-size="9" text-anchor="middle">leader · replication</text>
-        <text data-detail="fine" x="490" y="372" class="t-backend" font-size="7" text-anchor="middle">Pre-Vote</text>
+          <text data-node-label="" data-detail-anchor="" x="445.5" y="214" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Outbox dispatcher</text>
+        <text data-detail="context" x="445.5" y="230" class="t-muted" font-size="10.5" text-anchor="middle">sole engine writer</text>
+        <text data-detail="fine" x="445.5" y="244" class="t-backend" font-size="7" text-anchor="middle">30 s lease</text>
         </g>
 
-        <g id="node-wal" data-node-id="wal" data-node-label="WAL log store" tabindex="0" role="button" aria-label="Focus WAL log store, segmented · fsync, Raft node process" aria-pressed="false" data-node-kind="database" data-node-sublabel="segmented · fsync" data-node-tag="log/*.wal" data-node-context="Raft node process">
-          <title>WAL log store · segmented · fsync · Raft node process · log/*.wal</title>
-          <rect x="430" y="500" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="430" y="500" width="120" height="60" rx="8" class="c-database" data-animate="node" style="--step:5" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(436 506) scale(0.6875)">
+        <g id="node-engine" data-node-id="engine" data-node-label="Symbol engine" tabindex="0" role="button" aria-label="Focus Symbol engine, one symbol per Raft group, Symbol Raft group · 3–4 voters" aria-pressed="false" data-node-kind="backend" data-node-sublabel="one symbol per Raft group" data-node-tag="3–4 voters" data-node-context="Symbol Raft group · 3–4 voters" data-emphasis="">
+          <title>Symbol engine · one symbol per Raft group · Symbol Raft group · 3–4 voters · 3–4 voters</title>
+          <rect x="640" y="180" width="166" height="72" rx="8" class="c-mask"/>
+          <rect x="640" y="180" width="166" height="72" rx="8" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(646 186) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="723" y="214" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Symbol engine</text>
+        <text data-detail="context" x="723" y="230" class="t-muted" font-size="10.5" text-anchor="middle">one symbol per Raft group</text>
+        <text data-detail="fine" x="723" y="244" class="t-backend" font-size="7" text-anchor="middle">3–4 voters</text>
+        </g>
+
+        <g id="node-engine_state" data-node-id="engine_state" data-node-label="Book + WAL + events" tabindex="0" role="button" aria-label="Focus Book + WAL + events, per voter · 262k events, Symbol Raft group · 3–4 voters" aria-pressed="false" data-node-kind="database" data-node-sublabel="per voter · 262k events" data-node-tag="fsync off" data-node-context="Symbol Raft group · 3–4 voters">
+          <title>Book + WAL + events · per voter · 262k events · Symbol Raft group · 3–4 voters · fsync off</title>
+          <rect x="900" y="180" width="185" height="72" rx="8" class="c-mask"/>
+          <rect x="900" y="180" width="185" height="72" rx="8" class="c-database" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(906 186) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="490" y="528" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">WAL log store</text>
-        <text data-detail="context" x="490" y="544" class="t-muted" font-size="9" text-anchor="middle">segmented · fsync</text>
-        <text data-detail="fine" x="490" y="552" class="t-database" font-size="7" text-anchor="middle">log/*.wal</text>
+          <text data-node-label="" data-detail-anchor="" x="992.5" y="214" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Book + WAL + events</text>
+        <text data-detail="context" x="992.5" y="230" class="t-muted" font-size="10.5" text-anchor="middle">per voter · 262k events</text>
+        <text data-detail="fine" x="992.5" y="244" class="t-database" font-size="7" text-anchor="middle">fsync off</text>
         </g>
 
-        <g id="node-state" data-node-id="state" data-node-label="State machine" tabindex="0" role="button" aria-label="Focus State machine, order book · events · dedupe, Raft node process" aria-pressed="false" data-node-kind="backend" data-node-sublabel="order book · events · dedupe" data-node-tag="one symbol" data-node-context="Raft node process">
-          <title>State machine · order book · events · dedupe · Raft node process · one symbol</title>
-          <rect x="630" y="320" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="630" y="320" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(636 326) scale(0.6875)">
+        <g id="node-ingestor" data-node-id="ingestor" data-node-label="Event ingestor" tabindex="0" role="button" aria-label="Focus Event ingestor, cursor + 5 s bind grace, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="cursor + 5 s bind grace" data-node-tag="1 per target" data-node-context="Architecture component">
+          <title>Event ingestor · cursor + 5 s bind grace · Architecture component · 1 per target</title>
+          <rect x="700" y="520" width="153" height="72" rx="8" class="c-mask"/>
+          <rect x="700" y="520" width="153" height="72" rx="8" class="c-backend" data-animate="node" style="--step:5" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(706 526) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="690" y="348" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">State machine</text>
-        <text data-detail="context" x="690" y="364" class="t-muted" font-size="6.6" text-anchor="middle">order book · events · dedupe</text>
-        <text data-detail="fine" x="690" y="372" class="t-backend" font-size="7" text-anchor="middle">one symbol</text>
+          <text data-node-label="" data-detail-anchor="" x="776.5" y="554" class="t-primary" font-size="12.5" font-weight="600" text-anchor="middle">Event ingestor</text>
+        <text data-detail="context" x="776.5" y="570" class="t-muted" font-size="10.5" text-anchor="middle">cursor + 5 s bind grace</text>
+        <text data-detail="fine" x="776.5" y="584" class="t-backend" font-size="7" text-anchor="middle">1 per target</text>
         </g>
 
-        <g id="node-snapshot" data-node-id="snapshot" data-node-label="Snapshot store" tabindex="0" role="button" aria-label="Focus Snapshot store, current.snap, Raft node process" aria-pressed="false" data-node-kind="database" data-node-sublabel="current.snap" data-node-tag="atomic replace" data-node-context="Raft node process">
-          <title>Snapshot store · current.snap · Raft node process · atomic replace</title>
-          <rect x="630" y="500" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="630" y="500" width="120" height="60" rx="8" class="c-database" data-animate="node" style="--step:6" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(636 506) scale(0.6875)">
+        <g id="node-aeron" data-node-id="aeron" data-node-label="Aeron / NATS" tabindex="0" role="button" aria-label="Focus Aeron / NATS, leader-only market data, Market data plane" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="leader-only market data" data-node-tag="best effort" data-node-context="Market data plane">
+          <title>Aeron / NATS · leader-only market data · Market data plane · best effort</title>
+          <rect x="900" y="360" width="153" height="72" rx="8" class="c-mask"/>
+          <rect x="900" y="360" width="153" height="72" rx="8" class="c-messagebus" data-animate="node" style="--step:7" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(906 366) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="976.5" y="394" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Aeron / NATS</text>
+        <text data-detail="context" x="976.5" y="410" class="t-muted" font-size="10.5" text-anchor="middle">leader-only market data</text>
+        <text data-detail="fine" x="976.5" y="424" class="t-messagebus" font-size="7" text-anchor="middle">best effort</text>
+        </g>
+
+        <g id="node-mds" data-node-id="mds" data-node-label="Market-data service" tabindex="0" role="button" aria-label="Focus Market-data service, multi-symbol · conflation, Market data plane" aria-pressed="false" data-node-kind="backend" data-node-sublabel="multi-symbol · conflation" data-node-tag="WS fan-out" data-node-context="Market data plane">
+          <title>Market-data service · multi-symbol · conflation · Market data plane · WS fan-out</title>
+          <rect x="900" y="520" width="185" height="72" rx="8" class="c-mask"/>
+          <rect x="900" y="520" width="185" height="72" rx="8" class="c-backend" data-animate="node" style="--step:8" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(906 526) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="992.5" y="554" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Market-data service</text>
+        <text data-detail="context" x="992.5" y="570" class="t-muted" font-size="10.5" text-anchor="middle">multi-symbol · conflation</text>
+        <text data-detail="fine" x="992.5" y="584" class="t-backend" font-size="7" text-anchor="middle">WS fan-out</text>
+        </g>
+
+        <g id="node-tdengine" data-node-id="tdengine" data-node-label="TDengine" tabindex="0" role="button" aria-label="Focus TDengine, 1s / 1m / 5m bars, Market data plane" aria-pressed="false" data-node-kind="database" data-node-sublabel="1s / 1m / 5m bars" data-node-tag="lab 1 dnode" data-node-context="Market data plane">
+          <title>TDengine · 1s / 1m / 5m bars · Market data plane · lab 1 dnode</title>
+          <rect x="900" y="680" width="120" height="72" rx="8" class="c-mask"/>
+          <rect x="900" y="680" width="120" height="72" rx="8" class="c-database" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(906 686) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="690" y="528" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Snapshot store</text>
-        <text data-detail="context" x="690" y="544" class="t-muted" font-size="9" text-anchor="middle">current.snap</text>
-        <text data-detail="fine" x="690" y="552" class="t-database" font-size="7" text-anchor="middle">atomic replace</text>
+          <text data-node-label="" data-detail-anchor="" x="960" y="714" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">TDengine</text>
+        <text data-detail="context" x="960" y="730" class="t-muted" font-size="10.5" text-anchor="middle">1s / 1m / 5m bars</text>
+        <text data-detail="fine" x="960" y="744" class="t-database" font-size="7" text-anchor="middle">lab 1 dnode</text>
         </g>
 
-        <g id="node-feed" data-node-id="feed" data-node-label="Market-data tap" tabindex="0" role="button" aria-label="Focus Market-data tap, bounded queue · wire v7, Raft node process" aria-pressed="false" data-node-kind="backend" data-node-sublabel="bounded queue · wire v7" data-node-tag="leader-gated" data-node-context="Raft node process">
-          <title>Market-data tap · bounded queue · wire v7 · Raft node process · leader-gated</title>
-          <rect x="800" y="320" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="800" y="320" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:9" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(806 326) scale(0.6875)">
+        <g id="node-manager" data-node-id="manager" data-node-label="Control-plane manager" tabindex="0" role="button" aria-label="Focus Control-plane manager, REST + GUI, Control plane" aria-pressed="false" data-node-kind="backend" data-node-sublabel="REST + GUI" data-node-tag="CRD store" data-node-context="Control plane">
+          <title>Control-plane manager · REST + GUI · Control plane · CRD store</title>
+          <rect x="40" y="40" width="200" height="72" rx="8" class="c-mask"/>
+          <rect x="40" y="40" width="200" height="72" rx="8" class="c-backend" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(46 46) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="860" y="348" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Market-data tap</text>
-        <text data-detail="context" x="860" y="364" class="t-muted" font-size="8.1" text-anchor="middle">bounded queue · wire v7</text>
-        <text data-detail="fine" x="860" y="372" class="t-backend" font-size="7" text-anchor="middle">leader-gated</text>
+          <text data-node-label="" data-detail-anchor="" x="140" y="74" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Control-plane manager</text>
+        <text data-detail="context" x="140" y="90" class="t-muted" font-size="10.5" text-anchor="middle">REST + GUI</text>
+        <text data-detail="fine" x="140" y="104" class="t-backend" font-size="7" text-anchor="middle">CRD store</text>
         </g>
 
-        <g id="node-peers" data-node-id="peers" data-node-label="Raft peers" tabindex="0" role="button" aria-label="Focus Raft peers, gRPC · port + 1000, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="gRPC · port + 1000" data-node-context="Architecture component">
-          <title>Raft peers · gRPC · port + 1000 · Architecture component</title>
-          <rect x="760" y="40" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="760" y="40" width="120" height="60" rx="8" class="c-external" data-animate="node" style="--step:8" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(766 46) scale(0.6875)">
-            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
-            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="820" y="68" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Raft peers</text>
-        <text data-detail="context" x="820" y="84" class="t-muted" font-size="10.3" text-anchor="middle">gRPC · port + 1000</text>
-        </g>
-
-        <g id="node-marketdata" data-node-id="marketdata" data-node-label="Market-data system" tabindex="0" role="button" aria-label="Focus Market-data system, separate process · WS hub, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="separate process · WS hub" data-node-tag="multi-symbol" data-node-context="Architecture component">
-          <title>Market-data system · separate process · WS hub · Architecture component · multi-symbol</title>
-          <rect x="800" y="660" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="800" y="660" width="120" height="60" rx="8" class="c-backend" data-animate="node" style="--step:10" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(806 666) scale(0.6875)">
+        <g id="node-operator" data-node-id="operator" data-node-label="match-operator" tabindex="0" role="button" aria-label="Focus match-operator, reconcile + rollout, Control plane" aria-pressed="false" data-node-kind="backend" data-node-sublabel="reconcile + rollout" data-node-tag="Lease-elected" data-node-context="Control plane">
+          <title>match-operator · reconcile + rollout · Control plane · Lease-elected</title>
+          <rect x="540" y="40" width="149" height="72" rx="8" class="c-mask"/>
+          <rect x="540" y="40" width="149" height="72" rx="8" class="c-backend" data-animate="node" style="--step:11" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(546 46) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="860" y="688" class="t-primary" font-size="10.3" font-weight="600" text-anchor="middle">Market-data system</text>
-        <text data-detail="context" x="860" y="704" class="t-muted" font-size="7.4" text-anchor="middle">separate process · WS hub</text>
-        <text data-detail="fine" x="860" y="712" class="t-backend" font-size="7" text-anchor="middle">multi-symbol</text>
+          <text data-node-label="" data-detail-anchor="" x="614.5" y="74" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">match-operator</text>
+        <text data-detail="context" x="614.5" y="90" class="t-muted" font-size="10.5" text-anchor="middle">reconcile + rollout</text>
+        <text data-detail="fine" x="614.5" y="104" class="t-backend" font-size="7" text-anchor="middle">Lease-elected</text>
         </g>
 
-        <g id="node-wsclients" data-node-id="wsclients" data-node-label="WebSocket clients" tabindex="0" role="button" aria-label="Focus WebSocket clients, market data, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="market data" data-node-context="Architecture component">
-          <title>WebSocket clients · market data · Architecture component</title>
-          <rect x="800" y="820" width="120" height="60" rx="8" class="c-mask"/>
-          <rect x="800" y="820" width="120" height="60" rx="8" class="c-external" data-animate="node" style="--step:11" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(806 826) scale(0.6875)">
-            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
-            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+        <g id="node-crds" data-node-id="crds" data-node-label="CRDs" tabindex="0" role="button" aria-label="Focus CRDs, matching.io/v1, Control plane" aria-pressed="false" data-node-kind="database" data-node-sublabel="matching.io/v1" data-node-tag="9 CRDs" data-node-context="Control plane">
+          <title>CRDs · matching.io/v1 · Control plane · 9 CRDs</title>
+          <rect x="340" y="40" width="120" height="72" rx="8" class="c-mask"/>
+          <rect x="340" y="40" width="120" height="72" rx="8" class="c-database" data-animate="node" style="--step:11" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(346 46) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="860" y="848" class="t-primary" font-size="10.9" font-weight="600" text-anchor="middle">WebSocket clients</text>
-        <text data-detail="context" x="860" y="864" class="t-muted" font-size="10.5" text-anchor="middle">market data</text>
+          <text data-node-label="" data-detail-anchor="" x="400" y="74" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">CRDs</text>
+        <text data-detail="context" x="400" y="90" class="t-muted" font-size="10.5" text-anchor="middle">matching.io/v1</text>
+        <text data-detail="fine" x="400" y="104" class="t-database" font-size="7" text-anchor="middle">9 CRDs</text>
         </g>
 
         <!-- Connection labels -->
-        <g data-detail="context" data-edge-from="clients" data-edge-to="api" data-edge-label="HTTP" data-edge-key="0" data-edge-id="clients-api">
-          <rect x="180" y="330" width="30" height="14" rx="3" class="c-mask"/>
-          <text x="195" y="340" class="t-edge-emphasis" font-size="10" font-weight="500" text-anchor="middle">HTTP</text>
+        <g data-detail="context" data-edge-from="terminal" data-edge-to="bff" data-edge-label="order ticket" data-edge-key="0" data-edge-id="terminal-bff">
+          <rect x="218.2" y="385.1" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="252" y="395.1" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">order ticket</text>
         </g>
-        <g data-detail="context" data-edge-from="console" data-edge-to="api" data-edge-label="actions" data-edge-key="1" data-edge-id="console-api">
-          <rect x="240.39999999999998" y="253" width="43.6" height="14" rx="3" class="c-mask"/>
-          <text x="262.2" y="263" class="t-edge-default" font-size="10" font-weight="500" textLength="39.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">actions</text>
+        <g data-detail="context" data-edge-from="bff" data-edge-to="ledger" data-edge-label="intent · Raft write" data-edge-key="1" data-edge-id="bff-ledger">
+          <rect x="208.79999999999998" y="291" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="259.4" y="301" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">intent · Raft write</text>
         </g>
-        <g data-detail="context" data-edge-from="api" data-edge-to="raft" data-edge-label="writes" data-edge-key="2" data-edge-id="api-raft">
-          <rect x="370.6" y="330" width="38.8" height="14" rx="3" class="c-mask"/>
-          <text x="390" y="340" class="t-edge-default" font-size="10" font-weight="500" textLength="34.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">writes</text>
+        <g data-detail="context" data-edge-from="ledger" data-edge-to="dispatcher" data-edge-label="outbox page + claim" data-edge-key="2" data-edge-id="ledger-dispatcher">
+          <rect x="238.9" y="186.9" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="289.5" y="196.9" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">outbox page + claim</text>
         </g>
-        <g data-detail="context" data-edge-from="raft" data-edge-to="state" data-edge-label="apply" data-edge-key="3" data-edge-id="raft-state">
-          <rect x="573" y="330" width="34" height="14" rx="3" class="c-mask"/>
-          <text x="590" y="340" class="t-edge-default" font-size="10" font-weight="500" text-anchor="middle">apply</text>
+        <g data-detail="context" data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="sole engine write" data-edge-key="3" data-edge-id="dispatcher-engine">
+          <rect x="539.7" y="196" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="585.5" y="206" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="87.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">sole engine write</text>
         </g>
-        <g data-detail="context" data-edge-from="raft" data-edge-to="wal" data-edge-label="append + fsync" data-edge-key="4" data-edge-id="raft-wal">
-          <rect x="406.79999999999995" y="433" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="445.4" y="443" class="t-edge-default" font-size="10" font-weight="500" textLength="73.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">append + fsync</text>
+        <g data-detail="context" data-edge-from="engine" data-edge-to="ingestor" data-edge-label="StreamEvents" data-edge-key="4" data-edge-id="engine-ingestor">
+          <rect x="649.4000000000001" y="379" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="683.2" y="389" class="t-edge-dashed" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">StreamEvents</text>
         </g>
-        <g data-detail="context" data-edge-from="state" data-edge-to="snapshot" data-edge-label="build / install" data-edge-key="5" data-edge-id="state-snapshot">
-          <rect x="602" y="433" width="82" height="14" rx="3" class="c-mask"/>
-          <text x="643" y="443" class="t-edge-default" font-size="10" font-weight="500" textLength="78" lengthAdjust="spacingAndGlyphs" text-anchor="middle">build / install</text>
+        <g data-detail="context" data-edge-from="ingestor" data-edge-to="ledger" data-edge-label="settle page · Raft write" data-edge-key="5" data-edge-id="ingestor-ledger">
+          <rect x="297.4" y="536" width="125.19999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="360" y="546" class="t-edge-dashed" font-size="10" font-weight="500" textLength="121.19999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">settle page · Raft write</text>
         </g>
-        <g data-detail="context" data-edge-from="raft" data-edge-to="grpc" data-edge-label="replicate" data-edge-key="6" data-edge-id="raft-grpc">
-          <rect x="463.4" y="300" width="53.199999999999996" height="14" rx="3" class="c-mask"/>
-          <text x="490" y="310" class="t-edge-default" font-size="10" font-weight="500" textLength="49.199999999999996" lengthAdjust="spacingAndGlyphs" text-anchor="middle">replicate</text>
+        <g data-detail="context" data-edge-from="engine" data-edge-to="aeron" data-edge-label="depth / trade frames" data-edge-key="6" data-edge-id="engine-aeron">
+          <rect x="792" y="356" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="845" y="366" class="t-edge-dashed" font-size="10" font-weight="500" textLength="102" lengthAdjust="spacingAndGlyphs" text-anchor="middle">depth / trade frames</text>
         </g>
-        <g data-detail="context" data-edge-from="grpc" data-edge-to="peers" data-edge-label="AppendStream" data-edge-key="7" data-edge-id="grpc-peers">
-          <rect x="742.2" y="108" width="67.6" height="14" rx="3" class="c-mask"/>
-          <text x="776" y="118" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">AppendStream</text>
+        <g data-detail="context" data-edge-from="aeron" data-edge-to="mds" data-edge-label="Aeron / NATS" data-edge-key="7" data-edge-id="aeron-mds">
+          <rect x="925.9000000000001" y="469" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="959.7" y="479" class="t-edge-dashed" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">Aeron / NATS</text>
         </g>
-        <g data-detail="context" data-edge-from="state" data-edge-to="feed" data-edge-label="tap" data-edge-key="8" data-edge-id="state-feed">
-          <rect x="760" y="330" width="30" height="14" rx="3" class="c-mask"/>
-          <text x="775" y="340" class="t-edge-dashed" font-size="10" font-weight="500" text-anchor="middle">tap</text>
+        <g data-detail="context" data-edge-from="mds" data-edge-to="terminal" data-edge-label="WS book / trade / kline" data-edge-key="8" data-edge-id="mds-terminal">
+          <rect x="493.55" y="476" width="120.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="553.75" y="486" class="t-edge-dashed" font-size="10" font-weight="500" textLength="116.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">WS book / trade / kline</text>
         </g>
-        <g data-detail="context" data-edge-from="feed" data-edge-to="marketdata" data-edge-label="Aeron" data-edge-key="9" data-edge-id="feed-marketdata">
-          <rect x="820" y="513" width="34" height="14" rx="3" class="c-mask"/>
-          <text x="837" y="523" class="t-edge-dashed" font-size="10" font-weight="500" text-anchor="middle">Aeron</text>
+        <g data-detail="context" data-edge-from="mds" data-edge-to="tdengine" data-edge-label="bars · Lease writer" data-edge-key="9" data-edge-id="mds-tdengine">
+          <rect x="885.3" y="629" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="935.9" y="639" class="t-edge-dashed" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">bars · Lease writer</text>
         </g>
-        <g data-detail="context" data-edge-from="marketdata" data-edge-to="wsclients" data-edge-label="WebSocket" data-edge-key="10" data-edge-id="marketdata-wsclients">
-          <rect x="800.8" y="763" width="53.199999999999996" height="14" rx="3" class="c-mask"/>
-          <text x="827.4" y="773" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="49.199999999999996" lengthAdjust="spacingAndGlyphs" text-anchor="middle">WebSocket</text>
+        <g data-detail="context" data-edge-from="manager" data-edge-to="crds" data-edge-label="write desired state" data-edge-key="10" data-edge-id="manager-crds">
+          <rect x="239.4" y="56" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="290" y="66" class="t-edge-default" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">write desired state</text>
         </g>
-        <g data-detail="context" data-edge-from="eventsbridge" data-edge-to="api" data-edge-label="long-poll /events" data-edge-key="11" data-edge-id="eventsbridge-api">
-          <rect x="234.2" y="640" width="91.6" height="14" rx="3" class="c-mask"/>
-          <text x="280" y="650" class="t-edge-dashed" font-size="10" font-weight="500" textLength="87.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">long-poll /events</text>
+        <g data-detail="context" data-edge-from="operator" data-edge-to="crds" data-edge-label="watch" data-edge-key="11" data-edge-id="operator-crds">
+          <rect x="483" y="56" width="34" height="14" rx="3" class="c-mask"/>
+          <text x="500" y="66" class="t-edge-default" font-size="10" font-weight="500" text-anchor="middle">watch</text>
+        </g>
+        <g data-detail="context" data-edge-from="operator" data-edge-to="engine" data-edge-label="deploy + init + configure" data-edge-key="12" data-edge-id="operator-engine">
+          <rect x="662" y="139" width="130" height="14" rx="3" class="c-mask"/>
+          <text x="727" y="149" class="t-edge-dashed" font-size="10" font-weight="500" textLength="126" lengthAdjust="spacingAndGlyphs" text-anchor="middle">deploy + init + configure</text>
+        </g>
+        <g data-detail="context" data-edge-from="operator" data-edge-to="ledger" data-edge-label="deploy + membership" data-edge-key="13" data-edge-id="operator-ledger">
+          <rect x="317.9" y="126" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="368.5" y="136" class="t-edge-dashed" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">deploy + membership</text>
+        </g>
+        <g data-detail="context" data-edge-from="engine" data-edge-to="engine_state" data-edge-label="apply" data-edge-key="14" data-edge-id="engine-state">
+          <rect x="836" y="189" width="34" height="14" rx="3" class="c-mask"/>
+          <text x="853" y="199" class="t-edge-default" font-size="10" font-weight="500" text-anchor="middle">apply</text>
         </g>
 
         <!-- Boundary labels (foreground masks keep routes out of titles) -->
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="Raft node process">
-          <rect data-graph-role="structural-frame-label-mask" x="206" y="120" width="101.8" height="16" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="210" y="133" class="t-cloud" font-size="9" font-weight="600">Raft node process</text>
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="Control plane">
+          <rect data-graph-role="structural-frame-label-mask" x="26" y="20" width="80.2" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="30" y="33" class="t-cloud" font-size="9" font-weight="600">Control plane</text>
+        </g>
+
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="Ledger Raft group · 3 voters">
+          <rect data-graph-role="structural-frame-label-mask" x="28" y="160" width="161.2" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="32" y="173" class="t-cloud" font-size="9" font-weight="600">Ledger Raft group · 3 voters</text>
+        </g>
+
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="2" data-composition-frame-kind="region" data-composition-frame-label="Symbol Raft group · 3–4 voters">
+          <rect data-graph-role="structural-frame-label-mask" x="664" y="160" width="172" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="668" y="173" class="t-cloud" font-size="9" font-weight="600">Symbol Raft group · 3–4 voters</text>
+        </g>
+
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="3" data-composition-frame-kind="region" data-composition-frame-label="Market data plane">
+          <rect data-graph-role="structural-frame-label-mask" x="888" y="340" width="101.8" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="892" y="353" class="t-cloud" font-size="9" font-weight="600">Market data plane</text>
         </g>
 
         <!-- Legend -->
         <g data-legend="" data-legend-bridge="">
-          <text x="40" y="912" class="t-primary" font-size="12" font-weight="650">Legend</text>
-          <g data-legend-semantic-kind="frontend" data-legend-kind="frontend" data-legend-label="Frontend" data-legend-x="40" data-legend-baseline="932" data-legend-width="93">
-            <rect x="40" y="923" width="16" height="10" rx="2.5" class="c-frontend" stroke-width="1"/>
-            <text x="62" y="932" class="t-muted" font-size="10" font-weight="500">Frontend</text>
+          <text x="40" y="804" class="t-primary" font-size="12" font-weight="650">Legend</text>
+          <g data-legend-semantic-kind="frontend" data-legend-kind="frontend" data-legend-label="Frontend" data-legend-x="40" data-legend-baseline="824" data-legend-width="93">
+            <rect x="40" y="815" width="16" height="10" rx="2.5" class="c-frontend" stroke-width="1"/>
+            <text x="62" y="824" class="t-muted" font-size="10" font-weight="500">Frontend</text>
           </g>
-          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="155" data-legend-baseline="932" data-legend-width="87">
-            <rect x="155" y="923" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
-            <text x="177" y="932" class="t-muted" font-size="10" font-weight="500">Backend</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="155" data-legend-baseline="824" data-legend-width="87">
+            <rect x="155" y="815" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="177" y="824" class="t-muted" font-size="10" font-weight="500">Backend</text>
           </g>
-          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="264" data-legend-baseline="932" data-legend-width="93">
-            <rect x="264" y="923" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
-            <text x="286" y="932" class="t-muted" font-size="10" font-weight="500">Database</text>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="264" data-legend-baseline="824" data-legend-width="93">
+            <rect x="264" y="815" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="286" y="824" class="t-muted" font-size="10" font-weight="500">Database</text>
           </g>
-          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="External" data-legend-x="379" data-legend-baseline="932" data-legend-width="93">
-            <rect x="379" y="923" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
-            <text x="401" y="932" class="t-muted" font-size="10" font-weight="500">External</text>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="Message bus" data-legend-x="379" data-legend-baseline="824" data-legend-width="112">
+            <rect x="379" y="815" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="401" y="824" class="t-muted" font-size="10" font-weight="500">Message bus</text>
           </g>
         </g>
       </svg>
@@ -6806,52 +6855,41 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     <div class="cards">
       <div class="card">
         <div class="card-header">
-          <div class="card-dot cyan"></div>
-          <h3>Replication</h3>
+          <div class="card-dot rose"></div>
+          <h3>HA failure domains</h3>
         </div>
         <ul>
-          <li>OpenRaft stream_append pipelines entries over gRPC</li>
-          <li>Learners install chunked full_snapshot transfers</li>
-          <li>Pre-Vote and leadership transfer are explicit RPCs</li>
-          <li>Leader-consistent reads default to local lease; read_index forces a quorum round</li>
-          <li>Follower-linearizable reads use gRPC ReadLinearizable/GetLinearizer; EventService streams event pages from a follower after a leader anchor.</li>
-        </ul>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div class="card-dot emerald"></div>
-          <h3>Durability</h3>
-        </div>
-        <ul>
-          <li>Segmented WAL with one fsync per append batch</li>
-          <li>Atomic snapshot plus WAL-tail recovery</li>
-          <li>One symbol per process/cluster</li>
-          <li>Match results leave apply through the sink and the replicated event window</li>
+          <li>Engine: a release that crosses wire/snapshot versions is stop-the-world — no mixed-version Raft group.</li>
+          <li>Ledger: one 3-voter group carries every account, hold and outbox record; quorum is 2.</li>
+          <li>Engine writes: the dispatcher is the only writer; a dead lease holder stalls dispatch for up to 30 s, and only one replica is deployed.</li>
+          <li>Market data: leader-only best effort — overflow emits GAP and failover resets depth.</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div class="card-dot amber"></div>
-          <h3>Market data</h3>
+          <h3>Hot-path bottlenecks</h3>
         </div>
         <ul>
-          <li>Leader-gated tap feeds JSONL, NATS or Aeron on wire v7</li>
-          <li>Standalone multi-symbol service serves Binance-style streams</li>
-          <li>Optional demo order desk and events bridge are separate processes</li>
+          <li>A place waits on ledger intent, then the dispatcher&#39;s engine write, then a batched settlement page.</li>
+          <li>Ledger-only entry adds an outbox poll and lease claim before the engine sees the order.</li>
+          <li>One Raft leader and one apply lane per symbol; batches amortize, they do not parallelize it.</li>
+          <li>The ledger is a shared shard: holds, outbox and settlement all serialize there.</li>
+          <li>WAL fsync is off by default; the no-fsync profile also requires a 4-voter membership.</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <div class="card-dot rose"></div>
-          <h3>Trust boundary</h3>
+          <div class="card-dot cyan"></div>
+          <h3>Scale-out and reads</h3>
         </div>
         <ul>
-          <li>HTTP and gRPC are plaintext by design</li>
-          <li>Deploy on loopback or a trusted private network</li>
-          <li>Gateway owns TLS and client authentication</li>
+          <li>Scale-out unit is the symbol: one Raft group, one book and one WAL per symbol process.</li>
+          <li>Followers serve lease or read-index reads; writes still funnel to the symbol leader.</li>
+          <li>History is a separate plane: one Lease-guarded writer per symbol; lab TDengine is 1 dnode.</li>
+          <li>Control plane is off the hot path: operator loss stops rolls, not matching.</li>
         </ul>
       </div>
     </div>

@@ -5,6 +5,16 @@
 资产与冻结。六项目总览、演示、Kubernetes 控制平面、安全边界和性能总表见
 [根 README](../README_CN.md)。
 
+## 🏗️ 架构
+
+<p align="center">
+  <a href="../docs/matchengine-raft-architecture.html"><img src="../docs/matchengine-raft-architecture.png" alt="matchengine-raft 总体架构" width="1000"></a>
+</p>
+
+总体架构：订单入口只写 ledger，**Outbox dispatcher** 是唯一的引擎写入者；**Symbol engine** 是右侧的
+Raft group，每个 symbol 一个进程。可交互、带源码引用的
+[架构图](../docs/matchengine-raft-architecture.html) 还展示了 ledger、订单系统和行情数据平面。
+
 ## 🚀 构建与运行
 
 需要 Rust 1.89+（edition 2024）。构建脚本自带 `protoc`，无需系统安装。

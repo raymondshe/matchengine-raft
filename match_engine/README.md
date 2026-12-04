@@ -6,6 +6,17 @@ balance-agnostic: the separate [`ledger/`](../ledger/README.md) service owns bal
 See the [root README](../README.md) for the six-project overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
+## 🏗️ Architecture
+
+<p align="center">
+  <a href="../docs/matchengine-raft-architecture.html"><img src="../docs/matchengine-raft-architecture.png" alt="matchengine-raft overall architecture" width="1000"></a>
+</p>
+
+The overall architecture: order entry is ledger-only; the **Outbox dispatcher** is the sole engine
+writer; the **Symbol engine** is the Raft group on the right, one symbol per process. The
+[interactive architecture diagram](../docs/matchengine-raft-architecture.html) is source-linked and
+also shows the ledger, order-desk and market-data planes.
+
 ## 🚀 Build and run
 
 Rust 1.89 or later is required (edition 2024). `protoc` is not required: the build script vendors it.
