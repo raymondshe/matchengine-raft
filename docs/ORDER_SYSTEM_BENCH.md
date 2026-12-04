@@ -452,8 +452,10 @@ throughput is close to the durable baseline in the longer 2,000-request run
 concurrent writers, so removing the wait mainly helps latency, not the C=8
 plateau. The 2 ms setting also beats 10 ms on this host (2 ms is below the
 ~4.9 ms fsync cost, so the worker runs continuously; 10 ms measured noisier and
-slower at C=32/64). The lab therefore uses `walFsyncMs: 2`; production cells
-should keep every-append fsync until a durability budget is agreed.
+slower at C=32/64). The lab used `walFsyncMs: 2` for this comparison and then
+went back to the durable every-append default (removing the field restores it)
+once the submit coalescer made one entry cover many placements. Production
+cells should keep every-append fsync until a durability budget is agreed.
 
 The C=32/64 collapse is unchanged by fsync mode, which points at the one-entry
 per order write path rather than the disk. That is what
@@ -472,16 +474,64 @@ sequence. The dispatcher now sends `BindAndFinish` for a no-fill terminal event
 (ledger `arm64-v34`); the post-fix check resolved **20 of 20** IOC orders as
 `cancelled` (execution p50 344 ms, p95 440 ms) with no stuck holds.
 
+## In-cluster placement after submit coalescing (2026-12-04)
+
+The ingress curves above measured the proxy as much as the BFF: the single
+ingress-nginx controller had a 100m CPU request and served a trivial
+`GET /api/v3/time` at 813 rps (C=1) but only 275 rps at C=32 while its request
+latency grew to 72 ms. The controller now requests one CPU
+(`k8s_control_plane/deploy/ingress-nginx.yaml`), but the honest placement
+measurement uses an in-cluster generator and bypasses the proxy hop.
+
+Method: `fortio load` in a `fortio/fortio` pod in `match-eu-1`, 10 s per step,
+keep-alive, `POST http://<orders ClusterIP>:24300/demo/api/orders` with
+`X-Demo-Action: submit`, IOC buy at 1.2 for user 9001 / target `eurusd`.
+Ledger `matchengine-ledger:arm64-v38`, wire 6, every-append fsync (durable
+default), three voters, one BFF replica (1 CPU limit).
+
+| Concurrency | Orders/s | p50 ms | p99 ms |
+|---:|---:|---:|---:|
+| 1 | 220 | 3.0 | 25.0 |
+| 8 | 844 | 6.7 | 43.9 |
+| 32 | 2,795 | 7.7 | 58.6 |
+| 64 | 4,244 | 8.6 | 74.9 |
+| 128 | 6,752 | 13.5 | 74.1 |
+| 128, 20 s (HPA scaled to 2 replicas) | **8,907** | — | — |
+
+Every response was `202` with `state: pending_submit`. This is the placement
+contract: the ledger commits the durable reservation and the dispatcher owns
+execution. The earlier every-append baseline through the ingress was 33 / 241 /
+129 / 114 orders/s at C=1/8/32/64, so the curve is now bounded by the BFF and
+the ledger write path rather than the proxy.
+
+What each placement still costs: one engine gRPC `Read("symbol_config")` to a
+follower (the BFF caches nothing), one ledger `PlaceIntent` submit (coalesced
+with other in-flight submits by the ledger API into one Raft entry), and the
+HTTP response. The BFF pods stay around 100m CPU at C=64 and the HPA doubles
+the aggregate rate, so the next placement win is either caching the immutable
+symbol config in the BFF or adding replicas.
+
+The 128-concurrency burst created ~180k intents faster than the dispatcher
+could execute them, which exposed and fixed the quarantine policy described in
+[`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md#quarantine-must-not-punish-a-burst).
+Execution is still one engine write and one ledger bind per outbox record; that
+is the next slice.
+
 ## Still open
 
 - **Single-order place + bind collapse.** The engine assigns the order sequence
   during apply, so one ledger command cannot both reserve and record it without
   an engine-side preallocation or an optimistic sequence. The batch endpoint is
   the current amortized path: one engine entry and one ledger bind per batch.
-- **Batch the reservation.** Batch entry still issues one `PlaceIntent` per
-  order (64 concurrent calls per 64-order batch); the engine write and bind are
-  batched. A batched `PlaceIntent`/`PlaceIntents` command is the next ledger
-  write reduction.
+- **Batch the reservation.** Batch entry still issues one `PlaceIntent` RPC per
+  order (64 concurrent calls per 64-order batch); the ledger API's submit
+  coalescer merges them into one Raft `Batch` entry, and the engine write and
+  bind are batched. A client-side `PlaceIntents` RPC would remove the remaining
+  per-call RPC overhead.
+- **Dispatcher batching.** Execution is still one engine write and one ledger
+  bind per outbox record. Coalescing a claimed page into one engine `Batch` and
+  one `BindOrders` entry is the next reduction
+  ([`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md)).
 - **Terminal-order retention.** `ApplyEngineEvents` still clones the ledger state
   for page atomicity; the outbox cap reduces that state, but pruning terminal
   orders needs a snapshot-version migration or a tombstone design. The single
@@ -490,8 +540,9 @@ sequence. The dispatcher now sends `BindAndFinish` for a no-fill terminal event
   would complete the symmetric batch lifecycle.
 - **Fsync mode.** `--wal-sync=false` is available but remains an explicit
   durability decision; the lab keeps durable writes.
-- **BFF worker/CPU tuning.** The knob exists; the lab keeps the default until a
-  re-benchmark shows the BFF is the limiting tier.
+- **BFF worker/CPU tuning.** The BFF is now the placement tier: the HPA doubling
+  the replica count nearly doubles aggregate throughput, and the per-request
+  `symbol_config` read is the next thing to cache or batch.
 
 ## Caveats
 

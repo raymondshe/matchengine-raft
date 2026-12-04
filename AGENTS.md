@@ -15,9 +15,14 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
   `cargo bench --bench wire` run from that directory. It pins
   `openraft`/`openraft-rt`/`openraft-rt-tokio`/`openraft-legacy` to `=0.10.2`. The wire envelope
-  is 5 and snapshots are 6 (v5/v4 snapshots still load); the new
-  `QuarantineOutbox`/`SetTargetStatus`/`ClaimOutbox` commands and the `OutboxClaimed` response are
-  appended variants, so roll workers off, upgrade every voter, then start workers.
+  is 6 and snapshots are 6 (v5/v4 snapshots still load); the new
+  `QuarantineOutbox`/`SetTargetStatus`/`ClaimOutbox`/`Batch` commands and the `OutboxClaimed`
+  response are appended variants, so roll workers off, upgrade every voter, then start workers.
+  `Batch` is the API submit coalescer: `Submit` enqueues into a bounded channel and a writer task
+  drains up to 128 already-queued commands into one `client_write`, so one WAL append/fsync covers
+  many placements; apply recurses so every sub-command keeps its own sequence and the server
+  returns the per-command response (`ledger_submit_batches`/`ledger_submit_commands` on
+  `/metrics`). Only a new leader writes a `Batch`, so a followers-first roll is safe.
   `ApplyEngineEvents`/`SettleBatch` carry the ingestion and clearing batches; `GetOrder`,
   `GetOrderBySequence`, `GetCursor` and `PendingOutbox` are local queries, while `ClaimOutbox` is a
   replicated write whose lease is stored in snapshot v6. The standalone `ingestor`
@@ -32,7 +37,9 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   Unbound lifecycle events are ignored; a fill for an unbound sequence blocks. `dispatcher` is the outbox recovery
   worker and shares deterministic engine cancel/amend keys with the inline BFF dispatcher, so a
   duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
-  quarantined (`QuarantineOutbox`) with the order `Unknown` and the hold retained. The dispatcher
+  quarantined (`QuarantineOutbox`) only after an earlier claim (the replicated `attempts` count),
+  with the order `Unknown` and the hold retained — a record merely queued behind a placement burst
+  is dispatched normally instead of destroyed. The dispatcher
   also compares each ledger cursor with the engine's retained window every
   `--retention-interval-ms` and closes a stale target even when the ingestor is stopped. The
   ingestor ignores a stale rejection for a terminal order

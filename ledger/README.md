@@ -302,10 +302,12 @@ The node binary fsyncs the WAL on every append by default (`--wal-sync true`).
 writes but fsyncs the active segment every N ms on a background task: placement
 no longer waits for a disk flush and the crash window is bounded to N ms.
 `--wal-sync false` disables fsync entirely and is only for a deliberately
-non-durable lab run. The lab `LedgerService` uses `walFsyncMs: 2`; production
-cells should omit it. Measured on the OrbStack lab: it raised single-client
-placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8 from 241 to
-465 orders/s in the short sweep, with no CPU throttling (see
+non-durable lab run. Removing `walFsyncMs` restores the durable default; the lab
+now runs the durable default, and the server-side submit coalescer (wire 6
+`Batch`) amortises one fsync over every command that queued while a write was in
+flight. Measured before the coalescer on the OrbStack lab, the 2 ms mode raised
+single-client placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8
+from 241 to 465 orders/s in the short sweep, with no CPU throttling (see
 `docs/ORDER_SYSTEM_BENCH.md`).
 
 ## Kubernetes lab deployment
@@ -416,9 +418,15 @@ response. The local baseline is recorded in the implementation doc §8.4.
 
 ## Compatibility
 
-The wire envelope is now 5 and snapshots are v6 (v5/v4 snapshots still load). The new
-`ClaimOutbox` command and `OutboxClaimed` response carry the replicated dispatcher lease, so roll
-workers off, upgrade every voter, then start workers. Snapshot v6 adds the replicated outbox leases;
+The wire envelope is now 6 and snapshots are v6 (v5/v4 snapshots still load). The new
+`Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command and
+a writer task drains up to 128 already-queued commands into one `client_write`, returning the
+per-command response. Apply recurses through the normal path, so every sub-command keeps its own
+sequence. Only a new leader writes a `Batch`, so roll workers off, upgrade every voter, then start
+workers. The earlier `ClaimOutbox` command and `OutboxClaimed` response carry the replicated
+dispatcher lease; `ClaimOutbox` also increments the record's replicated `attempts` count, which
+gates quarantine (a record is only quarantined after an earlier claim). Snapshot v6 adds the
+replicated outbox leases;
 v5 adds the quarantined outbox state and the replicated target gate. The recovery slice added the
 complete engine order payload to the intent, so a data directory written by the version-3 ingestion
 slice is rejected. Wipe the ledger `--data-dir` when moving a development node across this change.

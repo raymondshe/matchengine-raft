@@ -218,7 +218,7 @@ optional umbrellas.
 
 **#41 — ledger performance (P2)**
 - **#41a (open)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Done when batch apply no longer clones the full state.
-- **#41b (open)** — Batched `PlaceIntent`/`SubmitBatch` and batch cancel. Done when batch entry keeps one Raft entry per batch.
+- **#41b (in progress)** — Server-side submit coalescing is implemented (wire 6 `Batch`: concurrent `Submit`s share one Raft entry, 64-way test in `tests/submit_batch.rs`, counters `ledger_submit_batches`/`ledger_submit_commands`). Remaining: a client-side `PlaceIntents`/`SubmitBatch` RPC, batch cancel, and dispatcher-side engine `Batch`/`BindOrders` coalescing. Done when batch entry keeps one Raft entry per batch on both the placement and execution paths.
 - **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
 - **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`.
 

@@ -1,6 +1,7 @@
 # Queue-of-queues batching for the dispatcher and ingestor
 
-Status: **design, not implemented** (2026-12-04).
+Status: **submit coalescing implemented (2026-12-04, ledger wire 6); dispatcher and ingestor
+batching remain design.**
 
 ## Context
 
@@ -37,6 +38,91 @@ the serialized dispatcher still cap the system far below the engine's batch
 capacity (227k orders/s for 128-order batches in the four-node benchmark). The
 next limiting factor is **one Raft entry per unit of work**, on both workers.
 
+Those placement numbers predate the submit coalescer and the ingress-controller
+CPU fix below; they are kept as the v35 baseline.
+
+## Implemented: server-side submit coalescing (2026-12-04)
+
+The first slice needed no BFF or API-contract change: coalesce inside the ledger
+API's `Submit` handler.
+
+- `Submit` decodes the command and sends it over a bounded 4,096-slot `mpsc` to
+  one writer task per node (`ledger/src/submit.rs`). The handler awaits its own
+  oneshot reply, so a client still gets exactly its command's response.
+- The writer drains up to `MAX_BATCH_COMMANDS = 128` **already-queued** commands
+  and issues one `client_write(LedgerCommand::Batch { commands })`. It never
+  waits to fill a batch: under light load the batch is the one command that
+  arrived, so there is no added latency.
+- A weight budget of 256 keeps bulk commands (event pages, binds) out of a
+  placement batch: only light commands coalesce, so one huge `ApplyEngineEvents`
+  entry cannot crowd out placements or vice versa.
+- `Batch` apply recurses through `LedgerState::apply`, so every sub-command
+  consumes its own sequence and produces its own response; the wrapper consumes
+  none. `LedgerResponse.batch` carries the per-command responses and the gRPC
+  server returns the sub-response, so clients never see the wrapper.
+- Wire envelope 6 appends `Batch`; snapshot 6 is unchanged. Only a new leader
+  writes a `Batch`, so a followers-first rolling upgrade is safe.
+- `/metrics` exposes `ledger_submit_batches` and `ledger_submit_commands` on the
+  serving node (the leader's counters are the ones that matter).
+
+Tests: `state::tests::batch_applies_each_command_with_its_own_sequence` and
+`tests/submit_batch.rs::concurrent_placements_coalesce_and_keep_their_own_response`
+(64 concurrent durable placements coalesce into fewer than 16 entries and every
+caller keeps its own sequence and response).
+
+Measured on the OrbStack lab with every-append fsync (durable default), live
+gRPC `PlaceIntent`, one leader pod:
+
+| Concurrency | Before | After |
+|---:|---:|---:|
+| 1 | 63.7 /s | 61.6 /s |
+| 8 | 1,917 /s | 1,889 /s |
+| 32 | 5,110 /s | 5,047 /s |
+| 64 | 6,945 /s | **8,010 /s (+15%)** |
+
+Below C=32 the per-entry fsync serializes the writer, so coalescing cannot help
+there; the gain appears once the queue is deep enough to fill a batch. That is
+the expected shape: this slice removes the *entry count* limit, not the fsync
+limit.
+
+End-to-end BFF placement, measured in-cluster with `fortio` against the `orders`
+Service ClusterIP (10 s, keep-alive, `X-Demo-Action: submit`, IOC buy 1.2, one
+BFF replica unless noted):
+
+| Concurrency | Orders/s |
+|---:|---:|
+| 1 | 220 |
+| 8 | 844 |
+| 32 | 2,795 |
+| 64 | 4,244 |
+| 128 | 6,752 |
+| 128, two BFF replicas (HPA) | **8,907** |
+
+These are not comparable to the earlier ingress numbers in
+[`ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md): the single ingress-nginx
+controller had a 100m CPU request and capped even a trivial `GET /api/v3/time`
+at ~800 rps, then degraded to ~275 rps at C=32. The controller now requests one
+CPU, and the in-cluster generator bypasses the proxy hop. The BFF remains the
+next tier: it reads `symbol_config` from the engine per placement, and the HPA
+doubling the replica count nearly doubles the aggregate rate.
+
+### Quarantine must not punish a burst
+
+The burst exposed a dispatcher policy bug: a record was quarantined when its
+ledger sequence fell 100k behind the head, but a placement burst pushes *every*
+healthy queued record past that window. The v37 dispatcher marked ~325k
+never-dispatched intents `Unknown` and retained their holds.
+
+A record is now quarantined only when the replicated `attempts` count shows an
+earlier claim (`ClaimOutbox` increments it), i.e. a dispatcher may already have
+written to the engine and the dedupe key may have been evicted. A first claim
+dispatches normally no matter how far behind the head the record is. The claim
+count lives in snapshot v6, so a dispatcher restart keeps the evidence; the
+engine submission lookup still recovers a retained write before quarantining.
+`tests/dispatch_e2e.rs` covers both sides: a pre-claimed stale record is
+quarantined after a definite lookup miss, and a never-claimed stale record still
+reaches the engine.
+
 ## Problem
 
 When the producer (BFF intents, engine events) outruns the Raft write path, the
@@ -65,8 +151,10 @@ That has three costs:
 - Preserve per-target FIFO ordering, at-least-once delivery and exactly-once
   effects (idempotency keys + idempotent ledger commands).
 - Keep batch size, age and memory bounded and observable.
-- Require **no wire change**: the engine `Batch` and ledger `BindOrders` /
-  `ApplyEngineEvents` commands already exist.
+- Require no wire change **for the dispatcher and ingestor slices**: the engine
+  `Batch` and ledger `BindOrders` / `ApplyEngineEvents` commands already exist.
+  (The submit coalescer, the first implemented slice, appended `Batch` as wire
+  envelope 6.)
 
 ## Non-goals
 
@@ -290,6 +378,8 @@ lane depth and last flush age per target.
 
 ### Rollout
 
+0. **Submit coalescing (done, wire 6).** The ledger API batches already-queued
+   `Submit` commands into one `Batch` entry. No BFF change.
 1. **Dispatcher batch (no protocol change).** Add `--batch-max` / `--flush-ms`
    with defaults `1` / `0` (off). Enable in the lab, compare entries/order and
    execution latency.
@@ -311,5 +401,7 @@ rule.
   share a leader? No: the engine `Batch` is single-symbol; keep per-target.
 - Does `BindOrders` need a size cap at the command level (currently the BFF
   sends 64)? Set 128 to match the engine batch.
-- Is the C=32/64 placement collapse a ledger-client queue issue rather than a
-  write-size issue? Measure with batches before adding more queues.
+- The C=32/64 placement collapse was two things: the starved single ingress
+  controller and the per-entry WAL fsync. Direct in-cluster placement now
+  scales to 6,752 orders/s at C=128 on one BFF replica. The remaining placement
+  cost is the per-order `symbol_config` read and the BFF's own CPU.
