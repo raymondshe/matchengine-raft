@@ -21,10 +21,10 @@ metadata:
     matching.io/cell: eu-1
 spec:
   cell: eu-1
-  image: matchengine-ledger:arm64-v27
+  image: matchengine-ledger:arm64-v35
   release:
-    wireVersion: 4
-    snapshotVersion: 5
+    wireVersion: 5
+    snapshotVersion: 6
   replicas: 3
   storage:
     className: local-path
@@ -62,6 +62,10 @@ spec:
     dispatcher: true
     ingestorMaxReplicas: 3
     ingestorCpuPercent: 70
+  # Lab-only speed profile: fsync the ledger WAL every 2 ms instead of on
+  # every append, which bounds the crash window and removes the per-append
+  # fsync wait from placement. Omit it for durable production cells.
+  walFsyncMs: 2
   resources:
     requests:
       cpu: 200m

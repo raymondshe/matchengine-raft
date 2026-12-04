@@ -1,0 +1,315 @@
+# Queue-of-queues batching for the dispatcher and ingestor
+
+Status: **design, not implemented** (2026-12-04).
+
+## Context
+
+Order entry is ledger-only: the BFF commits `PlaceIntent` and returns `202`; the
+ledger dispatcher is the sole engine writer, and the ledger ingestor applies the
+engine event stream back into the ledger. Both workers currently pay a Raft
+entry (and a ledger event-apply) per unit of work:
+
+- **Dispatcher**: `ClaimOutbox` returns a page of up to 128 records, then
+  `run_once` does `for record in records { dispatch_one(record).await }` — one
+  engine write **and** one `BindOrder` Raft entry per record, strictly serial.
+- **Ingestor**: one `ApplyEngineEvents` Raft entry per engine event page (up to
+  1,000 events). The state machine clones its state per page for atomicity, so
+  page count, not event count, drives the cost.
+
+The engine already accepts `MatchEngineRequest::Batch { requests }` (1–128
+non-nested requests, one Raft entry, one WAL append/fsync, per-item responses
+and continuous event ordinals). The ledger already has `BindOrders { engine_id,
+binds }` (one Raft entry, pre-validated). The batch endpoint used both before
+ledger-only entry; the background workers never adopted them.
+
+Measured in the OrbStack lab (2026-12-04, ledger `arm64-v35`):
+
+| Path | Current |
+|---|---|
+| Placement (intent-only, C=1) | 2.0 ms p50 / ~320 orders/s |
+| Placement (intent-only, C=8) | 14.6 ms p50 / 465 orders/s |
+| Placement (intent-only, C=32) | 89 ms p50 / 231 orders/s |
+| Execution, 20 IOC (202 → terminal) | 344 ms p50 |
+| Ledger WAL fsync | 4.9 ms every append / 0.8 ms none |
+
+`walFsyncMs: 2` removed the per-request fsync wait, but the C=32/64 curve and
+the serialized dispatcher still cap the system far below the engine's batch
+capacity (227k orders/s for 128-order batches in the four-node benchmark). The
+next limiting factor is **one Raft entry per unit of work**, on both workers.
+
+## Problem
+
+When the producer (BFF intents, engine events) outruns the Raft write path, the
+queue between them is implicit and serial:
+
+```
+producer ──► (unbounded growth or backpressure) ──► one Raft entry per item
+```
+
+That has three costs:
+
+1. **Fixed cost per entry.** Each entry pays a Raft round trip, an append (and,
+   with durable fsync, a flush) and a state-machine apply. Small entries waste
+   all three.
+2. **No coalescing under load.** More concurrency means more entries, not
+   bigger ones, so throughput saturates and latency queues linearly.
+3. **Head-of-line blocking across targets.** One slow target delays every other
+   target's work in the same serial loop.
+
+## Goals
+
+- Coalesce ready work into bounded batches so one Raft entry covers many orders
+  or events.
+- Decouple producers from the writer with explicit, bounded queues and real
+  backpressure — never drop order/event data.
+- Preserve per-target FIFO ordering, at-least-once delivery and exactly-once
+  effects (idempotency keys + idempotent ledger commands).
+- Keep batch size, age and memory bounded and observable.
+- Require **no wire change**: the engine `Batch` and ledger `BindOrders` /
+  `ApplyEngineEvents` commands already exist.
+
+## Non-goals
+
+- Changing the BFF's placement contract (it stays `PlaceIntent` + `202`).
+- Multi-symbol batching: a target is one symbol, and the engine `Batch` is
+  single-symbol.
+- Dropping, sampling or reordering messages for latency.
+- Replacing the outbox or the event cursor; the ledger remains the durable
+  queue of record.
+
+## Design: queue of queues
+
+Two levels, each with a single responsibility:
+
+- **L0 — lane queues.** One bounded queue per key: one lane per ledger target
+  (symbol) for the dispatcher, one lane per target for the ingestor. Producers
+  push here; the queue is the backpressure point.
+- **L1 — batch ring.** The batcher drains lanes into *batches* (pages), which
+  the writer turns into one Raft entry each. L1 is also bounded, so a slow
+  writer stops the batcher, which stops draining L0, which stops the producers.
+
+```
+             L0 lanes (bounded)                 batcher                L1 (bounded)          writer
+BFF intents ─► ledger outbox ─► claim page ─► [target A] ─┐
+                                              [target B] ─┼─► round-robin ─► [batch] ─► one engine Batch
+                                              [target C] ─┘   size/age/bytes          + one BindOrders
+                                                                                        (one Raft entry each)
+
+engine StreamEvents ─► page reader ─► [target A pages] ─┐
+                                      [target B pages] ─┼─► coalescer ─► [batch] ─► one ApplyEngineEvents
+                                      [target C pages] ─┘   pages/events/age        (one Raft entry)
+```
+
+Why two levels instead of one queue:
+
+- A single FIFO would mix targets; a batch containing two targets cannot use
+  the single-symbol engine `Batch` or the per-target `ApplyEngineEvents`, and
+  one slow target would block the rest.
+- Per-key lanes let the batcher rotate keys (fairness), cap per-target batch
+  size, and apply per-target backpressure without a global lock.
+- The L1 ring is the unit of Raft write; bounding it bounds in-flight memory and
+  the retry granularity.
+
+### Core abstraction
+
+```rust
+/// Bounded per-key ingress plus a bounded batch ring.
+struct QueueOfQueues<K, T> {
+    lanes: HashMap<K, BoundedSender<T>>,
+    batches: BoundedSender<Batch<K, T>>,
+    policy: BatchPolicy, // max_items, max_bytes, max_age
+}
+
+impl<K, T> QueueOfQueues<K, T> {
+    /// Never drops: awaits capacity (backpressure to the producer).
+    async fn push(&self, key: K, item: T) -> Result<(), Closed>;
+
+    /// Drains ready lanes round-robin into one batch.
+    /// Returns None when nothing is ready.
+    async fn next_batch(&self, max: usize) -> Option<Batch<K, T>>;
+}
+```
+
+The writer is a single task per worker process (not per target): it owns the
+ordering of Raft writes and can serialize ledger commands deterministically.
+
+**Flush policy.** A batch is sealed when any bound is hit:
+
+- `max_items` (dispatcher: 128 orders; ingestor: `max_events`),
+- `max_bytes` (encode size, e.g. 256 KiB, to bound memory and gRPC frames),
+- `max_age` (2–5 ms; bounds added latency under light load),
+- or when the lanes are drained (drain mode).
+
+Defaults: dispatcher `max_items=128`, `max_age=2 ms`, lane capacity 256;
+ingestor `max_events=4,000` (4 pages of 1,000), `max_age=2 ms`.
+
+### Dispatcher
+
+Today a claimed page is dispatched one record at a time. The batched path:
+
+1. `ClaimOutbox` (already one replicated write) returns up to 128 records for
+   all targets.
+2. Group by `target`; push each record into that target's lane, preserving the
+   claim order.
+3. The batcher takes up to 128 records **from one target** and builds
+   `MatchEngineRequest::Batch` from their engine requests (`Place`, `Cancel`,
+   `Amend`; no nested batches). The engine response returns per-item sequences
+   and events in request order.
+4. Build the ledger follow-up in **one** entry:
+   - `BindOrders { engine_id, binds }` for every accepted item, and
+   - a batched finish command for terminal-without-fill items (see below), or
+     the existing per-item `BindAndFinish` as a temporary fallback.
+5. Ack the outbox records (the bind/finish command already marks them done).
+
+Ordering: the engine `Batch` applies sub-requests in order, and each target's
+lane is FIFO, so per-order command order is preserved. A cancel that follows a
+place in the same batch sees the placed order.
+
+Failure handling:
+
+- **Transport error** (unknown outcome): retry the whole batch. The deterministic
+  keys (`intent:<id>`, `cancel:<id>`, `amend:<id>`) make the engine dedupe the
+  retry; the ledger bind is idempotent.
+- **Per-item rejection** (FOK, post-only, stop cross): the item's response says
+  so; reject that intent and release its hold. Other items in the batch are
+  unaffected.
+- **Partial bind conflict**: `BindOrders` pre-validates, so a bad bind fails the
+  whole command and the dispatcher falls back to per-item `BindAndFinish` /
+  `RejectOrder` for the conflict. This path should be rare (duplicate worker).
+
+`BindAndFinish` is currently single-item. The design adds
+`FinishOrders { engine_id, finishes: Vec<(OrderId, u64, OrderState)> }`, applied
+in one entry with the same pre-validation and idempotence as `BindOrders`. Until
+it lands, a flush sends `BindOrders` plus at most a few `BindAndFinish` entries
+(market/IOC no-fill items), which is still far below one entry per order.
+
+Why this is the first slice: it removes the serial engine write + per-order bind,
+needs no protocol change, and is where the one-by-one loop is explicit.
+
+### Ingestor
+
+The gRPC `StreamEvents` page (1–1,000 events) is the L0 item:
+
+1. The reader pulls a page and pushes it to the target's lane.
+2. The coalescer takes up to 4 pages (or `max_events` / `max_bytes`) of the same
+   target and concatenates their events **in page order**.
+3. One `ApplyEngineEvents { target, engine_id, events }` entry applies the whole
+   batch; the cursor is the last `(log_index, ordinal)` and is stored in the same
+   entry (existing contract).
+4. The cursor advances only when the batch applies, so a crash replays from the
+   last committed cursor.
+
+This amortizes the per-entry Raft cost **and** the per-page state clone the
+ledger currently pays. It does not change event semantics: events are keyed by
+`EventId`, and replay/dedupe are unchanged.
+
+Bounds and failure:
+
+- Never mix targets in one command (the command is per target).
+- A stale cursor (the engine window moved past it) stays fatal: close the
+  target gate and stop, as today.
+- A bad event fails the whole batch without partial apply; the cursor does not
+  advance and the page is retried/reported.
+- The reader stops pulling when the lane is full; gRPC flow control propagates
+  the backpressure to the engine stream.
+
+### Backpressure policy
+
+- L0 and L1 are bounded; `push` awaits capacity. Nothing is dropped for orders
+  or events.
+- The dispatcher stops claiming when the lanes are full, so the claim lease is
+  not held idle (leases expire and another worker could take over).
+- The ingestor stops reading pages when the lane is full; the server's streaming
+  flow control is the natural brake.
+- Per-target fairness: round-robin over non-empty lanes; a busy target cannot
+  starve another.
+- Admission can still be applied at the edge (the BFF/engine limits); the queue
+  is the last line, not the first.
+
+### Consistency and crash windows
+
+| Crash point | Recovery |
+|---|---|
+| After `PlaceIntent`, before dispatch | Outbox record is pending; dispatcher (any replica) claims and submits. |
+| After the engine `Batch` commit, before the ledger bind | Retry the batch; the engine dedupes by key; `BindOrders` is idempotent. |
+| After the bind, before the outbox ack | Retry; the bind is idempotent and the outbox state is `Done`, so the dispatcher skips it. |
+| After `ApplyEngineEvents`, before the cursor is observed | The cursor is committed in the same Raft entry; replay starts after it. |
+| Mid-batch process kill | The entry is either committed or not; no partial apply. The lane contents are re-derived from the outbox/cursor, not from memory. |
+
+At-least-once delivery plus deterministic keys and idempotent ledger commands
+gives exactly-once effects. The lane queues are **not** durable: they only hold
+work that is already durable in the outbox or the event window, so a crash
+loses no committed source of truth.
+
+### Sizing
+
+| Knob | Default | Rationale |
+|---|---|---|
+| Dispatcher `max_items` | 128 | Engine `Batch` cap; one state-machine apply. |
+| Dispatcher `max_age` | 2 ms | Bounds added latency when idle. |
+| Dispatcher lane capacity | 256 | Two batches; ~0.5 MiB per target at ~1 KiB/order. |
+| Ingestor `max_events` | 4,000 | Four 1,000-event pages; bounds entry size and clone cost. |
+| Ingestor `max_bytes` | 256 KiB | gRPC/app frame and memory guard. |
+| Ingestor `max_age` | 2 ms | Freshness bound under light load. |
+| L1 ring | 4 batches | Bounded in-flight writes and retry unit. |
+
+These are starting points; the load test tunes `max_items` against p99 latency.
+
+### Observability
+
+Per worker, per target:
+
+- `qoq_lane_depth{target}`, `qoq_batch_size` (histogram),
+- `qoq_flush_age_ms`, `qoq_flushes_total`, `qoq_backpressure_total`,
+- `dispatcher_batch_send_ms`, `dispatcher_bind_batch_size`,
+- `ingestor_pages_coalesced`, `ingestor_events_per_apply`,
+  `ingestor_apply_ms`, `ingestor_cursor_lag_events`.
+
+The existing `/metrics` endpoint can carry these counters; the console can show
+lane depth and last flush age per target.
+
+### Test plan
+
+- **Determinism**: replay the same input with batch sizes 1/8/64/128 and assert
+  identical sequences, events and ledger state.
+- **Ordering**: place → cancel and place → amend in one batch; assert the
+  expected per-item outcomes.
+- **Crash windows**: kill between engine commit and bind, between bind and ack,
+  and between apply and cursor read; restart and assert no duplicate order and
+  no stuck hold.
+- **Backpressure**: a stalled ledger follower makes the lane full; assert the
+  producer blocks and no item is dropped.
+- **Fairness**: one hot target plus one idle target; both make progress.
+- **Terminal race**: a no-fill IOC inside a batch is finished in the same bind
+  entry; no `open` order after the ingestor catches up.
+- **Load**: 10k orders through the dispatcher; assert engine entries/order
+  ≈ 1/128, ledger bind entries/order ≈ 1/128, and p50/p99 under the current
+  single-write path.
+- **Ingestor soak**: 1M events across 4 pages/batch; assert cursor continuity
+  and no gap notices.
+
+### Rollout
+
+1. **Dispatcher batch (no protocol change).** Add `--batch-max` / `--flush-ms`
+   with defaults `1` / `0` (off). Enable in the lab, compare entries/order and
+   execution latency.
+2. **`FinishOrders`** ledger command; switch the no-fill path to the batch.
+3. **Ingestor coalescing** behind `--apply-max-events` / `--apply-max-age`.
+4. Remove the per-item fallbacks once the batch path has soaked.
+
+No wire or snapshot change is required for steps 1 and 3; step 2 is an appended
+ledger command and follows the existing "append variants, roll workers off"
+rule.
+
+### Open questions
+
+- Should `max_age` be 1 ms for the dispatcher (tighter execution latency) and
+  5 ms for the ingestor (fewer entries), or a single shared default?
+- How does batching interact with `walFsyncMs`? Bigger entries reduce fsync
+  count further; measure 2 ms vs 10 ms with batches of 128.
+- Should the dispatcher batch **across** targets when their engine addresses
+  share a leader? No: the engine `Batch` is single-symbol; keep per-target.
+- Does `BindOrders` need a size cap at the command level (currently the BFF
+  sends 64)? Set 128 to match the engine batch.
+- Is the C=32/64 placement collapse a ledger-client queue issue rather than a
+  write-size issue? Measure with batches before adding more queues.

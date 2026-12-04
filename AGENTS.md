@@ -377,6 +377,11 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
   compares a disk-backed state machine under the existing Raft with TiKV/TiDB as the system of
   record; it covers Regions, RocksDB, MVCC/2PC, partitioning, retention/admission, snapshot/WAL
   guardrails and the migration plan (TODO #43).
+- [`docs/QUEUE_OF_QUEUES.md`](./docs/QUEUE_OF_QUEUES.md) designs bounded per-target lane queues
+  plus a batched writer for the ledger dispatcher and ingestor: the dispatcher coalesces a claimed
+  page into one engine `Batch` and one `BindOrders` entry, and the ingestor coalesces event pages
+  into one `ApplyEngineEvents` entry. It covers backpressure, fairness, flush bounds, crash
+  windows and the rollout (the `FinishOrders` batch variant is a work item).
 - `docs/FEE_DEDUCTION.md` documents the implemented base/quote volume semantics,
   fiat/stablecoin/equity/ETF asset metadata, tick/lot rules and fee-asset policies. Fee tokens and
   mixed-unit iceberg/FOK are settled as out of scope; derivatives remain a documented extension.

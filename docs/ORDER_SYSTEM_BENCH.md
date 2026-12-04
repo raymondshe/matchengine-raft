@@ -426,9 +426,38 @@ because it was the lower-latency proxy. Every response was `202`.
 
 The whole cell used about one core for 472 orders/s; the ledger has a 2-core
 limit, the BFF 1 core, and `nr_throttled` stayed zero everywhere. The ceiling is
-the ledger's synchronous WAL fsync, not CPU. A fresh single-node ledger measured
-**4.9 ms per write with `--wal-sync true` and 0.8 ms with fsync off** (200
-deposits per run), and each placement is still two ledger writes.
+the per-entry write path — one `PlaceIntent` plus one `BindOrder` per order —
+not CPU. A fresh single-node ledger measured **4.9 ms per write with
+`--wal-sync true` and 0.8 ms with fsync off** (200 deposits per run); the fsync
+mode below changes latency much more than the C=8 throughput plateau.
+
+### WAL fsync mode (2026-12-04)
+
+The ledger fsyncs every append by default. `LedgerService.spec.walFsyncMs: 2`
+(`--wal-fsync-ms 2`) keeps the writes and fsyncs the active segment on a
+background task, so a placement no longer waits for its own flush. Same
+in-process sweep, one ledger roll apart (200 requests per step):
+
+| Concurrency | every append | 2 ms | 10 ms |
+|---:|---:|---:|---:|
+| 1 | 33.4 / 19.9 ms | **321.5 / 2.0 ms** | 271.1 / 2.6 ms |
+| 8 | 241.1 / 27.6 ms | **465.1 / 14.6 ms** | 368.0 / 15.8 ms |
+| 32 | 129.2 / 177 ms | **231.3 / 89 ms** | 153.5 / 145 ms |
+| 64 | 113.8 / 377 ms | **222.6 / 217 ms** | 108.7 / 400 ms |
+
+The single-client latency is the real win: p50 drops from 19.9 ms to 2.0 ms
+because the client no longer pays the 4.9 ms fsync. At C=8 the steady-state
+throughput is close to the durable baseline in the longer 2,000-request run
+(472 -> ~435 orders/s): group commit had already amortised the fsync across
+concurrent writers, so removing the wait mainly helps latency, not the C=8
+plateau. The 2 ms setting also beats 10 ms on this host (2 ms is below the
+~4.9 ms fsync cost, so the worker runs continuously; 10 ms measured noisier and
+slower at C=32/64). The lab therefore uses `walFsyncMs: 2`; production cells
+should keep every-append fsync until a durability budget is agreed.
+
+The C=32/64 collapse is unchanged by fsync mode, which points at the one-entry
+per order write path rather than the disk. That is what
+[`docs/QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md) addresses.
 
 ### Execution after the 202
 

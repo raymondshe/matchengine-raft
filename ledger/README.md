@@ -297,9 +297,16 @@ plus one snapshot build, and lower `--snapshot-logs` if a cell has long-lived hi
 console then returned 503 because all three voters were restarting. See the runbook for the recovery
 procedure (reset the cell if the log cannot be replayed within the memory budget).
 
-The node binary accepts `--wal-sync <true|false>` (default true). Setting it false skips the
-per-append WAL fsync and is only for a deliberately non-durable lab run; the benchmark harness does
-not enable it.
+The node binary fsyncs the WAL on every append by default (`--wal-sync true`).
+`--wal-fsync-ms N` (rendered from `LedgerService.spec.walFsyncMs`) keeps the
+writes but fsyncs the active segment every N ms on a background task: placement
+no longer waits for a disk flush and the crash window is bounded to N ms.
+`--wal-sync false` disables fsync entirely and is only for a deliberately
+non-durable lab run. The lab `LedgerService` uses `walFsyncMs: 2`; production
+cells should omit it. Measured on the OrbStack lab: it raised single-client
+placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8 from 241 to
+465 orders/s in the short sweep, with no CPU throttling (see
+`docs/ORDER_SYSTEM_BENCH.md`).
 
 ## Kubernetes lab deployment
 
