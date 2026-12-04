@@ -21,7 +21,7 @@ metadata:
     matching.io/cell: eu-1
 spec:
   cell: eu-1
-  image: matchengine-ledger:arm64-v38
+  image: matchengine-ledger:arm64-v39
   release:
     wireVersion: 6
     snapshotVersion: 6
