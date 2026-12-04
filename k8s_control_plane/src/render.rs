@@ -3171,6 +3171,13 @@ fn ledger_stateful_set(ctx: &LedgerCtx<'_>) -> Value {
                             { "name": "raft", "containerPort": raft },
                             { "name": "status", "containerPort": status },
                         ],
+                        "startupProbe": {
+                            "httpGet": { "path": "/health", "port": "status" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 5,
+                            "timeoutSeconds": 3,
+                            "failureThreshold": 120
+                        },
                         "readinessProbe": {
                             "httpGet": { "path": "/ready", "port": "status" },
                             "initialDelaySeconds": 2,
@@ -6144,6 +6151,13 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("--init"), "{script}");
+        let voter = &stateful_set["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(voter["startupProbe"]["httpGet"]["path"], "/health");
+        assert!(
+            voter["startupProbe"]["failureThreshold"].as_i64().unwrap() >= 60,
+            "a slow WAL replay must not trip liveness: {}",
+            voter["startupProbe"]
+        );
         assert_eq!(
             stateful_set["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"],
             "local-path"
