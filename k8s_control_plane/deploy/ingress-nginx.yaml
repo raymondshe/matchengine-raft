@@ -232,9 +232,13 @@ spec:
             runAsUser: 101
             seccompProfile:
               type: RuntimeDefault
+          # The single HTTP front door for every rendered Ingress. A 100m
+          # request gave it roughly 1/10 of a core's worth of CFS shares on a
+          # loaded lab node, which capped every service behind it near 800
+          # requests/s regardless of how fast the service was.
           resources:
             requests:
-              cpu: 100m
+              cpu: "1"
               memory: 90Mi
             limits:
               memory: 512Mi

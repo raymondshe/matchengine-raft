@@ -657,13 +657,24 @@ impl Dispatcher {
             return false;
         }
         self.last_attempt.insert(key, Instant::now());
-        if let Err(error) = self.dispatch(record).await {
-            self.stats.failures = self.stats.failures.saturating_add(1);
-            warn!(
-                ?error,
-                order = record.order_id,
-                "ledger outbox dispatch failed"
-            );
+        match self.dispatch(record).await {
+            Ok(()) => {}
+            Err(DispatchError::Definite(message)) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(
+                    order = record.order_id,
+                    reason = %message,
+                    "ledger outbox dispatch rejected"
+                );
+            }
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(
+                    ?error,
+                    order = record.order_id,
+                    "ledger outbox dispatch failed"
+                );
+            }
         }
         true
     }
@@ -693,8 +704,13 @@ impl Dispatcher {
             return Ok(());
         }
         let current = self.ledger.last_seq();
+        // `attempts` is the claim count as it stood before this claim, so a
+        // nonzero value means an earlier dispatcher may already have written
+        // to the engine. Age alone is not enough: a burst of placements can
+        // put a healthy, never-attempted queue far behind the ledger head.
         let stale = self.quarantine_after_seqs > 0
-            && record.seq.saturating_add(self.quarantine_after_seqs) <= current;
+            && record.seq.saturating_add(self.quarantine_after_seqs) <= current
+            && record.attempts > 0;
         if stale {
             // A stale Submit may still have a retained engine record. Ask the
             // engine for the original sequence before declaring the outcome
@@ -742,8 +758,8 @@ impl Dispatcher {
                 }
             }
             let reason = format!(
-                "outbox seq {} is at least {} behind ledger seq {}; engine submission lookup did not resolve the intent",
-                record.seq, self.quarantine_after_seqs, current
+                "outbox seq {} is at least {} behind ledger seq {} after {} earlier claim(s); engine submission lookup did not resolve the intent",
+                record.seq, self.quarantine_after_seqs, current, record.attempts
             );
             let _ = self
                 .ledger

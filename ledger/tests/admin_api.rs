@@ -193,12 +193,26 @@ async fn admin_bootstraps_adds_a_learner_changes_membership_and_transfers() {
     let mut leader_client = LedgerClient::connect_uri(&format!("http://{}", n2.api.addr))
         .await
         .unwrap();
+    // A write that lands in the transfer window can get
+    // `ForwardToLeader { leader_id: None }` from the new leader before it has
+    // established the term; the client follows hints, not a missing one, so
+    // retry the claim until the new leader serves it. Workers retry at their
+    // poll cadence in production.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let blocked = loop {
+        match leader_client.claim_outbox(12, 1_100, 5_000, 10, &[1]).await {
+            Ok(records) => break records,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "claim after failover failed: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    };
     assert!(
-        leader_client
-            .claim_outbox(12, 1_100, 5_000, 10, &[1])
-            .await
-            .unwrap()
-            .is_empty(),
+        blocked.is_empty(),
         "a replicated lease must block a different worker after failover"
     );
     assert_eq!(

@@ -316,13 +316,13 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
         Fixed::from_units(100)
     );
 
-    // A Pending record that outlives the dispatcher's safe sequence window is
-    // quarantined instead of retried: this is the engine-submission eviction
-    // case. The engine dedupe key may have been evicted, so a retry could
-    // duplicate the order. The dispatcher first looks up `submission:<key>`;
-    // this intent was never written, so the definite miss quarantines it. The
-    // hold stays reserved and the intent becomes Unknown for operator
-    // reconciliation.
+    // A Pending record that an earlier dispatcher already claimed and that
+    // outlives the safe sequence window is quarantined instead of retried:
+    // that dispatcher may have written to the engine before its response was
+    // lost, and the engine dedupe key may have been evicted, so a retry could
+    // duplicate the order. A record that was merely queued behind a burst is
+    // *not* quarantined (see the next block): age alone says the dispatcher
+    // is behind, not that the intent is unrecoverable.
     let mut stale_order = Order::new(
         OrderSide::Buy,
         Fixed::from_units(90),
@@ -380,6 +380,17 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     .with_lease(303, 5_000)
     .with_grace(0)
     .with_quarantine_after(1);
+    // Simulate the dispatcher that claimed this record and died before the
+    // bind. The claim is replicated, so the next dispatcher knows the engine
+    // may already hold the order. The 1 ms lease lapses before the run.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claimed = check.claim_outbox(777, now_ms, 1, 10, &[]).await.unwrap();
+    assert_eq!(1, claimed.len(), "the stale record is claimable");
+    assert_eq!(0, claimed[0].attempts, "the first claim reads as zero");
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let scanned = quarantine.run_once().await.unwrap();
     assert_eq!(scanned, 1, "the stale record is claimed once");
     assert_eq!(quarantine.stats().quarantined, 1);
@@ -423,6 +434,82 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     assert_eq!(
         check.account(7, 2).await.unwrap().held,
         Fixed::from_units(100)
+    );
+
+    // A burst of placements can push a healthy record far behind the ledger
+    // head before any dispatcher has seen it. That is not the eviction case:
+    // no dispatcher can have written it yet, so the first claim must dispatch
+    // it normally instead of quarantining it for being old.
+    let mut burst_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(70),
+        Fixed::from_units(1),
+        0,
+    );
+    burst_order.symbol_id = 1;
+    assert!(
+        ledger
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 70,
+                client_key: 71,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(70),
+                volume: Fixed::from_units(1),
+                hold_id: 72,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(70),
+                engine_order: burst_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1),
+                external_ref: 4,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let mut burst = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        HashMap::from([(
+            1,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        )]),
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(404, 5_000)
+    .with_grace(0)
+    .with_quarantine_after(1);
+    assert_eq!(burst.run_once().await.unwrap(), 1);
+    assert_eq!(burst.stats().submitted, 1);
+    assert_eq!(burst.stats().quarantined, 0);
+    let placed = check.order(70).await.unwrap().unwrap();
+    assert_eq!(placed.order.state, OrderState::Open);
+    let burst_sequence = placed.order.engine_sequence.expect("bound sequence");
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders.iter().any(|order| order.sequence == burst_sequence),
+        "a stale first claim must still reach the engine"
     );
 
     // A stale Submit whose engine record is still retained is recovered by
@@ -499,6 +586,16 @@ async fn committed_place_intent_is_dispatched_and_bound_once() {
     .with_lease(505, 5_000)
     .with_grace(0)
     .with_quarantine_after(1);
+    // The crashed dispatcher claimed this record before it wrote to the
+    // engine; the durable claim is what tells the recovery pass to look the
+    // submission up instead of writing a second order.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let claimed = check.claim_outbox(888, now_ms, 1, 10, &[]).await.unwrap();
+    assert_eq!(1, claimed.len(), "the pending record is claimable");
+    tokio::time::sleep(Duration::from_millis(10)).await;
     assert_eq!(recovery.run_once().await.unwrap(), 1);
     assert_eq!(recovery.stats().recovered, 1);
     assert_eq!(recovery.stats().submitted, 0);

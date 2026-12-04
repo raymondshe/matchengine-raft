@@ -463,7 +463,20 @@ impl LedgerState {
                 },
             );
         }
+        // Count the claim on the stored record but return the count as it
+        // stood before this claim. The dispatcher treats a nonzero value as
+        // "an earlier dispatcher may already have written to the engine", so a
+        // first-ever claim must still read as zero even though it is being
+        // recorded now. The counter is replicated (snapshot v6), so a
+        // dispatcher restart keeps the evidence.
         records
+            .into_iter()
+            .inspect(|record| {
+                if let Some(stored) = self.outbox.get_mut(&(record.order_id, record.kind)) {
+                    stored.attempts = stored.attempts.saturating_add(1);
+                }
+            })
+            .collect()
     }
 
     /// Returns the current lease for a record, if any. Used by tests and the
