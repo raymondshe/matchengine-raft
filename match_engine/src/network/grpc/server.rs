@@ -179,7 +179,7 @@ fn maybe_injected_status(raft: &MatchEngineRaft, handler: &str) -> Option<Status
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = raft;
+        let _ = (raft, handler);
         None
     }
 }
