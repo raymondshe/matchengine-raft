@@ -67,3 +67,11 @@ src/
 
 Engine commands run from `match_engine/` (or with `--manifest-path match_engine/Cargo.toml` from
 the repository root). The standalone projects have the same convention with their own manifests.
+
+## Shared components
+
+The crates already share the generic `LogStore<C>`, `StorageConfig`, the domain types and the
+market-data wire format, but the Raft gRPC transport, the console schema, the Kubernetes `Lease`
+client and the leader-aware clients are still copied. `docs/SHARED_COMPONENTS.md` inventories the
+duplication, measures the build-weight cost and proposes an extraction order
+(`matchengine-types`, service kit, client kit, Raft kit, test kit).
