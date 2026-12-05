@@ -320,6 +320,9 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-05 — component version bump to `0.0.16`.** The engine, fuzz crate, market-data
+  system, ledger, order system, control plane and trading terminal (Rust and npm) are all
+  `0.0.16`; every `Cargo.lock` and `package-lock.json` was refreshed to match.
 - **2026-12-04 — ledger submit coalescing and placement throughput (#41b).**
   The ledger API `Submit` handler now enqueues into a bounded 4,096-slot `mpsc`; one writer task
   drains up to 128 already-queued commands into a single `client_write(LedgerCommand::Batch)`, so
