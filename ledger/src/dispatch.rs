@@ -413,6 +413,14 @@ pub struct DispatchStats {
     /// Engine `Batch` requests sent by the coalesced path.
     pub batched: u64,
     pub failures: u64,
+    /// `AwaitPending` calls made while idle.
+    pub await_waits: u64,
+    /// Idle waits that returned a claimable page.
+    pub await_ready: u64,
+    /// Idle waits that timed out.
+    pub await_timeouts: u64,
+    /// Idle waits that failed or were unsupported by the ledger.
+    pub await_errors: u64,
 }
 
 pub struct Dispatcher {
@@ -436,6 +444,9 @@ pub struct Dispatcher {
     /// Maximum requests coalesced into one engine `Batch`. 1 keeps the
     /// per-record path; the claim page remains the coalescing window.
     batch_max: usize,
+    /// Maximum time to wait for a claimable outbox record while idle. Zero
+    /// disables `AwaitPending` and keeps the fixed `idle` poll.
+    await_pending: Duration,
     last_retention_check: Option<Instant>,
     /// Last close-only publication per target, so a still-stale target does
     /// not add a Raft entry on every poll. The gate is re-published after
@@ -472,6 +483,7 @@ impl Dispatcher {
             quarantine_after_seqs: 100_000,
             retention_interval: Duration::from_secs(5),
             batch_max: 1,
+            await_pending: Duration::from_millis(1_000),
             last_retention_check: None,
             retention_marks: HashMap::new(),
             seen: HashMap::new(),
@@ -503,6 +515,12 @@ impl Dispatcher {
     /// commands into one `LedgerCommand::Batch` entry. 1 disables batching.
     pub fn with_batch_max(mut self, batch_max: usize) -> Self {
         self.batch_max = batch_max.clamp(1, MAX_ENGINE_BATCH);
+        self
+    }
+
+    /// Enables the idle `AwaitPending` watch. Zero restores the fixed poll.
+    pub fn with_await_pending(mut self, wait: Duration) -> Self {
+        self.await_pending = wait;
         self
     }
 
@@ -616,6 +634,54 @@ impl Dispatcher {
                 Err(error) => {
                     warn!(target = target_id, ?error, "retention monitor close failed");
                 }
+            }
+        }
+    }
+
+    /// Waits up to `await_pending` for a claimable outbox record using the
+    /// ledger's applied-sequence watch. Returns true when the caller should
+    /// re-check immediately: either a page may be ready or the wait timed out
+    /// (the server already paced the loop). Returns false when waiting is
+    /// disabled or the call failed, so the caller uses its idle sleep. The
+    /// returned records are a preview; `run_once` still claims them and the
+    /// replicated lease remains the authority.
+    pub async fn wait_for_work(&mut self) -> bool {
+        if self.await_pending.is_zero() {
+            return false;
+        }
+        let wait_ms = self.await_pending.as_millis().min(5_000) as u64;
+        let mut targets = self.targets.keys().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
+        self.stats.await_waits = self.stats.await_waits.saturating_add(1);
+        match self
+            .ledger
+            .await_pending(
+                self.worker_id,
+                unix_ms(),
+                self.page_limit,
+                &targets,
+                wait_ms,
+            )
+            .await
+        {
+            Ok(records) if records.is_empty() => {
+                self.stats.await_timeouts = self.stats.await_timeouts.saturating_add(1);
+                true
+            }
+            Ok(_) => {
+                self.stats.await_ready = self.stats.await_ready.saturating_add(1);
+                true
+            }
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                self.stats.await_errors = self.stats.await_errors.saturating_add(1);
+                self.await_pending = Duration::ZERO;
+                warn!("ledger has no AwaitPending RPC; falling back to idle polling");
+                false
+            }
+            Err(error) => {
+                self.stats.await_errors = self.stats.await_errors.saturating_add(1);
+                warn!(?error, "await_pending failed; falling back to idle polling");
+                false
             }
         }
     }
@@ -1265,7 +1331,11 @@ impl Dispatcher {
             tokio::select! {
                 () = &mut shutdown => break,
                 result = self.run_once() => match result {
-                    Ok(0) => sleep(self.idle).await,
+                    Ok(0) => {
+                        if !self.wait_for_work().await {
+                            sleep(self.idle).await;
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => {
                         warn!(?error, "ledger dispatcher poll failed");

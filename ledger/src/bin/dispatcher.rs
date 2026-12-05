@@ -34,6 +34,10 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
+    /// Wait up to this many milliseconds for a claimable outbox record via the
+    /// ledger's applied-sequence watch. 0 keeps the fixed idle poll.
+    #[arg(long, default_value_t = 1_000)]
+    await_pending_ms: u64,
     /// Leave a newly observed outbox record to a migration-era inline BFF for
     /// this many milliseconds before dispatching it. Ledger-only entry uses 0.
     #[arg(long, default_value_t = 0)]
@@ -134,14 +138,16 @@ async fn main() -> anyhow::Result<()> {
     .with_lease(worker_id, opt.lease_ms)
     .with_grace(opt.grace_ms)
     .with_batch_max(opt.batch_max)
+    .with_await_pending(Duration::from_millis(opt.await_pending_ms))
     .with_quarantine_after(opt.quarantine_after_seqs)
     .with_retention_interval(Duration::from_millis(opt.retention_interval_ms));
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms batch_max={} quarantine_after={}seqs retention_interval={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms await_pending={}ms worker={} lease={}ms grace={}ms batch_max={} quarantine_after={}seqs retention_interval={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
+        opt.await_pending_ms,
         dispatcher.worker_id(),
         opt.lease_ms,
         opt.grace_ms,
@@ -156,7 +162,7 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} recovered={} quarantined={} retention_closed={} batched={} failures={}",
+        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} recovered={} quarantined={} retention_closed={} batched={} failures={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
@@ -166,7 +172,11 @@ async fn main() -> anyhow::Result<()> {
         stats.quarantined,
         stats.retention_closed,
         stats.batched,
-        stats.failures
+        stats.failures,
+        stats.await_waits,
+        stats.await_ready,
+        stats.await_timeouts,
+        stats.await_errors
     );
     Ok(())
 }

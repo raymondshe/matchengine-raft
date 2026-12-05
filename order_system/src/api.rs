@@ -14,6 +14,7 @@ use matchengine_raft::order_book::SymbolConfig;
 
 use crate::state::AmendTicket;
 use crate::state::ApiError;
+use crate::state::BatchCancelTicket;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
 use crate::state::MAX_STATE_ORDERS;
@@ -288,6 +289,23 @@ pub async fn cancel(
         ));
     }
     match app.cancel(body.into_inner()).await {
+        Ok(result) => HttpResponse::Ok().json(result),
+        Err(error) => api_error(error),
+    }
+}
+
+#[post("/demo/api/orders/cancel/batch")]
+pub async fn cancel_batch(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    body: Json<BatchCancelTicket>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    match app.cancel_batch(body.into_inner()).await {
         Ok(result) => HttpResponse::Ok().json(result),
         Err(error) => api_error(error),
     }

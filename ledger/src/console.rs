@@ -217,7 +217,14 @@ fn metrics_text(
          ledger_targets_close_only {targets_close_only}\n\
          ledger_outbox_leases {outbox_leases}\n\
          ledger_submit_batches {submit_batches}\n\
-         ledger_submit_commands {submit_commands}\n",
+         ledger_submit_commands {submit_commands}\n\
+         ledger_submit_writes {submit_writes}\n\
+         ledger_submit_max_entries {submit_max_entries}\n\
+         ledger_submit_max_write_commands {submit_max_write_commands}\n\
+         ledger_await_pending_waits {await_waits}\n\
+         ledger_await_pending_ready {await_ready}\n\
+         ledger_await_pending_timeouts {await_timeouts}\n\
+         ledger_await_pending_wakeups {await_wakeups}\n",
         term = metrics.current_term,
         last_log = metrics.last_log_index.unwrap_or(0),
         seq = stats.seq,
@@ -232,6 +239,17 @@ fn metrics_text(
         outbox_leases = stats.outbox_leases,
         submit_batches = crate::submit::SUBMIT_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
         submit_commands = crate::submit::SUBMIT_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
+        submit_writes = crate::submit::SUBMIT_WRITES.load(std::sync::atomic::Ordering::Relaxed),
+        submit_max_entries =
+            crate::submit::SUBMIT_MAX_ENTRIES.load(std::sync::atomic::Ordering::Relaxed),
+        submit_max_write_commands =
+            crate::submit::SUBMIT_MAX_WRITE_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
+        await_waits = crate::api::AWAIT_PENDING_WAITS.load(std::sync::atomic::Ordering::Relaxed),
+        await_ready = crate::api::AWAIT_PENDING_READY.load(std::sync::atomic::Ordering::Relaxed),
+        await_timeouts =
+            crate::api::AWAIT_PENDING_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed),
+        await_wakeups =
+            crate::api::AWAIT_PENDING_WAKEUPS.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 

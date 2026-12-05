@@ -555,10 +555,11 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/api/book?product=` | Active product's complete resting book and full depth (debug, manual) |
 | `GET` | `/demo/api/events?product=` | Active product's leader-aware event page (`after_log_index`, `after_ordinal`, `limit`) |
 | `POST` | `/demo/api/orders` | Place one order; body `product` selects the backend; `202` with `intent_id` when the engine outcome is unknown |
-| `POST` | `/demo/api/orders/batch` | Place up to 64 same-target orders: concurrent ledger reservations, one engine `Batch` entry and one ledger `BindOrders` entry |
+| `POST` | `/demo/api/orders/batch` | Place up to 64 same-target orders: one ledger `SubmitBatch` entry, one engine `Batch` entry and one ledger `BindOrders` entry |
 | `GET` | `/demo/api/orders/{intent_id}?target=` | Poll the durable ledger intent after a `202` |
 | `POST` | `/demo/api/freeze` | Estimate freeze/settlement for an unsubmitted ticket |
 | `POST` | `/demo/api/orders/cancel` | Cancel by product + side + price + sequence |
+| `POST` | `/demo/api/orders/cancel/batch` | Record up to 128 same-target cancels in one ledger batch; returns `pending_cancel` per intent |
 | `POST` | `/demo/api/orders/amend` | Amend by product + side + price + sequence |
 | `POST` | `/demo/api/symbol?product=` | Configure the selected product's symbol before the lock |
 | `POST` | `/demo/api/write` | Optional advanced pass-through for `Batch` / `PurgeExpired` |

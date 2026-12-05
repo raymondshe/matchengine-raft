@@ -3,6 +3,8 @@
 This is the pre-tuning baseline for order entry through the ledger-enforced
 order-system BFF. It measures end-to-end placement latency and throughput for
 every order shape the demo ticket exposes, plus amend, cancel and the fill path.
+The native three-voter ledger-vs-engine Raft comparison is in
+[`RAFT_3NODE_COMPARISON.md`](./RAFT_3NODE_COMPARISON.md).
 
 ## Environment and method
 
@@ -198,11 +200,14 @@ asynchronous and is not included in the placement latency above.
 3. **Batched binds and batch entry.** The ledger has a `BindOrders` command that
    applies many `(order_id, sequence)` binds in one Raft entry, with a
    pre-validation pass so a conflict cannot partially bind a batch. The BFF has
-   `POST /demo/api/orders/batch` (up to 64 orders, one target): it reserves the
-   intents concurrently, submits one engine `Batch` entry, and binds the resting
-   results with one `BindOrders` entry. Single-order placement still uses the
-   two synchronous ledger writes; a full single-order place+bind collapse would
-   need an engine-side sequence preallocation.
+   `POST /demo/api/orders/batch` (up to 64 orders, one target): it reserves all
+   intents with one ledger `SubmitBatch` RPC/entry, submits one engine `Batch`
+   entry, and binds the resting results with one `BindOrders` entry. Single-order
+   placement still uses the two synchronous ledger writes; a full single-order
+   place+bind collapse would need an engine-side sequence preallocation. The
+   ledger-side batch ceiling is measured in
+   [`RAFT_3NODE_COMPARISON.md`](./RAFT_3NODE_COMPARISON.md) (155k intents/s at
+   C=32/batch=128 with every-append fsync).
 4. **Bounded ledger growth.** Completed outbox records are capped at 4,096 (the
    console keeps recent history; Pending/Dead records are never pruned), and the
    ingestor's default engine event page is 1,000 instead of 500. Terminal-order
@@ -260,7 +265,13 @@ throughput path.
 All batch items produced `rested` events and the batched `BindOrders` succeeded.
 The cleanup (individual cancels, outside the measured window) ran at 251-403
 cancels/s. Batch entry is **~12x the post-tuning single-order C=8 rate** and
-~20x lower per-order latency (0.79-1.10 ms vs 20.3 ms p50).
+~20x lower per-order latency (0.79-1.10 ms vs 20.3 ms p50). These runs predate
+the `SubmitBatch` reservation (they issued concurrent `Submit` calls); the
+ledger-side batch ceiling is in
+[`RAFT_3NODE_COMPARISON.md`](./RAFT_3NODE_COMPARISON.md). End-to-end
+intent → engine → ledger latency for the `AwaitPending` watch and ingestor
+retry/stream options is in
+[`LEDGER_PIPELINE_LATENCY.md`](./LEDGER_PIPELINE_LATENCY.md).
 
 **Terminal race check (v24/v28):** one no-fill market buy produced a cancelled
 event; the ledger order was `cancelled` with `engineSequence: null`, price
@@ -508,7 +519,8 @@ the ledger write path rather than the proxy.
 
 What each placement still costs: one engine gRPC `Read("symbol_config")` to a
 follower (the BFF caches nothing), one ledger `PlaceIntent` submit (coalesced
-with other in-flight submits by the ledger API into one Raft entry), and the
+with other in-flight submits by the ledger API into one Raft entry, and several
+entries per WAL append/fsync since the 2026-12-05 group-commit change), and the
 HTTP response. The BFF pods stay around 100m CPU at C=64 and the HPA doubles
 the aggregate rate, so the next placement win is either caching the immutable
 symbol config in the BFF or adding replicas.
@@ -516,11 +528,27 @@ symbol config in the BFF or adding replicas.
 The 128-concurrency burst created ~180k intents faster than the dispatcher
 could execute them, which exposed and fixed the quarantine policy described in
 [`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md#quarantine-must-not-punish-a-burst).
-Execution is still one engine write and one ledger bind per outbox record: the
-dispatcher drained the backlog at roughly **20-25 orders/s** here, because each
-write waits on the engine shard's every-append WAL fsync (`walFsync: every` in
-the lab). Coalescing a claimed page into one engine `Batch` and one
-`BindOrders` entry is the next slice and the largest remaining execution win.
+
+Dispatcher execution was then the bottleneck: with the per-record path
+(`--batch-max 1`) a 434-intent backlog drained at **~142 orders/s**, because each
+outbox record costs one engine write and one ledger bind, both waiting on the
+engine shard's every-append WAL fsync (`walFsync: every` in the lab). The batched
+path (`--batch-max 128`, ledger `matchengine-ledger:arm64-v40`, wire 6, three
+voters) groups a claimed page into one engine `MatchEngineRequest::Batch` and one
+`LedgerCommand::Batch`:
+
+| Backlog | Path | Drain | Rate |
+| ---: | --- | ---: | ---: |
+| 434 | per-record (`batch_max=1`) | 3.05 s | ~142 orders/s |
+| 2,001 | batched (`batch_max=128`) | ~0.6 s | ~3,300-3,700 orders/s |
+
+The batched drain stepped 2,001 → 1,233 → 593 → 0 in 0.2 s samples, so the
+rate is bounded by the claim/engine/bind round-trips per 128-record page, not
+by per-order fsyncs. Under sustained placement (41,271 IOC orders in 10 s at
+C=64, 4,108 orders/s, all `202`) the dispatcher built a 19,959-intent backlog and
+cleared it in ~6 s (~3,300/s), with `ledger_holds` back to 0 and no quarantine.
+Execution is no longer the placement bottleneck; the remaining placement cost is
+the BFF's per-order `symbol_config` read and the ledger submit RPC.
 
 ## Still open
 
@@ -533,9 +561,10 @@ the lab). Coalescing a claimed page into one engine `Batch` and one
   coalescer merges them into one Raft `Batch` entry, and the engine write and
   bind are batched. A client-side `PlaceIntents` RPC would remove the remaining
   per-call RPC overhead.
-- **Dispatcher batching.** Execution is still one engine write and one ledger
-  bind per outbox record. Coalescing a claimed page into one engine `Batch` and
-  one `BindOrders` entry is the next reduction
+- **Dispatcher batching follow-ups.** Implemented behind `--batch-max` (default
+  1 = per-record; `LedgerService.spec.workers.dispatcherBatchMax`): a claimed
+  page is one engine `Batch` and one `LedgerCommand::Batch`, measured above. A
+  `FinishOrders` batch variant and batch cancel remain
   ([`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md)).
 - **Terminal-order retention.** `ApplyEngineEvents` still clones the ledger state
   for page atomicity; the outbox cap reduces that state, but pruning terminal

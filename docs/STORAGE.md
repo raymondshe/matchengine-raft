@@ -89,6 +89,8 @@ voters exist. Four voters put a committed entry on at least three nodes, so one 
 unsynced tail still leaves at least two copies. Bootstrap such a cluster by starting four nodes and
 calling `/init` with all four `[id, addr]` pairs; the single-node `[]` form is rejected. The demo
 scripts default to `RAFT_WAL_FSYNC_MS=0` so their three-node and single-node setups remain valid.
+Manual bootstrap, grow/shrink and the ledger's voter rules are in
+[`VOTER_SIZING.md`](./VOTER_SIZING.md).
 
 ### Async WAL prototype (`async-wal` feature)
 

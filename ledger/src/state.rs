@@ -418,6 +418,46 @@ impl LedgerState {
         records
     }
 
+    /// Read-only preview of the records `claim_outbox` would take for this
+    /// worker at `now_ms`. `AwaitPending` uses it as its wakeup condition so a
+    /// dispatcher waiting on another worker's unexpired lease does not spin.
+    pub fn claimable_outbox(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        records
+    }
+
+    fn record_claimable(
+        &self,
+        record: &OutboxRecord,
+        worker: u64,
+        now_ms: u64,
+        targets: &[TargetId],
+    ) -> bool {
+        record.state == OutboxState::Pending
+            && (targets.is_empty()
+                || self
+                    .orders
+                    .get(&record.order_id)
+                    .is_some_and(|order| targets.contains(&order.target)))
+            && self
+                .outbox_leases
+                .get(&(record.order_id, record.kind))
+                .is_none_or(|lease| lease.owner == worker || lease.expires_at_ms <= now_ms)
+    }
+
     /// Claims up to `limit` pending outbox records for `worker`.
     ///
     /// A record is claimable when it has no lease, its lease belongs to the
@@ -438,19 +478,7 @@ impl LedgerState {
             .outbox
             .values()
             .copied()
-            .filter(|record| record.state == OutboxState::Pending)
-            .filter(|record| {
-                targets.is_empty()
-                    || self
-                        .orders
-                        .get(&record.order_id)
-                        .is_some_and(|order| targets.contains(&order.target))
-            })
-            .filter(|record| {
-                self.outbox_leases
-                    .get(&(record.order_id, record.kind))
-                    .is_none_or(|lease| lease.owner == worker || lease.expires_at_ms <= now_ms)
-            })
+            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
             .collect::<Vec<_>>();
         records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
         records.truncate(limit);

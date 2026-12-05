@@ -31,12 +31,14 @@ use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::api::EventsRequest;
 use matchengine_raft::network::api::EventsResponse;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
+use matchengine_raft::network::grpc::pb::StreamEventsPage;
 use matchengine_raft::network::grpc::pb::StreamEventsRequest;
 use matchengine_raft::network::grpc::pb::event_service_client::EventServiceClient;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::FeeAsset;
 use matchengine_raft::order_book::VolumeUnit;
 use tokio::time::sleep;
+use tonic::Streaming;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 use tracing::warn;
@@ -105,18 +107,35 @@ impl EngineEventSource for MatchEngineClient<MatchEngineTypeConfig> {
     }
 }
 
-/// gRPC `StreamEvents` source. Payloads are postcard pages; the source opens a
-/// fresh one-page stream per call so each page re-anchors on the current leader.
-/// The engine rejects a stream on a follower with `failed_precondition`; the
-/// source then asks the same node's `NodeStatus` for the new leader and
-/// reconnects before retrying the page once.
+/// gRPC `StreamEvents` source. Payloads are postcard pages. By default it
+/// opens a one-page stream per call so each page re-anchors on the current
+/// node; `with_persistent_stream(true)` keeps one long-lived stream, amortizing
+/// the anchor/setup at high event rates. A persistent stream is reopened when
+/// the cursor jumps, when it ages past [`STREAM_MAX_AGE`], on close, or on a
+/// retryable transport/leadership error; the new stream re-anchors on the
+/// current node (or the leader hinted by `NodeStatus`).
 pub struct GrpcEventSource {
     /// Service or pod address supplied at startup; also the fallback when the
     /// current connection dies before it can report a leader.
     bootstrap_raft_addr: String,
     raft_addr: String,
     client: EventServiceClient<Channel>,
+    stream: Option<Streaming<StreamEventsPage>>,
+    /// Cursor the open stream will continue after.
+    stream_cursor: Option<EventId>,
+    /// When the open stream was anchored; bounded so a follower that falls
+    /// behind after the anchor is periodically re-resolved.
+    stream_started: Instant,
+    /// Keep one stream open (true) or open one stream per page (false, the
+    /// default). Per-page mode re-anchors every page; persistent mode amortizes
+    /// the anchor/setup at high event rates.
+    persistent: bool,
 }
+
+/// Re-anchor a long-lived event stream at least this often. Each stream anchors
+/// one linearizable read; the age bound keeps a follower/removed node from
+/// serving a stale tail indefinitely.
+const STREAM_MAX_AGE: Duration = Duration::from_secs(10);
 
 fn event_client(raft_addr: &str) -> Result<EventServiceClient<Channel>, IngestError> {
     let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
@@ -168,7 +187,18 @@ impl GrpcEventSource {
             bootstrap_raft_addr: raft_addr.clone(),
             raft_addr,
             client,
+            stream: None,
+            stream_cursor: None,
+            stream_started: Instant::now(),
+            persistent: false,
         })
+    }
+
+    /// Selects one long-lived stream (default) or a fresh one-page stream per
+    /// page. The latter re-anchors on every page and exists for comparison.
+    pub fn with_persistent_stream(mut self, persistent: bool) -> Self {
+        self.persistent = persistent;
+        self
     }
 
     pub fn addr(&self) -> &str {
@@ -179,6 +209,7 @@ impl GrpcEventSource {
     /// asked for a hint first; if it is unreachable, a fresh connection to the
     /// bootstrap Service lets Kubernetes route to the new leader.
     async fn reconnect(&mut self) -> Result<(), IngestError> {
+        self.stream = None;
         let hinted = leader_hint(&self.raft_addr).await;
         let target = hinted.unwrap_or_else(|| self.bootstrap_raft_addr.clone());
         self.client = event_client(&target)?;
@@ -186,23 +217,89 @@ impl GrpcEventSource {
         Ok(())
     }
 
-    async fn stream_page(
+    async fn open_stream(
         &mut self,
-        request: StreamEventsRequest,
+        after: Option<EventId>,
+        limit: usize,
         wait_ms: u64,
-    ) -> Result<EventsResponse, tonic::Status> {
-        let mut stream = self.client.stream_events(request).await?.into_inner();
-        let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
-        match tokio::time::timeout(wait, stream.message()).await {
-            Ok(Ok(Some(page))) => matchengine_raft::network::grpc::decode_event_page(&page.payload)
-                .map_err(|error| tonic::Status::internal(error.to_string())),
-            Ok(Ok(None)) => Err(tonic::Status::unavailable(
-                "event stream closed without a page",
-            )),
-            Ok(Err(status)) => Err(status),
-            Err(_) => Err(tonic::Status::deadline_exceeded(
-                "event stream timed out waiting for a page",
-            )),
+    ) -> Result<(), tonic::Status> {
+        let request = StreamEventsRequest {
+            after_log_index: after.map(|event| event.log_index),
+            after_ordinal: after.map(|event| event.ordinal),
+            limit: Some(limit as u32),
+            wait_ms: Some(wait_ms as u32),
+            // 0 keeps the stream open; the client bounds its age so a stale
+            // follower is periodically re-anchored.
+            max_pages: Some(0),
+        };
+        self.stream = Some(self.client.stream_events(request).await?.into_inner());
+        self.stream_cursor = after;
+        self.stream_started = Instant::now();
+        Ok(())
+    }
+
+    /// One-page mode: open a fresh stream, read one page, and drop it. Each
+    /// call re-anchors; kept for comparison and as a fallback.
+    async fn page_once(
+        &mut self,
+        after: Option<EventId>,
+        limit: usize,
+        wait_ms: u64,
+    ) -> Result<EventsResponse, IngestError> {
+        let mut retried = false;
+        loop {
+            let request = StreamEventsRequest {
+                after_log_index: after.map(|event| event.log_index),
+                after_ordinal: after.map(|event| event.ordinal),
+                limit: Some(limit as u32),
+                wait_ms: Some(wait_ms as u32),
+                max_pages: Some(1),
+            };
+            let read = {
+                let mut stream = self
+                    .client
+                    .stream_events(request)
+                    .await
+                    .map_err(|error| IngestError::Engine(error.to_string()))?
+                    .into_inner();
+                let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
+                tokio::time::timeout(wait, stream.message()).await
+            };
+            match read {
+                Ok(Ok(Some(page))) => {
+                    return matchengine_raft::network::grpc::decode_event_page(&page.payload)
+                        .map_err(|error| IngestError::Engine(error.to_string()));
+                }
+                Ok(Ok(None)) => {
+                    if retried {
+                        return Err(IngestError::Engine(
+                            "event stream closed without a page".to_string(),
+                        ));
+                    }
+                    retried = true;
+                    self.reconnect().await?;
+                }
+                Ok(Err(status))
+                    if !retried
+                        && matches!(
+                            status.code(),
+                            tonic::Code::FailedPrecondition | tonic::Code::Unavailable
+                        ) =>
+                {
+                    retried = true;
+                    self.reconnect().await?;
+                }
+                Ok(Err(status)) => return Err(IngestError::Engine(status.to_string())),
+                Err(_) if !retried => {
+                    retried = true;
+                    self.reconnect().await?;
+                }
+                Err(_) => {
+                    return Err(IngestError::Engine(
+                        "event stream timed out waiting for a page".to_string(),
+                    ));
+                }
+            }
         }
     }
 
@@ -236,29 +333,75 @@ impl EngineEventSource for GrpcEventSource {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventsResponse, IngestError> {
-        let request = StreamEventsRequest {
-            after_log_index: after.map(|event| event.log_index),
-            after_ordinal: after.map(|event| event.ordinal),
-            limit: Some(limit as u32),
-            wait_ms: Some(wait_ms as u32),
-            max_pages: Some(1),
-        };
-        match self.stream_page(request, wait_ms).await {
-            Ok(page) => Ok(page),
-            Err(status)
-                if matches!(
-                    status.code(),
-                    tonic::Code::FailedPrecondition | tonic::Code::Unavailable
-                ) =>
-            {
-                self.reconnect()
+        if !self.persistent {
+            return self.page_once(after, limit, wait_ms).await;
+        }
+        if self.stream_cursor != after || self.stream_started.elapsed() >= STREAM_MAX_AGE {
+            self.stream = None;
+        }
+
+        let mut retried = false;
+        loop {
+            if self.stream.is_none() {
+                self.open_stream(after, limit, wait_ms)
                     .await
                     .map_err(|error| IngestError::Engine(error.to_string()))?;
-                self.stream_page(request, wait_ms)
-                    .await
-                    .map_err(|error| IngestError::Engine(error.to_string()))
             }
-            Err(status) => Err(IngestError::Engine(status.to_string())),
+
+            let wait = Duration::from_millis(wait_ms.saturating_add(5_000));
+            let read = {
+                let stream = self.stream.as_mut().expect("stream opened above");
+                tokio::time::timeout(wait, stream.message()).await
+            };
+            match read {
+                Ok(Ok(Some(page))) => {
+                    let decoded =
+                        match matchengine_raft::network::grpc::decode_event_page(&page.payload) {
+                            Ok(decoded) => decoded,
+                            Err(error) => {
+                                self.stream = None;
+                                return Err(IngestError::Engine(error.to_string()));
+                            }
+                        };
+                    self.stream_cursor = decoded.next_after;
+                    return Ok(decoded);
+                }
+                Ok(Ok(None)) => {
+                    self.stream = None;
+                    if retried {
+                        return Err(IngestError::Engine(
+                            "event stream closed without a page".to_string(),
+                        ));
+                    }
+                    retried = true;
+                    self.reconnect().await?;
+                }
+                Ok(Err(status))
+                    if !retried
+                        && matches!(
+                            status.code(),
+                            tonic::Code::FailedPrecondition | tonic::Code::Unavailable
+                        ) =>
+                {
+                    self.stream = None;
+                    retried = true;
+                    self.reconnect().await?;
+                }
+                Ok(Err(status)) => {
+                    self.stream = None;
+                    return Err(IngestError::Engine(status.to_string()));
+                }
+                Err(_) => {
+                    self.stream = None;
+                    if retried {
+                        return Err(IngestError::Engine(
+                            "event stream timed out waiting for a page".to_string(),
+                        ));
+                    }
+                    retried = true;
+                    self.reconnect().await?;
+                }
+            }
         }
     }
 }
@@ -356,7 +499,11 @@ impl IngestConfig {
             engine_id,
             page_limit: 500,
             idle_wait_ms: 250,
-            retry_initial: Duration::from_millis(100),
+            // The first retry is usually the normal engine-write/ledger-bind
+            // race: a fill can be visible before the dispatcher's bind lands.
+            // Keep the first retry short so that race does not add a 100 ms
+            // tail; transport failures still back off exponentially.
+            retry_initial: Duration::from_millis(10),
             retry_max: Duration::from_secs(2),
             unknown_sequence_grace: Duration::from_secs(5),
         }
@@ -608,9 +755,11 @@ where
                 result = self.run_once() => match result {
                     Ok(report) => {
                         backoff = self.config.retry_initial;
-                        if report.fetched == 0 {
-                            sleep(Duration::from_millis(self.config.idle_wait_ms)).await;
-                        }
+                        // The source's `page` already waited `idle_wait_ms`
+                        // (long-poll, persistent stream, or HTTP wait). Sleeping
+                        // again would add a second idle interval before the next
+                        // read and delay a freshly committed event.
+                        let _ = report;
                     }
                     Err(error) => {
                         warn!(?error, target = self.config.target, engine = self.config.engine_id, "ledger ingest stalled");

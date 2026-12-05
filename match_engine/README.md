@@ -46,6 +46,11 @@ Start a local four-node cluster (and keep it for inspection) with:
 ../scripts/test-cluster.sh stop
 ```
 
+Four is the default because `RAFT_WAL_FSYNC_MS` unset (no fsync) requires at least four voters.
+Set `RAFT_WAL_FSYNC_MS=0` for fsync every append, which permits one- or three-voter groups.
+Membership commands, quorum sizing and the `min_voters` rules are in
+[`docs/VOTER_SIZING.md`](../docs/VOTER_SIZING.md).
+
 The runbook covers manual startup, membership changes, failure drills and recovery
 ([`docs/RUNBOOK.md`](../docs/RUNBOOK.md)). The OrbStack Linux lab is documented in
 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md).

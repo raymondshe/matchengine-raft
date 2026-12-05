@@ -203,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
             .service(api::order_status)
             .service(api::freeze_preview)
             .service(api::cancel)
+            .service(api::cancel_batch)
             .service(api::amend)
             .service(api::configure_symbol)
             .service(exchange_api::place_order)

@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use openraft::BasicNode;
@@ -49,6 +51,7 @@ use pb::AccountRequest;
 use pb::AccountResponse;
 use pb::AddLearnerRequest;
 use pb::AdminReply;
+use pb::AwaitPendingRequest;
 use pb::ChangeMembershipRequest;
 use pb::CursorRequest;
 use pb::CursorResponse;
@@ -60,11 +63,27 @@ use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
 use pb::SequenceRequest;
+use pb::SubmitBatchRequest;
+use pb::SubmitBatchResponse;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
 use pb::TransferLeaderRequest;
 use pb::ledger_api_server::LedgerApi;
 use pb::ledger_api_server::LedgerApiServer;
+
+/// Hard cap on one `AwaitPending` wait. A dispatcher that waits longer simply
+/// loops; a bounded server task is easier to reason about than one long-lived
+/// waiter per replica.
+pub(crate) const MAX_AWAIT_PENDING_MS: u64 = 5_000;
+
+/// `AwaitPending` calls served.
+pub(crate) static AWAIT_PENDING_WAITS: AtomicU64 = AtomicU64::new(0);
+/// Calls that returned a claimable page.
+pub(crate) static AWAIT_PENDING_READY: AtomicU64 = AtomicU64::new(0);
+/// Calls that returned an empty page at the wait deadline.
+pub(crate) static AWAIT_PENDING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Applied-sequence wakeups observed while waiting.
+pub(crate) static AWAIT_PENDING_WAKEUPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub struct LedgerApiService {
@@ -171,6 +190,73 @@ impl LedgerApi for LedgerApiService {
         Ok(Response::new(SubmitResponse { response: buffer }))
     }
 
+    async fn submit_batch(
+        &self,
+        request: Request<SubmitBatchRequest>,
+    ) -> Result<Response<SubmitBatchResponse>, Status> {
+        let raw = &request.get_ref().commands;
+        if raw.is_empty() {
+            return Err(Status::invalid_argument(
+                "batch must contain at least one command",
+            ));
+        }
+        if raw.len() > crate::submit::MAX_BATCH_COMMANDS {
+            return Err(Status::invalid_argument(format!(
+                "batch must contain at most {} commands",
+                crate::submit::MAX_BATCH_COMMANDS
+            )));
+        }
+
+        let expected = raw.len();
+        let mut commands = Vec::with_capacity(expected);
+        let mut weight = 0usize;
+        for bytes in raw {
+            let command = decode_command(bytes)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            if matches!(command, LedgerCommand::Batch { .. }) {
+                return Err(Status::invalid_argument(
+                    "nested Batch commands are not accepted; send their commands directly",
+                ));
+            }
+            weight = weight.saturating_add(crate::submit::command_weight(&command));
+            commands.push(command);
+        }
+        // One heavy command (a large event page) is still a valid batch of
+        // one and is isolated by the writer's weight budget. Reject only a
+        // multi-command batch that would pack several bulk pages together.
+        if expected > 1 && weight > crate::submit::MAX_BATCH_WEIGHT {
+            return Err(Status::invalid_argument(format!(
+                "batch weight {weight} exceeds {}",
+                crate::submit::MAX_BATCH_WEIGHT
+            )));
+        }
+
+        // One command, so the writer cannot split the caller's batch across
+        // entries; it may still share the entry with other queued work.
+        let response = self
+            .batcher
+            .submit(LedgerCommand::Batch { commands })
+            .await?;
+        let mut batch = response.batch;
+        if batch.len() != expected {
+            return Err(Status::internal(format!(
+                "ledger batch returned {} responses for {expected} commands",
+                batch.len()
+            )));
+        }
+        let mut responses = Vec::with_capacity(expected);
+        for item in batch.drain(..) {
+            let mut buffer = Vec::with_capacity(64);
+            encode_response(&item, &mut buffer)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            responses.push(buffer);
+        }
+        Ok(Response::new(SubmitBatchResponse {
+            responses,
+            seq: response.seq,
+        }))
+    }
+
     async fn get_account(
         &self,
         request: Request<AccountRequest>,
@@ -247,6 +333,56 @@ impl LedgerApi for LedgerApiService {
             payload: buffer,
             seq,
         }))
+    }
+
+    async fn await_pending(
+        &self,
+        request: Request<AwaitPendingRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let worker = request.worker;
+        let now_ms = request.now_ms;
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let wait_ms = request.wait_ms.min(MAX_AWAIT_PENDING_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+
+        // Subscribe before reading. `borrow_and_update` marks the current
+        // sequence seen, so an apply between the read and the wait cannot be
+        // lost. The linearizable barrier (when requested) was taken above;
+        // wakeups only read locally applied state.
+        let mut changed = self.state_machine.subscribe_state();
+        AWAIT_PENDING_WAITS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let _ = changed.borrow_and_update();
+            let (records, seq) = self
+                .state_machine
+                .claimable_outbox_page(worker, now_ms, limit, &request.targets)
+                .await;
+            if !records.is_empty() || wait_ms == 0 || Instant::now() >= deadline {
+                if records.is_empty() {
+                    AWAIT_PENDING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    AWAIT_PENDING_READY.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut buffer = Vec::with_capacity(records.len() * 32);
+                encode_value(&records, &mut buffer)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                return Ok(Response::new(OutboxResponse {
+                    payload: buffer,
+                    seq,
+                }));
+            }
+            if changed.has_changed().unwrap_or(false) {
+                continue;
+            }
+            tokio::select! {
+                _ = changed.changed() => {
+                    AWAIT_PENDING_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
     }
 
     async fn claim_outbox(
@@ -372,7 +508,10 @@ pub(crate) fn map_client_write_error(
     }
 }
 
-fn forward_status(forward: ForwardToLeader<crate::LedgerTypeConfig>, api_port: u16) -> Status {
+pub(crate) fn forward_status(
+    forward: ForwardToLeader<crate::LedgerTypeConfig>,
+    api_port: u16,
+) -> Status {
     let mut status = Status::failed_precondition("not leader");
     if let Some(leader_id) = forward.leader_id
         && let Ok(value) = MetadataValue::try_from(leader_id.to_string())

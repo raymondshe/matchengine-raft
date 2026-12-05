@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -72,6 +73,153 @@ async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("engine did not elect itself");
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn await_pending_wakes_an_idle_dispatcher() {
+    let ledger_dir = unique_dir("await-pending");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-await-pending".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut client = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        client
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(500),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let targets = HashMap::from([(
+        1,
+        EngineTarget {
+            http_addr: "127.0.0.1:1".to_string(),
+            engine_id: 1,
+        },
+    )]);
+    let mut dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets.clone(),
+        16,
+        Duration::from_millis(25),
+    )
+    .unwrap()
+    .with_lease(303, 5_000)
+    .with_grace(0)
+    .with_await_pending(Duration::from_millis(5_000));
+
+    let waiter = tokio::spawn(async move {
+        let ready = dispatcher.wait_for_work().await;
+        (dispatcher, ready)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut engine_order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    engine_order.symbol_id = 1;
+    assert!(
+        client
+            .submit(&LedgerCommand::PlaceIntent {
+                order_id: 100,
+                client_key: 101,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id: 110,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let (dispatcher, ready) = waiter.await.unwrap();
+    assert!(
+        ready,
+        "the applied-sequence watch did not wake the dispatcher"
+    );
+    assert_eq!(dispatcher.stats().await_ready, 1);
+
+    // The preview did not claim. Lease the record to another worker; a second
+    // dispatcher must not wake for a merely-pending, unclaimable record.
+    let claimer = LedgerClient::connect(api.addr).await.unwrap();
+    assert_eq!(
+        claimer
+            .claim_outbox(999, now_ms(), 30_000, 16, &[])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut other = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(25),
+    )
+    .unwrap()
+    .with_lease(404, 5_000)
+    .with_grace(0)
+    .with_await_pending(Duration::from_millis(100));
+    let began = Instant::now();
+    assert!(other.wait_for_work().await);
+    assert!(
+        began.elapsed() >= Duration::from_millis(90),
+        "returned after {:?}",
+        began.elapsed()
+    );
+    assert_eq!(other.stats().await_timeouts, 1);
+
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(ledger_dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

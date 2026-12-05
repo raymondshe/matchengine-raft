@@ -104,7 +104,9 @@ through `/init`. Follow [Create the catalog and apply shards](#create-the-catalo
 for the `manifests` call, the per-process `/init` request and `ConfigureSymbol`. Render every shard
 listed by `GET /api/v1/shards`, then confirm the configured Ready pods per shard before continuing.
 The OrbStack lab uses `spec.replicas: 3` with `raft.walFsync.mode: every` to save resources;
-the production profile defaults to four voters with no/periodic fsync.
+the production profile defaults to four voters with no/periodic fsync. Voter sizing, quorum and
+manual membership commands for both the engine and the ledger are in
+[`VOTER_SIZING.md`](./VOTER_SIZING.md).
 
 ### 5. Ingress and the local front door
 

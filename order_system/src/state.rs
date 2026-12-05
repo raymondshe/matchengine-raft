@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
+use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::OrderIntent;
 use matchengine_ledger::types::OrderState;
 use matchengine_ledger::types::OrderView;
@@ -693,9 +694,9 @@ impl EngineBackend {
         Ok(PlaceOutcome::Accepted(result))
     }
 
-    /// Batch placement for ledger-enforced targets. Reserves all intents first
-    /// (concurrently), submits one engine `Batch` entry, then binds every
-    /// resting sequence with one ledger `BindOrders` entry.
+    /// Batch placement for ledger-enforced targets. Reserves all intents in one
+    /// ledger `SubmitBatch` entry, submits one engine `Batch` entry, then binds
+    /// every resting sequence with one ledger `BindOrders` entry.
     pub async fn place_batch(
         &self,
         tickets: Vec<PlaceTicket>,
@@ -740,57 +741,46 @@ impl EngineBackend {
             prepared.push((ticket, order));
         }
 
-        // Reserve every intent concurrently. The ledger batches these Raft
-        // writes itself, so N concurrent `PlaceIntent` calls do not serialize
-        // in the BFF.
-        let intents = prepared.into_iter().map(|(ticket, order)| {
-            let symbol = &symbol;
-            async move {
-                let fallback = if Self::needs_market_reference(&order) {
-                    self.market_reference_price(&order, symbol).await?
-                } else {
-                    None
-                };
-                let leverage = ticket.leverage.unwrap_or(1);
-                let economics = estimate_ticket_economics(
-                    &order, symbol, fallback, product, leverage,
-                )
-                .ok_or_else(|| {
-                    ApiError::bad_request(
-                        "ledger enforcement needs a reference price and sufficient ticket data",
+        // Build every reservation command first, then commit the whole batch
+        // in one ledger `SubmitBatch` RPC. The ledger applies the commands in
+        // order in one Raft entry, so a batch does not serialize in the BFF or
+        // pay one fsync per intent.
+        let reserved: Vec<Result<(Order, LedgerCommand), ApiError>> =
+            futures::future::join_all(prepared.into_iter().map(|(ticket, order)| {
+                let symbol = &symbol;
+                async move {
+                    let fallback = if Self::needs_market_reference(&order) {
+                        self.market_reference_price(&order, symbol).await?
+                    } else {
+                        None
+                    };
+                    let leverage = ticket.leverage.unwrap_or(1);
+                    let economics = estimate_ticket_economics(
+                        &order, symbol, fallback, product, leverage,
                     )
-                })?;
-                let intent = ledger
-                    .place_intent(
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "ledger enforcement needs a reference price and sufficient ticket data",
+                        )
+                    })?;
+                    let command = ledger.place_command(
                         ticket.user_id,
                         ticket.client_order_id.as_deref(),
                         &order,
                         symbol,
                         &economics,
                         product,
-                    )
-                    .await?;
-                if intent.state != OrderState::PendingSubmit {
-                    return Err(ApiError::conflict(
-                        "intent_exists",
-                        format!(
-                            "intent {} is already {}",
-                            intent.order_id,
-                            intent.state.as_str()
-                        ),
-                    ));
+                    )?;
+                    Ok::<_, ApiError>((order, command))
                 }
-                Ok::<_, ApiError>((order, intent))
-            }
-        });
-        let reserved: Vec<Result<(Order, LedgerIntent), ApiError>> =
-            futures::future::join_all(intents).await;
+            }))
+            .await;
 
-        let mut ready = Vec::with_capacity(reserved.len());
+        let mut prepared = Vec::with_capacity(reserved.len());
         let mut first_error = None;
         for (index, item) in reserved.into_iter().enumerate() {
             match item {
-                Ok(item) => ready.push(item),
+                Ok(item) => prepared.push(item),
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some((index, error));
@@ -799,9 +789,50 @@ impl EngineBackend {
             }
         }
         if let Some((index, mut error)) = first_error {
-            for (_, intent) in &ready {
-                let _ = ledger.reject(intent.order_id).await;
+            error.message = format!("batch item {index}: {}", error.message);
+            return Err(error);
+        }
+
+        let mut orders = Vec::with_capacity(prepared.len());
+        let mut commands = Vec::with_capacity(prepared.len());
+        for (order, command) in prepared {
+            orders.push(order);
+            commands.push(command);
+        }
+        let responses = ledger.place_intents(&commands).await?;
+
+        let mut ready = Vec::with_capacity(responses.len());
+        let mut first_error = None;
+        for (index, (order, response)) in orders.into_iter().zip(responses).enumerate() {
+            match response {
+                Ok(intent) if intent.state == OrderState::PendingSubmit => {
+                    ready.push((order, intent));
+                }
+                Ok(intent) => {
+                    if first_error.is_none() {
+                        first_error = Some((
+                            index,
+                            ApiError::conflict(
+                                "intent_exists",
+                                format!(
+                                    "intent {} is already {}",
+                                    intent.order_id,
+                                    intent.state.as_str()
+                                ),
+                            ),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some((index, error));
+                    }
+                }
             }
+        }
+        if let Some((index, mut error)) = first_error {
+            let rejected: Vec<u128> = ready.iter().map(|(_, intent)| intent.order_id).collect();
+            let _ = ledger.reject_intents(&rejected).await;
             error.message = format!("batch item {index}: {}", error.message);
             return Err(error);
         }
@@ -1455,6 +1486,65 @@ impl EngineBackend {
         Ok(result)
     }
 
+    /// Records several cancels in one ledger batch. Ledger mode returns a
+    /// pending result per order; the dispatcher performs the engine cancels and
+    /// the ingestor applies the terminal events.
+    pub async fn cancel_batch(
+        &self,
+        orders: Vec<CancelTicket>,
+    ) -> Result<Vec<BatchOrderResult>, ApiError> {
+        if orders.is_empty() {
+            return Err(ApiError::bad_request(
+                "batch must contain at least one cancel",
+            ));
+        }
+        if orders.len() > MAX_CANCEL_BATCH {
+            return Err(ApiError::bad_request(format!(
+                "batch must contain at most {MAX_CANCEL_BATCH} cancels"
+            )));
+        }
+        let mut sequences = std::collections::HashSet::new();
+        for order in &orders {
+            if !sequences.insert(order.sequence) {
+                return Err(ApiError::bad_request("duplicate sequence in batch"));
+            }
+        }
+
+        let Some(ledger) = self.ledger.as_ref() else {
+            let mut results = Vec::with_capacity(orders.len());
+            for order in orders {
+                let result = self.cancel(order).await?;
+                results.push(BatchOrderResult {
+                    intent_id: result.intent_id.clone().unwrap_or_default(),
+                    result,
+                });
+            }
+            return Ok(results);
+        };
+
+        let mut intents = Vec::with_capacity(orders.len());
+        for order in orders {
+            self.ensure_order_owner(order.sequence, order.user_id)
+                .await?;
+            intents.push(ledger.order_by_sequence(order.sequence).await?);
+        }
+        let intent_ids: Vec<u128> = intents.iter().map(|intent| intent.id).collect();
+        let responses = ledger.cancel_intents(&intent_ids).await?;
+        let mut results = Vec::with_capacity(intents.len());
+        for (intent, response) in intents.into_iter().zip(responses) {
+            response?;
+            results.push(BatchOrderResult {
+                intent_id: intent.id.to_string(),
+                result: self.ledger_pending_result(
+                    intent.id,
+                    intent.engine_sequence,
+                    "pending_cancel",
+                ),
+            });
+        }
+        Ok(results)
+    }
+
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
         let old_sequence = request.sequence;
         self.ensure_order_owner(old_sequence, request.user_id)
@@ -1937,6 +2027,34 @@ impl DemoApp {
 
     pub async fn cancel(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
         self.backend(&request.target)?.cancel(request).await
+    }
+
+    pub async fn cancel_batch(
+        &self,
+        request: BatchCancelTicket,
+    ) -> Result<BatchCancelOutcome, ApiError> {
+        let target = request
+            .orders
+            .iter()
+            .map(|order| order.target.as_str())
+            .find(|target| !target.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if request
+            .orders
+            .iter()
+            .any(|order| !order.target.is_empty() && order.target != target)
+        {
+            return Err(ApiError::bad_request(
+                "every order in a batch must name the same target",
+            ));
+        }
+        let results = self.backend(&target)?.cancel_batch(request.orders).await?;
+        Ok(BatchCancelOutcome {
+            schema_version: SCHEMA_VERSION,
+            target,
+            results,
+        })
     }
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
@@ -2608,6 +2726,20 @@ pub struct CancelTicket {
     pub price: Fixed,
     pub sequence: u64,
 }
+
+#[derive(Deserialize)]
+pub struct BatchCancelTicket {
+    pub orders: Vec<CancelTicket>,
+}
+
+#[derive(Serialize)]
+pub struct BatchCancelOutcome {
+    pub schema_version: u8,
+    pub target: String,
+    pub results: Vec<BatchOrderResult>,
+}
+
+pub const MAX_CANCEL_BATCH: usize = 128;
 
 #[derive(Deserialize)]
 pub struct AmendTicket {

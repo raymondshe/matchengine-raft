@@ -17,8 +17,8 @@ them:
   same log;
 - a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
   projection, not the order-path authority;
-- a binary internal API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`, `ClaimOutbox`) and a node binary.
+- a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
+  `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
 
 ## Scale-out
 
@@ -109,13 +109,16 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `SettleBatch`; the ledger validates and posts, and clearing never writes balances directly.
   `cargo run --bin ingestor` is the reference stateless clearing/settlement worker: it talks gRPC to
   both the engine event stream and the ledger, and is safe to place behind a per-target lease.
+  It opens a one-page `StreamEvents` stream per page by default (re-anchoring each time);
+  `--persistent-event-stream true` keeps one long-lived stream for high event rates.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
   lost. An unknown sequence gets a short (5 s) bind grace first: the dispatcher binds the engine
   sequence in a separate ledger entry just after the engine write (the inline migration path does
   the same from the BFF), so the ingestor can observe the fill first; a normal late bind retries
-  successfully instead of closing the symbol. Any fatal page
+  successfully instead of closing the symbol. The first retry backs off 10 ms (exponential
+  thereafter), so the normal fill-before-bind race does not add a 100 ms tail. Any fatal page
   error that remains after that grace (unknown fill still unbound, expired cursor, overflow,
   invalid event, or an unexpected ledger response) writes the replicated close-only gate for that
   target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
@@ -147,8 +150,8 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - Direct reuse of `matchengine_raft::store::LogStore<LedgerTypeConfig>`.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
-- Internal gRPC ledger API (`Submit`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
-  `PendingOutbox`, `ClaimOutbox`) using `bytes`/postcard payloads.
+- Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
+  `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) using `bytes`/postcard payloads.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
   shutdown.
@@ -172,6 +175,9 @@ the postings, so a crash cannot advance the cursor without settling the page.
   `amend:<order_id>` ids. The lease is persisted in snapshot v6, so a leader change cannot hand the
   same record to another replica until expiry; the deterministic ids keep a retry idempotent.
   `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration,
+  `--await-pending-ms` (default 1000; 0 disables) waits on the ledger's applied-sequence watch for a
+  claimable page; an older ledger without `AwaitPending`, or a failed wait, falls back to the
+  `--poll-ms` idle sleep,
   `--quarantine-after-seqs` sets the stale-outbox threshold (0 disables it) and
   `--retention-interval-ms` (default 5 s; 0 disables) closes a target whose ledger cursor is older
   than the engine's retained event window even if the ingestor is stopped.
@@ -194,8 +200,11 @@ the postings, so a crash cannot advance the cursor without settling the page.
   API/headless Services, one ingestor per `spec.targets` entry and one dispatcher, and rolls stale
   voters one at a time. `k8s_control_plane/deploy/ledger-service.yaml` is the lab CR.
   `ledger-ha.yaml` remains a static bootstrap/fallback; `ledger-ha5.yaml` is the five-voter
-  two-failure profile (`minAvailable: 3`). An optional `--status-addr` listener serves `/health`,
-  `/ready` and `/metrics` for kubelet probes and scrapes without a sidecar.
+  two-failure profile (`minAvailable: 3`). `spec.replicas` is the voter count (default 3, odd 1-9);
+  scaling the StatefulSet is not a Raft membership change, so use
+  `ledger-cli add-learner`/`change-membership` for that. See
+  [`docs/VOTER_SIZING.md`](../docs/VOTER_SIZING.md). An optional `--status-addr` listener serves
+  `/health`, `/ready` and `/metrics` for kubelet probes and scrapes without a sidecar.
 - Ledger endpoints accept `host:port` or an `http://` URI, so a Kubernetes Service DNS name works for
   the BFF, the ingestor and the dispatcher.
 - Sequence index, replicated engine cursor, `ApplyEngineEvents`, `SettleBatch` and
@@ -311,7 +320,8 @@ no longer waits for a disk flush and the crash window is bounded to N ms.
 non-durable lab run. Removing `walFsyncMs` restores the durable default; the lab
 now runs the durable default, and the server-side submit coalescer (wire 6
 `Batch`) amortises one fsync over every command that queued while a write was in
-flight. Measured before the coalescer on the OrbStack lab, the 2 ms mode raised
+flight, plus up to eight 128-command entries per `client_write_many` call
+(`LEDGER_SUBMIT_ENTRIES_PER_WRITE`, default 8). Measured before the coalescer on the OrbStack lab, the 2 ms mode raised
 single-client placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8
 from 241 to 465 orders/s in the short sweep, with no CPU throttling (see
 `docs/ORDER_SYSTEM_BENCH.md`).
@@ -431,10 +441,21 @@ response. The local baseline is recorded in the implementation doc §8.4.
 
 The wire envelope is now 6 and snapshots are v6 (v5/v4 snapshots still load). The new
 `Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command and
-a writer task drains up to 128 already-queued commands into one `client_write`, returning the
-per-command response. Apply recurses through the normal path, so every sub-command keeps its own
-sequence. Only a new leader writes a `Batch`, so roll workers off, upgrade every voter, then start
-workers. The earlier `ClaimOutbox` command and `OutboxClaimed` response carry the replicated
+a writer task drains up to 128 already-queued commands into one entry, then up to
+`LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8) entries into one `client_write_many` call, so one
+WAL append/fsync covers many placements while FIFO order is preserved. Apply recurses through the
+normal path, so every sub-command keeps its own sequence. Only a new leader writes a `Batch`, so
+roll workers off, upgrade every voter, then start workers.
+
+The added `SubmitBatch` RPC carries 1..=128 commands as one `Batch` entry and returns one response
+per command in order; the edge rejects empty, oversized, nested-`Batch` and over-weight requests
+before Raft. It does not change the command wire, so old `Submit` clients keep working; upgrade
+every ledger voter before rolling the BFF that calls it. On the bare-metal 3-voter every-append
+profile it measured 14.4k intents/s at C=1/batch=128, 155k/s at C=32/batch=128 and 159-161k/s at
+C=64-128 (see `docs/RAFT_3NODE_COMPARISON.md`). The BFF's `/demo/api/orders/batch` and
+`/demo/api/orders/cancel/batch` use it.
+
+The earlier `ClaimOutbox` command and `OutboxClaimed` response carry the replicated
 dispatcher lease; `ClaimOutbox` also increments the record's replicated `attempts` count, which
 gates quarantine (a record is only quarantined after an earlier claim). Snapshot v6 adds the
 replicated outbox leases;

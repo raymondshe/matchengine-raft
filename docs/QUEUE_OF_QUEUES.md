@@ -1,7 +1,11 @@
 # Queue-of-queues batching for the dispatcher and ingestor
 
-Status: **submit coalescing implemented (2026-12-04, ledger wire 6); dispatcher page
-coalescing implemented (2026-12-05, `--batch-max`); ingestor batching remains design.**
+Status: **submit coalescing implemented (2026-12-04, ledger wire 6); submit WAL
+group commit implemented (2026-12-05, up to 8 entries per append); client
+`SubmitBatch` + BFF batch place/cancel implemented (2026-12-05); dispatcher page
+coalescing implemented (2026-12-05, `--batch-max`); applied-sequence watch
+(`AwaitPending`) + ingestor persistence option implemented (2026-12-05);
+ingestor batching remains design.**
 
 ## Context
 
@@ -50,9 +54,13 @@ API's `Submit` handler.
   one writer task per node (`ledger/src/submit.rs`). The handler awaits its own
   oneshot reply, so a client still gets exactly its command's response.
 - The writer drains up to `MAX_BATCH_COMMANDS = 128` **already-queued** commands
-  and issues one `client_write(LedgerCommand::Batch { commands })`. It never
-  waits to fill a batch: under light load the batch is the one command that
-  arrived, so there is no added latency.
+  into one `LedgerCommand::Batch`, then up to
+  `LEDGER_SUBMIT_ENTRIES_PER_WRITE = 8` entries into one
+  `Raft::client_write_many` call. OpenRaft appends the payloads at consecutive
+  log indexes in payload order and the writer dequeues FIFO, so one WAL
+  append/fsync covers several entries without relaxing submission order. It
+  never waits to fill a batch: under light load the batch is the one command
+  that arrived, so there is no added latency.
 - A weight budget of 256 keeps bulk commands (event pages, binds) out of a
   placement batch: only light commands coalesce, so one huge `ApplyEngineEvents`
   entry cannot crowd out placements or vice versa.
@@ -62,13 +70,17 @@ API's `Submit` handler.
   server returns the sub-response, so clients never see the wrapper.
 - Wire envelope 6 appends `Batch`; snapshot 6 is unchanged. Only a new leader
   writes a `Batch`, so a followers-first rolling upgrade is safe.
-- `/metrics` exposes `ledger_submit_batches` and `ledger_submit_commands` on the
-  serving node (the leader's counters are the ones that matter).
+- `/metrics` exposes `ledger_submit_batches` (entries), `ledger_submit_commands`,
+  `ledger_submit_writes` (append calls), `ledger_submit_max_entries` and
+  `ledger_submit_max_write_commands` on the serving node (the leader's counters
+  are the ones that matter).
 
-Tests: `state::tests::batch_applies_each_command_with_its_own_sequence` and
-`tests/submit_batch.rs::concurrent_placements_coalesce_and_keep_their_own_response`
-(64 concurrent durable placements coalesce into fewer than 16 entries and every
-caller keeps its own sequence and response).
+Tests: `state::tests::batch_applies_each_command_with_its_own_sequence`,
+`submit::tests::planner_fills_entries_in_dequeue_order` (FIFO grouping into
+multiple entries), and `tests/submit_batch.rs` (concurrent durable placements
+coalesce, `SubmitBatch` returns one response per command in order and rejects
+bad edges, and a `client_write_many` call applies its payloads in submission
+order).
 
 Measured on the OrbStack lab with every-append fsync (durable default), live
 gRPC `PlaceIntent`, one leader pod:
@@ -83,7 +95,59 @@ gRPC `PlaceIntent`, one leader pod:
 Below C=32 the per-entry fsync serializes the writer, so coalescing cannot help
 there; the gain appears once the queue is deep enough to fill a batch. That is
 the expected shape: this slice removes the *entry count* limit, not the fsync
-limit.
+limit. The 2026-12-05 follow-up removes the fsync limit too: one
+`client_write_many` call carries up to eight entries, and a bare-metal 3-voter
+every-append run measured 26.5-27.7k intents/s at C=512 (1.84x the one-entry
+control, p50 18.1 vs 33.4 ms) and 34.2k/s at C=1,024, while C=64/256 stayed
+within host noise. See `docs/RAFT_3NODE_COMPARISON.md`.
+
+### Client batch submit (2026-12-05)
+
+The `SubmitBatch` RPC accepts 1..=128 commands, wraps them in one
+`LedgerCommand::Batch`, and returns one response per command in order. It
+rejects empty, oversized, nested-`Batch` and over-weight requests before Raft,
+so a bad batch costs no sequence. `LedgerClient::submit_batch_shared` follows
+the leader redirect; the BFF's `/demo/api/orders/batch` now reserves every
+ticket with one RPC and `/demo/api/orders/cancel/batch` records all cancels in
+one entry. Partial-failure cleanup uses a batched `reject_intents`.
+
+Measured on the bare-metal 3-voter every-append profile: 7.5k intents/s at
+C=1/batch=64, 14.4k at C=1/batch=128, 28.8k at C=8/batch=64, 47.4k at
+C=8/batch=128, **155k at C=32/batch=128** (p99 45.9 ms) and 159-161k at
+C=64-128. At C=32/batch=128, 131k commands used 534 entries through 86 appends
+(~1,524 commands per append), so the remaining cost is apply/encode rather than
+fsync. The BFF batch routes are covered by the ledger-only acceptance test;
+their in-cluster throughput has not been re-run since the change.
+
+### Idle latency: applied-sequence watch (2026-12-05)
+
+The dispatcher's 25 ms idle poll was the last fixed latency floor on placement.
+`LedgerStateMachine` now publishes its applied sequence on a `tokio::sync::watch`
+after every apply/snapshot install; the read-only `AwaitPending` RPC anchors an
+optional `min_seq` barrier once, then waits for a **claimable** outbox page on
+that watch (the same lease predicate as `ClaimOutbox`) or the deadline. The
+dispatcher uses `--await-pending-ms` (default 1000, 0 = off) while idle and
+falls back to `--poll-ms` on a ledger without the RPC.
+
+The ingestor's first retry is now 10 ms instead of 100 ms, because the normal
+fill-before-bind race was adding a 100 ms tail. `--persistent-event-stream true`
+keeps one `StreamEvents` stream (re-anchored every 10 s); it is opt-in because
+the default one-page stream already long-polls and measured neutral at low
+event rates.
+
+In-process pipeline (one ledger voter + one engine voter + dispatcher +
+ingestor, every-append ledger fsync), p50/p99:
+
+| Mode | Place | Fill |
+| --- | ---: | ---: |
+| baseline (poll 25 ms, one stream/page) | 41-43 / 47 ms | 41-49 / 62 ms |
+| `AwaitPending`, one stream/page | **17-20 / 23-25 ms** | **37-42 / 45 ms** |
+| poll 25 ms, persistent stream | 43-47 / 50-52 ms | 48-54 / 66-72 ms |
+| both | 18-23 / 27 ms | 39-40 / 42-46 ms |
+
+The watch is the placement win; the persistent stream alone was neutral on this
+low-rate workload. See `docs/LEDGER_PIPELINE_LATENCY.md` and
+`ledger/tests/pipeline_latency.rs` (ignored; run with `--ignored --nocapture`).
 
 End-to-end BFF placement, measured in-cluster with `fortio` against the `orders`
 Service ClusterIP (10 s, keep-alive, `X-Demo-Action: submit`, IOC buy 1.2, one
@@ -271,12 +335,13 @@ Failure handling:
   finish/reject sub-commands still apply. This path should be rare (duplicate
   worker).
 
-`BindAndFinish` is currently single-item. The design adds
+`BindAndFinish` is currently single-item. The design considered
 `FinishOrders { engine_id, finishes: Vec<(OrderId, u64, OrderState)> }`, applied
-in one entry with the same pre-validation and idempotence as `BindOrders`. Until
-it lands, the page's finishes and rejections ride in the same `LedgerCommand::Batch`
-as `BindOrders`; `FinishOrders` would shrink the sub-command count, not the
-entry count.
+in one entry with the same pre-validation and idempotence as `BindOrders`. It is
+**not adopted**: the page's finishes and rejections already ride in the same
+`LedgerCommand::Batch` as `BindOrders`, so the execution path already keeps one
+entry per page; a new enum variant would bump the ledger wire for only a
+sub-command-count reduction, not the entry count.
 
 Why this is the first slice: it removes the serial engine write + per-order bind,
 needs no protocol change, and is where the one-by-one loop is explicit.
@@ -385,8 +450,13 @@ lane depth and last flush age per target.
 
 ### Rollout
 
-0. **Submit coalescing (done, wire 6).** The ledger API batches already-queued
-   `Submit` commands into one `Batch` entry. No BFF change.
+0. **Submit coalescing + WAL group commit + `SubmitBatch` (done, wire 6).**
+   The ledger API batches already-queued `Submit` commands into one `Batch`
+   entry, up to eight entries ride one `client_write_many` append/fsync in FIFO
+   order, and `SubmitBatch` lets a caller send 1..=128 commands as one RPC and
+   one entry. The BFF batch place/cancel routes use it. `AwaitPending` and
+   `--await-pending-ms` are a read-only RPC plus a worker flag; a ledger without
+   the RPC falls back to polling, so no voting-member wire change is required.
 1. **Dispatcher batch (no protocol change).** Add `--batch-max` / `--flush-ms`
    with defaults `1` / `0` (off). Enable in the lab, compare entries/order and
    execution latency.

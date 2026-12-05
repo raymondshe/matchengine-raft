@@ -24,6 +24,7 @@ use openraft::storage::RaftStateMachine;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio::sync::watch;
 
 use crate::LedgerTypeConfig;
 use crate::state::CanonicalState;
@@ -67,6 +68,10 @@ struct Inner {
 pub struct LedgerStateMachine {
     dir: PathBuf,
     inner: Arc<Mutex<Inner>>,
+    /// Applied ledger sequence. Waiters use this as a wakeup: it advances
+    /// after every normal command, so a new pending outbox record is visible
+    /// to an `AwaitPending` caller without polling.
+    state_watch: watch::Sender<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +120,8 @@ impl LedgerStateMachine {
         state
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let seq = state.seq();
+        let (state_watch, _) = watch::channel(seq);
 
         Ok(Self {
             dir,
@@ -124,6 +131,7 @@ impl LedgerStateMachine {
                 last_membership,
                 current_snapshot,
             })),
+            state_watch,
         })
     }
 
@@ -133,6 +141,13 @@ impl LedgerStateMachine {
 
     pub async fn ledger_seq(&self) -> u64 {
         self.inner.lock().await.state.seq()
+    }
+
+    /// Subscribes to applied-sequence changes. The current value is available
+    /// immediately; callers should `borrow_and_update` before reading state so
+    /// a change between the read and the wait cannot be lost.
+    pub fn subscribe_state(&self) -> watch::Receiver<u64> {
+        self.state_watch.subscribe()
     }
 
     /// Cheap scalar counts for the status listener; does not clone the state.
@@ -176,6 +191,23 @@ impl LedgerStateMachine {
     /// Pending outbox records in dispatch order.
     pub async fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
         self.inner.lock().await.state.pending_outbox(limit)
+    }
+
+    /// Record page and applied sequence from one state lock, used by
+    /// `AwaitPending` to avoid a torn read between the emptiness check and the
+    /// watch subscription.
+    pub async fn claimable_outbox_page(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> (Vec<OutboxRecord>, u64) {
+        let inner = self.inner.lock().await;
+        (
+            inner.state.claimable_outbox(worker, now_ms, limit, targets),
+            inner.state.seq(),
+        )
     }
 
     /// Applied ledger sequence. Monotonic; used as a coarse staleness clock.
@@ -257,11 +289,11 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
             + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let response = {
+            let (response, seq) = {
                 let mut inner = self.inner.lock().await;
                 inner.last_applied_log = Some(entry.log_id);
 
-                match &entry.payload {
+                let response = match &entry.payload {
                     EntryPayload::Blank => LedgerResponse::none(),
                     EntryPayload::Normal(command) => {
                         // Do not run the O(n) structural validation here: the
@@ -274,8 +306,20 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
                             StoredMembership::new(Some(entry.log_id), membership.clone());
                         LedgerResponse::none()
                     }
-                }
+                };
+                (response, inner.state.seq())
             };
+
+            self.state_watch.send_if_modified(|current| {
+                // The applied sequence is monotonic; only advance. A snapshot
+                // install that replaces a lagging state must not move a waiter
+                // backwards.
+                let changed = seq > *current;
+                if changed {
+                    *current = seq;
+                }
+                changed
+            });
 
             if let Some(responder) = responder {
                 responder.send(response);
@@ -310,6 +354,15 @@ impl RaftStateMachine<LedgerTypeConfig> for LedgerStateMachine {
         inner.current_snapshot = Some(StoredSnapshot {
             meta: write_meta,
             data,
+        });
+        let seq = inner.state.seq();
+        drop(inner);
+        self.state_watch.send_if_modified(|current| {
+            let changed = seq > *current;
+            if changed {
+                *current = seq;
+            }
+            changed
         });
         Ok(())
     }

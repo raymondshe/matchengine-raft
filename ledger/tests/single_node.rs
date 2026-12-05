@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -89,6 +90,103 @@ fn engine_order(side: matchengine_ledger::types::OrderSide, price: i128, volume:
 
 async fn write(raft: &LedgerRaft, command: LedgerCommand) -> matchengine_ledger::Response {
     raft.client_write(command).await.unwrap().data
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn await_pending_wakes_on_a_new_intent_and_times_out() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+    let api = matchengine_ledger::api::spawn(harness.raft.clone(), harness.state_machine.clone())
+        .await
+        .unwrap();
+    let client = Arc::new(
+        matchengine_ledger::client::LedgerClient::connect(api.addr)
+            .await
+            .unwrap(),
+    );
+
+    // Nothing pending: the call waits the full deadline and returns empty.
+    let began = Instant::now();
+    let empty = client
+        .await_pending(1, now_ms(), 16, &[], 100)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        began.elapsed() >= Duration::from_millis(90),
+        "returned after {:?}",
+        began.elapsed()
+    );
+
+    client
+        .submit_shared(&LedgerCommand::Deposit {
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(500),
+            external_ref: 1,
+        })
+        .await
+        .unwrap();
+
+    // Start waiting before the intent exists; the applied-sequence watch must
+    // wake it as soon as the reservation is committed.
+    let waiting = {
+        let client = client.clone();
+        tokio::spawn(async move { client.await_pending(1, now_ms(), 16, &[], 5_000).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let placed = client
+        .submit_shared(&LedgerCommand::PlaceIntent {
+            order_id: 100,
+            client_key: 101,
+            user: 7,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 110,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(100),
+            engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 1),
+        })
+        .await
+        .unwrap();
+    assert!(placed.is_ok(), "{placed}");
+
+    let records = waiting.await.unwrap().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].order_id, 100);
+
+    // A record leased by worker 1 is not claimable by worker 2, so the second
+    // wait times out instead of spinning on a merely-pending record.
+    let claimed = client
+        .claim_outbox(1, now_ms(), 30_000, 16, &[])
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    let began = Instant::now();
+    let empty = client
+        .await_pending(2, now_ms(), 16, &[], 100)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert!(
+        began.elapsed() >= Duration::from_millis(90),
+        "leased record woke the waiter after {:?}",
+        began.elapsed()
+    );
+
+    api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

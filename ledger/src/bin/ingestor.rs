@@ -61,6 +61,10 @@ struct Opt {
     /// Idle wait per engine event request in milliseconds (0..=1000).
     #[arg(long, default_value_t = 250)]
     idle_wait_ms: u64,
+    /// Keep one gRPC `StreamEvents` stream open instead of opening a fresh
+    /// one-page stream per page. Opt-in for high event rates.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    persistent_event_stream: bool,
     /// How long to retry an unknown fill sequence before closing the target,
     /// covering the normal engine-write/ledger-bind race (0..=60000).
     #[arg(long, default_value_t = 5_000)]
@@ -171,7 +175,8 @@ async fn main() -> anyhow::Result<()> {
         Transport::Grpc => {
             let source = GrpcEventSource::connect(&opt.engine_addr)
                 .await
-                .context("connect engine gRPC event stream")?;
+                .context("connect engine gRPC event stream")?
+                .with_persistent_stream(opt.persistent_event_stream);
             run(source, ledger, config, start_after, start_at_tail, lease).await
         }
         Transport::Http => {

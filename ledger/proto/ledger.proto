@@ -10,13 +10,20 @@ package matchengine.ledger.v1;
 // command path.
 service LedgerApi {
   rpc Submit(SubmitRequest) returns (SubmitResponse);
+  // Submit 1..=128 commands as one `LedgerCommand::Batch` entry. The server
+  // returns one response per command in request order. Nested `Batch`
+  // commands are rejected; send their commands directly.
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
   rpc GetAccount(AccountRequest) returns (AccountResponse);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
   rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
-  // Leader-only advisory claim for dispatcher replicas. Claim state is
-  // in-memory and is not part of the Raft log or snapshot.
+  // Wait for a claimable pending outbox record (or the wait deadline) using
+  // the applied-sequence watch, then return the pending page. Read-only.
+  rpc AwaitPending(AwaitPendingRequest) returns (OutboxResponse);
+  // Leader-only replicated claim for dispatcher replicas. The lease is stored
+  // in the ledger state (snapshot v6).
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
   // Bootstrap and membership administration. These are leader-routed and must
   // be reachable only from the operator/admin network.
@@ -32,6 +39,18 @@ message SubmitRequest {
 
 message SubmitResponse {
   bytes response = 1;
+}
+
+message SubmitBatchRequest {
+  // Versioned postcard `LedgerCommand` payloads, 1..=128.
+  repeated bytes commands = 1;
+}
+
+message SubmitBatchResponse {
+  // One versioned postcard `LedgerResponse` per command, in request order.
+  repeated bytes responses = 1;
+  // Applied ledger sequence after the whole batch (the post-apply watermark).
+  uint64 seq = 2;
 }
 
 message AccountRequest {
@@ -72,6 +91,21 @@ message OutboxResponse {
   // Applied ledger sequence at the time of the response. Clients use it as a
   // staleness clock for outbox quarantine decisions.
   uint64 seq = 2;
+}
+
+message AwaitPendingRequest {
+  // Dispatcher identity; a record leased by this worker is claimable again.
+  uint64 worker = 1;
+  // Caller wall clock in Unix milliseconds, used for lease expiry.
+  uint64 now_ms = 2;
+  // Maximum records to return.
+  uint32 limit = 3;
+  // Optional target filter; empty means every target.
+  repeated uint64 targets = 4;
+  // Maximum wait in milliseconds (server-capped at 5,000).
+  uint64 wait_ms = 5;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 6;
 }
 
 message OutboxClaimRequest {

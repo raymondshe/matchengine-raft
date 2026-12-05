@@ -18,28 +18,41 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   is 6 and snapshots are 6 (v5/v4 snapshots still load); the new
   `QuarantineOutbox`/`SetTargetStatus`/`ClaimOutbox`/`Batch` commands and the `OutboxClaimed`
   response are appended variants, so roll workers off, upgrade every voter, then start workers.
-  `Batch` is the API submit coalescer: `Submit` enqueues into a bounded channel and a writer task
-  drains up to 128 already-queued commands into one `client_write`, so one WAL append/fsync covers
-  many placements; apply recurses so every sub-command keeps its own sequence and the server
-  returns the per-command response (`ledger_submit_batches`/`ledger_submit_commands` on
-  `/metrics`). Only a new leader writes a `Batch`, so a followers-first roll is safe.
+  `Batch` is the API submit coalescer and WAL group commit: `Submit` enqueues into a bounded
+  channel, a writer task drains up to 128 already-queued commands into each `Batch` entry, and up
+  to `LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8, env-tunable 1..=64) entries ride one
+  `client_write_many` call, so one WAL append/fsync covers many placements while FIFO submission
+  order is preserved. Apply recurses so every sub-command keeps its own sequence and the server
+  returns the per-command response (`ledger_submit_batches`/`ledger_submit_commands`/
+  `ledger_submit_writes`/`ledger_submit_max_entries`/`ledger_submit_max_write_commands` on
+  `/metrics`). `SubmitBatch` accepts 1..=128 commands as one `Batch` entry (empty/oversized/nested/
+  over-weight batches are rejected before Raft) and returns one response per command in order; the
+  BFF's batch placement and cancel routes use it. Only a new leader writes a `Batch`, so a
+  followers-first roll is safe.
   `ApplyEngineEvents`/`SettleBatch` carry the ingestion and clearing batches; `GetOrder`,
-  `GetOrderBySequence`, `GetCursor` and `PendingOutbox` are local queries, while `ClaimOutbox` is a
+  `GetOrderBySequence`, `GetCursor`, `PendingOutbox` and `AwaitPending` are local queries (the last
+  waits on the applied-sequence watch for a claimable page), while `ClaimOutbox` is a
   replicated write whose lease is stored in snapshot v6. The standalone `ingestor`
   binary is the stateless clearing/settlement worker and reads gRPC `StreamEvents` by default (JSON
   `/events` is a fallback); `--start-at-tail` reads `EventsStatus` over the selected transport, so
-  the default gRPC worker only needs the engine's gRPC port. A fatal page error (expired cursor,
+  the default gRPC worker only needs the engine's gRPC port. The default mode opens a one-page
+  stream per page (re-anchoring each time); `--persistent-event-stream true` keeps one long-lived
+  stream, bounded by a 10 s re-anchor, for high event rates. A fatal page error (expired cursor,
   overflow, invalid event or unexpected ledger response) stops the page and writes the replicated
   close-only target gate (`SetTargetStatus`); new places/amends then fail with `target_closed`
   while cancels continue. An unknown fill sequence gets a 5 s bind grace first, because the
   dispatcher (or a migration-era inline BFF) binds just after the engine write; only a
-  still-unbound fill after the grace is fatal.
+  still-unbound fill after the grace is fatal. The first retry backs off 10 ms (exponential
+  thereafter), so the normal fill-before-bind race does not add a 100 ms tail.
   Unbound lifecycle events are ignored; a fill for an unbound sequence blocks. `dispatcher` is the outbox recovery
   worker and shares deterministic engine cancel/amend keys with the inline BFF dispatcher, so a
   duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
   quarantined (`QuarantineOutbox`) only after an earlier claim (the replicated `attempts` count),
   with the order `Unknown` and the hold retained — a record merely queued behind a placement burst
-  is dispatched normally instead of destroyed. The dispatcher
+  is dispatched normally instead of destroyed. An idle dispatcher waits up to
+  `--await-pending-ms` (default 1000, 0 = off) on the ledger's applied-sequence watch
+  (`AwaitPending`) for a claimable page; an older ledger without the RPC, or a failed wait, falls
+  back to the `--poll-ms` idle sleep. The dispatcher
   also compares each ledger cursor with the engine's retained window every
   `--retention-interval-ms` and closes a stale target even when the ingestor is stopped. The
   ingestor ignores a stale rejection for a terminal order

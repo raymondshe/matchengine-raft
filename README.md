@@ -140,7 +140,7 @@ Details live in [Capabilities](#-features) and [Storage](./docs/STORAGE.md).
 - **Raft-replicated state machine** with durable membership and application state; WAL fsync is configurable.
 - **Segmented, checksummed WAL** with `RAFT_WAL_FSYNC_MS`: unset = no fsync (default; requires at least 4 voters), `0` = every append, `N > 0` = periodic every N ms; torn-tail recovery. `--max-wal-append-bytes` (default 8 MiB) splits one apply batch into byte-bounded writes under one disk lock and one fsync.
 - **Prototype async WAL** (feature-gated, off by default): `append` defers fsync to a Tokio worker and fires `IOFlushed` only when durable; includes pending-entry reads and crash-recovery tests. Build with `--features async-wal`; run with `--async-wal` and `RAFT_WAL_FSYNC_MS=0`.
-- **Four-voter no-fsync floor**: `/init` and `/change-membership` reject fewer than four voters, and writes return `503` until four voters exist, so a committed entry stays on at least three nodes. The OrbStack lab runs three-voter groups with `RAFT_WAL_FSYNC_MS=0` (fsync every append) to save resources; the floor applies only when fsync is unset.
+- **Four-voter no-fsync floor**: `/init` and `/change-membership` reject fewer than four voters, and writes return `503` until four voters exist, so a committed entry stays on at least three nodes. The OrbStack lab runs three-voter groups with `RAFT_WAL_FSYNC_MS=0` (fsync every append) to save resources; the floor applies only when fsync is unset. Manual commands and sizing: [`docs/VOTER_SIZING.md`](./docs/VOTER_SIZING.md).
 - **Atomic snapshots** written by temp file → fsync → rename → directory fsync, with checksum validation before install. Cached snapshot bytes are shared as `Arc<[u8]>`, and a received snapshot streams into a validated staging file instead of an unbounded memory buffer.
 - **Snapshot policy for real workloads**: every 100,000 applied entries or 30 minutes when newer entries exist, configurable with `--snapshot-interval-ms`.
 - **Snapshot + WAL-tail recovery** that restores the latest snapshot, event window and idempotency map, then replays only newer log entries.
@@ -160,7 +160,7 @@ Details live in [Capabilities](#-features) and [Storage](./docs/STORAGE.md).
 **🧾 Asset ledger**
 - **Double-entry, in-memory state** for deposits, withdrawals, reserves, releases, transfers and order intents; user available/held buckets can never go negative and each asset sums to zero.
 - **Order intents and an in-ledger outbox**: `PlaceIntent` reserves, creates the intent and appends the submit record in one Raft entry; cancel/amend, bind/reject/expire and fill settlement follow, with scoped idempotency keys and event-id dedupe.
-- **Coalesced placement (wire 6)**: the API's `Submit` handler enqueues into a bounded channel and a writer drains up to 128 already-queued commands into one `client_write(LedgerCommand::Batch)`, so one WAL append/fsync covers a placement burst. Apply recurses so every sub-command keeps its own sequence and response; no caller sees the wrapper.
+- **Coalesced placement (wire 6)**: the API's `Submit` handler enqueues into a bounded channel and a writer drains up to 128 already-queued commands into each `LedgerCommand::Batch` entry, then up to eight entries into one `client_write_many` call, so one WAL append/fsync covers a placement burst in FIFO order. `SubmitBatch` sends 1..=128 commands as one RPC and one entry with per-command responses; the BFF's batch place/cancel routes use it. Apply recurses so every sub-command keeps its own sequence and response; no caller sees the wrapper.
 - **Claim/lease dispatcher**: the outbox dispatcher is the sole engine writer and claims pages through a replicated lease, so replicas share recovery work across a leader change. A stale record is quarantined only after a prior claim, so a burst that pushes the queue past the safe window does not destroy healthy intents.
 - **Engine ingestion and batch settlement**: a gRPC/HTTP ingestor reads engine events in log order, stores the durable cursor in the same Raft entry as the postings, blocks on unknown sequences or overflowed fields, and settles pages atomically; clearing can submit `SettleBatch` instead.
 - **OpenRaft 0.10 replication** with direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots (v6 with replicated leases), a three-voter leader-kill test and followers-first rolling upgrades.
@@ -253,7 +253,8 @@ balances and holds:
   transaction on the order path.
 - **Raft replicated.** OpenRaft 0.10 with a 3-voter production group (1 voter in development),
   direct reuse of the engine's segmented `LogStore`, persistent state-machine snapshots and
-  snapshot install for a late learner.
+  snapshot install for a late learner. Three/five-voter sizing and membership:
+  [`docs/VOTER_SIZING.md`](./docs/VOTER_SIZING.md).
 - **Order intents and outbox.** `PlaceIntent` is one Raft entry that reserves the worst-case hold,
   creates the order intent and appends a submit-outbox record. `CancelIntent`/`AmendIntent`, bind/
   reject/expire and `SettleFill` complete the lifecycle; a fill settles both maker and taker, fees

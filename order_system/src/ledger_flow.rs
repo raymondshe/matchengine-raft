@@ -117,7 +117,6 @@ impl LedgerEnforcement {
     }
 
     /// Reserves the worst-case freeze and creates the submit outbox record.
-    #[allow(clippy::too_many_arguments)]
     pub async fn place_intent(
         &self,
         user: u64,
@@ -127,6 +126,23 @@ impl LedgerEnforcement {
         economics: &OrderEconomics,
         product: Product,
     ) -> Result<LedgerIntent, ApiError> {
+        let command =
+            self.place_command(user, client_order_id, order, symbol, economics, product)?;
+        let response = self.submit(command).await?;
+        Self::intent_from_response(response)
+    }
+
+    /// Builds the `PlaceIntent` command without submitting it. The caller can
+    /// collect several of these and send them in one `SubmitBatch` RPC.
+    pub(crate) fn place_command(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        order: &Order,
+        symbol: &SymbolConfig,
+        economics: &OrderEconomics,
+        product: Product,
+    ) -> Result<LedgerCommand, ApiError> {
         if product != Product::Spot {
             return Err(ApiError::bad_request(
                 "ledger enforcement currently supports spot only",
@@ -162,7 +178,7 @@ impl LedgerEnforcement {
         };
         let order_id = self.new_order_id(user, client_order_id);
         let client_key = client_key(user, self.target, client_order_id).unwrap_or(order_id);
-        let command = LedgerCommand::PlaceIntent {
+        Ok(LedgerCommand::PlaceIntent {
             order_id,
             client_key,
             user,
@@ -176,8 +192,30 @@ impl LedgerEnforcement {
             hold_asset,
             hold_amount,
             engine_order: *order,
-        };
-        let response = self.submit(command).await?;
+        })
+    }
+
+    /// Submits several prepared `PlaceIntent` commands in one ledger
+    /// `SubmitBatch` entry. Responses stay in command order; a per-command
+    /// rejection is returned in place instead of failing the whole call.
+    pub async fn place_intents(
+        &self,
+        commands: &[LedgerCommand],
+    ) -> Result<Vec<Result<LedgerIntent, ApiError>>, ApiError> {
+        let responses = self
+            .client
+            .submit_batch_shared(commands)
+            .await
+            .map_err(ledger_client_error)?;
+        Ok(responses
+            .into_iter()
+            .map(Self::intent_from_response)
+            .collect())
+    }
+
+    fn intent_from_response(
+        response: matchengine_ledger::types::LedgerResponse,
+    ) -> Result<LedgerIntent, ApiError> {
         match response.outcome {
             LedgerOutcome::Intent {
                 order_id, state, ..
@@ -259,6 +297,36 @@ impl LedgerEnforcement {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
         }
+    }
+
+    /// Rejects several intents in one ledger batch. The batch-placement path
+    /// uses this to release every reservation after a partial failure without
+    /// issuing one RPC per intent.
+    pub async fn reject_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        if order_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let commands: Vec<LedgerCommand> = order_ids
+            .iter()
+            .map(|order_id| LedgerCommand::RejectOrder {
+                order_id: *order_id,
+            })
+            .collect();
+        let responses = self
+            .client
+            .submit_batch_shared(&commands)
+            .await
+            .map_err(ledger_client_error)?;
+        Ok(responses
+            .into_iter()
+            .map(|response| match response.outcome {
+                LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+                _ => Ok(()),
+            })
+            .collect())
     }
 
     /// Reads the durable intent for a status poll. The ledger is the authority
@@ -385,6 +453,35 @@ impl LedgerEnforcement {
             LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
             _ => Ok(()),
         }
+    }
+
+    /// Records several cancel intents in one ledger batch. The responses stay
+    /// in order so a batch-cancel route can report a per-order failure.
+    pub async fn cancel_intents(
+        &self,
+        order_ids: &[u128],
+    ) -> Result<Vec<Result<(), ApiError>>, ApiError> {
+        if order_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let commands: Vec<LedgerCommand> = order_ids
+            .iter()
+            .map(|order_id| LedgerCommand::CancelIntent {
+                order_id: *order_id,
+            })
+            .collect();
+        let responses = self
+            .client
+            .submit_batch_shared(&commands)
+            .await
+            .map_err(ledger_client_error)?;
+        Ok(responses
+            .into_iter()
+            .map(|response| match response.outcome {
+                LedgerOutcome::Rejected { code } => Err(ledger_error(code)),
+                _ => Ok(()),
+            })
+            .collect())
     }
 
     pub async fn amend_intent(
@@ -717,6 +814,41 @@ mod tests {
             enforcement.order_by_sequence(6).await.unwrap().id,
             second.order_id
         );
+
+        // A batch placement submits every reservation in one `SubmitBatch`
+        // entry; batch cancel and batch reject use the same client path.
+        let commands: Vec<LedgerCommand> = (0..3)
+            .map(|index| {
+                enforcement
+                    .place_command(
+                        7,
+                        Some(&format!("batch-{index}")),
+                        &order,
+                        &symbol,
+                        &economics,
+                        Product::Spot,
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let batch = enforcement.place_intents(&commands).await.unwrap();
+        let batch_ids: Vec<u128> = batch
+            .into_iter()
+            .map(|result| result.unwrap().order_id)
+            .collect();
+        assert_eq!(batch_ids.len(), 3);
+
+        let cancelled = enforcement.cancel_intents(&batch_ids[..2]).await.unwrap();
+        assert!(cancelled.iter().all(|result| result.is_ok()));
+        for order_id in &batch_ids[..2] {
+            let view = enforcement.order(*order_id).await.unwrap().unwrap();
+            assert!(view.order.cancel_pending);
+            assert_eq!(view.cancel, Some(OutboxState::Pending));
+        }
+        let rejected = enforcement.reject_intents(&batch_ids[2..]).await.unwrap();
+        assert!(rejected.iter().all(|result| result.is_ok()));
+        let view = enforcement.order(batch_ids[2]).await.unwrap().unwrap();
+        assert_eq!(view.order.state, OrderState::Rejected);
 
         // The status route reads the durable intent, and an intent belonging
         // to another target is not visible through this BFF.

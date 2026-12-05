@@ -1,14 +1,15 @@
 //! Live ledger intent-write benchmark.
 //!
 //! ```sh
-//! kubectl -n match-eu-1 port-forward svc/ledger-ha 17100:7100
-//! LEDGER_ADDR=127.0.0.1:17100 LEDGER_USER=9001 LEDGER_TARGET=12 \
+//! LEDGER_ADDR=127.0.0.1:7100 LEDGER_USER=9001 LEDGER_TARGET=12 \
 //!   cargo run --release --example bench_intents_live
 //! ```
 //!
 //! It writes `PlaceIntent` directly through `LedgerClient` (gRPC), so it
 //! isolates the ledger from the BFF and the engine read that precedes a
-//! placement in the lab.
+//! placement in the lab. `LEDGER_BENCH_BATCH=N` sends N intents per
+//! `SubmitBatch` RPC; `LEDGER_BENCH_PER_CLIENT` is then the number of batches
+//! per client, not the number of commands.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -76,6 +77,7 @@ async fn main() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(500);
+    let batch: usize = env_u64("LEDGER_BENCH_BATCH", 1).max(1) as usize;
 
     let client = Arc::new(
         LedgerClient::connect_uri(&addr)
@@ -92,7 +94,7 @@ async fn main() {
             .expect("warmup intent");
     }
 
-    println!("live ledger intent benchmark: addr={addr} user={user} target={target}");
+    println!("live ledger intent benchmark: addr={addr} user={user} target={target} batch={batch}");
     for client_count in clients {
         let mut tasks = Vec::with_capacity(client_count);
         let start = Instant::now();
@@ -102,12 +104,23 @@ async fn main() {
             tasks.push(tokio::spawn(async move {
                 let mut latencies = Vec::with_capacity(per_client);
                 for _ in 0..per_client {
-                    let order_id = next_id.fetch_add(1, Ordering::Relaxed) as u128;
+                    let mut commands = Vec::with_capacity(batch);
+                    for _ in 0..batch {
+                        let order_id = next_id.fetch_add(1, Ordering::Relaxed) as u128;
+                        commands.push(intent(order_id, user, target));
+                    }
                     let began = Instant::now();
-                    client
-                        .submit_shared(&intent(order_id, user, target))
-                        .await
-                        .expect("intent");
+                    if batch == 1 {
+                        client.submit_shared(&commands[0]).await.expect("intent");
+                    } else {
+                        let responses = client
+                            .submit_batch_shared(&commands)
+                            .await
+                            .expect("intent batch");
+                        assert_eq!(responses.len(), batch);
+                    }
+                    // One sample per RPC; for batch>1 this is the whole
+                    // batch's latency, not a per-command latency.
                     latencies.push(began.elapsed());
                 }
                 latencies
@@ -119,9 +132,9 @@ async fn main() {
         }
         let elapsed = start.elapsed();
         latencies.sort_unstable();
-        let ops = latencies.len();
+        let ops = latencies.len() * batch;
         println!(
-            "clients={client_count:>4} ops={ops:>6} {rps:>9.1} intents/s  p50={p50:>8.3?} p95={p95:>8.3?} p99={p99:>8.3?}",
+            "batch={batch:>3} clients={client_count:>4} ops={ops:>7} {rps:>9.1} intents/s  p50={p50:>8.3?} p95={p95:>8.3?} p99={p99:>8.3?}",
             rps = ops as f64 / elapsed.as_secs_f64(),
             p50 = percentile(&latencies, 0.50),
             p95 = percentile(&latencies, 0.95),

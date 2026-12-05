@@ -187,7 +187,7 @@ this demo process. It is an OpenRaft-replicated, in-memory, double-entry ledger:
   commit in one Raft entry while the engine submission remains an idempotent saga step;
 - `SettleFill`/`SettleBatch` for both sides, fees/rebates, partial fills and event-id dedupe;
 - engine event ingestion with a durable cursor, blocking on unknown sequences or overflowed fields;
-- a binary gRPC `Submit`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` API with versioned postcard payloads;
+- a binary gRPC `Submit`/`SubmitBatch`/`GetAccount`/`GetOrder`/`GetOrderBySequence`/`GetCursor`/`PendingOutbox` API with versioned postcard payloads;
 - persistent state-machine snapshots and a node binary.
 
 When `ledgerAddr`/`--ledger-addr` is set for a spot target, the default is ledger-only order entry:
@@ -201,9 +201,12 @@ state. `--order-wait-ms N` opts into waiting up to N ms for the bound result. Re
 running because it applies ordered fills and terminal cancel events, and the ledger `dispatcher`
 drains a committed intent if the BFF dies.
 
-`POST /demo/api/orders/batch` reserves up to 64 same-target intents concurrently and returns a
-per-item `pending_submit` result; with a positive `--order-wait-ms` it waits for the dispatcher.
-Batch dispatch is one engine order per intent until ledger batching lands.
+`POST /demo/api/orders/batch` reserves up to 64 same-target intents in one ledger `SubmitBatch`
+RPC and one Raft entry, then returns a per-item `pending_submit` result; with a positive
+`--order-wait-ms` it waits for the dispatcher. `POST /demo/api/orders/cancel/batch` records up to
+128 same-target cancels in one ledger batch; the dispatcher performs the engine cancels and the
+ingestor applies the terminal events. Batch execution follows `--batch-max` (default 1 = one engine
+write per intent; 128 = one engine `Batch` and one ledger `Batch` per claimed page).
 
 **Migration fallback:** `--order-entry inline` (or `"orderEntry":"inline"` on one target) restores the
 older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the ledger whenever

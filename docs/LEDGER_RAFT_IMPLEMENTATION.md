@@ -419,11 +419,13 @@ The implemented internal API is gRPC:
 | RPC | Purpose |
 |---|---|
 | `Submit(bytes command)` | Encode a `LedgerCommand`, apply through Raft, return a `LedgerResponse` payload |
+| `SubmitBatch(bytes[1..=128] commands)` | One `Batch` Raft entry, one response per command in order |
 | `GetAccount(uint64 user, uint32 asset)` | Available/held/`seq` as an `AccountView` payload |
 | `GetOrder(bytes order_id)` | Order intent + outbox states as an `Option<OrderView>` payload |
 | `GetOrderBySequence(uint64 target, uint64 sequence)` | Resolve an engine sequence to the same order view |
 | `GetCursor(uint64 target, uint64 engine)` | Last applied engine event as an `Option<EventId>` payload |
 | `PendingOutbox(uint32 limit)` | Pending outbox records in dispatch order |
+| `AwaitPending(worker, now_ms, limit, targets, wait_ms, min_seq)` | Wait on the applied-sequence watch for a claimable outbox page, then return it |
 | `ClaimOutbox(worker, now_ms, lease_ms, limit, targets)` | Replicated write that leases a pending page and returns the claimed records |
 
 The BFF/clearing-facing gRPC routes for `PlaceIntent`, cancel/amend, holds, journal and settlement
@@ -447,14 +449,14 @@ The ledger is an internal service, so the hot path is binary end to end:
 | Error | compact `LedgerErrorCode` enum | No `String` allocation on the success/failure hot path |
 | IDs | `AssetId`/`HoldId`/`ExternalRef` fixed-width | No asset-string allocation per command |
 | Hot state | `FxHashMap` | O(1) account/hold lookup; canonical sort only on snapshot/hash |
-| Batching | `SubmitBatch` up to 128/1024 commands per Raft entry | Amortizes Raft commit/fsync and gRPC round trips |
+| Batching | `SubmitBatch` 1..=128 commands (256 weight) per Raft entry; writer group commit | Amortizes Raft commit/fsync and gRPC round trips |
 | Buffer reuse | `postcard::to_extend` into a caller-owned `Vec` | No per-request encode allocation |
 | Zero-copy receive | `bytes::Bytes`/prost `bytes` | The payload is a slice of the gRPC frame; postcard decodes in place |
 
 The command/response types, `postcard` wire codec, gRPC `bytes` envelope and gRPC `Submit`/
-`GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`, `PendingOutbox` and `ClaimOutbox`
-handlers are implemented. A generic `SubmitBatch` envelope remains; streaming AppendEntries is implemented; the specific
-`SettleBatch`/`ApplyEngineEvents` commands already carry batches in one Raft entry.
+`SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`, `PendingOutbox` and
+`ClaimOutbox` handlers are implemented. Streaming AppendEntries is implemented; the specific
+`SettleBatch`/`ApplyEngineEvents` commands carry batches in one Raft entry.
 
 **Measured wire benchmark** (`cargo bench --bench wire`, Apple silicon, optimized `bench` profile,
 2,000,000 iterations per case):
@@ -729,12 +731,12 @@ Port the MatchEngine cluster-test discipline:
 | Read policy | `min_seq` read-your-writes with a follower→leader redirect (implemented); `PreferFollower` queries serve locally and `prefer_follower_reads_serve_local_state_without_the_leader` proves a follower read after the leader and another voter stop; `read_index`/lease Raft reads remain a throughput design item |
 | Status | `/health` reports the Raft core, `/ready` requires a leader plus an applied durable tail, `/metrics` exports term/log/applied/leader/voters/state and `ledger_seq`/balance-row/hold/order/outbox/lease counts |
 | Restart | WAL replay + snapshot; state hash identical |
-| Membership | Add/remove voter/learner; in-flight change rejected |
+| Membership | Add/remove voter/learner; in-flight change rejected; sizing and commands in [`VOTER_SIZING.md`](./VOTER_SIZING.md) |
 | Admission | 429/backpressure; in-flight cap |
 | Projector | Replay, duplicate batches, leader change, checkpoint recovery |
 | Clearing/dispatch | Duplicate fill/intent, HPA handoff, per-target lease |
 | Snapshot install | Forced snapshot + purged log; new learner installs and serves the account |
-| API | gRPC `Submit`/`GetAccount` round trip over `bytes`/postcard |
+| API | gRPC `Submit`/`SubmitBatch`/`GetAccount` round trip over `bytes`/postcard |
 | Property/model | Random commands vs reference double-entry invariants |
 
 Reuse the engine's test harness ideas: unique temp dirs, centralized port ranges, timeout scaling,
@@ -780,6 +782,10 @@ the benchmark is stable.
   drains `PendingOutbox` with deterministic engine ids and a replicated claim/lease.
 - Implemented: the `202` unknown-outcome response and `GET /demo/api/orders/{intent_id}` status
   polling; a fill that races a pending amend is parked and retried.
+- Implemented: `SubmitBatch` (1..=128 commands, one Raft entry, per-command responses) and the
+  BFF's one-RPC `/demo/api/orders/batch` reservation and `/demo/api/orders/cancel/batch` routes.
+- Implemented: `AwaitPending` on the applied-sequence watch with the dispatcher's
+  `--await-pending-ms`, and the ingestor's 10 ms first retry / optional persistent `StreamEvents`.
 - Open: per-target network-identity enforcement (mTLS/mesh identity).
 
 ### Slice 4 — engine ingestion and clearing

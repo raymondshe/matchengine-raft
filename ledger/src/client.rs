@@ -13,6 +13,7 @@ use tonic::transport::Endpoint;
 
 use crate::api::pb::AccountRequest;
 use crate::api::pb::AddLearnerRequest;
+use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
 use crate::api::pb::InitRequest;
@@ -22,6 +23,8 @@ use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
 use crate::api::pb::SequenceRequest;
+use crate::api::pb::SubmitBatchRequest;
+use crate::api::pb::SubmitBatchResponse;
 use crate::api::pb::SubmitRequest;
 use crate::api::pb::TransferLeaderRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
@@ -192,6 +195,89 @@ impl LedgerClient {
         let mut buffer = Vec::with_capacity(64);
         encode_command(command, &mut buffer)?;
         self.submit_payload(&buffer).await
+    }
+
+    /// Submits 1..=128 commands as one `LedgerCommand::Batch` entry. The
+    /// responses are returned in request order. This is the client-side batch
+    /// entry point: one RPC and one Raft entry for the caller's whole batch.
+    pub async fn submit_batch(
+        &mut self,
+        commands: &[LedgerCommand],
+    ) -> Result<Vec<LedgerResponse>, ClientError> {
+        self.submit_batch_shared(commands).await
+    }
+
+    /// Shared-client variant of [`Self::submit_batch`] for a BFF that fans one
+    /// logical batch onto one connection.
+    pub async fn submit_batch_shared(
+        &self,
+        commands: &[LedgerCommand],
+    ) -> Result<Vec<LedgerResponse>, ClientError> {
+        let mut payloads = Vec::with_capacity(commands.len());
+        for command in commands {
+            let mut buffer = Vec::with_capacity(64);
+            encode_command(command, &mut buffer)?;
+            payloads.push(buffer);
+        }
+        let expected = payloads.len();
+        let response = self
+            .submit_batch_request(&SubmitBatchRequest { commands: payloads })
+            .await?;
+        if response.responses.len() != expected {
+            return Err(ClientError::Decode(format!(
+                "ledger batch returned {} responses for {expected} commands",
+                response.responses.len()
+            )));
+        }
+        let mut decoded = Vec::with_capacity(expected);
+        for bytes in &response.responses {
+            decoded.push(decode_response(bytes)?);
+        }
+        for item in &decoded {
+            self.note_response(item);
+        }
+        // The wrapper reports the post-apply watermark, which may be ahead of
+        // a sub-response's consumed sequence.
+        self.note_seq(response.seq);
+        Ok(decoded)
+    }
+
+    /// Sends one `SubmitBatch` request, following one leader hint like
+    /// [`Self::submit_payload`].
+    async fn submit_batch_request(
+        &self,
+        request: &SubmitBatchRequest,
+    ) -> Result<SubmitBatchResponse, ClientError> {
+        if let Some(mut client) = self.cached_leader().await {
+            match client.submit_batch(request.clone()).await {
+                Ok(response) => return Ok(response.into_inner()),
+                Err(status) => {
+                    let follow = Self::is_not_leader(&status);
+                    self.clear_leader().await;
+                    if !follow && status.code() != tonic::Code::Unavailable {
+                        return Err(ClientError::Status(status));
+                    }
+                }
+            }
+        }
+
+        let mut base = self.inner.clone();
+        match base.submit_batch(request.clone()).await {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) => {
+                if !Self::is_not_leader(&status) {
+                    return Err(ClientError::Status(status));
+                }
+                let Some(addr) = Self::leader_hint(&status).1 else {
+                    return Err(ClientError::Status(status));
+                };
+                let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+                let mut client = api_client(endpoint.connect_lazy());
+                let response = client.submit_batch(request.clone()).await?.into_inner();
+                *self.leader.write().await = Some(LeaderClient { client });
+                Ok(response)
+            }
+        }
     }
 
     async fn cached_leader(&self) -> Option<LedgerApiClient<Channel>> {
@@ -508,6 +594,36 @@ impl LedgerClient {
     fn decode_outbox(&self, response: OutboxResponse) -> Result<Vec<OutboxRecord>, ClientError> {
         self.note_seq(response.seq);
         decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Waits up to `wait_ms` for a claimable pending outbox record, then
+    /// returns the page. The server anchors the optional `min_seq` barrier once
+    /// and wakes on the applied-sequence watch; this is not a Raft write.
+    pub async fn await_pending(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        limit: u32,
+        targets: &[u64],
+        wait_ms: u64,
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        let request = AwaitPendingRequest {
+            worker,
+            now_ms,
+            limit,
+            targets: targets.to_vec(),
+            wait_ms,
+            min_seq: self.last_seq(),
+        };
+        let mut client = self.read_client().await;
+        match client.await_pending(request.clone()).await {
+            Ok(response) => self.decode_outbox(response.into_inner()),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.await_pending(request).await?;
+                self.decode_outbox(response.into_inner())
+            }
+        }
     }
 
     /// Claims one page of pending outbox records for this dispatcher. Claims

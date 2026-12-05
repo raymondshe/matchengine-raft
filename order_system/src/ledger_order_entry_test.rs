@@ -42,9 +42,11 @@ use crate::exchange_api::PlaceParams;
 use crate::exchange_api::QueryOrderParams;
 use crate::freeze::Product;
 use crate::state::AmendTicket;
+use crate::state::BatchCancelTicket;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
 use crate::state::OrderEntryMode;
+use crate::state::PlaceBatchTicket;
 use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 use crate::state::TargetSpec;
@@ -377,6 +379,51 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
     );
     let view = ledger.order(intent_id).await.unwrap().unwrap();
     assert_eq!(view.order.state, OrderState::Cancelled);
+
+    // Batch placement reserves both intents in one ledger `SubmitBatch` entry;
+    // the dispatcher binds them. Batch cancel records both cancels in one
+    // ledger entry and the dispatcher performs the engine cancels.
+    let batch = app
+        .place_batch(PlaceBatchTicket {
+            orders: vec![ticket("batch-a"), ticket("batch-b")],
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, batch.results.len());
+    let mut batch_sequences = Vec::with_capacity(batch.results.len());
+    for item in &batch.results {
+        assert!(item.result.error.is_none(), "{:?}", item.result.error);
+        assert_eq!(item.result.state.as_deref(), Some("open"));
+        batch_sequences.push(item.result.sequence.expect("dispatcher-bound sequence"));
+    }
+    assert_eq!(2, engine_orders(&engine_client).await.len());
+
+    let cancels = app
+        .cancel_batch(BatchCancelTicket {
+            orders: batch_sequences
+                .iter()
+                .map(|sequence| CancelTicket {
+                    user_id: 7,
+                    target: "btcusdt".to_string(),
+                    side: OrderSide::Buy,
+                    price: Fixed::from_units(100),
+                    sequence: *sequence,
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(2, cancels.results.len());
+    for item in &cancels.results {
+        assert_eq!(item.result.state.as_deref(), Some("pending_cancel"));
+    }
+    for _ in 0..200 {
+        if engine_orders(&engine_client).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(engine_orders(&engine_client).await.is_empty());
 
     let _ = shutdown_tx.send(());
     dispatcher_task.await.unwrap();
