@@ -1147,6 +1147,35 @@ impl EngineBackend {
             }));
         }
 
+        // Ledger-only entry: the standalone perp dispatcher is the sole
+        // engine writer. The BFF observes the replicated bind/terminal state
+        // and never races it with an inline write.
+        if self.order_entry == OrderEntryMode::Ledger {
+            if self.order_wait.is_zero() {
+                return Ok(self.perp_pending_order(
+                    &intent,
+                    "pending_submit",
+                    "the perp intent is durable; the dispatcher submits it asynchronously",
+                ));
+            }
+            let deadline = Instant::now() + self.order_wait;
+            loop {
+                if let Some(view) = perp.order(intent.order_id).await?
+                    && (view.order.state.is_terminal() || view.order.engine_sequence.is_some())
+                {
+                    return Ok(PlaceOutcome::Accepted(self.perp_result(&intent, &view)));
+                }
+                if Instant::now() >= deadline {
+                    return Ok(self.perp_pending_order(
+                        &intent,
+                        "pending_submit",
+                        "the perp dispatcher has not bound the intent yet",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
         let result = self
             .write(MatchEngineRequest::Place {
                 order,
@@ -1198,6 +1227,43 @@ impl EngineBackend {
                 let _ = perp.reject(intent.order_id).await;
                 Err(error)
             }
+        }
+    }
+
+    fn perp_pending_order(
+        &self,
+        intent: &crate::perp_flow::PerpIntent,
+        state: &str,
+        message: impl Into<String>,
+    ) -> PlaceOutcome {
+        PlaceOutcome::Pending(PendingOrder {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            intent_id: intent.order_id.to_string(),
+            state: state.to_string(),
+            engine_sequence: None,
+            status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
+            message: message.into(),
+        })
+    }
+
+    fn perp_result(
+        &self,
+        intent: &crate::perp_flow::PerpIntent,
+        view: &matchengine_perp_ledger::types::OrderView,
+    ) -> OrderResult {
+        OrderResult {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            sequence: view.order.engine_sequence,
+            log_index: 0,
+            events: Vec::new(),
+            events_truncated: false,
+            error: None,
+            intent_id: Some(intent.order_id.to_string()),
+            state: Some(view.order.state.as_str().to_string()),
         }
     }
 
@@ -1743,6 +1809,13 @@ impl EngineBackend {
             ));
         }
         perp.cancel_intent(view.order.id).await?;
+        if self.order_entry == OrderEntryMode::Ledger {
+            return Ok(self.ledger_pending_result(
+                view.order.id,
+                view.order.engine_sequence,
+                "pending_cancel",
+            ));
+        }
         let mut order = Order::new(
             match view.order.side {
                 matchengine_perp_ledger::types::OrderSide::Buy => OrderSide::Buy,

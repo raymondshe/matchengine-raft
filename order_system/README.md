@@ -20,9 +20,10 @@ The demo has two pieces:
 
 **Next priority: perpetual.** The BFF is already dual-ledger: a spot target uses `ledgerAddr`,
 a perpetual target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
-The next product slice is the standalone perp dispatcher + event ingestor, followed by the
-position/margin core, the spot↔perp wallet bridge, the index/mark service, funding/liquidation/ADL
-and the perp terminal/control-plane flow.
+A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
+`perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
+"inline"` migration fallback. Next: the full position/margin core, the spot↔perp wallet bridge, the
+index/mark service, funding/liquidation/ADL and the perp terminal/control-plane flow.
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses
@@ -190,9 +191,8 @@ the ticket preview uses the worse of maker/taker. The perpetual engine still mat
 cash order for its configured symbol — it has no product, leverage or margin field. In enforced
 mode the perp ledger owns the isolated margin hold, perp account and position state; the demo
 no longer treats margin as a purely local estimate. The BFF reads positions and the mark from the
-perp ledger; engine fills update them through the perp event ingestor, which is the next slice (the
-BFF currently performs placement/cancel and reads the durable account/order state). Funding,
-liquidation/ADL and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
+perp ledger; `perp-ingestor` applies engine fills, so positions update in the running vertical
+slice. Funding, liquidation/ADL and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
 keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
 [`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
 [`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.
@@ -239,10 +239,11 @@ failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWN
 The standalone spot dispatcher and the inline migration fallback are implemented; the replicated
 claim/lease is in snapshot v6. A separate clearing policy service and the PostgreSQL projector
 remain. **One BFF process can serve both ledgers:** spot targets use `ledgerAddr` and perpetual
-targets use `perpLedgerAddr`. Perp placement currently performs the engine write inline after the
-durable `PlacePerpIntent` and then binds/rejects it; the standalone perp dispatcher and the perp
-event ingestor are the next slice. The spot and perp ledgers keep independent wire/snapshot
-versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
+targets use `perpLedgerAddr`. Perp placement is ledger-only by default: the BFF returns the durable
+pending intent, `perp-dispatcher` performs the engine write and binds/rejects it, and
+`perp-ingestor` applies ordered fills to perp positions. `orderEntry: "inline"` keeps the older BFF
+write→bind fallback for a controlled migration. The spot and perp ledgers keep independent
+wire/snapshot versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
 Base-policy sell holds quote collateral, which the current spot intent model does not represent). Deposits are an admin/custody
 operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
 must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor;

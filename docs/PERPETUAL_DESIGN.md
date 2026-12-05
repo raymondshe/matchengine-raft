@@ -1,12 +1,13 @@
 # Perpetual trading and position management — design proposal
 
-**Status:** design proposal; the first foundation slice is implemented in
-[`perp_ledger/`](../perp_ledger/README.md) (instruments, USDT collateral, perp intents/outbox,
-ordered engine-event apply, mark checkpoints, snapshots and gRPC). The order-system BFF now carries
-both spot and perp targets in one process (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), with
-perp placement/bind/cancel and perp account/positions in `/demo/api/state`; the perp engine
-write is still inline until the dispatcher/ingestor lands. Funding, liquidation, the engine
-dispatcher/ingestor and the bridge worker remain. **D1 is decided (2026-12-05): a separate perp ledger**
+**Status:** design proposal; the foundation and the dispatcher/ingestor vertical slice are
+implemented in [`perp_ledger/`](../perp_ledger/README.md) (instruments, USDT collateral, perp
+intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC, `perp-dispatcher`
+as sole engine writer and `perp-ingestor` for fills). The order-system BFF carries both spot and
+perp targets in one process (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), returns durable
+pending perp intents and exposes perp account/positions in `/demo/api/state`; the inline perp write
+is only the `orderEntry: "inline"` migration fallback. Position/margin core, funding, liquidation,
+the bridge worker and the control-plane perp CRD remain. **D1 is decided (2026-12-05): a separate perp ledger**
 owning perp collateral, positions, orders/outbox, funding and insurance, with a spot↔perp
 collateral bridge. **D11 is decided (2026-12-05): user-range sharding**, aligned across the spot
 ledger, perp ledger and order-system shards; the matching engine stays per symbol. The remaining

@@ -15,6 +15,7 @@
 
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -249,6 +250,8 @@ pub struct OrderIntent {
     pub cancel_pending: bool,
     pub engine_id: Option<u64>,
     pub engine_sequence: Option<u64>,
+    /// Complete engine payload for the idempotent outbox dispatcher.
+    pub engine_order: Order,
     pub created_seq: u64,
     pub updated_seq: u64,
 }
@@ -335,6 +338,9 @@ pub enum PerpCommand {
         reduce_only: bool,
         hold_id: HoldId,
         hold_amount: Fixed,
+        /// Complete engine order the dispatcher submits after this intent is
+        /// durable. The BFF builds it from the same ticket/engine symbol.
+        engine_order: Order,
     },
     CancelPerpIntent {
         order_id: OrderId,

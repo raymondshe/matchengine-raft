@@ -357,6 +357,7 @@ impl PerpState {
                 reduce_only,
                 hold_id,
                 hold_amount,
+                engine_order,
             } => self.place_intent(
                 *order_id,
                 *client_key,
@@ -369,6 +370,7 @@ impl PerpState {
                 *reduce_only,
                 *hold_id,
                 *hold_amount,
+                *engine_order,
                 seq,
             ),
             PerpCommand::CancelPerpIntent { order_id } => self.cancel_intent(*order_id, seq),
@@ -480,6 +482,7 @@ impl PerpState {
         reduce_only: bool,
         hold_id: HoldId,
         hold_amount: Fixed,
+        engine_order: matchengine_raft::order_book::Order,
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
         let spec = self
@@ -565,6 +568,7 @@ impl PerpState {
             cancel_pending: false,
             engine_id: None,
             engine_sequence: None,
+            engine_order,
             created_seq: seq,
             updated_seq: seq,
         };
@@ -1239,6 +1243,12 @@ mod tests {
                     reduce_only: false,
                     hold_id: 12,
                     hold_amount: Fixed::from_units(10),
+                    engine_order: matchengine_raft::order_book::Order::new(
+                        matchengine_raft::order_book::OrderSide::Buy,
+                        Fixed::from_units(100),
+                        Fixed::from_units(1),
+                        0,
+                    ),
                 })
                 .is_ok()
         );

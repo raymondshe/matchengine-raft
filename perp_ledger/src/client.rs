@@ -11,7 +11,9 @@ use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
 use crate::api::pb::AccountRequest;
+use crate::api::pb::CursorRequest;
 use crate::api::pb::OrderRequest;
+use crate::api::pb::OutboxRequest;
 use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitBatchRequest;
@@ -23,6 +25,7 @@ use crate::types::InstrumentId;
 use crate::types::InstrumentSpec;
 use crate::types::OrderId;
 use crate::types::OrderView;
+use crate::types::OutboxRecord;
 use crate::types::PerpCommand;
 use crate::types::PerpResponse;
 use crate::types::PositionView;
@@ -32,6 +35,7 @@ use crate::wire::WireError;
 use crate::wire::decode_response;
 use crate::wire::decode_value;
 use crate::wire::encode_command;
+use matchengine_raft::match_result::EventId;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -180,6 +184,37 @@ impl PerpLedgerClient {
                 sequence,
                 min_seq: 0,
                 leader_only: false,
+            })
+            .await?
+            .into_inner();
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {
+        let response = self
+            .inner
+            .clone()
+            .pending_outbox(OutboxRequest {
+                limit: limit.clamp(1, 4096) as u32,
+                min_seq: 0,
+            })
+            .await?
+            .into_inner();
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    pub async fn cursor(
+        &self,
+        target: TargetId,
+        engine_id: u64,
+    ) -> Result<Option<EventId>, ClientError> {
+        let response = self
+            .inner
+            .clone()
+            .get_cursor(CursorRequest {
+                target,
+                engine: engine_id,
+                min_seq: 0,
             })
             .await?
             .into_inner();

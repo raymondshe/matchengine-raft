@@ -20,6 +20,8 @@ use matchengine_perp_ledger::PerpLogStore;
 use matchengine_perp_ledger::PerpRaft;
 use matchengine_perp_ledger::PerpStateMachine;
 use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::dispatch::EngineTarget;
+use matchengine_perp_ledger::dispatch::PerpDispatcher;
 use matchengine_perp_ledger::network::NoopNetworkFactory;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::MarginTier;
@@ -139,14 +141,28 @@ fn ticket(client_order_id: &str) -> PlaceTicket {
     }
 }
 
-fn accepted(outcome: PlaceOutcome) -> crate::state::OrderResult {
-    match outcome {
-        PlaceOutcome::Accepted(result) => result,
-        PlaceOutcome::Pending(pending) => panic!(
-            "expected a bound perp order, got state={} message={}",
-            pending.state, pending.message
-        ),
+async fn wait_for_open(app: &DemoApp, intent_id: u128) -> u64 {
+    for _ in 0..200 {
+        let status = app.order_status("btcusdt", intent_id).await.unwrap();
+        if status.state == "open"
+            && let Some(sequence) = status.engine_sequence
+        {
+            return sequence;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    panic!("perp dispatcher did not bind the intent");
+}
+
+async fn wait_for_terminal(app: &DemoApp, intent_id: u128) {
+    for _ in 0..200 {
+        let status = app.order_status("btcusdt", intent_id).await.unwrap();
+        if matches!(status.state.as_str(), "cancelled" | "rejected" | "expired") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("perp dispatcher did not finish the cancel");
 }
 
 async fn engine_orders(client: &MatchEngineClient<MatchEngineTypeConfig>) -> Vec<Order> {
@@ -233,6 +249,31 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    let dispatcher_ledger = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+    let mut dispatcher = PerpDispatcher::new(
+        dispatcher_ledger,
+        BTreeMap::from([(
+            PERP_TARGET,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )])
+        .into_iter()
+        .collect(),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch_task = tokio::spawn(async move {
+        dispatcher
+            .run_until(async {
+                let _ = dispatch_rx.await;
+            })
+            .await;
+    });
+
     let targets = vec![TargetSpec {
         id: "btcusdt".to_string(),
         label: "BTC/USDT".to_string(),
@@ -245,13 +286,17 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         perp_ledger_addr: Some(perp_api.addr.to_string()),
         perp_instrument: Some(PERP_INSTRUMENT),
         perp_target: Some(PERP_TARGET),
-        order_entry: Some(OrderEntryMode::Inline),
+        order_entry: Some(OrderEntryMode::Ledger),
     }];
-    let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::from_secs(2));
+    let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
 
-    let first = accepted(app.place(ticket("perp-1")).await.unwrap());
-    let sequence = first.sequence.expect("bound perp sequence");
-    let intent_id: u128 = first.intent_id.as_deref().unwrap().parse().unwrap();
+    let first = app.place(ticket("perp-1")).await.unwrap();
+    let pending = match first {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("ledger mode must return a durable pending result"),
+    };
+    let intent_id: u128 = pending.intent_id.parse().unwrap();
+    let sequence = wait_for_open(&app, intent_id).await;
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert_eq!(view.order.state, PerpOrderState::Open);
     assert_eq!(view.order.engine_sequence, Some(sequence));
@@ -288,12 +333,15 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         })
         .await
         .unwrap();
-    assert!(cancel.error.is_none());
+    assert_eq!(cancel.state.as_deref(), Some("pending_cancel"));
+    wait_for_terminal(&app, intent_id).await;
     assert!(engine_orders(&engine_client).await.is_empty());
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert!(view.order.state.is_terminal());
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
 
+    let _ = dispatch_tx.send(());
+    let _ = dispatch_task.await;
     perp_api.shutdown().await;
     let _ = engine.shutdown().await;
     raft.shutdown().await.unwrap();

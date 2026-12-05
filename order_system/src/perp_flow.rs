@@ -112,6 +112,7 @@ impl PerpEnforcement {
             reduce_only: false,
             hold_id: order_id,
             hold_amount,
+            engine_order: *order,
         };
         let response = self
             .client

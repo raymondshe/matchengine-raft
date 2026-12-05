@@ -397,8 +397,9 @@ The operator also drives the engine lifecycle once the workload exists:
   Targets can be **spot** (`ledgerAddr`/`ledgerTarget`) or **perpetual**
   (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), so one order-system deployment carries both
   products. `requireLedger` validates the matching pair per product. **Perpetual is the next build
-  priority**: the perp ledger foundation and BFF dual-ledger path are landed; the dispatcher/
-  ingestor, funding, liquidation and perp UI are next.
+  priority**: the perp ledger foundation, BFF dual-ledger path and dispatcher/ingestor vertical
+  slice are landed; the position/margin core, funding/liquidation/ADL, the bridge and perp UI are
+  next.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally

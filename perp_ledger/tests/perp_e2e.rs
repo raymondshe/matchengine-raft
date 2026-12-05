@@ -165,6 +165,15 @@ fn place(order_id: u128, user: u64, side: OrderSide, hold_id: u128) -> PerpComma
         reduce_only: false,
         hold_id,
         hold_amount: Fixed::from_units(10),
+        engine_order: matchengine_raft::order_book::Order::new(
+            match side {
+                OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+                OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+            },
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        ),
     }
 }
 

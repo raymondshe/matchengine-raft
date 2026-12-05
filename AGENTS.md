@@ -112,16 +112,17 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `ledger/README.md` and
   `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 
-- **Perpetual markets are the next build priority.** Execution order is `#46e` (dispatcher +
-  ingestor) → `#46d` (position/margin core) → `#46b` (spot escrow/bridge) → `#46c` (index/mark) →
-  `#46f` (funding/liquidation/ADL) → `#46g` (perp UI/control plane/evidence).
+- **Perpetual markets are the next build priority.** The `#46e` dispatcher + ingestor and
+  fill→position vertical slice are landed; the next order is `#46d` (position/margin core) →
+  `#46e` hardening (multi-target/leases/TP-SL) → `#46b` (spot escrow/bridge) → `#46c`
+  (index/mark) → `#46f` (funding/liquidation/ADL) → `#46g` (perp UI/control plane/evidence).
 - The perpetual ledger foundation is `perp_ledger/` (separate crate, OpenRaft 0.10.2, own wire and
   snapshot v1). The first slice implements instruments, perp USDT collateral accounts/holds,
   idempotent `CreditCollateral`/`DebitCollateral` bridge commands, perp order intents plus a
   submit/cancel outbox, ordered `ApplyPerpEvents` with a basic linear position update, mark
-  checkpoints, snapshots/restart and a gRPC API/binary (`perp-ledger`). It deliberately does not
-  yet implement funding, liquidation/ADL, the engine dispatcher/ingestor, the spot escrow/bridge
-  worker or the control-plane CRD. Run `cargo test`, `cargo clippy --all-targets -- -D warnings`
+  checkpoints, snapshots/restart, a gRPC API/binary (`perp-ledger`), the `perp-dispatcher` sole
+  engine writer and the `perp-ingestor` ordered fill ingestor. It deliberately does not yet
+  implement funding, liquidation/ADL, the spot escrow/bridge worker or the control-plane CRD. Run `cargo test`, `cargo clippy --all-targets -- -D warnings`
   and `cargo fmt --all -- --check` from `perp_ledger/`; the crate is outside the root workspace and
   is CI-checked. The API keeps the `LedgerApi` service name for now (package `matchengine.perp.v1`);
   its `Read` key surface is JSON for operator/UI reads, while writes are versioned postcard.

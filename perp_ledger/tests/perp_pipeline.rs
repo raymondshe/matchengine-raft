@@ -1,0 +1,313 @@
+//! Vertical slice: perp intent → dispatcher → engine → ingestor → position.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use matchengine_perp_ledger::PerpCommand;
+use matchengine_perp_ledger::PerpLogStore;
+use matchengine_perp_ledger::PerpRaft;
+use matchengine_perp_ledger::PerpStateMachine;
+use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::dispatch::EngineTarget;
+use matchengine_perp_ledger::dispatch::PerpDispatcher;
+use matchengine_perp_ledger::ingest::EngineEvents;
+use matchengine_perp_ledger::ingest::PerpIngestor;
+use matchengine_perp_ledger::network::NoopNetworkFactory;
+use matchengine_perp_ledger::types::InstrumentSpec;
+use matchengine_perp_ledger::types::MarginTier;
+use matchengine_perp_ledger::types::OrderSide;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::StorageConfig;
+use matchengine_raft::build_match_engine_node;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::default_raft_config;
+use matchengine_raft::order_book::FeeAssetPolicy;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::SymbolConfig;
+use openraft::async_runtime::WatchReceiver;
+
+const ENGINE_ADDR: &str = "127.0.0.1:25001";
+const ENGINE_ID: u64 = 1;
+const TARGET: u64 = 1;
+const INSTRUMENT: u32 = 1;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let counter = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "matchengine-perp-pipeline-{label}-{}-{nanos}-{counter}",
+        std::process::id()
+    ))
+}
+
+async fn wait_perp_leader(raft: &PerpRaft) {
+    for _ in 0..200 {
+        if raft.metrics().borrow_watched().current_leader == Some(1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("perp ledger did not elect itself");
+}
+
+async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
+    for _ in 0..200 {
+        if let Ok(metrics) = client.metrics().await
+            && metrics.current_leader == Some(ENGINE_ID)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("engine did not elect itself");
+}
+
+fn instrument(base: u32, quote: u32) -> InstrumentSpec {
+    InstrumentSpec {
+        instrument_id: INSTRUMENT,
+        target: TARGET,
+        symbol_id: 1,
+        base_asset: base,
+        quote_asset: quote,
+        settlement_asset: quote,
+        price_tick: Fixed::from_units(1),
+        qty_step: Fixed::from_units(1),
+        max_leverage: 20,
+        margin_tiers: vec![MarginTier {
+            max_notional: Fixed::from_units(1_000_000),
+            max_leverage: 20,
+            maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
+        }],
+        funding_interval_ms: 8 * 60 * 60 * 1000,
+        funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
+        interest_rate: Fixed::ZERO,
+        liquidation_fee_rate: Fixed::ZERO,
+        maker_fee_rate: Fixed::ZERO,
+        taker_fee_rate: Fixed::ZERO,
+        max_position: Fixed::from_units(1_000),
+        max_order: Fixed::from_units(1_000),
+        price_band_bps: 500,
+        insurance_pool: 1,
+        max_mark_age_ms: 5_000,
+        max_mark_deviation_bps: 500,
+    }
+}
+
+fn order(side: OrderSide, user: u64, price: i128, volume: i128) -> Order {
+    let mut order = Order::new(
+        match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        },
+        Fixed::from_units(price),
+        Fixed::from_units(volume),
+        0,
+    );
+    order.symbol_id = 1;
+    order.owner_id = Some(user);
+    order
+}
+
+fn place(
+    order_id: u128,
+    user: u64,
+    side: OrderSide,
+    hold_id: u128,
+    price: i128,
+    volume: i128,
+) -> PerpCommand {
+    PerpCommand::PlacePerpIntent {
+        order_id,
+        client_key: order_id,
+        user,
+        instrument: INSTRUMENT,
+        side,
+        price: Fixed::from_units(price),
+        volume: Fixed::from_units(volume),
+        leverage: 10,
+        reduce_only: false,
+        hold_id,
+        hold_amount: Fixed::from_units(10),
+        engine_order: order(side, user, price, volume),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
+    let perp_dir = unique_dir("ledger");
+    let engine_dir = unique_dir("engine");
+    std::fs::create_dir_all(&perp_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+
+    let log =
+        PerpLogStore::open_with_segment_size_and_sync(perp_dir.join("log"), 1 << 20, true).unwrap();
+    let state_machine = PerpStateMachine::open(perp_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "perp-pipeline".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("perp-1"))]))
+        .await
+        .unwrap();
+    wait_perp_leader(&raft).await;
+    let perp_api = matchengine_perp_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let perp = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+
+    let symbol = SymbolConfig::new(1, 2, 4)
+        .unwrap()
+        .with_fee_asset_policy(FeeAssetPolicy::Quote);
+    let base = matchengine_perp_ledger::types::asset_id(&symbol.base_asset.code);
+    let quote = matchengine_perp_ledger::types::asset_id(&symbol.quote_asset.code);
+    assert!(
+        perp.submit(&PerpCommand::ConfigureInstrument {
+            spec: instrument(base, quote)
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    for (user, transfer) in [(7, 1), (8, 2)] {
+        assert!(
+            perp.submit(&PerpCommand::CreditCollateral {
+                transfer_id: transfer,
+                user,
+                asset: quote,
+                amount: Fixed::from_units(1_000),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    let engine = build_match_engine_node(
+        ENGINE_ID,
+        ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("perp-pipeline"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let events = EngineEvents::connect(ENGINE_ADDR).unwrap();
+    let mut ingestor = PerpIngestor::new(
+        PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap(),
+        events,
+        TARGET,
+        ENGINE_ID,
+        500,
+        Duration::from_millis(25),
+    );
+    ingestor.start(true).await.unwrap();
+    let (ingest_tx, ingest_rx) = tokio::sync::oneshot::channel::<()>();
+    let ingest_task = tokio::spawn(async move {
+        ingestor
+            .run_until(async {
+                let _ = ingest_rx.await;
+            })
+            .await;
+    });
+
+    let dispatcher_ledger = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+    let mut dispatcher = PerpDispatcher::new(
+        dispatcher_ledger,
+        BTreeMap::from([(
+            TARGET,
+            EngineTarget {
+                http_addr: ENGINE_ADDR.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )])
+        .into_iter()
+        .collect(),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    let (dispatch_tx, dispatch_rx) = tokio::sync::oneshot::channel::<()>();
+    let dispatch_task = tokio::spawn(async move {
+        dispatcher
+            .run_until(async {
+                let _ = dispatch_rx.await;
+            })
+            .await;
+    });
+
+    assert!(
+        perp.submit(&place(10, 8, OrderSide::Sell, 12, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        perp.submit(&place(20, 7, OrderSide::Buy, 22, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let long = perp.position(7, INSTRUMENT).await.unwrap();
+        let short = perp.position(8, INSTRUMENT).await.unwrap();
+        if long.is_some_and(|view| view.position.size == Fixed::from_units(1))
+            && short.is_some_and(|view| view.position.size == Fixed::from_units(-1))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fill did not reach both positions"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let long = perp.position(7, INSTRUMENT).await.unwrap().unwrap();
+    assert_eq!(long.position.entry_price, Fixed::from_units(100));
+    let short = perp.position(8, INSTRUMENT).await.unwrap().unwrap();
+    assert_eq!(short.position.entry_price, Fixed::from_units(100));
+
+    let _ = ingest_tx.send(());
+    let _ = dispatch_tx.send(());
+    let _ = ingest_task.await;
+    let _ = dispatch_task.await;
+    perp_api.shutdown().await;
+    let _ = engine.shutdown().await;
+    raft.shutdown().await.unwrap();
+}

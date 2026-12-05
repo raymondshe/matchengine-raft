@@ -1,0 +1,100 @@
+//! Perp-ledger outbox dispatcher: the sole engine writer for perp intents.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::dispatch::EngineTarget;
+use matchengine_perp_ledger::dispatch::PerpDispatcher;
+
+#[derive(Parser, Debug)]
+#[command(about = "Dispatch pending perp-ledger intents to the match engine")]
+struct Opt {
+    /// Perp ledger API address (`host:port` or `http://` URI).
+    #[arg(long, default_value = "127.0.0.1:7200")]
+    ledger_addr: String,
+    /// Repeatable `perp_target=engine_http_addr=engine_id`.
+    #[arg(long = "engine", value_parser = parse_engine)]
+    engines: Vec<(u64, EngineTarget)>,
+    /// Pending outbox page size.
+    #[arg(long, default_value_t = 128)]
+    page_limit: usize,
+    /// Idle poll interval in milliseconds.
+    #[arg(long, default_value_t = 25)]
+    poll_ms: u64,
+}
+
+fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
+    let mut parts = value.split('=');
+    let target = parts
+        .next()
+        .ok_or_else(|| "engine must be target=addr=engine_id".to_string())?
+        .parse::<u64>()
+        .map_err(|error| format!("invalid target: {error}"))?;
+    let http_addr = parts
+        .next()
+        .ok_or_else(|| "engine must be target=addr=engine_id".to_string())?
+        .to_string();
+    let engine_id = parts
+        .next()
+        .ok_or_else(|| "engine must be target=addr=engine_id".to_string())?
+        .parse::<u64>()
+        .map_err(|error| format!("invalid engine id: {error}"))?;
+    if parts.next().is_some() || http_addr.is_empty() {
+        return Err("engine must be target=addr=engine_id".to_string());
+    }
+    Ok((
+        target,
+        EngineTarget {
+            http_addr,
+            engine_id,
+        },
+    ))
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    anyhow::ensure!(
+        (1..=4096).contains(&opt.page_limit),
+        "--page-limit must be 1..=4096"
+    );
+    anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
+    let mut targets = std::collections::HashMap::new();
+    for (target, engine) in &opt.engines {
+        if targets.insert(*target, engine.clone()).is_some() {
+            anyhow::bail!("duplicate perp target {target} in --engine");
+        }
+    }
+    let ledger =
+        PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr).context("build perp ledger client")?;
+    let mut dispatcher = PerpDispatcher::new(
+        ledger,
+        targets,
+        opt.page_limit,
+        Duration::from_millis(opt.poll_ms),
+    )
+    .map_err(|error| anyhow::anyhow!(error))?;
+    println!(
+        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms",
+        opt.ledger_addr,
+        opt.engines.len(),
+        opt.page_limit,
+        opt.poll_ms
+    );
+    dispatcher
+        .run_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    let stats = dispatcher.stats();
+    println!(
+        "perp dispatcher stopped: scanned={} submitted={} cancelled={} rejected={} failures={}",
+        stats.scanned, stats.submitted, stats.cancelled, stats.rejected, stats.failures
+    );
+    Ok(())
+}

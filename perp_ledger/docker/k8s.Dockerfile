@@ -24,7 +24,7 @@ COPY perp_ledger ./perp_ledger
 
 RUN cargo build --release --locked \
     --manifest-path perp_ledger/Cargo.toml \
-    --bin perp-ledger
+    --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor
 
 FROM debian:bookworm-slim AS runtime
 
@@ -39,6 +39,8 @@ RUN apt-get update \
         --shell /usr/sbin/nologin perp
 
 COPY --from=builder /src/perp_ledger/target/release/perp-ledger /usr/local/bin/perp-ledger
+COPY --from=builder /src/perp_ledger/target/release/perp-dispatcher /usr/local/bin/perp-dispatcher
+COPY --from=builder /src/perp_ledger/target/release/perp-ingestor /usr/local/bin/perp-ingestor
 
 ENV HOME=/tmp
 USER 10001:10001
