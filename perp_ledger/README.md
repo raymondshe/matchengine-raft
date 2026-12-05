@@ -6,24 +6,26 @@ in later slices — funding, liquidation and insurance. The spot ledger remains
 untouched; USDT moves only through the idempotent collateral bridge.
 
 **Status:** foundation + BFF integration + the dispatcher/ingestor vertical
-slice + the position/margin core (#46d) are landed. The BFF reserves perp
-margin through the ledger and returns a durable pending result; `perp-dispatcher`
-is the sole engine writer and `perp-ingestor` applies ordered engine events, so
-fills update positions. The core tracks isolated position margin, realized and
-unrealized PnL, liquidation prices, a per-instrument risk index, bounded
-funding sweeps and grouped insurance pools. Next is #46e hardening (multi-target
-coalescing, replicated outbox leases), then the spot↔perp bridge, the index/mark
-service and funding/liquidation/ADL. **Perpetual is the next build priority.**
+slice + the position/margin core (#46d) + the #46e dispatcher/ingestor hardening
+(leases, per-target coalescing, multi-target ingestor) are landed. The BFF
+reserves perp margin through the ledger and returns a durable pending result;
+`perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered
+engine events, so fills update positions. The core tracks isolated position
+margin, realized and unrealized PnL, liquidation prices, a per-instrument risk
+index, bounded funding sweeps and grouped insurance pools. Next is perp amend /
+TP-SL, then the spot↔perp bridge, the index/mark service and
+liquidation/ADL. **Perpetual is the next build priority.**
 
 ## What is implemented
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
-  perp state machine with its own snapshot schema (`MRPPSNAP`, v2), CRC,
+  perp state machine with its own snapshot schema (`MRPPSNAP`, v3), CRC,
   atomic temp-file rename and directory fsync.
-- **Wire schema v2:** versioned postcard commands/responses. It is not the spot
-  ledger's v6 and the two services roll independently. Snapshot/wire v2 adds
-  funding state/sweeps, grouped insurance pools and the position/risk core; v1
-  snapshots are rejected (pre-release, wipe the perp data directory).
+- **Wire schema v3:** versioned postcard commands/responses. It is not the spot
+  ledger's v6 and the two services roll independently. Snapshot/wire v3 adds
+  replicated outbox leases; v2 added funding state/sweeps, grouped insurance
+  pools and the position/risk core. Older snapshots are rejected (pre-release,
+  wipe the perp data directory).
 - **Instruments:** `InstrumentSpec` with price/qty ticks, leverage/margin tiers,
   funding parameters, fees, position/order caps, price band and insurance pool.
 - **Collateral:** perp available/held USDT buckets and holds.
@@ -59,13 +61,19 @@ service and funding/liquidation/ADL. **Perpetual is the next build priority.**
 - **Client:** `perp_ledger::client::PerpLedgerClient` (submit/batch, account,
   order, order-by-sequence, instrument, positions, mark and event apply) is
   used by the order-system BFF for `perpLedgerAddr` targets.
-- **Dispatcher:** `perp-dispatcher` reads the pending submit/cancel outbox,
-  rebuilds the stored `engine_order`, calls the engine gRPC API and appends
-  `BindPerpOrder`/`RejectPerpOrder`/`CancelPerpOrder`. The deterministic
-  `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make duplicate attempts safe.
+- **Dispatcher:** `perp-dispatcher` claims a bounded pending submit/cancel page
+  through the replicated `ClaimOutbox` lease, groups records by engine target,
+  coalesces each target group into one engine `Batch` (up to 128 requests), and
+  commits the resulting binds/rejects/cancels in one ledger `Batch`. The lease
+  is renewed by its owner and reclaimable after expiry, so dispatcher replicas
+  cannot both own a record before a leader change/restart. The deterministic
+  `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make a retry safe.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
-  and persists the cursor. It retries an unbound sequence within a bind grace.
+  and persists the cursor. `PerpIngestorSet` runs many per-target ingestors in
+  one process with a bounded poll fan-out; the binary takes repeated
+  `--ingest target=engine_addr=engine_id=instrument` mappings. It retries an
+  unbound sequence within a bind grace.
 
 ## Commands
 
@@ -84,6 +92,7 @@ SetMarkCheckpoint { epoch, marks }
 BeginFundingSweep { instrument, funding_epoch, funding_index, timestamp_ms }
 SettleFundingChunk { instrument, funding_epoch, chunk_id, funding_index, max_positions }
 EndFundingSweep { instrument, funding_epoch }
+ClaimOutbox { worker, now_ms, lease_ms, limit, targets }
 Batch { commands }
 ```
 
@@ -120,9 +129,18 @@ cargo run --bin perp-ingestor -- \
   --instrument 1
 ```
 
+One ingestor process can cover many targets:
+
+```sh
+cargo run --bin perp-ingestor -- \
+  --ledger-addr 127.0.0.1:7200 \
+  --ingest 1=127.0.0.1:21003=1=1 \
+  --ingest 2=127.0.0.1:21004=1=2
+```
+
 Start the ingestor before placing the first perp order, or pass
 `--start-at-oldest`; without a persisted cursor the default starts at the
-engine tail.
+engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim.
 
 The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads). The
 optional `Read` key surface is JSON for operator/UI reads:
@@ -155,10 +173,13 @@ cargo bench --bench positions
 The end-to-end tests cover two paths: the gRPC state-machine path (configure,
 credit, place/bind, apply a fill, read both positions and the risk/funding
 surface, chunked funding, snapshot/restart) and the full
-dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`). Unit tests
-cover the margin lifecycle (open, partial close, flip, liquidation price),
-funding chunk idempotence/conservation, liquidation-index ordering and
-deterministic replay hashing.
+dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`), including
+two targets on two engines dispatched and ingested by one process with one
+engine batch per target. `target_scale.rs` claims/binds 1,000 targets and
+advances 1,000 per-target cursors. Unit tests cover the margin lifecycle (open,
+partial close, flip, liquidation price), funding chunk idempotence/conservation,
+liquidation-index ordering, deterministic replay hashing and lease
+renew/expiry/target-filter behavior.
 
 `cargo bench --bench positions` builds 1,000,000 canonical positions and reports
 the derived-index restore, canonical state hash, bounded/wide liquidation
@@ -167,10 +188,14 @@ development host the fill apply path measured p50 0.75 µs / p99 1.13 µs, the
 10k funding chunk 5.18 ms, the 1M-position index rebuild 301 ms and a 128-byte
 position record (~122 MiB raw for 1M positions before index overhead).
 
+The 1,000-target debug test measured 9.4 ms setup, 0.9 ms claim+bind, 1.0 ms
+per-target cursor fan-out and 32 ms state-hash+reload on the development host.
+
 ## Next slices (priority order)
 
-1. **#46e hardening** — multi-target coalescing, replicated outbox leases,
-   amend/TP-SL and 1,000-target evidence.
+1. **#46e remainder** — perp amend, the mark-based TP/SL decision log and the
+   D21 sequence→cell router/cross-cell protocol; leases, per-target coalescing,
+   the multi-target ingestor and 1,000-target evidence are landed.
 2. **Spot escrow + collateral bridge worker** — idempotent spot↔perp transfers
    and escrow-vs-liability reconciliation.
 3. **Index/mark service + funding/liquidation/ADL** — live marks, incremental

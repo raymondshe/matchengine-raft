@@ -1,17 +1,17 @@
 //! Perp outbox dispatcher: the sole engine writer for perp intents.
 //!
-//! It reads the perp ledger's pending `Submit`/`Cancel` records, rebuilds the
-//! engine request from the stored `OrderIntent::engine_order`, calls the
-//! engine gRPC `MatchEngineApi`, and appends the bind/reject/cancel outcome to
-//! the perp ledger. The deterministic client keys make duplicate dispatch safe.
-//!
-//! The first slice uses the ordinary pending page rather than a replicated
-//! lease. One dispatcher is the intended writer; the lease/claim extension is
-//! the next hardening step.
+//! It claims a bounded pending `Submit`/`Cancel` page through the ledger's
+//! replicated `ClaimOutbox` lease, rebuilds each engine request from the stored
+//! `OrderIntent::engine_order`, coalesces records by target into an engine
+//! `Batch`, and commits the resulting bind/reject/cancel commands in one ledger
+//! `Batch`. The deterministic client keys make duplicate dispatch safe even
+//! when a lease expires mid-write.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use futures::Future;
 use matchengine_raft::match_result::MatchEventKind;
@@ -30,6 +30,7 @@ use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::PerpLedgerClient;
+use crate::types::OrderIntent;
 use crate::types::OrderState;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
@@ -77,6 +78,7 @@ pub struct DispatchStats {
     pub cancelled: u64,
     pub rejected: u64,
     pub failures: u64,
+    pub batches: u64,
 }
 
 pub struct TargetClient {
@@ -179,11 +181,40 @@ fn leader_addr(status: &tonic::Status) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Matches the engine's `MatchEngineRequest::Batch` edge cap.
+const MAX_ENGINE_BATCH: usize = 128;
+const DEFAULT_LEASE_MS: u64 = 30_000;
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Stable-ish default worker id for a dispatcher process. The hostname makes
+/// replicas distinct; the pid keeps two local processes apart across restarts.
+pub fn default_worker_id() -> u64 {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_default();
+    let seed = format!("{hostname}:{}", std::process::id());
+    let hash = blake3::hash(seed.as_bytes());
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8-byte hash")).max(1)
+}
+
+struct Prepared {
+    record: OutboxRecord,
+    intent: OrderIntent,
+    target: TargetId,
+    request: MatchEngineRequest,
+}
+
 pub struct PerpDispatcher {
     ledger: PerpLedgerClient,
     targets: HashMap<TargetId, TargetClient>,
     page_limit: usize,
     idle: Duration,
+    worker: u64,
+    lease_ms: u64,
     stats: DispatchStats,
 }
 
@@ -203,8 +234,22 @@ impl PerpDispatcher {
             targets: clients,
             page_limit: page_limit.clamp(1, 4096),
             idle,
+            worker: default_worker_id(),
+            lease_ms: DEFAULT_LEASE_MS,
             stats: DispatchStats::default(),
         })
+    }
+
+    /// Sets the replicated lease owner and length. A claimant renews its own
+    /// lease on every tick.
+    pub fn with_lease(mut self, worker: u64, lease_ms: u64) -> Self {
+        self.worker = worker.max(1);
+        self.lease_ms = lease_ms.clamp(1_000, 300_000);
+        self
+    }
+
+    pub fn worker(&self) -> u64 {
+        self.worker
     }
 
     pub fn stats(&self) -> DispatchStats {
@@ -222,10 +267,35 @@ impl PerpDispatcher {
     }
 
     pub async fn tick(&mut self) {
-        let records = match self.ledger.pending_outbox(self.page_limit).await {
+        let target_filter: Vec<TargetId> = self.targets.keys().copied().collect();
+        let now = unix_ms();
+        let records = match self
+            .ledger
+            .claim_outbox(
+                self.worker,
+                now,
+                self.lease_ms,
+                self.page_limit as u32,
+                &target_filter,
+            )
+            .await
+        {
             Ok(records) => records,
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                // Older perp ledgers expose only the pending page. Keep the
+                // single dispatcher usable during a mixed-version rollout.
+                match self.ledger.pending_outbox(self.page_limit).await {
+                    Ok(records) => records,
+                    Err(error) => {
+                        warn!(%error, "perp dispatcher could not read pending outbox");
+                        self.stats.failures += 1;
+                        sleep(self.idle).await;
+                        return;
+                    }
+                }
+            }
             Err(error) => {
-                warn!(%error, "perp dispatcher could not read pending outbox");
+                warn!(%error, "perp dispatcher could not claim outbox");
                 self.stats.failures += 1;
                 sleep(self.idle).await;
                 return;
@@ -235,101 +305,279 @@ impl PerpDispatcher {
             sleep(self.idle).await;
             return;
         }
+        self.stats.scanned += records.len() as u64;
+
+        // Prepare each record once, then group by engine target. One engine
+        // batch can only address one target, so the page is coalesced per
+        // target and each chunk is capped at the engine's 128-request limit.
+        let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
         for record in records {
-            self.stats.scanned += 1;
-            if let Err(error) = self.dispatch(&record).await {
-                self.stats.failures += 1;
-                warn!(
-                    order_id = record.order_id,
-                    kind = ?record.kind,
-                    %error,
-                    "perp dispatch attempt failed"
-                );
+            match self.prepare(record).await {
+                Ok(Some(prepared)) => {
+                    if self.targets.contains_key(&prepared.target) {
+                        groups.entry(prepared.target).or_default().push(prepared);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.stats.failures += 1;
+                    warn!(%error, "perp dispatcher could not prepare a record");
+                }
+            }
+        }
+        for (target, prepared) in groups {
+            for chunk in prepared.chunks(MAX_ENGINE_BATCH) {
+                self.dispatch_group(target, chunk).await;
             }
         }
     }
 
-    async fn dispatch(&mut self, record: &OutboxRecord) -> Result<(), DispatchError> {
+    async fn prepare(&self, record: OutboxRecord) -> Result<Option<Prepared>, DispatchError> {
         let Some(view) = self.ledger.order(record.order_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
-        let order = view.order;
-        if matches!(record.kind, OutboxKind::Submit) && order.state != OrderState::PendingSubmit {
-            return Ok(());
-        }
-        let Some(spec) = self.ledger.instrument(order.instrument).await? else {
-            return Err(DispatchError::Config(format!(
-                "instrument {} is not configured",
-                order.instrument
-            )));
-        };
-        let Some(target) = self.targets.get_mut(&spec.target) else {
-            return Err(DispatchError::Config(format!(
-                "no engine configured for perp target {}",
-                spec.target
-            )));
-        };
-        let engine_id = target.engine_id();
-
+        let intent = view.order;
         match record.kind {
             OutboxKind::Submit => {
-                let response = target
-                    .write(&MatchEngineRequest::Place {
-                        order: order.engine_order,
-                        client_order_id: Some(format!("perp-intent:{}", order.id)),
-                    })
-                    .await?;
-                if response.response.error.is_some() || place_rejected(&response.response) {
-                    let _ = self.ledger.reject(order.id).await;
-                    self.stats.rejected += 1;
-                    return Ok(());
+                if intent.state != OrderState::PendingSubmit {
+                    return Ok(None);
                 }
-                let Some(sequence) = response.response.sequence else {
-                    let _ = self.ledger.reject(order.id).await;
-                    self.stats.rejected += 1;
-                    return Ok(());
+            }
+            OutboxKind::Cancel => {
+                if intent.state.is_terminal() || !intent.cancel_pending {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(spec) = self.ledger.instrument(intent.instrument).await? else {
+            return Err(DispatchError::Config(format!(
+                "instrument {} is not configured",
+                intent.instrument
+            )));
+        };
+        let request = batch_request(&intent, record.kind).ok_or_else(|| {
+            DispatchError::Config(format!(
+                "record {} {:?} has no engine request",
+                record.order_id, record.kind
+            ))
+        })?;
+        Ok(Some(Prepared {
+            record,
+            intent,
+            target: spec.target,
+            request,
+        }))
+    }
+
+    async fn dispatch_group(&mut self, target: TargetId, prepared: &[Prepared]) {
+        if prepared.is_empty() {
+            return;
+        }
+        let Some(client) = self.targets.get_mut(&target) else {
+            self.stats.failures += 1;
+            warn!(target, "no engine configured for a prepared perp record");
+            return;
+        };
+        let engine_id = client.engine_id();
+        let requests: Vec<MatchEngineRequest> =
+            prepared.iter().map(|item| item.request.clone()).collect();
+        let response = if requests.len() == 1 {
+            client.write(&requests[0]).await
+        } else {
+            self.stats.batches += 1;
+            client.write(&MatchEngineRequest::Batch { requests }).await
+        };
+        let result = match response {
+            Ok(result) => result,
+            Err(error) => {
+                // The lease expires and another tick retries; deterministic
+                // engine keys make a duplicate write safe.
+                self.stats.failures += 1;
+                warn!(target, ?error, "batched perp engine dispatch failed");
+                return;
+            }
+        };
+
+        let responses = if prepared.len() == 1 {
+            vec![result.response]
+        } else {
+            result.response.batch
+        };
+        if responses.len() != prepared.len() {
+            // A batch-level rejection or malformed page. Retry each record
+            // individually so one bad row cannot hold the whole group.
+            warn!(
+                target,
+                expected = prepared.len(),
+                got = responses.len(),
+                "perp engine batch returned an unexpected response count"
+            );
+            let mut commands = Vec::new();
+            for item in prepared {
+                let response = match client.write(&item.request).await {
+                    Ok(result) => result.response,
+                    Err(error) => {
+                        self.stats.failures += 1;
+                        warn!(target, ?error, "per-record perp engine dispatch failed");
+                        continue;
+                    }
                 };
-                let _ = self.ledger.bind(order.id, engine_id, sequence).await;
-                if let Some(terminal) = terminal_without_fill(&response.response, sequence) {
+                let applied = apply_response(item, &response, engine_id, &mut commands);
+                self.stats.submitted += applied.submitted;
+                self.stats.rejected += applied.rejected;
+                self.stats.cancelled += applied.cancelled;
+            }
+            self.submit_commands(commands).await;
+            return;
+        }
+
+        let mut commands = Vec::new();
+        for (item, response) in prepared.iter().zip(responses) {
+            let applied = apply_response(item, &response, engine_id, &mut commands);
+            self.stats.submitted += applied.submitted;
+            self.stats.rejected += applied.rejected;
+            self.stats.cancelled += applied.cancelled;
+        }
+        self.submit_commands(commands).await;
+    }
+
+    async fn submit_commands(&mut self, commands: Vec<crate::types::PerpCommand>) {
+        match commands.len() {
+            0 => {}
+            1 => {
+                if let Some(command) = commands.into_iter().next()
+                    && let Err(error) = self.ledger.submit(&command).await
+                {
+                    self.stats.failures += 1;
+                    warn!(%error, "perp ledger dispatch command failed");
+                }
+            }
+            _ => {
+                let count = commands.len();
+                let fallback = commands.clone();
+                match self
+                    .ledger
+                    .submit(&crate::types::PerpCommand::Batch { commands })
+                    .await
+                {
+                    Ok(response) if response.batch.len() == count => {
+                        for (command, item) in fallback.into_iter().zip(response.batch) {
+                            if !item.is_ok() {
+                                self.stats.failures += 1;
+                                // A sub-command can be rejected because a
+                                // concurrent retry already applied it; a
+                                // per-command retry resolves the idempotent
+                                // cases without losing the rest of the page.
+                                let _ = self.ledger.submit(&command).await;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.stats.failures += 1;
+                        warn!("perp ledger dispatch batch returned an unexpected response count");
+                    }
+                    Err(error) => {
+                        self.stats.failures += 1;
+                        warn!(%error, "perp ledger dispatch batch failed; retrying individually");
+                        for command in fallback {
+                            let _ = self.ledger.submit(&command).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Applied {
+    submitted: u64,
+    rejected: u64,
+    cancelled: u64,
+}
+
+fn apply_response(
+    item: &Prepared,
+    response: &MatchEngineResponse,
+    engine_id: u64,
+    commands: &mut Vec<crate::types::PerpCommand>,
+) -> Applied {
+    let mut applied = Applied::default();
+    match item.record.kind {
+        OutboxKind::Submit => {
+            if response.error.is_some() || place_rejected(response) {
+                commands.push(crate::types::PerpCommand::RejectPerpOrder {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
+            } else if let Some(sequence) = response.sequence {
+                commands.push(crate::types::PerpCommand::BindPerpOrder {
+                    order_id: item.intent.id,
+                    engine_id,
+                    engine_sequence: sequence,
+                });
+                if let Some(terminal) = terminal_without_fill(response, sequence) {
                     match terminal {
                         OrderState::Cancelled => {
-                            let _ = self.ledger.cancel_order(order.id).await;
+                            commands.push(crate::types::PerpCommand::CancelPerpOrder {
+                                order_id: item.intent.id,
+                            });
                         }
                         OrderState::Expired => {
-                            let _ = self
-                                .ledger
-                                .submit(&crate::types::PerpCommand::ExpirePerpOrder {
-                                    order_id: order.id,
-                                })
-                                .await;
+                            commands.push(crate::types::PerpCommand::ExpirePerpOrder {
+                                order_id: item.intent.id,
+                            });
                         }
                         _ => {}
                     }
                 }
-                self.stats.submitted += 1;
-            }
-            OutboxKind::Cancel => {
-                if order.state.is_terminal() {
-                    return Ok(());
-                }
-                let sequence = order.engine_sequence.unwrap_or(0);
-                let mut engine_order = order.engine_order;
-                engine_order.sequence = sequence;
-                engine_order.price = order.price;
-                let response = target
-                    .write(&MatchEngineRequest::Cancel {
-                        order: engine_order,
-                        client_request_id: Some(format!("perp-cancel:{}:{}", order.id, sequence)),
-                    })
-                    .await?;
-                if response.response.error.is_none() {
-                    let _ = self.ledger.cancel_order(order.id).await;
-                    self.stats.cancelled += 1;
-                }
+                applied.submitted = 1;
+            } else {
+                commands.push(crate::types::PerpCommand::RejectPerpOrder {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
             }
         }
-        Ok(())
+        OutboxKind::Cancel => {
+            if response.error.is_none() && !has_rejected(response) {
+                commands.push(crate::types::PerpCommand::CancelPerpOrder {
+                    order_id: item.intent.id,
+                });
+                applied.cancelled = 1;
+            }
+        }
     }
+    applied
+}
+
+fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRequest> {
+    match kind {
+        OutboxKind::Submit => Some(MatchEngineRequest::Place {
+            order: intent.engine_order,
+            client_order_id: Some(format!("perp-intent:{}", intent.id)),
+        }),
+        OutboxKind::Cancel => {
+            let mut order = intent.engine_order;
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(format!(
+                    "perp-cancel:{}:{}",
+                    intent.id,
+                    intent.engine_sequence.unwrap_or(0)
+                )),
+            })
+        }
+    }
+}
+
+fn has_rejected(response: &MatchEngineResponse) -> bool {
+    response
+        .events
+        .iter()
+        .any(|event| event.kind == MatchEventKind::Rejected)
 }
 
 fn place_rejected(response: &MatchEngineResponse) -> bool {

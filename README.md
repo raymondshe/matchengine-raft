@@ -69,12 +69,14 @@ black boxes, no hidden state and no guessing about what the engine did.
 The spot stack is implemented and exercised end to end. **The next priority is the perpetual layer.**
 The foundation is already checked in:
 
-- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v2, USDT collateral,
+- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v3, USDT collateral,
   perp order intents/outbox, ordered engine-event apply, mark checkpoints and gRPC API. The #46d
   position/margin core tracks isolated margin, PnL, liquidation prices, a per-instrument risk
   index, bounded funding sweeps and open interest.
-- `perp-dispatcher` / `perp-ingestor` — the sole engine writer and the ordered fill ingestor; a
-  place→fill→position pipeline now runs end to end.
+- `perp-dispatcher` / `perp-ingestor` — the sole engine writer and the ordered fill ingestor; the
+  dispatcher uses replicated outbox leases and per-target engine batches, and one ingestor process
+  can cover many targets. A place→fill→position pipeline runs end to end, including 1,000-target
+  claim/bind/cursor evidence.
 - `order_system/` — one BFF process carries spot and perpetual targets; perp targets reserve
   margin through `PlacePerpIntent`, return a durable pending intent, and expose the perp account,
   positions and mark in `/demo/api/state`.
@@ -113,7 +115,7 @@ See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 ├── market_data_system/    # WebSocket market-data service + historical bar writer/query
 ├── order_system/          # demo order desk and BFF
 ├── ledger/                # Raft-replicated in-memory asset ledger (OpenRaft 0.10)
-├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v2, margin/risk core)
+├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v3, margin/risk core)
 ├── trading_terminal/      # React/TS terminal + nginx proxy (no Rust, own build)
 ├── docs/                  # cross-project design, API, runbook, diagrams and performance notes
 ├── scripts/               # cluster, lab and demo orchestration

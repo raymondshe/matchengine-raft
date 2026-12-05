@@ -3,7 +3,7 @@
 //! The perp ledger owns perp collateral (USDT), positions, positions margin,
 //! perp order intents/outbox, funding/insurance state and mark checkpoints.
 //! Liquidation/ADL execution remains a later slice. It is a separate Raft
-//! group from the spot ledger (wire/snapshot v2) and the spot ledger is
+//! group from the spot ledger (wire/snapshot v3) and the spot ledger is
 //! untouched.
 //!
 //! Implemented: instruments, collateral accounts/holds, idempotent bridge

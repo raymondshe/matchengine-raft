@@ -189,6 +189,7 @@ fn canonical(count: usize) -> CanonicalState {
         mark_epoch: 0,
         outbox_seq: 0,
         seq: 0,
+        outbox_leases: Vec::new(),
     }
 }
 

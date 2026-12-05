@@ -116,11 +116,11 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
 
 - **Perpetual markets are the next build priority.** `#46d` (position/margin core), the `#46e`
   dispatcher + ingestor and the fill→position vertical slice are landed; the next order is `#46e`
-  hardening (multi-target/leases/amend/TP-SL) → `#46b` (spot escrow/bridge) → `#46c` (index/mark)
+  hardening (leases/coalescing/multi-target landed; amend/TP-SL next) → `#46b` (spot escrow/bridge) → `#46c` (index/mark)
   → `#46f` (liquidation/ADL; funding sweep core is in `#46d`) → `#46g` (perp UI/control plane/
   evidence).
 - The perpetual ledger foundation is `perp_ledger/` (separate crate, OpenRaft 0.10.2, own wire and
-  snapshot v2). It implements instruments, perp USDT collateral accounts/holds, idempotent
+  snapshot v3). It implements instruments, perp USDT collateral accounts/holds, idempotent
   `CreditCollateral`/`DebitCollateral` bridge commands, perp order intents plus a submit/cancel
   outbox, ordered `ApplyPerpEvents`, the #46d position/margin core (isolated margin moved from
   order holds, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate
@@ -128,8 +128,12 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   registration), price-weighted funding with bounded `BeginFundingSweep`/`SettleFundingChunk`/
   `EndFundingSweep` sweeps, mark checkpoints, snapshots/restart, a gRPC API/binary (`perp-ledger`),
   the `perp-dispatcher` sole engine writer and the `perp-ingestor` ordered fill ingestor. The
-  `Read` JSON surface adds `risk`, `instrument_risk`, `liquidations`, `funding`, `funding_sweep`
-  and `insurance`. It deliberately does not yet execute liquidation/ADL, the spot escrow/bridge
+  dispatcher claims replicated per-outbox leases (`ClaimOutbox`), groups a page by engine target,
+  coalesces each target into one engine `Batch` and one ledger `Batch`, and renews/reclaims leases;
+  `PerpIngestorSet` (repeated `--ingest target=addr=engine_id=instrument`) polls many targets in
+  one process. `target_scale.rs` covers 1,000 targets. The `Read` JSON surface adds `risk`,
+  `instrument_risk`, `liquidations`, `funding`, `funding_sweep`, `insurance` and lease stats. It
+  deliberately does not yet execute liquidation/ADL, perp amend/TP-SL, the spot escrow/bridge
   worker or the control-plane CRD. Run `cargo test`, `cargo clippy --all-targets -- -D warnings`,
   `cargo fmt --all -- --check` and `cargo bench --bench positions` from `perp_ledger/`; the crate
   is outside the root workspace and is CI-checked. The API keeps the `LedgerApi` service name for

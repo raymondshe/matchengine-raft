@@ -88,6 +88,7 @@ pub fn client_key(user: UserId, target: TargetId, client_order_id: &str) -> u128
 }
 
 /// Lazy perp-ledger client. The first RPC opens the channel.
+#[derive(Clone)]
 pub struct PerpLedgerClient {
     inner: LedgerApiClient<Channel>,
 }
@@ -372,6 +373,29 @@ impl PerpLedgerClient {
         serde_json::from_value(value)
             .map(Some)
             .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn claim_outbox(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        targets: &[TargetId],
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        let response = self
+            .inner
+            .clone()
+            .claim_outbox(crate::api::pb::OutboxClaimRequest {
+                worker,
+                now_ms,
+                lease_ms,
+                limit,
+                targets: targets.to_vec(),
+            })
+            .await?
+            .into_inner();
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     pub async fn place_intent(&self, command: PerpCommand) -> Result<PerpResponse, ClientError> {

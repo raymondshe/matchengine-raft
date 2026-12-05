@@ -12,6 +12,7 @@ use matchengine_perp_ledger::PerpLogStore;
 use matchengine_perp_ledger::PerpRaft;
 use matchengine_perp_ledger::PerpStateMachine;
 use matchengine_perp_ledger::api;
+use matchengine_perp_ledger::api::pb::OutboxClaimRequest;
 use matchengine_perp_ledger::api::pb::ReadRequest;
 use matchengine_perp_ledger::api::pb::SubmitRequest;
 use matchengine_perp_ledger::api::pb::ledger_api_client::LedgerApiClient;
@@ -234,6 +235,34 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
             .await
             .is_ok()
     );
+    let claim = |worker: u64, now_ms: u64| {
+        let mut client = client.clone();
+        async move {
+            let response = client
+                .claim_outbox(OutboxClaimRequest {
+                    worker,
+                    now_ms,
+                    lease_ms: 500,
+                    limit: 10,
+                    targets: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            wire::decode_value::<Vec<matchengine_perp_ledger::types::OutboxRecord>>(
+                &response.payload,
+            )
+            .unwrap()
+        }
+    };
+    let first = claim(99, 1_000).await;
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|record| record.attempts == 0));
+    assert!(claim(7, 1_200).await.is_empty());
+    let expired = claim(7, 1_500).await;
+    assert_eq!(expired.len(), 2);
+    assert!(expired.iter().all(|record| record.attempts == 1));
+
     assert!(
         submit(
             &mut client,
@@ -377,6 +406,8 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
 
     let outbox = read_json(&mut client, "outbox:10").await;
     assert!(outbox.is_array(), "{outbox}");
+    let stats = read_json(&mut client, "stats").await;
+    assert_eq!(stats["outbox_leases"], serde_json::json!(0));
 
     // Persist a snapshot and prove a fresh state machine opens it with the
     // same collateral, positions, mark and funding state. Snapshot v2.

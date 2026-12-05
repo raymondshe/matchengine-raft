@@ -529,13 +529,40 @@ impl LedgerApi for LedgerApiService {
 
     async fn claim_outbox(
         &self,
-        _request: Request<OutboxClaimRequest>,
+        request: Request<OutboxClaimRequest>,
     ) -> Result<Response<OutboxResponse>, Status> {
-        // The first perp slice has no replicated dispatcher leases. The
-        // pending-page API is available; claims arrive with the perp dispatcher.
-        Err(Status::unimplemented(
-            "perp outbox claims are not implemented in this slice",
-        ))
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(metrics.id) {
+            return Err(self.leader_redirect("not leader".to_string()));
+        }
+        let request = request.get_ref();
+        let limit = request.limit.clamp(1, 4096);
+        let lease_ms = request.lease_ms.clamp(1, 300_000);
+        let response = self
+            .raft
+            .client_write(LedgerCommand::ClaimOutbox {
+                worker: request.worker,
+                now_ms: request.now_ms,
+                lease_ms,
+                limit,
+                targets: request.targets.clone(),
+            })
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port))?
+            .data;
+        if !matches!(response.outcome, crate::types::PerpOutcome::OutboxClaimed) {
+            return Err(Status::internal(format!(
+                "unexpected claim response: {:?}",
+                response.outcome
+            )));
+        }
+        let mut buffer = Vec::with_capacity(response.records.len() * 32);
+        encode_value(&response.records, &mut buffer)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OutboxResponse {
+            payload: buffer,
+            seq: response.seq,
+        }))
     }
 
     async fn init(&self, request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {

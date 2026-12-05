@@ -1,6 +1,6 @@
 //! Replicated perpetual-ledger commands, state views and wire types.
 //!
-//! This is the perp ledger's own schema (wire/snapshot v2). It deliberately
+//! This is the perp ledger's own schema (wire/snapshot v3). It deliberately
 //! shares the compact fixed-width style of the spot ledger: ids are integers,
 //! prices/quantities are 18-scale `Fixed`, and the Raft/gRPC envelope uses
 //! postcard.
@@ -346,6 +346,15 @@ pub struct OutboxRecord {
     pub seq: u64,
 }
 
+/// A short advisory claim held by one perp dispatcher. The lease is
+/// replicated and survives a leader change/snapshot; an expired lease is
+/// reclaimable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxLease {
+    pub owner: u64,
+    pub expires_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferRecord {
     pub user: UserId,
@@ -469,6 +478,16 @@ pub enum PerpCommand {
         instrument: InstrumentId,
         funding_epoch: u64,
     },
+    /// Claim up to `limit` pending outbox records for one dispatcher. This is
+    /// a replicated write: the lease lives in the ledger state and survives a
+    /// leader change/restart until expiry.
+    ClaimOutbox {
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        targets: Vec<TargetId>,
+    },
     /// One Raft entry can carry several commands, preserving per-command
     /// sequences/responses.
     Batch {
@@ -551,6 +570,7 @@ pub enum PerpOutcome {
         settled: u32,
         done: bool,
     },
+    OutboxClaimed,
     Rejected {
         code: PerpErrorCode,
     },
@@ -588,6 +608,7 @@ impl PerpResponse {
                 | PerpOutcome::Ingested { .. }
                 | PerpOutcome::MarkCheckpoint { .. }
                 | PerpOutcome::Funding { .. }
+                | PerpOutcome::OutboxClaimed
                 | PerpOutcome::Batch { .. }
         )
     }
@@ -623,6 +644,7 @@ pub struct PerpStats {
     pub positions: u64,
     pub orders: u64,
     pub pending_outbox: u64,
+    pub outbox_leases: u64,
     pub funding_sweeps: u64,
     pub insurance_pools: u64,
     pub seq: u64,
@@ -698,6 +720,18 @@ impl std::fmt::Display for PerpCommand {
                 funding_epoch,
             } => {
                 write!(f, "end_funding_sweep({instrument},{funding_epoch})")
+            }
+            Self::ClaimOutbox {
+                worker,
+                limit,
+                targets,
+                ..
+            } => {
+                write!(
+                    f,
+                    "claim_outbox(worker={worker},limit={limit},targets={})",
+                    targets.len()
+                )
             }
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }

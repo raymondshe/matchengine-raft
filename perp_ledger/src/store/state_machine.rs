@@ -47,8 +47,8 @@ use crate::types::TargetId;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRPPSNAP";
-/// Perp ledger snapshot schema v2. It is not the spot ledger's v6.
-const SNAPSHOT_VERSION: u32 = 2;
+/// Perp ledger snapshot schema v3. It is not the spot ledger's v6.
+const SNAPSHOT_VERSION: u32 = 3;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -170,14 +170,14 @@ impl PerpStateMachine {
 
     pub async fn claimable_outbox_page(
         &self,
-        _worker: u64,
-        _now_ms: u64,
+        worker: u64,
+        now_ms: u64,
         limit: usize,
         targets: &[TargetId],
     ) -> (Vec<OutboxRecord>, u64) {
         let inner = self.inner.lock().await;
         (
-            inner.state.claimable_outbox(limit, targets),
+            inner.state.claimable_outbox(worker, now_ms, limit, targets),
             inner.state.seq(),
         )
     }
@@ -581,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_snapshot_round_trips_collateral_and_position() {
+    fn v3_snapshot_round_trips_collateral_and_position() {
         let mut state = PerpState::default();
         assert!(
             state
@@ -670,6 +670,37 @@ mod tests {
             loaded.position_view(8, 1).unwrap().position.size,
             Fixed::from_units(-1)
         );
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn snapshot_preserves_outbox_leases() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        assert!(state.apply(&place(10, 7, OrderSide::Buy, 12)).is_ok());
+        assert_eq!(state.claim_outbox(77, 1_000, 5_000, 10, &[]).len(), 1);
+        let body = encode_snapshot(&meta(), &state).unwrap();
+        let loaded = decode_snapshot::<PerpTypeConfig>(&body).unwrap();
+        let lease = loaded
+            .outbox_lease(10, crate::types::OutboxKind::Submit)
+            .unwrap();
+        assert_eq!(lease.owner, 77);
+        assert_eq!(lease.expires_at_ms, 6_000);
+        assert_eq!(loaded.stats().outbox_leases, 1);
         loaded.validate().unwrap();
     }
 

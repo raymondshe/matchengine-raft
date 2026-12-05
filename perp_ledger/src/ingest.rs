@@ -5,9 +5,11 @@
 //! ledger. The ledger's `(target, log_index, ordinal)` dedupe and the
 //! persisted engine cursor make a restart/retry safe.
 //!
-//! The first slice is one target per process. The event page is retried while
-//! a just-placed sequence is still waiting for the dispatcher's bind, then the
-//! page advances only after the ledger accepts it.
+//! One process can run a single target or a [`PerpIngestorSet`] of many
+//! targets. Each target keeps its own persisted cursor; the set bounds the
+//! number of concurrent long-poll loops. The event page is retried while a
+//! just-placed sequence is waiting for the dispatcher's bind, then the page
+//! advances only after the ledger accepts it.
 
 use std::fmt;
 use std::time::Duration;
@@ -76,6 +78,7 @@ pub struct IngestStats {
     pub unbound_retries: u64,
 }
 
+#[derive(Clone)]
 pub struct EngineEvents {
     client: MatchEngineApiClient<Channel>,
 }
@@ -170,6 +173,10 @@ impl PerpIngestor {
 
     pub fn cursor(&self) -> Option<EventId> {
         self.cursor
+    }
+
+    pub fn target(&self) -> TargetId {
+        self.target
     }
 
     /// Starts at the ledger's persisted cursor, or at the engine tail when no
@@ -328,6 +335,84 @@ pub fn parse_target(value: &str) -> Result<(TargetId, u64, u32), String> {
 
 /// The ingestor verifies that the configured target matches the replicated
 /// instrument before consuming events.
+/// Runs many per-target ingestors in one process. Each target keeps its own
+/// persisted cursor and engine connection; ticks are bounded so a 1,000-target
+/// process does not open 1,000 simultaneous long-poll calls in one burst.
+pub struct PerpIngestorSet {
+    ingestors: Vec<PerpIngestor>,
+    max_inflight: usize,
+}
+
+impl PerpIngestorSet {
+    pub fn new(ingestors: Vec<PerpIngestor>) -> Self {
+        Self {
+            ingestors,
+            max_inflight: 256,
+        }
+    }
+
+    pub fn with_max_inflight(mut self, max_inflight: usize) -> Self {
+        self.max_inflight = max_inflight.clamp(1, 4096);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.ingestors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ingestors.is_empty()
+    }
+
+    pub fn cursors(&self) -> Vec<(TargetId, Option<EventId>)> {
+        self.ingestors
+            .iter()
+            .map(|ingestor| (ingestor.target(), ingestor.cursor()))
+            .collect()
+    }
+
+    pub fn stats(&self) -> IngestStats {
+        let mut total = IngestStats::default();
+        for ingestor in &self.ingestors {
+            let stats = ingestor.stats();
+            total.pages = total.pages.saturating_add(stats.pages);
+            total.events = total.events.saturating_add(stats.events);
+            total.applied = total.applied.saturating_add(stats.applied);
+            total.skipped = total.skipped.saturating_add(stats.skipped);
+            total.failures = total.failures.saturating_add(stats.failures);
+            total.unbound_retries = total.unbound_retries.saturating_add(stats.unbound_retries);
+        }
+        total
+    }
+
+    pub async fn start(&mut self, at_tail_if_empty: bool) -> Result<(), IngestError> {
+        for ingestor in &mut self.ingestors {
+            ingestor.start(at_tail_if_empty).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn tick_all(&mut self) {
+        let max_inflight = self.max_inflight;
+        for chunk in self.ingestors.chunks_mut(max_inflight) {
+            futures::future::join_all(chunk.iter_mut().map(|ingestor| ingestor.tick())).await;
+        }
+    }
+
+    pub async fn run_until<F>(&mut self, shutdown: F)
+    where
+        F: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = self.tick_all() => {}
+            }
+        }
+    }
+}
+
 pub async fn verify_instrument(
     ledger: &PerpLedgerClient,
     instrument: u32,

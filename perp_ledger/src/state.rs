@@ -36,6 +36,7 @@ use crate::types::OrderSide;
 use crate::types::OrderState;
 use crate::types::OrderView;
 use crate::types::OutboxKind;
+use crate::types::OutboxLease;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
 use crate::types::PerpCommand;
@@ -185,6 +186,9 @@ pub struct CanonicalState {
     pub mark_epoch: u64,
     pub outbox_seq: u64,
     pub seq: u64,
+    /// Replicated dispatcher leases (snapshot v3). Appended after `seq` so a
+    /// future schema can accept a trailing defaulted field.
+    pub outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -197,6 +201,7 @@ pub struct PerpState {
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
     sequence_orders: FxHashMap<(TargetId, u64), OrderId>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
+    outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
     seen_transfers: FxHashMap<TransferId, TransferRecord>,
     seen_fills: FxHashSet<FillKey>,
     engine_cursors: FxHashMap<(TargetId, u64), EventId>,
@@ -230,6 +235,7 @@ impl PerpState {
                 .values()
                 .filter(|record| record.state == OutboxState::Pending)
                 .count() as u64,
+            outbox_leases: self.outbox_leases.len() as u64,
             funding_sweeps: self.funding_sweeps.len() as u64,
             insurance_pools: self.insurance_pools.len() as u64,
             seq: self.seq,
@@ -374,10 +380,90 @@ impl PerpState {
         records
     }
 
-    /// The first slice has no replicated dispatcher leases; the page is the
-    /// ordinary pending page. A later dispatcher slice adds `ClaimOutbox`.
-    pub fn claimable_outbox(&self, limit: usize, _targets: &[TargetId]) -> Vec<OutboxRecord> {
-        self.pending_outbox(limit)
+    /// Read-only preview of the records `claim_outbox` would take for this
+    /// worker at `now_ms`. `AwaitPending` uses it as its wakeup condition so a
+    /// dispatcher waiting on another worker's unexpired lease does not spin.
+    pub fn claimable_outbox(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        records
+    }
+
+    fn record_claimable(
+        &self,
+        record: &OutboxRecord,
+        worker: u64,
+        now_ms: u64,
+        targets: &[TargetId],
+    ) -> bool {
+        record.state == OutboxState::Pending
+            && (targets.is_empty()
+                || self.orders.get(&record.order_id).is_some_and(|order| {
+                    self.instruments
+                        .get(&order.instrument)
+                        .is_some_and(|spec| targets.contains(&spec.target))
+                }))
+            && self
+                .outbox_leases
+                .get(&(record.order_id, record.kind))
+                .is_none_or(|lease| lease.owner == worker || lease.expires_at_ms <= now_ms)
+    }
+
+    /// Claims up to `limit` pending records for `worker`. A record is
+    /// claimable when it has no lease, its lease belongs to the same worker
+    /// (renewal), or its lease expired at `now_ms`. The returned `attempts`
+    /// count is the value before this claim, so a first-ever claim reads as
+    /// zero even though it is recorded.
+    pub fn claim_outbox(
+        &mut self,
+        worker: u64,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let expires_at_ms = now_ms.saturating_add(lease_ms);
+        let mut records = self
+            .outbox
+            .values()
+            .copied()
+            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
+            .collect::<Vec<_>>();
+        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
+        records.truncate(limit);
+        for record in &records {
+            self.outbox_leases.insert(
+                (record.order_id, record.kind),
+                OutboxLease {
+                    owner: worker,
+                    expires_at_ms,
+                },
+            );
+        }
+        records
+            .into_iter()
+            .inspect(|record| {
+                if let Some(stored) = self.outbox.get_mut(&(record.order_id, record.kind)) {
+                    stored.attempts = stored.attempts.saturating_add(1);
+                }
+            })
+            .collect()
+    }
+
+    pub fn outbox_lease(&self, order_id: OrderId, kind: OutboxKind) -> Option<OutboxLease> {
+        self.outbox_leases.get(&(order_id, kind)).copied()
     }
 
     pub fn apply(&mut self, command: &PerpCommand) -> PerpResponse {
@@ -396,6 +482,24 @@ impl PerpState {
 
         let seq = self.seq;
         self.seq = self.seq.saturating_add(1);
+
+        if let PerpCommand::ClaimOutbox {
+            worker,
+            now_ms,
+            lease_ms,
+            limit,
+            targets,
+        } = command
+        {
+            let records = self.claim_outbox(*worker, *now_ms, *lease_ms, *limit as usize, targets);
+            return PerpResponse {
+                seq,
+                outcome: PerpOutcome::OutboxClaimed,
+                records,
+                batch: Vec::new(),
+            };
+        }
+
         match self.apply_inner(command, seq) {
             Ok(outcome) => PerpResponse {
                 seq,
@@ -509,6 +613,7 @@ impl PerpState {
                 funding_epoch,
             } => self.end_funding_sweep(*instrument, *funding_epoch),
             PerpCommand::Batch { .. } => unreachable!("batch is handled by apply"),
+            PerpCommand::ClaimOutbox { .. } => unreachable!("claim is handled by apply"),
         }
     }
 
@@ -929,14 +1034,38 @@ impl PerpState {
                         order.updated_seq = seq;
                     }
                 }
-                PerpEventKind::Cancelled | PerpEventKind::Rejected | PerpEventKind::Expired => {
+                PerpEventKind::Cancelled | PerpEventKind::Expired => {
                     let order_id = self.sequence_orders[&(target, event.order_sequence)];
                     let state = match event.kind {
                         PerpEventKind::Cancelled => OrderState::Cancelled,
-                        PerpEventKind::Rejected => OrderState::Rejected,
                         _ => OrderState::Expired,
                     };
                     self.terminate_order(order_id, state, seq)?;
+                }
+                PerpEventKind::Rejected => {
+                    let order_id = self.sequence_orders[&(target, event.order_sequence)];
+                    let order = *self
+                        .orders
+                        .get(&order_id)
+                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    if order.state.is_terminal() {
+                        // A stale cancel/amend rejection after the order
+                        // already settled has no postings.
+                    } else if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
+                    {
+                        self.terminate_order(order_id, OrderState::Rejected, seq)?;
+                    } else {
+                        // The order was already live, so this rejection
+                        // belongs to a refused cancel; the resting order stays
+                        // open and the cancel outbox record is retired.
+                        if order.cancel_pending {
+                            if let Some(current) = self.orders.get_mut(&order_id) {
+                                current.cancel_pending = false;
+                                current.updated_seq = seq;
+                            }
+                            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                        }
+                    }
                 }
                 PerpEventKind::Triggered | PerpEventKind::Amended => {}
             }
@@ -1652,6 +1781,7 @@ impl PerpState {
     }
 
     fn push_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState, seq: u64) {
+        self.outbox_leases.remove(&(order_id, kind));
         self.outbox_seq = self.outbox_seq.saturating_add(1);
         self.outbox.insert(
             (order_id, kind),
@@ -1668,6 +1798,9 @@ impl PerpState {
     fn mark_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState) {
         if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
             record.state = state;
+        }
+        if state != OutboxState::Pending {
+            self.outbox_leases.remove(&(order_id, kind));
         }
     }
 
@@ -1730,6 +1863,8 @@ impl PerpState {
         let mut insurance_pools: Vec<_> =
             self.insurance_pools.iter().map(|(k, v)| (*k, *v)).collect();
         insurance_pools.sort_by_key(|(key, _)| *key);
+        let mut outbox_leases: Vec<_> = self.outbox_leases.iter().map(|(k, v)| (*k, *v)).collect();
+        outbox_leases.sort_by_key(|(key, _)| *key);
         CanonicalState {
             accounts,
             holds,
@@ -1749,6 +1884,7 @@ impl PerpState {
             mark_epoch: self.mark_epoch,
             outbox_seq: self.outbox_seq,
             seq: self.seq,
+            outbox_leases,
         }
     }
 
@@ -1762,6 +1898,7 @@ impl PerpState {
             client_keys: state.client_keys.into_iter().collect(),
             sequence_orders: state.sequence_orders.into_iter().collect(),
             outbox: state.outbox.into_iter().collect(),
+            outbox_leases: state.outbox_leases.into_iter().collect(),
             seen_transfers: state.seen_transfers.into_iter().collect(),
             seen_fills: state.seen_fills.into_iter().collect(),
             engine_cursors: state.engine_cursors.into_iter().collect(),
@@ -1825,6 +1962,15 @@ impl PerpState {
         for (asset, total) in asset_totals {
             if total != Fixed::ZERO {
                 return Err(format!("asset {asset} does not sum to zero: {total}"));
+            }
+        }
+        for key in self.outbox_leases.keys() {
+            if self
+                .outbox
+                .get(key)
+                .is_none_or(|record| record.state != OutboxState::Pending)
+            {
+                return Err(format!("outbox lease {key:?} is not on a pending record"));
             }
         }
         for (hold_id, hold) in &self.holds {
@@ -2140,6 +2286,7 @@ mod tests {
             mark_epoch: 0,
             outbox_seq: 0,
             seq: 0,
+            outbox_leases: Vec::new(),
         }
     }
 
@@ -2279,6 +2426,163 @@ mod tests {
         assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
         assert_eq!(state.held(7, 2), Fixed::ZERO);
         state.validate().unwrap();
+    }
+
+    #[test]
+    fn rejected_cancel_keeps_the_resting_order_open() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(100, 1)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::CancelPerpIntent { order_id: 100 })
+                .is_ok()
+        );
+        let rejected = PerpEvent {
+            event_id: EventId {
+                log_index: 1,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Rejected,
+            order_sequence: 1,
+            counterparty_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        };
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![rejected],
+                })
+                .is_ok()
+        );
+        let view = state.order_view(100).unwrap();
+        assert_eq!(view.order.state, OrderState::Open);
+        assert!(!view.order.cancel_pending);
+        assert_eq!(view.cancel, Some(OutboxState::Dead));
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn outbox_claims_lease_renew_expire_and_filter_by_target() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(200, 7, OrderSide::Buy, 100, 1, 10, false, 201, 10))
+                .is_ok()
+        );
+        let first = state.claim_outbox(11, 1_000, 100, 10, &[]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].order_id, 200);
+        assert_eq!(first[0].attempts, 0);
+        let lease = state.outbox_lease(200, OutboxKind::Submit).unwrap();
+        assert_eq!(lease.owner, 11);
+        assert_eq!(lease.expires_at_ms, 1_100);
+        assert_eq!(state.stats().outbox_leases, 1);
+
+        // Another worker cannot take an unexpired lease.
+        assert!(state.claim_outbox(22, 1_050, 100, 10, &[]).is_empty());
+        // The owner renews and sees the claim already recorded.
+        let renewed = state.claim_outbox(11, 1_050, 100, 10, &[]);
+        assert_eq!(renewed.len(), 1);
+        assert_eq!(renewed[0].attempts, 1);
+        // At expiry another worker takes it and sees two prior claims.
+        let expired = state.claim_outbox(22, 1_150, 100, 10, &[]);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].attempts, 2);
+        assert_eq!(
+            state.outbox_lease(200, OutboxKind::Submit).unwrap().owner,
+            22
+        );
+
+        // A target filter that does not match the instrument yields nothing.
+        assert!(state.claimable_outbox(33, 2_000, 10, &[2]).is_empty());
+        assert_eq!(state.claimable_outbox(33, 2_000, 10, &[1]).len(), 1);
+
+        // Binding finishes the record and releases the lease.
+        assert!(state.apply(&bind(200, 1)).is_ok());
+        assert!(state.outbox_lease(200, OutboxKind::Submit).is_none());
+        assert!(state.claim_outbox(33, 2_000, 100, 10, &[]).is_empty());
+        assert_eq!(state.stats().outbox_leases, 0);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn outbox_lease_survives_a_canonical_round_trip() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
+                .is_ok()
+        );
+        assert_eq!(state.claim_outbox(11, 1_000, 100, 10, &[]).len(), 1);
+        let hash = state.state_hash();
+        let reloaded = PerpState::from_canonical(state.canonical());
+        assert_eq!(reloaded.state_hash(), hash);
+        assert_eq!(
+            reloaded
+                .outbox_lease(100, OutboxKind::Submit)
+                .unwrap()
+                .owner,
+            11
+        );
+        reloaded.validate().unwrap();
     }
 
     #[test]

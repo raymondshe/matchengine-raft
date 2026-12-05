@@ -23,6 +23,12 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
+    /// Replicated lease owner id. Defaults to a hostname/pid hash.
+    #[arg(long)]
+    worker_id: Option<u64>,
+    /// Replicated lease length in milliseconds (1,000..=300,000).
+    #[arg(long, default_value_t = 30_000)]
+    lease_ms: u64,
 }
 
 fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
@@ -79,12 +85,17 @@ async fn main() -> anyhow::Result<()> {
         Duration::from_millis(opt.poll_ms),
     )
     .map_err(|error| anyhow::anyhow!(error))?;
+    if let Some(worker) = opt.worker_id {
+        dispatcher = dispatcher.with_lease(worker, opt.lease_ms);
+    }
     println!(
-        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms",
+        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms worker={} lease={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.page_limit,
-        opt.poll_ms
+        opt.poll_ms,
+        dispatcher.worker(),
+        opt.lease_ms
     );
     dispatcher
         .run_until(async {
@@ -93,8 +104,13 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "perp dispatcher stopped: scanned={} submitted={} cancelled={} rejected={} failures={}",
-        stats.scanned, stats.submitted, stats.cancelled, stats.rejected, stats.failures
+        "perp dispatcher stopped: scanned={} submitted={} cancelled={} rejected={} failures={} batches={}",
+        stats.scanned,
+        stats.submitted,
+        stats.cancelled,
+        stats.rejected,
+        stats.failures,
+        stats.batches
     );
     Ok(())
 }
