@@ -1233,7 +1233,13 @@ impl LedgerState {
             .orders
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
-        let pending = order.pending_amend.ok_or(LedgerErrorCode::NoPendingAmend)?;
+        let Some(pending) = order.pending_amend else {
+            // The ingestor and the dispatcher can both confirm the same amend
+            // (or the ingestor may confirm before a delayed dispatcher retry).
+            // The first confirmation is authoritative; the retry is a no-op.
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+            return Ok(self.intent_outcome(&order));
+        };
         if pending.release_pending > Fixed::ZERO {
             self.release_hold_amount(order.hold_id, pending.release_pending)?;
         }
@@ -1790,13 +1796,20 @@ impl LedgerState {
                     .get(&order_id)
                     .ok_or(LedgerErrorCode::OrderNotFound)?;
                 if let Some(pending) = order.pending_amend {
-                    if pending.new_price != event.price || pending.new_volume != event.volume {
-                        return Err(LedgerErrorCode::AmendMismatch);
+                    // The dispatcher/BFF may already have confirmed an earlier
+                    // amend, and this event can be for that earlier amend while
+                    // a newer one is pending. Only the matching event confirms
+                    // the pending terms; a non-matching event is stale history.
+                    if pending.new_price == event.price && pending.new_volume == event.volume {
+                        self.confirm_amend(order_id, seq)?;
                     }
-                    self.confirm_amend(order_id, seq)?;
-                } else if order.price != event.price || order.open_volume() != event.volume {
-                    return Err(LedgerErrorCode::AmendMismatch);
                 }
+                // No pending amend means the inline/dispatcher path already
+                // confirmed this amend (or a later one) before the ingestor
+                // consumed the event. Amended events are idempotent: the
+                // engine identity below is the only thing still worth binding.
+                // Never fail ingest on a superseded amend; the cursor must
+                // keep advancing or a rapid amend burst closes the target.
                 if event.order_sequence != previous_sequence {
                     self.bind_order(order_id, engine_id, event.order_sequence, seq)?;
                 }
@@ -3426,6 +3439,33 @@ mod tests {
         }
     }
 
+    fn amended(
+        log_index: u64,
+        previous_sequence: u64,
+        order_sequence: u64,
+        price: i128,
+        volume: i128,
+    ) -> EngineEvent {
+        EngineEvent {
+            event_id: EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: EngineEventKind::Amended,
+            order_sequence,
+            counterparty_sequence: None,
+            previous_sequence: Some(previous_sequence),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(volume),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            taker_fee_leg: FeeLeg::Quote,
+            maker_fee: Fixed::ZERO,
+            maker_fee_leg: FeeLeg::Quote,
+        }
+    }
+
     fn apply_events(state: &mut LedgerState, events: Vec<EngineEvent>) -> LedgerResponse {
         state.apply(&LedgerCommand::ApplyEngineEvents {
             target: 1,
@@ -3594,6 +3634,171 @@ mod tests {
         assert_eq!(order.price, Fixed::from_units(101));
         assert_eq!(order.engine_sequence, Some(11));
         assert_eq!(order.hold_amount, Fixed::from_units(1_010));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn rapid_same_sequence_amends_ingest_after_confirm_without_closing() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        // Same-price reductions keep the resting sequence, so every amend
+        // event resolves to the same order and the stale ones must not be
+        // mistaken for a mismatch after a later confirm.
+        for volume in [8, 6] {
+            let reserved = state.apply(&LedgerCommand::AmendIntent {
+                order_id: 100,
+                new_price: Fixed::from_units(100),
+                new_volume: Fixed::from_units(volume),
+                new_hold_amount: Fixed::from_units(volume * 100),
+            });
+            assert!(reserved.is_ok(), "{reserved:?}");
+            let confirmed = state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+            assert!(confirmed.is_ok(), "{confirmed:?}");
+            // The dispatcher and ingestor may both confirm.
+            let duplicate = state.apply(&LedgerCommand::ConfirmAmend { order_id: 100 });
+            assert!(duplicate.is_ok(), "{duplicate:?}");
+        }
+        let response = apply_events(
+            &mut state,
+            vec![amended(1, 10, 10, 100, 8), amended(2, 10, 10, 100, 6)],
+        );
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 2,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(100));
+        assert_eq!(order.volume, Fixed::from_units(6));
+        assert_eq!(order.pending_amend, None);
+        assert_eq!(order.engine_sequence, Some(10));
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        assert!(!state.target_status().get(&1).is_some_and(|s| s.close_only));
+        assert_eq!(
+            state.engine_cursor(1, 7).map(|cursor| cursor.log_index),
+            Some(2)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn stale_amend_event_does_not_drop_a_newer_pending_amend() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        // First reduction is confirmed before either event is ingested; the
+        // second reduction is still pending when the stale first event
+        // arrives.
+        let first = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(8),
+            new_hold_amount: Fixed::from_units(800),
+        });
+        assert!(first.is_ok(), "{first:?}");
+        assert!(
+            state
+                .apply(&LedgerCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        let second = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(100),
+            new_volume: Fixed::from_units(6),
+            new_hold_amount: Fixed::from_units(600),
+        });
+        assert!(second.is_ok(), "{second:?}");
+
+        let response = apply_events(
+            &mut state,
+            vec![amended(1, 10, 10, 100, 8), amended(2, 10, 10, 100, 6)],
+        );
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 2,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.volume, Fixed::from_units(6));
+        assert_eq!(order.pending_amend, None);
+        assert!(!state.target_status().get(&1).is_some_and(|s| s.close_only));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn stale_amend_event_after_a_newer_confirmed_reprice_is_idempotent() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        // A reprice moves 10 -> 11; a second reprice 11 -> 12 is confirmed
+        // before the ingestor sees either event (and before the 12 bind).
+        let first = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(10),
+            new_hold_amount: Fixed::from_units(1_010),
+        });
+        assert!(first.is_ok(), "{first:?}");
+        assert!(
+            state
+                .apply(&LedgerCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        bind(&mut state, 100, 7, 11);
+        let second = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(102),
+            new_volume: Fixed::from_units(10),
+            new_hold_amount: Fixed::from_units(1_020),
+        });
+        assert!(second.is_ok(), "{second:?}");
+        assert!(
+            state
+                .apply(&LedgerCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+
+        let response = apply_events(
+            &mut state,
+            vec![amended(1, 10, 11, 101, 10), amended(2, 11, 12, 102, 10)],
+        );
+        assert!(
+            matches!(
+                response.outcome,
+                LedgerOutcome::Ingested {
+                    applied: 2,
+                    skipped: 0,
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(102));
+        assert_eq!(order.engine_sequence, Some(12));
+        assert_eq!(order.pending_amend, None);
+        assert!(state.order_by_sequence(1, 11).is_none());
+        assert_eq!(state.order_by_sequence(1, 12).unwrap().id, 100);
+        assert!(!state.target_status().get(&1).is_some_and(|s| s.close_only));
         state.validate().unwrap();
     }
 

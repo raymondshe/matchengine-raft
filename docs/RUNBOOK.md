@@ -1490,11 +1490,12 @@ kubectl -n match-eu-1 exec ledger-ha-0 -- ledger-cli \
   --addr ledger-ha.match-eu-1.svc.cluster.local:7100 open-target --target 13
 ```
 
-Rapid successive amends can still hit `amend_mismatch`: the dispatcher (or the inline migration
-path) confirms an amend in the ledger immediately after the engine write, while the ingestor applies
-the engine's `Amended` event asynchronously. A later confirmed amend can therefore make an
-intermediate event look stale. The replay driver waits 0.6 s after each amend; a serialized
-confirm/ingest or per-order engine watermark is tracked as **#45g**.
+Rapid successive amends are ordered safely (#45g): `ConfirmAmend` is idempotent, and the ingestor
+confirms a pending amend only when the engine's `Amended` event matches its terms. When the
+dispatcher/BFF already confirmed that amend or a later one, the ingestor treats the event as
+already applied and still binds an engine identity change; it no longer emits `amend_mismatch` or
+closes the target. The replay driver's 0.6 s pause after each amend is no longer required (it
+remains harmless).
 
 A dispatcher Pending Submit that falls more than `--quarantine-after-seqs` (default 100,000)
 sequences behind first asks the engine for its retained `submission:<intent-key>` record. If the

@@ -144,10 +144,9 @@ gates: they stay in the queue but do not count as progress in this lab.
 | 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
 | 10 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
 | 11 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
-| 12 | #45g | #45 | P1 | Func/Data | Amend confirm/ingest ordering | open | yes | Done when a rapid amend burst on one order ingests without closing the target. |
-| 13 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 14 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 15 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
+| 12 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 13 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 14 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
 
 After the perpetual lane, the next lab-verifiable pieces are **#14c, #20b, #13b, #37b, #39b,
 #39d, #43b, #18b**, then the measured ledger follow-ups **#41a, #41e**; #41a/#41e still gate
@@ -209,7 +208,7 @@ optional umbrellas.
 - **#45d (open)** — Ledger backup/verify/restore drill: snapshot trigger/export or PVC snapshot, checksum, restore into a scratch cell, compare accounts/orders/cursors. Done when a restore matches the source state hash.
 - **#45e (done)** — Crash/eviction matrix: submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync; see `docs/LEDGER_RECOVERY_MATRIX.md`.
 - **#45f (done)** — Fleet archive coverage and continuity: six per-target archives (`event-archives.yaml`), cursor/line-growth Prometheus metrics and alerts. Live: all six report `lag_events 0` / `retention_gap 0`; a gbpusd pod restart resumed from the saved cursor and advanced 302 more events without a gap.
-- **#45g (open)** — Amend confirm/ingest ordering: rapid successive amends can confirm ahead of the ingestor and produce `amend_mismatch`. Done when a burst of amends on one order ingests without closing the target (serialize confirm against the cursor or store a per-order engine watermark).
+- **#45g (done 2026-12-06)** — Amend confirm/ingest ordering: `ConfirmAmend` is now idempotent (the ingestor and dispatcher may both confirm one amend) and an `Amended` event only confirms a *matching* pending amend. If the dispatcher/BFF already confirmed that amend or a later one, the event is treated as already applied; an engine identity change is still bound. A rapid amend burst therefore advances the cursor without `amend_mismatch` or a close-only gate. Tests cover rapid same-sequence reductions, a newer confirmed reprice with a delayed bind, and duplicate confirm; target close-only is asserted false and the cursor advances.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46e's vertical slice is
@@ -361,6 +360,15 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   escrow/bridge, #46c index/mark, #46f funding/liquidation, #46g perp product/control plane. The
   spot/ledger platform queue follows. Foundation and BFF dual-ledger work are landed; #46f stays
   gated by D2/D4/D6/D8.
+- **2026-12-06 — amend confirm/ingest ordering (#45g).** `ConfirmAmend` is idempotent, so the
+  dispatcher and the ingestor can both confirm one amend (or a delayed dispatcher retry can
+  confirm after the event). The ingestor only confirms a `pending_amend` whose terms match the
+  `Amended` event; if the dispatcher/BFF already confirmed that amend or a later one, the event is
+  treated as already applied and only an engine identity change is bound. A rapid same-sequence
+  amend burst therefore advances the cursor without `amend_mismatch` or a close-only gate. Unit
+  tests cover two rapid same-sequence reductions, a newer confirmed reprice with a delayed bind,
+  duplicate confirm, target status and cursor advancement. The replay driver's 0.6 s amend pause is
+  no longer required for correctness (it remains harmless).
 - **2026-12-06 — perp position/margin core (#46d).** The perp ledger moved to wire/snapshot v2
   and landed the isolated-margin lifecycle (hold→position margin, proportional release on partial
   close, flip/margin reset), entry/realized/unrealized PnL, liquidation price from the maintenance

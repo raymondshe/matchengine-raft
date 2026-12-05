@@ -483,6 +483,8 @@ pub enum LedgerErrorCode {
     EventOutOfOrder,
     CursorExpired,
     MatchDataUnavailable,
+    /// Legacy engine-event mismatch. No longer emitted: a superseded amend
+    /// event is treated as already applied (#45g).
     AmendMismatch,
     TargetClosed,
 }

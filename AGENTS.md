@@ -44,7 +44,9 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   dispatcher (or a migration-era inline BFF) binds just after the engine write; only a
   still-unbound fill after the grace is fatal. The first retry backs off 10 ms (exponential
   thereafter), so the normal fill-before-bind race does not add a 100 ms tail.
-  Unbound lifecycle events are ignored; a fill for an unbound sequence blocks. `dispatcher` is the outbox recovery
+  Unbound lifecycle events are ignored; a fill for an unbound sequence blocks. `ConfirmAmend` is
+  idempotent and an `Amended` event confirms only a matching `pending_amend`; a superseded event is
+  treated as already applied while the cursor advances (#45g). `dispatcher` is the outbox recovery
   worker and shares deterministic engine cancel/amend keys with the inline BFF dispatcher, so a
   duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
   quarantined (`QuarantineOutbox`) only after an earlier claim (the replicated `attempts` count),

@@ -124,11 +124,11 @@ the postings, so a crash cannot advance the cursor without settling the page.
   target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
   open-target` reopens it only after reconciliation. A reconciler/dispatcher must bind the missing
   order, fund the account, or repair the target before the stream resumes.
-- **Amend ordering.** The dispatcher confirms an amend after the engine write, while the ingestor
-  applies the engine's `Amended` event asynchronously. Rapid successive amends on one
-  order can therefore outrun ingestion and make an intermediate event look stale (`amend_mismatch`).
-  The replay driver pauses after each amend; a serialized confirm/ingest or per-order engine
-  watermark is tracked as **#45g**.
+- **Amend ordering.** `ConfirmAmend` is idempotent, and an `Amended` event confirms a pending
+  amend only when its price/volume match. If the dispatcher/BFF already confirmed that amend or a
+  newer one, the ingestor treats the event as already applied (and still binds an engine identity
+  change). Rapid successive amends therefore advance the cursor without `amend_mismatch`, a
+  retry loop or a close-only gate.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
 - **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
