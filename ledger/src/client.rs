@@ -28,6 +28,7 @@ use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
 use crate::types::LedgerCommand;
+use crate::types::LedgerOutcome;
 use crate::types::LedgerResponse;
 use crate::types::OrderId;
 use crate::types::OrderView;
@@ -162,6 +163,19 @@ impl LedgerClient {
         self.last_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
+    /// Records the state watermark a write response proves. A single command
+    /// reports the sequence it consumed, so the state is at least one past it.
+    /// `Batch` is one Raft entry that applies its sub-commands in order and
+    /// reports the resulting watermark directly; adding one there would put
+    /// the client one sequence ahead of the state machine and every following
+    /// read would fail its `min_seq` barrier until another write lands.
+    fn note_response(&self, response: &LedgerResponse) {
+        match response.outcome {
+            LedgerOutcome::Batch { .. } => self.note_seq(response.seq),
+            _ => self.note_seq(response.seq.saturating_add(1)),
+        }
+    }
+
     pub async fn submit(&mut self, command: &LedgerCommand) -> Result<LedgerResponse, ClientError> {
         encode_command(command, &mut self.encode_buffer)?;
         let payload = self.encode_buffer.clone();
@@ -210,7 +224,7 @@ impl LedgerClient {
                 Ok(response) => {
                     let decoded = decode_response(&response.into_inner().response)
                         .map_err(ClientError::Wire)?;
-                    self.note_seq(decoded.seq.saturating_add(1));
+                    self.note_response(&decoded);
                     return Ok(decoded);
                 }
                 Err(status) => {
@@ -233,7 +247,7 @@ impl LedgerClient {
             Ok(response) => {
                 let decoded =
                     decode_response(&response.into_inner().response).map_err(ClientError::Wire)?;
-                self.note_seq(decoded.seq.saturating_add(1));
+                self.note_response(&decoded);
                 Ok(decoded)
             }
             Err(status) => {
@@ -252,7 +266,7 @@ impl LedgerClient {
                     .await?;
                 let decoded =
                     decode_response(&response.into_inner().response).map_err(ClientError::Wire)?;
-                self.note_seq(decoded.seq.saturating_add(1));
+                self.note_response(&decoded);
                 *self.leader.write().await = Some(LeaderClient { client });
                 Ok(decoded)
             }
@@ -699,6 +713,31 @@ pub fn command_from_wire(bytes: &[u8]) -> Result<LedgerCommand, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_watermarks_track_single_commands_and_batches() {
+        let client = LedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+
+        // A single command at seq 9 proves the state is at least at 10.
+        client.note_response(&LedgerResponse {
+            seq: 9,
+            outcome: LedgerOutcome::Empty,
+            records: Vec::new(),
+            batch: Vec::new(),
+        });
+        assert_eq!(client.last_seq(), 10);
+
+        // A batch reports the post-apply watermark (12 after three commands),
+        // not the sequence of its last sub-command; adding one would put the
+        // client past the state machine.
+        client.note_response(&LedgerResponse {
+            seq: 12,
+            outcome: LedgerOutcome::Batch { applied: 3 },
+            records: Vec::new(),
+            batch: Vec::new(),
+        });
+        assert_eq!(client.last_seq(), 12);
+    }
 
     #[tokio::test]
     async fn leader_cache_survives_a_redirect_but_not_a_transport_failure() {

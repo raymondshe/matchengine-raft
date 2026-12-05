@@ -57,7 +57,12 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
 1. the dispatcher claims a `PendingOutbox` page with a replicated short lease, calls the engine with
    the same client key and appends `BindOrder`/`BindOrders` (accepted), `BindAndFinish` (a no-fill
    terminal, recording the engine sequence and finishing in one entry) or `RejectOrder` (definite
-   failure). An application rejection is a `Rejected` event with `error` unset (FOK unfillable,
+   failure). With `--batch-max N` (default 1, off) it groups the claimed records by target and
+   sends one engine `MatchEngineRequest::Batch` plus one `LedgerCommand::Batch` containing
+   `BindOrders` and the per-record finish/reject commands, so one engine entry and one ledger entry
+   cover the page; each record keeps its own sequence and outcome. A batch that the engine rejects
+   as a whole falls back to the per-record path, and a failed `BindOrders` retries each bind
+   individually. An application rejection is a `Rejected` event with `error` unset (FOK unfillable,
    post-only crossing, amend_would_cross); the dispatcher rejects the submit/amend instead of
    binding or confirming it, matching the inline BFF. Ledger-only entry dispatches immediately
    (`--grace-ms 0`, default); `--grace-ms` remains for a migration-era inline BFF. `run_once` checks
@@ -238,10 +243,11 @@ cargo run --bin ingestor -- \
   --lease-name ledger-ha-ingestor --lease-ttl-secs 15 --lease-renew-ms 5000
 
 # Crash-recovery dispatcher (one mapping per ledger target; use the same
-# ledgerTarget that the BFF sends in PlaceIntent):
+# ledgerTarget that the BFF sends in PlaceIntent). `--batch-max 128` coalesces
+# a claimed page into one engine Batch and one ledger Batch:
 cargo run --bin dispatcher -- \
   --ledger-addr 127.0.0.1:27000 \
-  --engine 1=127.0.0.1:21001=1
+  --engine 1=127.0.0.1:21001=1 --batch-max 128
 
 # Boundary administration. Asset codes are hashed to a stable id; `seed`
 # tops a user range up to the given balance and is safe to re-run.
@@ -337,6 +343,11 @@ The renderer adds one HPA per target Deployment (`<deployment>-hpa`) with `minRe
 because ingestor Deployments omit `spec.replicas`; the HPA owns the scale. Set
 `ingestorMaxReplicas: 1` to disable standby replicas, or omit `--lease-name` outside Kubernetes
 for the original single-worker mode.
+
+The dispatcher Deployment renders `--batch-max` from `workers.dispatcherBatchMax`
+(default 1, the per-record path; up to 128). At 128 a claimed page is one engine
+`Batch` plus one ledger `Batch`, instead of one engine write and one bind entry per
+intent.
 
 The manager exposes `/api/v1/ledger-services` (list/create, detail,
 manifests, scale, upgrade, image inventory) and the GUI **ledger** view. The static

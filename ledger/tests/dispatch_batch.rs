@@ -1,0 +1,318 @@
+//! Dispatcher batching: one claimed page becomes one engine `Batch` entry and
+//! one ledger `Batch` entry, while each intent keeps its own outcome.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use matchengine_ledger::LedgerCommand;
+use matchengine_ledger::LedgerLogStore;
+use matchengine_ledger::LedgerRaft;
+use matchengine_ledger::LedgerStateMachine;
+use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::dispatch::Dispatcher;
+use matchengine_ledger::dispatch::EngineTarget;
+use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_ledger::types::OrderState;
+use matchengine_raft::MatchEngineTypeConfig;
+use matchengine_raft::StorageConfig;
+use matchengine_raft::build_match_engine_node;
+use matchengine_raft::client::MatchEngineClient;
+use matchengine_raft::default_raft_config;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::SymbolConfig;
+use matchengine_raft::order_book::TimeInForce;
+use openraft::async_runtime::WatchReceiver;
+
+const ENGINE_ADDR: &str = "127.0.0.1:21992";
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let counter = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "matchengine-ledger-dispatch-batch-{label}-{}-{nanos}-{counter}",
+        std::process::id()
+    ))
+}
+
+async fn wait_ledger_leader(raft: &LedgerRaft) {
+    for _ in 0..200 {
+        if raft.metrics().borrow_watched().current_leader == Some(1) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("ledger did not elect itself");
+}
+
+async fn wait_engine_leader(client: &MatchEngineClient<MatchEngineTypeConfig>) {
+    for _ in 0..200 {
+        if let Ok(metrics) = client.metrics().await
+            && metrics.current_leader == Some(1)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("engine did not elect itself");
+}
+
+fn intent_order(price: i128, tif: TimeInForce) -> Order {
+    let mut order = Order::new(
+        OrderSide::Buy,
+        Fixed::from_units(price),
+        Fixed::from_units(1),
+        0,
+    );
+    order.symbol_id = 1;
+    order.tif = tif;
+    order
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn place_intent(
+    ledger: &mut LedgerClient,
+    order_id: u128,
+    client_key: u128,
+    hold_id: u128,
+    price: i128,
+    tif: TimeInForce,
+) {
+    let order = intent_order(price, tif);
+    let response = ledger
+        .submit(&LedgerCommand::PlaceIntent {
+            order_id,
+            client_key,
+            user: 7,
+            target: 1,
+            side: matchengine_ledger::types::OrderSide::Buy,
+            base_asset: 1,
+            quote_asset: 2,
+            price: Fixed::from_units(price),
+            volume: Fixed::from_units(1),
+            hold_id,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(price),
+            engine_order: order,
+        })
+        .await
+        .unwrap();
+    assert!(response.is_ok(), "{response}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
+    let ledger_dir = unique_dir("ledger");
+    let engine_dir = unique_dir("engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-dispatch-batch".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        1,
+        ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("dispatch-batch"),
+    )
+    .await
+    .unwrap();
+    let engine_client = MatchEngineClient::<MatchEngineTypeConfig>::new(1, ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(SymbolConfig::new(1, 2, 4).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Four intents in one claimed page: two GTC orders rest, an IOC order is
+    // cancelled inside its engine entry (BindAndFinish), and a FOK order on an
+    // empty book is rejected (RejectOrder). Every outcome must survive the
+    // coalesced path.
+    place_intent(&mut ledger, 10, 20, 30, 90, TimeInForce::Gtc).await;
+    place_intent(&mut ledger, 11, 21, 31, 91, TimeInForce::Gtc).await;
+    place_intent(&mut ledger, 12, 22, 32, 95, TimeInForce::Ioc).await;
+    place_intent(&mut ledger, 13, 23, 33, 100, TimeInForce::Fok).await;
+    assert_eq!(ledger.pending_outbox(10).await.unwrap().len(), 4);
+
+    let applied_before = raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+    let engine_before = engine_client
+        .metrics()
+        .await
+        .unwrap()
+        .last_log_index
+        .unwrap_or(0);
+
+    let targets = HashMap::from([(
+        1,
+        EngineTarget {
+            http_addr: ENGINE_ADDR.to_string(),
+            engine_id: 1,
+        },
+    )]);
+    let mut dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(707, 5_000)
+    .with_grace(0)
+    .with_batch_max(8);
+
+    assert_eq!(dispatcher.run_once().await.unwrap(), 4);
+    let stats = dispatcher.stats();
+    assert_eq!(stats.batched, 1, "one engine Batch for the page");
+    assert_eq!(stats.submitted, 3, "two resting + one IOC placement");
+    assert_eq!(stats.rejected, 1, "the FOK order is rejected");
+    assert_eq!(stats.failures, 0);
+
+    // One ledger entry for the claim and one for the bind/finish/reject page.
+    // The per-record path would need one entry per intent. (The state `seq`
+    // advances once per sub-command, so the Raft log is the entry count.)
+    assert_eq!(
+        raft.metrics()
+            .borrow_watched()
+            .last_applied
+            .map_or(0, |id| id.index),
+        applied_before + 2,
+        "the page must commit as one ledger Batch entry"
+    );
+    // One engine entry for the whole page.
+    assert_eq!(
+        engine_client
+            .metrics()
+            .await
+            .unwrap()
+            .last_log_index
+            .unwrap_or(0),
+        engine_before + 1,
+        "the page must commit as one engine Batch entry"
+    );
+
+    let mut check = LedgerClient::connect(api.addr).await.unwrap();
+    let resting = check.order(10).await.unwrap().unwrap();
+    assert_eq!(resting.order.state, OrderState::Open);
+    let first_sequence = resting.order.engine_sequence.expect("first bind");
+    let second = check.order(11).await.unwrap().unwrap();
+    assert_eq!(second.order.state, OrderState::Open);
+    let second_sequence = second.order.engine_sequence.expect("second bind");
+    assert_ne!(first_sequence, second_sequence);
+
+    let ioc = check.order(12).await.unwrap().unwrap();
+    assert_eq!(ioc.order.state, OrderState::Cancelled);
+    assert_eq!(ioc.order.engine_sequence, Some(2));
+
+    let fok = check.order(13).await.unwrap().unwrap();
+    assert_eq!(fok.order.state, OrderState::Rejected);
+    assert_eq!(fok.order.engine_sequence, None);
+    assert_eq!(fok.order.hold_amount, Fixed::ZERO);
+
+    assert!(check.pending_outbox(10).await.unwrap().is_empty());
+    assert_eq!(
+        check.account(7, 2).await.unwrap().held,
+        Fixed::from_units(181)
+    );
+
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(orders.len(), 2, "only the two GTC orders rest");
+    assert!(orders.iter().any(|order| order.sequence == first_sequence));
+    assert!(orders.iter().any(|order| order.sequence == second_sequence));
+
+    // A second pass is a no-op: nothing is re-sent or re-bound.
+    let applied_after = raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+    let engine_after = engine_client
+        .metrics()
+        .await
+        .unwrap()
+        .last_log_index
+        .unwrap_or(0);
+    assert_eq!(dispatcher.run_once().await.unwrap(), 0);
+    assert_eq!(
+        raft.metrics()
+            .borrow_watched()
+            .last_applied
+            .map_or(0, |id| id.index),
+        applied_after
+    );
+    assert_eq!(
+        engine_client
+            .metrics()
+            .await
+            .unwrap()
+            .last_log_index
+            .unwrap_or(0),
+        engine_after
+    );
+
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir);
+    let _ = std::fs::remove_dir_all(ledger_dir);
+}

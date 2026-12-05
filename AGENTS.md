@@ -76,7 +76,10 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `ledgerAddr`; the standalone dispatcher is the sole engine writer and uses a replicated
   claim/lease (`ClaimOutbox`, persisted in snapshot v6) so replicas can share recovery work across
   a leader change, and the ingestor follows a failed-over leader through `NodeStatus` before
-  retrying. Each ingestor target is guarded by a Kubernetes `coordination.k8s.io/v1` Lease
+  retrying. `--batch-max N` (rendered from `workers.dispatcherBatchMax`, default 1 = off, max 128)
+  coalesces a claimed page per target into one engine `MatchEngineRequest::Batch` and one
+  `LedgerCommand::Batch` of binds/finishes/rejects; the engine dedupe keys make a retry safe.
+  Each ingestor target is guarded by a Kubernetes `coordination.k8s.io/v1` Lease
   (`<cell>-ingestor-<target>`, operator-rendered ServiceAccount/Role/RoleBinding) and an HPA
   (min 1, max `ingestorMaxReplicas` default 3, CPU `ingestorCpuPercent` default 70) that owns the
   Deployment scale; only the Lease holder reads pages. `docs/ENGINE_WRITE_OWNERSHIP.md` records

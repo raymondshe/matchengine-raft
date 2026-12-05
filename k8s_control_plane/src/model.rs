@@ -1641,6 +1641,11 @@ pub struct LedgerWorkers {
     /// HPA CPU target for each per-target ingestor Deployment.
     #[serde(default = "default_ingestor_cpu_percent")]
     pub ingestor_cpu_percent: u16,
+    /// Maximum engine requests the dispatcher coalesces into one engine
+    /// `Batch` (and one ledger `Batch` for the resulting binds) per target.
+    /// 1 keeps the per-record path.
+    #[serde(default = "default_dispatcher_batch_max")]
+    pub dispatcher_batch_max: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
 }
@@ -1653,6 +1658,10 @@ fn default_ingestor_cpu_percent() -> u16 {
     70
 }
 
+fn default_dispatcher_batch_max() -> u16 {
+    1
+}
+
 impl Default for LedgerWorkers {
     fn default() -> Self {
         Self {
@@ -1660,6 +1669,7 @@ impl Default for LedgerWorkers {
             dispatcher: true,
             ingestor_max_replicas: default_ingestor_max_replicas(),
             ingestor_cpu_percent: default_ingestor_cpu_percent(),
+            dispatcher_batch_max: default_dispatcher_batch_max(),
             resources: None,
         }
     }

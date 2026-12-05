@@ -27,6 +27,10 @@ struct Opt {
     /// Pending outbox page size.
     #[arg(long, default_value_t = 128)]
     page_limit: u32,
+    /// Maximum engine requests coalesced into one `Batch` per target. 1 keeps
+    /// the per-record path; the claim page is already the coalescing window.
+    #[arg(long, default_value_t = 1)]
+    batch_max: usize,
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
@@ -92,6 +96,10 @@ async fn main() -> anyhow::Result<()> {
         (1..=4096).contains(&opt.page_limit),
         "--page-limit must be 1..=4096"
     );
+    anyhow::ensure!(
+        (1..=128).contains(&opt.batch_max),
+        "--batch-max must be 1..=128"
+    );
     anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
     anyhow::ensure!(
         (1..=300_000).contains(&opt.lease_ms),
@@ -125,17 +133,19 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|error: DispatchError| anyhow::anyhow!(error))?
     .with_lease(worker_id, opt.lease_ms)
     .with_grace(opt.grace_ms)
+    .with_batch_max(opt.batch_max)
     .with_quarantine_after(opt.quarantine_after_seqs)
     .with_retention_interval(Duration::from_millis(opt.retention_interval_ms));
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms quarantine_after={}seqs retention_interval={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms worker={} lease={}ms grace={}ms batch_max={} quarantine_after={}seqs retention_interval={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
         dispatcher.worker_id(),
         opt.lease_ms,
         opt.grace_ms,
+        opt.batch_max,
         opt.quarantine_after_seqs,
         opt.retention_interval_ms
     );
@@ -146,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} recovered={} quarantined={} retention_closed={} failures={}",
+        "ledger dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} recovered={} quarantined={} retention_closed={} batched={} failures={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
@@ -155,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
         stats.recovered,
         stats.quarantined,
         stats.retention_closed,
+        stats.batched,
         stats.failures
     );
     Ok(())

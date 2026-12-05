@@ -1,7 +1,7 @@
 # Queue-of-queues batching for the dispatcher and ingestor
 
-Status: **submit coalescing implemented (2026-12-04, ledger wire 6); dispatcher and ingestor
-batching remain design.**
+Status: **submit coalescing implemented (2026-12-04, ledger wire 6); dispatcher page
+coalescing implemented (2026-12-05, `--batch-max`); ingestor batching remains design.**
 
 ## Context
 
@@ -233,7 +233,8 @@ ingestor `max_events=4,000` (4 pages of 1,000), `max_age=2 ms`.
 
 ### Dispatcher
 
-Today a claimed page is dispatched one record at a time. The batched path:
+Implemented behind `--batch-max N` (default 1 = per-record; 128 is the engine
+`Batch` cap). A claimed page is grouped by target and chunked at N:
 
 1. `ClaimOutbox` (already one replicated write) returns up to 128 records for
    all targets.
@@ -245,9 +246,13 @@ Today a claimed page is dispatched one record at a time. The batched path:
    and events in request order.
 4. Build the ledger follow-up in **one** entry:
    - `BindOrders { engine_id, binds }` for every accepted item, and
-   - a batched finish command for terminal-without-fill items (see below), or
-     the existing per-item `BindAndFinish` as a temporary fallback.
+   - the per-item `BindAndFinish`, `RejectOrder`, `ConfirmAmend`/`BindOrder`
+     commands, all inside the same `LedgerCommand::Batch` (so they share the
+     entry even before a batched finish variant exists).
 5. Ack the outbox records (the bind/finish command already marks them done).
+
+Tests: `tests/dispatch_batch.rs` proves one engine entry and one ledger entry
+for a page mixing a rest, an IOC terminal, and a FOK rejection.
 
 Ordering: the engine `Batch` applies sub-requests in order, and each target's
 lane is FIFO, so per-order command order is preserved. A cancel that follows a
@@ -261,15 +266,17 @@ Failure handling:
 - **Per-item rejection** (FOK, post-only, stop cross): the item's response says
   so; reject that intent and release its hold. Other items in the batch are
   unaffected.
-- **Partial bind conflict**: `BindOrders` pre-validates, so a bad bind fails the
-  whole command and the dispatcher falls back to per-item `BindAndFinish` /
-  `RejectOrder` for the conflict. This path should be rare (duplicate worker).
+- **Partial bind conflict**: `BindOrders` pre-validates, so a bad bind fails that
+  sub-command; the dispatcher retries each bind individually. The page's other
+  finish/reject sub-commands still apply. This path should be rare (duplicate
+  worker).
 
 `BindAndFinish` is currently single-item. The design adds
 `FinishOrders { engine_id, finishes: Vec<(OrderId, u64, OrderState)> }`, applied
 in one entry with the same pre-validation and idempotence as `BindOrders`. Until
-it lands, a flush sends `BindOrders` plus at most a few `BindAndFinish` entries
-(market/IOC no-fill items), which is still far below one entry per order.
+it lands, the page's finishes and rejections ride in the same `LedgerCommand::Batch`
+as `BindOrders`; `FinishOrders` would shrink the sub-command count, not the
+entry count.
 
 Why this is the first slice: it removes the serial engine write + per-order bind,
 needs no protocol change, and is where the one-by-one loop is explicit.

@@ -62,6 +62,9 @@ spec:
     dispatcher: true
     ingestorMaxReplicas: 3
     ingestorCpuPercent: 70
+    # Coalesce one claimed outbox page into one engine Batch and one ledger
+    # Batch. 1 (default) keeps the per-record path.
+    dispatcherBatchMax: 128
   # Lab-only speed profile: fsync the ledger WAL every 2 ms instead of on
   # every append, which bounds the crash window and removes the per-append
   # fsync wait from placement. Omit it for durable production cells.

@@ -3461,6 +3461,8 @@ fn ledger_worker_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                 target.target, target.engine_addr, target.engine_id
             )));
         }
+        args.push(json!("--batch-max"));
+        args.push(json!(spec.workers.dispatcher_batch_max.to_string()));
         objects.push(ledger_worker_deployment(
             ctx,
             &format!("{}-dispatcher", ctx.name()),
@@ -3522,6 +3524,13 @@ pub fn render_ledger_service(
             "ledger_service_replicas",
             name,
             "spec.replicas must be at most 9",
+        ));
+    }
+    if !(1..=128).contains(&service.spec.workers.dispatcher_batch_max) {
+        return Err(market_data_error(
+            "ledger_service_workers",
+            name,
+            "spec.workers.dispatcherBatchMax must be 1..=128",
         ));
     }
     if service.spec.api_port < 1024 || u32::from(service.spec.api_port) + 2 > u32::from(u16::MAX) {
@@ -6294,6 +6303,44 @@ mod tests {
             .map(|arg| arg.as_str().unwrap())
             .collect();
         assert!(args.contains(&"11=me-btcusdt-leader.match-eu-1.svc.cluster.local:21001=0"));
+        assert!(args.contains(&"--batch-max"));
+        assert_eq!(args[args.len() - 1], "1", "batching is off by default");
+
+        // A cell may opt into dispatcher coalescing; the value is rendered
+        // verbatim and rejected outside the engine's 1..=128 edge.
+        let mut batching = catalog.clone();
+        batching
+            .ledger_services
+            .get_mut("ledger-ha")
+            .unwrap()
+            .spec
+            .workers
+            .dispatcher_batch_max = 128;
+        let objects = render_ledger_service(&batching, "ledger-ha", None).unwrap();
+        let dispatcher = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment"
+                    && object["metadata"]["name"] == "ledger-ha-dispatcher"
+            })
+            .expect("dispatcher deployment");
+        let args: Vec<&str> = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert_eq!(args[args.len() - 1], "128");
+
+        batching
+            .ledger_services
+            .get_mut("ledger-ha")
+            .unwrap()
+            .spec
+            .workers
+            .dispatcher_batch_max = 129;
+        let error = render_ledger_service(&batching, "ledger-ha", None).unwrap_err();
+        assert_eq!(error.issues[0].code, "ledger_service_workers");
 
         // A per-pod digest join must be rejected at render time instead of
         // producing voters the kubelet cannot start (InvalidImageName).

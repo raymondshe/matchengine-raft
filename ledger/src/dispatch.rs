@@ -28,6 +28,7 @@ use matchengine_raft::network::grpc::pb::WriteCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
 use matchengine_raft::store::MatchEngineRequest;
+use matchengine_raft::store::MatchEngineResponse;
 use serde::Deserialize;
 use tokio::time::sleep;
 use tonic::transport::Channel;
@@ -37,6 +38,7 @@ use tracing::warn;
 use crate::client::ClientError;
 use crate::client::LedgerClient;
 use crate::types::LedgerCommand;
+use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
 use crate::types::OutboxKind;
@@ -48,6 +50,8 @@ use crate::types::engine_cancel_key;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_LEASE_MS: u64 = 30_000;
 const RETENTION_REMARK: Duration = Duration::from_secs(30);
+/// Matches the engine's `MatchEngineRequest::Batch` edge cap.
+const MAX_ENGINE_BATCH: usize = 128;
 
 /// The subset of the engine's retained submission record the dispatcher needs.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -83,10 +87,10 @@ fn unix_ms() -> u64 {
 /// request; a same-price reduction keeps the resting order's sequence, and a
 /// move re-inserts it under a new one. Only the `Amended` event carries the
 /// order's final identity.
-fn amended_sequence(result: &EngineWriteResult, old_sequence: u64) -> Option<u64> {
+fn amended_sequence(response: &MatchEngineResponse, old_sequence: u64) -> Option<u64> {
     let mut current = old_sequence;
     let mut found = false;
-    for event in &result.response.events {
+    for event in &response.events {
         if event.kind != MatchEventKind::Amended {
             continue;
         }
@@ -102,10 +106,9 @@ fn amended_sequence(result: &EngineWriteResult, old_sequence: u64) -> Option<u64
 /// `Rejected` event for that same sequence. The response `error` field is not
 /// set for an application-level rejection (FOK, post-only, stop would trigger),
 /// so both checks are required before binding.
-fn place_rejected(result: &EngineWriteResult) -> bool {
-    result.response.sequence.is_some_and(|sequence| {
-        result
-            .response
+fn place_rejected(response: &MatchEngineResponse) -> bool {
+    response.sequence.is_some_and(|sequence| {
+        response
             .events
             .iter()
             .any(|event| event.kind == MatchEventKind::Rejected && event.order_sequence == sequence)
@@ -114,9 +117,8 @@ fn place_rejected(result: &EngineWriteResult) -> bool {
 
 /// An amendment rejection carries a `Rejected` event without setting
 /// `response.error`; the event is the authority.
-fn amend_rejected(result: &EngineWriteResult) -> bool {
-    result
-        .response
+fn amend_rejected(response: &MatchEngineResponse) -> bool {
+    response
         .events
         .iter()
         .any(|event| event.kind == MatchEventKind::Rejected)
@@ -127,10 +129,10 @@ fn amend_rejected(result: &EngineWriteResult) -> bool {
 /// so binding it separately can leave an open order with a retained hold; bind
 /// and finish in one ledger entry instead. A terminal event with a fill still
 /// takes the normal bind path so the ingestor can settle it.
-fn terminal_without_fill(result: &EngineWriteResult, sequence: u64) -> Option<OrderState> {
+fn terminal_without_fill(response: &MatchEngineResponse, sequence: u64) -> Option<OrderState> {
     let mut terminal = None;
     let mut filled = false;
-    for event in &result.response.events {
+    for event in &response.events {
         if event.order_sequence != sequence {
             continue;
         }
@@ -142,6 +144,44 @@ fn terminal_without_fill(result: &EngineWriteResult, sequence: u64) -> Option<Or
         }
     }
     if filled { None } else { terminal }
+}
+
+/// Builds the engine request for one outbox record. The keys are the same
+/// deterministic keys the per-record path uses, so a retry of a coalesced page
+/// is deduped by the engine.
+fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRequest> {
+    match kind {
+        OutboxKind::Submit => Some(MatchEngineRequest::Place {
+            order: intent.engine_order,
+            client_order_id: Some(engine_intent_key(intent.id)),
+        }),
+        OutboxKind::Cancel => {
+            let mut order = intent.engine_order;
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Cancel {
+                client_request_id: Some(engine_cancel_key(&order, intent.id)),
+                order,
+            })
+        }
+        OutboxKind::Amend => {
+            let pending = intent.pending_amend?;
+            let mut order = intent.engine_order;
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Amend {
+                order,
+                price: Some(pending.new_price),
+                volume: Some(pending.new_volume),
+                client_request_id: Some(engine_amend_key(
+                    &order,
+                    intent.id,
+                    Some(pending.new_price),
+                    Some(pending.new_volume),
+                )),
+            })
+        }
+    }
 }
 
 /// One engine address for a ledger target.
@@ -370,6 +410,8 @@ pub struct DispatchStats {
     pub recovered: u64,
     pub quarantined: u64,
     pub retention_closed: u64,
+    /// Engine `Batch` requests sent by the coalesced path.
+    pub batched: u64,
     pub failures: u64,
 }
 
@@ -391,6 +433,9 @@ pub struct Dispatcher {
     /// How often to compare each target's ledger cursor with the engine's
     /// retained-event window. Zero disables the monitor.
     retention_interval: Duration,
+    /// Maximum requests coalesced into one engine `Batch`. 1 keeps the
+    /// per-record path; the claim page remains the coalescing window.
+    batch_max: usize,
     last_retention_check: Option<Instant>,
     /// Last close-only publication per target, so a still-stale target does
     /// not add a Raft entry on every poll. The gate is re-published after
@@ -426,6 +471,7 @@ impl Dispatcher {
             grace: Duration::ZERO,
             quarantine_after_seqs: 100_000,
             retention_interval: Duration::from_secs(5),
+            batch_max: 1,
             last_retention_check: None,
             retention_marks: HashMap::new(),
             seen: HashMap::new(),
@@ -449,6 +495,14 @@ impl Dispatcher {
     /// inline BFF before this worker may dispatch it. Ledger-only entry uses 0.
     pub fn with_grace(mut self, grace_ms: u64) -> Self {
         self.grace = Duration::from_millis(grace_ms);
+        self
+    }
+
+    /// Coalesces up to `batch_max` engine writes for one target into a single
+    /// `MatchEngineRequest::Batch`, and the resulting ledger bind/finish
+    /// commands into one `LedgerCommand::Batch` entry. 1 disables batching.
+    pub fn with_batch_max(mut self, batch_max: usize) -> Self {
+        self.batch_max = batch_max.clamp(1, MAX_ENGINE_BATCH);
         self
     }
 
@@ -610,21 +664,15 @@ impl Dispatcher {
             Err(error) => return Err(ledger_error(error)),
         };
         let scanned = records.len();
-        let mut dispatched = 0usize;
-        let mut due = Vec::new();
+        let mut ready = Vec::new();
         self.deferred.retain(|(at, record)| {
             if *at <= now {
-                due.push(*record);
+                ready.push(*record);
                 false
             } else {
                 true
             }
         });
-        for record in due {
-            if self.dispatch_one(record).await {
-                dispatched = dispatched.saturating_add(1);
-            }
-        }
         for record in records {
             let key = (record.order_id, record.kind);
             let first = *self.seen.entry(key).or_insert(now);
@@ -639,14 +687,282 @@ impl Dispatcher {
                 }
                 continue;
             }
-            if self.dispatch_one(record).await {
-                dispatched = dispatched.saturating_add(1);
-            }
+            ready.push(record);
         }
+        let dispatched = self.dispatch_records(ready).await;
         self.seen
             .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(300));
         self.stats.scanned = self.stats.scanned.saturating_add(scanned as u64);
         Ok(dispatched)
+    }
+
+    /// Dispatches a claimed page, coalescing per target when batching is
+    /// enabled. Records that hit the stale/quarantine path stay on the
+    /// per-record path so the existing lookup and claim guard is unchanged.
+    async fn dispatch_records(&mut self, records: Vec<OutboxRecord>) -> usize {
+        if self.batch_max <= 1 || records.len() <= 1 {
+            let mut dispatched = 0usize;
+            for record in records {
+                if self.dispatch_one(record).await {
+                    dispatched = dispatched.saturating_add(1);
+                }
+            }
+            return dispatched;
+        }
+
+        let current = self.ledger.last_seq();
+        let mut groups: HashMap<u64, Vec<(OutboxRecord, OrderIntent)>> = HashMap::new();
+        let mut fallback = Vec::new();
+        for record in records {
+            let key = (record.order_id, record.kind);
+            if let Some(last) = self.last_attempt.get(&key)
+                && last.elapsed() < Duration::from_secs(1)
+            {
+                continue;
+            }
+            let view = match self.ledger.order(record.order_id).await {
+                Ok(Some(view)) => view,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.stats.failures = self.stats.failures.saturating_add(1);
+                    warn!(?error, order = record.order_id, "ledger outbox read failed");
+                    continue;
+                }
+            };
+            let pending = match record.kind {
+                OutboxKind::Submit => view.submit == OutboxState::Pending,
+                OutboxKind::Cancel => view.cancel == Some(OutboxState::Pending),
+                OutboxKind::Amend => view.amend == Some(OutboxState::Pending),
+            };
+            if !pending {
+                continue;
+            }
+            let intent = view.order;
+            if intent.state.is_terminal() {
+                continue;
+            }
+            // Keep the existing lookup/claim guard on the per-record path; it
+            // is rare and must not be weakened by the coalesced path.
+            let stale = self.quarantine_after_seqs > 0
+                && record.seq.saturating_add(self.quarantine_after_seqs) <= current
+                && record.attempts > 0;
+            if stale || (record.kind == OutboxKind::Amend && intent.pending_amend.is_none()) {
+                fallback.push(record);
+                continue;
+            }
+            groups
+                .entry(intent.target)
+                .or_default()
+                .push((record, intent));
+        }
+
+        let mut dispatched = 0usize;
+        let mut targets = groups.keys().copied().collect::<Vec<_>>();
+        targets.sort_unstable();
+        for target_id in targets {
+            let group = groups.remove(&target_id).expect("target group");
+            for chunk in group.chunks(self.batch_max) {
+                dispatched =
+                    dispatched.saturating_add(self.dispatch_batch(target_id, chunk.to_vec()).await);
+            }
+        }
+        for record in fallback {
+            if self.dispatch_one(record).await {
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        dispatched
+    }
+
+    /// Sends one engine `Batch` for a target and commits the resulting binds,
+    /// finishes and rejections in one ledger `Batch` entry.
+    async fn dispatch_batch(
+        &mut self,
+        target_id: u64,
+        batch: Vec<(OutboxRecord, OrderIntent)>,
+    ) -> usize {
+        let Some(mut target) = self.targets.remove(&target_id) else {
+            self.stats.failures = self.stats.failures.saturating_add(1);
+            warn!(target = target_id, "no engine client for ledger target");
+            return 0;
+        };
+        let mut requests = Vec::with_capacity(batch.len());
+        let mut prepared = Vec::with_capacity(batch.len());
+        for (record, intent) in batch {
+            if let Some(request) = batch_request(&intent, record.kind) {
+                requests.push(request);
+                prepared.push((record, intent));
+            }
+        }
+        if requests.is_empty() {
+            self.targets.insert(target_id, target);
+            return 0;
+        }
+        let count = prepared.len();
+        let now = Instant::now();
+        for (record, _) in &prepared {
+            self.last_attempt
+                .insert((record.order_id, record.kind), now);
+        }
+
+        let responses = match target.write(&MatchEngineRequest::Batch { requests }).await {
+            Ok(result) => {
+                let MatchEngineResponse { error, batch, .. } = result.response;
+                if error.is_none() && batch.len() == count {
+                    self.stats.batched = self.stats.batched.saturating_add(1);
+                    Some(batch)
+                } else {
+                    warn!(
+                        target = target_id,
+                        expected = count,
+                        actual = batch.len(),
+                        error = ?error,
+                        "engine batch response did not match the request; retrying per record"
+                    );
+                    None
+                }
+            }
+            Err(DispatchError::Definite(message)) => {
+                warn!(
+                    target = target_id,
+                    reason = %message,
+                    "engine rejected the batch; retrying per record"
+                );
+                None
+            }
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(target = target_id, ?error, "batched engine dispatch failed");
+                self.targets.insert(target_id, target);
+                return 0;
+            }
+        };
+
+        let Some(responses) = responses else {
+            for (record, _) in &prepared {
+                self.last_attempt.remove(&(record.order_id, record.kind));
+            }
+            self.targets.insert(target_id, target);
+            let mut dispatched = 0usize;
+            for (record, _) in prepared {
+                if self.dispatch_one(record).await {
+                    dispatched = dispatched.saturating_add(1);
+                }
+            }
+            return dispatched;
+        };
+
+        let engine_id = target.engine_id();
+        let mut binds: HashMap<OrderId, u64> = HashMap::new();
+        let mut commands = Vec::new();
+        for ((record, intent), response) in prepared.into_iter().zip(responses) {
+            match record.kind {
+                OutboxKind::Submit => {
+                    if response.error.is_some() || place_rejected(&response) {
+                        commands.push(LedgerCommand::RejectOrder {
+                            order_id: intent.id,
+                        });
+                        self.stats.rejected = self.stats.rejected.saturating_add(1);
+                    } else if let Some(sequence) = response.sequence {
+                        match terminal_without_fill(&response, sequence) {
+                            Some(state) => commands.push(LedgerCommand::BindAndFinish {
+                                order_id: intent.id,
+                                engine_id,
+                                engine_sequence: sequence,
+                                state,
+                            }),
+                            None => {
+                                binds.insert(intent.id, sequence);
+                            }
+                        }
+                        self.stats.submitted = self.stats.submitted.saturating_add(1);
+                    }
+                }
+                OutboxKind::Cancel => {
+                    if response.error.is_none() {
+                        self.stats.cancelled = self.stats.cancelled.saturating_add(1);
+                    }
+                }
+                OutboxKind::Amend => {
+                    if response.error.is_some() || amend_rejected(&response) {
+                        commands.push(LedgerCommand::RejectAmend {
+                            order_id: intent.id,
+                        });
+                        self.stats.rejected = self.stats.rejected.saturating_add(1);
+                    } else {
+                        commands.push(LedgerCommand::ConfirmAmend {
+                            order_id: intent.id,
+                        });
+                        // A re-priced amend re-inserts under a new sequence.
+                        // Keep the per-record order (confirm, then bind) so the
+                        // batch is behaviourally identical to the slow path.
+                        if let Some(sequence) =
+                            amended_sequence(&response, intent.engine_sequence.unwrap_or(0))
+                            && intent.engine_sequence != Some(sequence)
+                        {
+                            commands.push(LedgerCommand::BindOrder {
+                                order_id: intent.id,
+                                engine_id,
+                                engine_sequence: sequence,
+                            });
+                        }
+                        self.stats.amended = self.stats.amended.saturating_add(1);
+                    }
+                }
+            }
+        }
+        self.targets.insert(target_id, target);
+        let binds = binds.into_iter().collect::<Vec<_>>();
+        self.submit_ledger_batch(target_id, engine_id, binds, commands)
+            .await;
+        count
+    }
+
+    /// Commits one page of binds/finishes in a single ledger `Batch`. If the
+    /// atomic `BindOrders` sub-command is rejected, each bind is retried
+    /// individually so one bad row cannot hold the rest of the page.
+    async fn submit_ledger_batch(
+        &mut self,
+        target_id: u64,
+        engine_id: u64,
+        binds: Vec<(OrderId, u64)>,
+        commands: Vec<LedgerCommand>,
+    ) {
+        let mut all = Vec::with_capacity(commands.len() + 1);
+        if !binds.is_empty() {
+            all.push(LedgerCommand::BindOrders {
+                engine_id,
+                binds: binds.clone(),
+            });
+        }
+        all.extend(commands);
+        for chunk in all.chunks(crate::submit::MAX_BATCH_COMMANDS) {
+            let command = LedgerCommand::Batch {
+                commands: chunk.to_vec(),
+            };
+            match self.ledger.submit(&command).await {
+                Ok(response) => {
+                    if matches!(chunk.first(), Some(LedgerCommand::BindOrders { .. }))
+                        && response.batch.first().is_some_and(|item| !item.is_ok())
+                    {
+                        for (order_id, sequence) in &binds {
+                            let _ = self
+                                .ledger
+                                .submit(&LedgerCommand::BindOrder {
+                                    order_id: *order_id,
+                                    engine_id,
+                                    engine_sequence: *sequence,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.stats.failures = self.stats.failures.saturating_add(1);
+                    warn!(target = target_id, ?error, "batched ledger bind failed");
+                }
+            }
+        }
     }
 
     async fn dispatch_one(&mut self, record: OutboxRecord) -> bool {
@@ -798,7 +1114,7 @@ impl Dispatcher {
         };
         match target.write(&request).await {
             Ok(result) => {
-                if result.response.error.is_some() || place_rejected(&result) {
+                if result.response.error.is_some() || place_rejected(&result.response) {
                     // An application rejection never rests. Do not bind the
                     // assigned sequence: the ledger intent must stay rejected
                     // and release its hold, matching the inline BFF path.
@@ -812,7 +1128,7 @@ impl Dispatcher {
                     return Ok(());
                 }
                 if let Some(sequence) = result.response.sequence {
-                    let command = match terminal_without_fill(&result, sequence) {
+                    let command = match terminal_without_fill(&result.response, sequence) {
                         Some(state) => LedgerCommand::BindAndFinish {
                             order_id: intent.id,
                             engine_id: target.target.engine_id,
@@ -891,7 +1207,7 @@ impl Dispatcher {
         };
         match target.write(&request).await {
             Ok(result) => {
-                if result.response.error.is_some() || amend_rejected(&result) {
+                if result.response.error.is_some() || amend_rejected(&result.response) {
                     let _ = self
                         .ledger
                         .submit(&LedgerCommand::RejectAmend {
@@ -907,7 +1223,7 @@ impl Dispatcher {
                         })
                         .await;
                     if let Some(sequence) =
-                        amended_sequence(&result, intent.engine_sequence.unwrap_or(0))
+                        amended_sequence(&result.response, intent.engine_sequence.unwrap_or(0))
                         && intent.engine_sequence != Some(sequence)
                     {
                         let _ = self
@@ -1042,18 +1358,18 @@ mod tests {
     #[test]
     fn dispatcher_detects_application_rejections_without_response_error() {
         let rejected = result_with(vec![rejected_event(7)], 7);
-        assert!(place_rejected(&rejected));
-        assert!(amend_rejected(&rejected));
+        assert!(place_rejected(&rejected.response));
+        assert!(amend_rejected(&rejected.response));
 
         // A place rejection is keyed by the assigned sequence; an amend
         // rejection is any rejected event in the amend response.
         let other_sequence = result_with(vec![rejected_event(8)], 7);
-        assert!(!place_rejected(&other_sequence));
-        assert!(amend_rejected(&other_sequence));
+        assert!(!place_rejected(&other_sequence.response));
+        assert!(amend_rejected(&other_sequence.response));
 
         let accepted = result_with(Vec::new(), 7);
-        assert!(!place_rejected(&accepted));
-        assert!(!amend_rejected(&accepted));
+        assert!(!place_rejected(&accepted.response));
+        assert!(!amend_rejected(&accepted.response));
     }
 
     #[test]
@@ -1063,20 +1379,23 @@ mod tests {
         let result = result_with(vec![cancelled], 7);
         assert_eq!(
             Some(OrderState::Cancelled),
-            terminal_without_fill(&result, 7)
+            terminal_without_fill(&result.response, 7)
         );
-        assert_eq!(None, terminal_without_fill(&result, 8));
+        assert_eq!(None, terminal_without_fill(&result.response, 8));
 
         let mut expired = amended_event(7, 7);
         expired.kind = MatchEventKind::Expired;
         let result = result_with(vec![expired], 7);
-        assert_eq!(Some(OrderState::Expired), terminal_without_fill(&result, 7));
+        assert_eq!(
+            Some(OrderState::Expired),
+            terminal_without_fill(&result.response, 7)
+        );
 
         // A fill keeps the normal bind path so the ingestor can settle it.
         let mut filled = amended_event(7, 7);
         filled.kind = MatchEventKind::Fill;
         let result = result_with(vec![filled], 7);
-        assert_eq!(None, terminal_without_fill(&result, 7));
+        assert_eq!(None, terminal_without_fill(&result.response, 7));
     }
 
     #[test]
@@ -1084,10 +1403,13 @@ mod tests {
         // The amend request consumes its own sequence (2,860,290); a same-price
         // reduction keeps the resting order at 2,860,289.
         let same_price = result_with(vec![amended_event(2_860_289, 2_860_289)], 2_860_290);
-        assert_eq!(Some(2_860_289), amended_sequence(&same_price, 2_860_289));
+        assert_eq!(
+            Some(2_860_289),
+            amended_sequence(&same_price.response, 2_860_289)
+        );
 
         // A price change re-inserts the order under a new sequence.
         let moved = result_with(vec![amended_event(10, 11)], 11);
-        assert_eq!(Some(11), amended_sequence(&moved, 10));
+        assert_eq!(Some(11), amended_sequence(&moved.response, 10));
     }
 }

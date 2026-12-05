@@ -589,7 +589,7 @@ Standalone workers:
 | Binary | Flags |
 |---|---|
 | `ingestor` | `--ledger-addr`, `--engine-addr`, `--transport grpc\|http`, `--engine-id`, `--target`, `--page-limit`, `--idle-wait-ms`, `--start-after <log:ord>`, `--start-at-tail` |
-| `dispatcher` | `--ledger-addr`, `--engine <target>=<engine-http-addr>=<engine-id>` (repeatable), `--page-limit`, `--poll-ms` |
+| `dispatcher` | `--ledger-addr`, `--engine <target>=<engine-http-addr>=<engine-id>` (repeatable), `--page-limit`, `--poll-ms`, `--batch-max` (1 = per-record, up to 128 per engine `Batch`) |
 | `ledger-cli` | `--addr`, then `deposit`, `seed --users <range> --fund ASSET=amount`, `account`, `cursor` |
 
 Every ledger address accepts `host:port` or an `http://` URI, so Kubernetes Service DNS names work.
