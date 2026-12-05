@@ -30,21 +30,25 @@ use crate::PerpTypeConfig;
 use crate::state::CanonicalState;
 use crate::state::PerpState;
 use crate::types::AccountView;
+use crate::types::FundingState;
 use crate::types::InstrumentId;
+use crate::types::InstrumentRiskView;
 use crate::types::InstrumentSpec;
+use crate::types::InsuranceFund;
 use crate::types::MarkPoint;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
 use crate::types::PerpResponse;
 use crate::types::PerpStats;
+use crate::types::PositionRisk;
 use crate::types::PositionView;
 use crate::types::TargetId;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRPPSNAP";
-/// Perp ledger snapshot schema v1. It is not the spot ledger's v6.
-const SNAPSHOT_VERSION: u32 = 1;
+/// Perp ledger snapshot schema v2. It is not the spot ledger's v6.
+const SNAPSHOT_VERSION: u32 = 2;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -196,6 +200,56 @@ impl PerpStateMachine {
 
     pub async fn mark_view(&self, instrument: InstrumentId) -> Option<MarkPoint> {
         self.inner.lock().await.state.mark_view(instrument)
+    }
+
+    pub async fn funding_view(&self, instrument: InstrumentId) -> Option<FundingState> {
+        self.inner.lock().await.state.funding_view(instrument)
+    }
+
+    pub async fn funding_sweep_view(
+        &self,
+        instrument: InstrumentId,
+        epoch: u64,
+    ) -> Option<crate::types::FundingSweep> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .funding_sweep_view(instrument, epoch)
+    }
+
+    pub async fn insurance_view(&self, pool: u32) -> Option<InsuranceFund> {
+        self.inner.lock().await.state.insurance_view(pool)
+    }
+
+    pub async fn instrument_risk(&self, instrument: InstrumentId) -> Option<InstrumentRiskView> {
+        self.inner.lock().await.state.instrument_risk(instrument)
+    }
+
+    pub async fn position_risk(
+        &self,
+        user: u64,
+        instrument: InstrumentId,
+        mark: matchengine_raft::order_book::Fixed,
+    ) -> Option<PositionRisk> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .position_risk(user, instrument, mark)
+    }
+
+    pub async fn liquidation_candidates(
+        &self,
+        instrument: InstrumentId,
+        mark: matchengine_raft::order_book::Fixed,
+        limit: usize,
+    ) -> Vec<PositionRisk> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .liquidation_candidates(instrument, mark, limit)
     }
 
     async fn build_snapshot_inner(&mut self) -> io::Result<SnapshotOf<PerpTypeConfig, Arc<[u8]>>> {
@@ -486,6 +540,7 @@ mod tests {
                 maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
             }],
             funding_interval_ms: 8 * 60 * 60 * 1000,
+            funding_notional: crate::types::FundingNotional::Mark,
             funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
             interest_rate: Fixed::ZERO,
             liquidation_fee_rate: Fixed::ZERO,
@@ -526,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_snapshot_round_trips_collateral_and_position() {
+    fn v2_snapshot_round_trips_collateral_and_position() {
         let mut state = PerpState::default();
         assert!(
             state
@@ -603,6 +658,10 @@ mod tests {
         assert_eq!(loaded.seq(), state.seq());
         assert_eq!(loaded.available(7, 2), Fixed::from_units(990));
         assert_eq!(loaded.held(7, 2), Fixed::from_units(10));
+        assert_eq!(
+            loaded.position_view(7, 1).unwrap().position.margin,
+            Fixed::from_units(10)
+        );
         assert_eq!(
             loaded.position_view(7, 1).unwrap().position.size,
             Fixed::from_units(1)

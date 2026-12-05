@@ -1,13 +1,16 @@
 # Perpetual trading and position management — design proposal
 
-**Status:** design proposal; the foundation and the dispatcher/ingestor vertical slice are
-implemented in [`perp_ledger/`](../perp_ledger/README.md) (instruments, USDT collateral, perp
-intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC, `perp-dispatcher`
-as sole engine writer and `perp-ingestor` for fills). The order-system BFF carries both spot and
-perp targets in one process (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), returns durable
-pending perp intents and exposes perp account/positions in `/demo/api/state`; the inline perp write
-is only the `orderEntry: "inline"` migration fallback. Position/margin core, funding, liquidation,
-the bridge worker and the control-plane perp CRD remain. **D1 is decided (2026-12-05): a separate perp ledger**
+**Status:** design proposal; the foundation, the dispatcher/ingestor vertical slice and the
+**#46d position/margin core** are implemented in [`perp_ledger/`](../perp_ledger/README.md)
+(instruments, USDT collateral, perp intents/outbox, ordered engine-event apply, isolated position
+margin, PnL, liquidation prices, a long/short per-instrument risk index, price-weighted funding
+sweeps, insurance-pool registration, mark checkpoints, snapshots, gRPC, `perp-dispatcher` as sole
+engine writer and `perp-ingestor` for fills). The order-system BFF carries both spot and perp
+targets in one process (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), returns durable pending
+perp intents and exposes perp account/positions/risk in `/demo/api/state`; the inline perp write is
+only the `orderEntry: "inline"` migration fallback. Liquidation execution/ADL, the funding schedule
+and premium computation, the bridge worker and the control-plane perp CRD remain. **D1 is decided
+(2026-12-05): a separate perp ledger**
 owning perp collateral, positions, orders/outbox, funding and insurance, with a spot↔perp
 collateral bridge. **D11 is decided (2026-12-05): user-range sharding**, aligned across the spot
 ledger, perp ledger and order-system shards; the matching engine stays per symbol. The remaining
@@ -27,7 +30,7 @@ perp accounts, positions, orders, margin and risk stay in one cell; cross-symbol
 are atomic, while cross-cell fills use two idempotent postings and a clearing account. One cell is
 used until the measured apply rate, memory or snapshot size requires sharding.
 
-**Date:** 2026-12-05
+**Date:** 2026-12-05 (position/margin core updated 2026-12-06)
 
 **Scope:** a perpetual-futures layer on the existing match engine, spot ledger, BFF, market-data and
 control-plane stack, with an in-memory perp ledger for positions, margin and risk.
@@ -1067,15 +1070,15 @@ The perp ledger is in-memory and deterministic:
 | Workstream | Deliverables | Done when |
 |---|---|---|
 | **0. Decisions and contract spec** | D1 and D11 are decided; sign off §10 D2–D10 and D12–D21; publish the v1 contract spec (linear, isolated, USDT, leverage tiers, funding, liquidation, oracle, bridge, user-range sharding, mark transport, event routing) and the capacity budget from the scale audit. | The spec is versioned and the implementation workstreams can start without reopening P0 decisions. |
-| **1. Perp ledger foundation** | New `matchengine-perp-ledger` crate/service: Raft type config, WAL/snapshot (independent v1), accounts/holds, outbox, gRPC API, state hash, per-cell capacity metrics. **Foundation landed in [`perp_ledger/`](../perp_ledger/README.md)**: instruments, USDT collateral, idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC/read and e2e tests. | A perp ledger boots, snapshots, restarts and survives a leader kill without touching the spot ledger; the snapshot cap and memory budget are configurable. |
+| **1. Perp ledger foundation** | New `matchengine-perp-ledger` crate/service: Raft type config, WAL/snapshot (independent v2), accounts/holds, outbox, gRPC API, state hash, per-cell capacity metrics. **Foundation landed in [`perp_ledger/`](../perp_ledger/README.md)**: instruments, USDT collateral, idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC/read and e2e tests. | A perp ledger boots, snapshots, restarts and survives a leader kill without touching the spot ledger; the snapshot cap and memory budget are configurable. |
 | **2. Instrument and target registry** | `InstrumentSpec`, `ConfigureInstrument`, `ConfigureTarget`, control-plane CRD/settings, BFF reads. | A perp target resolves to one instrument/spec; a bad/unknown target is rejected before Raft. |
 | **3. Collateral bridge** | Spot escrow account/transfer, perp credit/debit commands, idempotent `transfer_id`, worker, reconciliation report and alerts. | Spot→perp→spot round trips are exactly-once across restart; escrow equals perp liabilities; a stuck transfer alerts and blocks new risk. |
 | **4. Mark/index service** | Oracle sources, robust aggregation, three-reference median + deviation guard, 1–3 s live cadence, stale/deviation guards, sharded symbol loops; risk/trigger decisions carry the mark; optional coarse `SetMarkCheckpoint`. | The live mark is deterministic per epoch and blocks new risk on stale/divergence; normal placements/fills write zero mark bytes; only decisions + the optional checkpoint touch the WAL. |
-| **5. Position/margin core** | Positions, perp margin holds, PnL, cumulative funding index, **per-instrument** liquidation index, chunked funding sweeps, clearing/funding/insurance accounts, incremental aggregates, property tests. | Deterministic replay reproduces the state hash; 1M-position memory/snapshot/restart passes within the published per-cell budget. |
+| **5. Position/margin core** | Positions, perp margin holds, PnL, cumulative funding index, **per-instrument** liquidation index, chunked funding sweeps, clearing/funding/insurance accounts, incremental aggregates, model tests. **Landed (#46d, snapshot/wire v2)**: hold→position margin, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate long/short price index, nearest-first liquidation candidates, OI/counts, grouped insurance registration and funding sweeps. | Deterministic replay reproduces the state hash; 1M-position memory/snapshot/restart passes within the published per-cell budget. **Measured**: 1M positions, 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk, 128 B/position. |
 | **6. Perp order path** | `PlacePerpIntent`/cancel/amend, pre-trade margin, perp outbox/dispatcher, bind/reject, 202/status. | Place→rest/cancel and reject paths are idempotent across restart; perp margin is reserved/released exactly once. |
 | **7. Fill ingestion and position lifecycle** | Multi-target coalescing perp ingestor and dispatcher lanes, `ApplyPerpEvents` without marks, `TriggerPerpConditional` decision log, open/increase/reduce/close, fees, realized PnL, reduce-only reservation; D21 router/cross-cell protocol for the sharded step. | Partial fills, flips, reduce-only races and duplicate pages settle correctly; 1,000 targets ingest without one process per symbol; cross-cell postings reconcile when sharding is enabled. |
-| **8. Funding** | Funding schedule, premium index, cumulative index, bounded/resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, API/UI. | Longs/shorts pay correctly at the boundary; a 1M-position sweep completes in bounded chunks and resumes after a leader kill; funding is idempotent and zero-sum. |
-| **9. Liquidation and insurance** | Per-instrument risk index, lease-guarded decision producer, prioritized/batched liquidation orders under a per-cell budget, **incremental partial-first** liquidation, `decision_id`/`position_seq` staleness and replay, bankruptcy-price accounting, grouped `InsurancePoolId` funds with new-listing seeding, ADL ranked by leveraged PnL, socialized-loss/backstop fallback. | A mass-mark-crash drill (10k–100k liquidatable positions) stays within the liquidation budget; queue age is bounded; the grouped insurance pool balances; a depletion drill has a defined outcome. |
+| **8. Funding** | Funding schedule, premium index, cumulative index, bounded/resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, API/UI. The sweep engine and funding-index accrual are landed in #46d; the schedule/premium producer remains #46f. | Longs/shorts pay correctly at the boundary; a 1M-position sweep completes in bounded chunks and resumes after a leader kill; funding is idempotent and zero-sum. |
+| **9. Liquidation and insurance** | Per-instrument risk index (landed in #46d), lease-guarded decision producer, prioritized/batched liquidation orders under a per-cell budget, **incremental partial-first** liquidation, `decision_id`/`position_seq` staleness and replay, bankruptcy-price accounting, grouped `InsurancePoolId` funds with new-listing seeding, ADL ranked by leveraged PnL, socialized-loss/backstop fallback. | A mass-mark-crash drill (10k–100k liquidatable positions) stays within the liquidation budget; queue age is bounded; the grouped insurance pool balances; a depletion drill has a defined outcome. |
 | **10. BFF/API/UI and market data** | Perp ticket, positions, margin, PnL, liquidation price, funding, risk, ADL rank, insurance-pool balance, TP/SL with explicit mark-vs-last trigger source, spot↔perp transfer; keyed/paged reads and incremental aggregates; mark/funding/liquidation/ADL streams; low-latency gateway path. | A user can transfer collateral, trade, monitor and close a perp position; private data is isolated; no read path clones the full position cell; public risk feeds match the industry contract. |
 | **11. Control plane and ops** | PerpLedgerService CRD/renderer/operator, oracle/bridge workloads, shard map/event router, images, rollout, metrics/alerts/runbooks, kill switch. | The lab cell deploys, rolls and recovers a perp market independently of the spot ledger; the supported symbol/cell ceiling is tested or documented. |
 | **12. Performance, chaos and compliance** | The scale-audit matrix plus the industry benchmark: 1M positions in one cell and in 10 user cells, 1,000–5,000 symbols, 100k fills/s, mark A/B (1 s batch vs off-ledger + decision-only mark + optional 60 s checkpoint), 1–3 s live mark, 1/2/4/8 h funding, incremental liquidation, grouped insurance/ADL, leader kills, bridge/oracle failure, retention; KYC/jurisdiction decisions. | Measured targets and WAL/memory/snapshot numbers are recorded; failover preserves positions/collateral; the one-cell decision (or the user-cell shard trigger) is evidence-based; the regulatory checklist is signed off. |
@@ -1115,7 +1118,7 @@ silent choices.
 | **D10** | Reduce-only enforcement | Risk-layer reservation; engine order flag/matcher enforcement | **Risk-layer reservation v1**; revisit if races are material | Order semantics, engine changes |
 | **D11** | Perp-ledger ordering/sharding | One perp cell; user-range cells; per-symbol cells | **DECIDED 2026-12-05: user-range cells aligned with the spot/order-system shards; engine per symbol; cross-cell fills use clearing accounts** | Scaling, cross margin |
 | **D12** | Performance target | 10k/100k/1M fills/s; position counts; p99 | **100k fills/s/cell, p99 amortized apply < 10 µs/fill (entry p99 recorded at page size), 1M positions (hypothesis)**; validate and re-scope | State layout, snapshot, deployment |
-| **D13** | Release/versioning | Perp ledger independent v1; unified ledger version; CRD | **Independent perp wire/snapshot v1, separate PerpLedgerService, spot ledger unchanged** | Rollout, operator, images |
+| **D13** | Release/versioning | Perp ledger independent v1; unified ledger version; CRD | **Independent perp wire/snapshot (currently v2), separate PerpLedgerService, spot ledger unchanged** | Rollout, operator, images |
 | **D14** | Fee policy | Maker/taker rates, liquidation fee, funding fee, rebates | **Quote maker/taker tiers, liquidation fee to the grouped insurance pool, no funding fee**; business decision | PnL, insurance pool |
 | **D15** | Compliance/reporting | Jurisdiction, KYC, retention, surveillance, tax | **Decide before public launch**; private position data and audit trail | Production approval |
 | **D16** | API/UI scope | Minimal trade/position vs full risk desk | **Positions, margin, PnL, liq price, funding, risk first; advanced order types later** | BFF/terminal workstream |

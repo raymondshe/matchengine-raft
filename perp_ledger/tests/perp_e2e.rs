@@ -138,6 +138,7 @@ fn spec() -> InstrumentSpec {
             maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
         }],
         funding_interval_ms: 8 * 60 * 60 * 1000,
+        funding_notional: matchengine_perp_ledger::types::FundingNotional::Mark,
         funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
         interest_rate: Fixed::ZERO,
         liquidation_fee_rate: Fixed::ZERO,
@@ -301,19 +302,110 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
     let mark = read_json(&mut client, "mark:1").await;
     assert_eq!(mark["mark"], serde_json::json!("100"));
 
+    let risk = read_json(&mut client, "risk:7:1:95").await;
+    assert_eq!(risk["user"], serde_json::json!(7));
+    assert_eq!(risk["size"], serde_json::json!("1"));
+    assert_eq!(risk["margin"], serde_json::json!("10"));
+    assert!(
+        risk["liquidation_price"]
+            .as_str()
+            .unwrap()
+            .starts_with("90.909"),
+        "{risk}"
+    );
+
+    let instrument_risk = read_json(&mut client, "instrument_risk:1").await;
+    assert_eq!(instrument_risk["open_interest"], serde_json::json!("2"));
+    assert_eq!(instrument_risk["positions"], serde_json::json!(2));
+    assert_eq!(
+        instrument_risk["insurance"]["balance"],
+        serde_json::json!("0")
+    );
+    assert_eq!(instrument_risk["funding"]["index"], serde_json::json!("0"));
+
+    let candidates = read_json(&mut client, "liquidations:1:90:10").await;
+    assert!(candidates.is_array(), "{candidates}");
+    assert_eq!(candidates.as_array().unwrap().len(), 1);
+    assert_eq!(candidates[0]["user"], serde_json::json!(7));
+
+    // Chunked funding settlement moves the index into each position's basis.
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::BeginFundingSweep {
+                instrument: 1,
+                funding_epoch: 1,
+                funding_index: Fixed::from_units(1),
+                timestamp_ms: 2,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::SettleFundingChunk {
+                instrument: 1,
+                funding_epoch: 1,
+                chunk_id: 1,
+                funding_index: Fixed::from_units(1),
+                max_positions: 10,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    let sweep = read_json(&mut client, "funding_sweep:1:1").await;
+    assert_eq!(sweep["settled"], serde_json::json!(2));
+    assert_eq!(sweep["done"], serde_json::json!(true));
+    let funding = read_json(&mut client, "funding:1").await;
+    assert_eq!(funding["epoch"], serde_json::json!(1));
+    assert_eq!(funding["index"], serde_json::json!("1"));
+    // Funding is paid from/credited to isolated position margin, so the
+    // account's available bucket is unchanged.
+    let long_account = read_json(&mut client, "account:7:2").await;
+    assert_eq!(long_account["available"], serde_json::json!("990"));
+    assert_eq!(long_account["held"], serde_json::json!("9"));
+    let short_account = read_json(&mut client, "account:8:2").await;
+    assert_eq!(short_account["available"], serde_json::json!("990"));
+    assert_eq!(short_account["held"], serde_json::json!("11"));
+    let long_risk = read_json(&mut client, "risk:7:1").await;
+    assert_eq!(long_risk["margin"], serde_json::json!("9"));
+    let insurance = read_json(&mut client, "insurance:1").await;
+    assert_eq!(insurance["balance"], serde_json::json!("0"));
+
     let outbox = read_json(&mut client, "outbox:10").await;
     assert!(outbox.is_array(), "{outbox}");
 
     // Persist a snapshot and prove a fresh state machine opens it with the
-    // same collateral and positions. This is the perp snapshot v1 path.
+    // same collateral, positions, mark and funding state. Snapshot v2.
     let mut builder = harness.state_machine.clone();
     builder.build_snapshot().await.unwrap();
     let reopened = PerpStateMachine::open(harness.dir.join("snapshot")).unwrap();
     let reopened_position = reopened.position_view(7, 1).await.unwrap();
     assert_eq!(reopened_position.position.size, Fixed::from_units(1));
+    assert_eq!(reopened_position.position.margin, Fixed::from_units(9));
+    assert_eq!(
+        reopened_position.position.funding_index,
+        Fixed::from_units(1)
+    );
     assert_eq!(
         reopened.account_view(7, 2).await.available,
         Fixed::from_units(990)
+    );
+    assert_eq!(reopened.account_view(7, 2).await.held, Fixed::from_units(9));
+    assert_eq!(
+        reopened.mark_view(1).await.unwrap().mark,
+        Fixed::from_units(100)
+    );
+    assert_eq!(
+        reopened.funding_view(1).await.unwrap().index,
+        Fixed::from_units(1)
+    );
+    assert_eq!(
+        reopened.instrument_risk(1).await.unwrap().open_interest,
+        Fixed::from_units(2)
     );
 
     harness.api.shutdown().await;

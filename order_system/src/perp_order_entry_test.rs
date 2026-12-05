@@ -106,6 +106,7 @@ fn instrument(base_asset: u32, quote_asset: u32) -> InstrumentSpec {
             maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
         }],
         funding_interval_ms: 8 * 60 * 60 * 1000,
+        funding_notional: matchengine_perp_ledger::types::FundingNotional::Mark,
         funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
         interest_rate: Fixed::ZERO,
         liquidation_fee_rate: Fixed::ZERO,

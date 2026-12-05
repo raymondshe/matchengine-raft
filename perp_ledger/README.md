@@ -6,20 +6,24 @@ in later slices — funding, liquidation and insurance. The spot ledger remains
 untouched; USDT moves only through the idempotent collateral bridge.
 
 **Status:** foundation + BFF integration + the dispatcher/ingestor vertical
-slice are landed. The BFF reserves perp margin through the ledger and returns a
-durable pending result; `perp-dispatcher` is the sole engine writer and
-`perp-ingestor` applies ordered engine events, so fills update positions. The
-next slice is the full position/margin core, followed by the spot↔perp bridge,
-the index/mark service and funding/liquidation/ADL. **Perpetual is the next
-build priority.**
+slice + the position/margin core (#46d) are landed. The BFF reserves perp
+margin through the ledger and returns a durable pending result; `perp-dispatcher`
+is the sole engine writer and `perp-ingestor` applies ordered engine events, so
+fills update positions. The core tracks isolated position margin, realized and
+unrealized PnL, liquidation prices, a per-instrument risk index, bounded
+funding sweeps and grouped insurance pools. Next is #46e hardening (multi-target
+coalescing, replicated outbox leases), then the spot↔perp bridge, the index/mark
+service and funding/liquidation/ADL. **Perpetual is the next build priority.**
 
 ## What is implemented
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
-  perp state machine with its own snapshot schema (`MRPPSNAP`, v1), CRC,
+  perp state machine with its own snapshot schema (`MRPPSNAP`, v2), CRC,
   atomic temp-file rename and directory fsync.
-- **Wire schema v1:** versioned postcard commands/responses. It is not the spot
-  ledger's v6 and the two services roll independently.
+- **Wire schema v2:** versioned postcard commands/responses. It is not the spot
+  ledger's v6 and the two services roll independently. Snapshot/wire v2 adds
+  funding state/sweeps, grouped insurance pools and the position/risk core; v1
+  snapshots are rejected (pre-release, wipe the perp data directory).
 - **Instruments:** `InstrumentSpec` with price/qty ticks, leverage/margin tiers,
   funding parameters, fees, position/order caps, price band and insurance pool.
 - **Collateral:** perp available/held USDT buckets and holds.
@@ -29,13 +33,29 @@ build priority.**
   creates the order + submit outbox; `BindPerpOrder`,
   `RejectPerpOrder`/`CancelPerpOrder`/`ExpirePerpOrder`, and
   `CancelPerpIntent` are supported.
-- **Engine events:** ordered `ApplyPerpEvents` with a basic linear position
-  update (increase/reduce/flip, realized PnL, fees) and per-target cursor.
+- **Engine events:** ordered `ApplyPerpEvents` with the margin lifecycle:
+  increase/reduce/flip, price-weighted entry, realized PnL, fees, hold→position
+  margin movement, proportional margin release on partial close, per-target
+  cursor and fill dedupe.
+- **Position/risk core (schema v2):** per-position isolated margin, entry and
+  realized PnL, liquidation price from the maintenance-margin tier, a separate
+  long/short per-instrument liquidation index ordered by price, liquidation
+  candidates nearest the mark, incremental open-interest/position counts, and
+  insurance-pool registration.
+- **Funding:** a price-weighted cumulative funding index per instrument and
+  bounded, resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`
+  commands. Sweeps advance a deterministic user cursor in chunks, are
+  idempotent by `chunk_id`, reject stale epochs and settle only the index delta
+  against each position's isolated margin (the funding account is the zero-sum
+  counterparty). A fill also settles the position's accrued funding before it
+  changes size, so a close cannot escape the epoch.
 - **Marks:** `SetMarkCheckpoint` is an optional coarse read/backstop record.
   Normal placements/fills carry **no mark**; a future risk decision carries the
   mark it used. Mark ticks are never a WAL stream.
 - **Read surface:** account, order, position(s), positions for a user,
-  instrument, mark, pending outbox and stats through `LedgerApi.Read`.
+  instrument, mark, risk (with optional mark), instrument risk (mark/funding/
+  insurance/open interest/position count), liquidation candidates, funding,
+  funding sweep, insurance, pending outbox and stats through `LedgerApi.Read`.
 - **Client:** `perp_ledger::client::PerpLedgerClient` (submit/batch, account,
   order, order-by-sequence, instrument, positions, mark and event apply) is
   used by the order-system BFF for `perpLedgerAddr` targets.
@@ -61,6 +81,9 @@ BindPerpOrder { order_id, engine_id, engine_sequence }
 RejectPerpOrder / CancelPerpOrder / ExpirePerpOrder { order_id }
 ApplyPerpEvents { target, engine_id, events }
 SetMarkCheckpoint { epoch, marks }
+BeginFundingSweep { instrument, funding_epoch, funding_index, timestamp_ms }
+SettleFundingChunk { instrument, funding_epoch, chunk_id, funding_index, max_positions }
+EndFundingSweep { instrument, funding_epoch }
 Batch { commands }
 ```
 
@@ -111,6 +134,12 @@ position:<user>:<instrument>
 positions:<user>
 account:<user>:<asset>
 mark:<instrument>
+funding:<instrument>
+funding_sweep:<instrument>:<epoch>
+insurance:<pool>
+instrument_risk:<instrument>
+risk:<user>:<instrument>[:<mark>]
+liquidations:<instrument>:<mark>:<limit>
 outbox:<limit>
 ```
 
@@ -120,24 +149,31 @@ outbox:<limit>
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo bench --bench positions
 ```
 
 The end-to-end tests cover two paths: the gRPC state-machine path (configure,
-credit, place/bind, apply a fill, read both positions, snapshot/restart) and the
-full dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`). The
-state-machine test round-trips collateral, a filled position and the snapshot
-header.
+credit, place/bind, apply a fill, read both positions and the risk/funding
+surface, chunked funding, snapshot/restart) and the full
+dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`). Unit tests
+cover the margin lifecycle (open, partial close, flip, liquidation price),
+funding chunk idempotence/conservation, liquidation-index ordering and
+deterministic replay hashing.
+
+`cargo bench --bench positions` builds 1,000,000 canonical positions and reports
+the derived-index restore, canonical state hash, bounded/wide liquidation
+queries, a 10,000-position funding chunk and fill apply p50/p99. On the
+development host the fill apply path measured p50 0.75 µs / p99 1.13 µs, the
+10k funding chunk 5.18 ms, the 1M-position index rebuild 301 ms and a 128-byte
+position record (~122 MiB raw for 1M positions before index overhead).
 
 ## Next slices (priority order)
 
-1. **Position/margin core** — full isolated margin lifecycle, PnL, funding
-   index, per-instrument risk index and the 1M-position benchmark.
+1. **#46e hardening** — multi-target coalescing, replicated outbox leases,
+   amend/TP-SL and 1,000-target evidence.
 2. **Spot escrow + collateral bridge worker** — idempotent spot↔perp transfers
    and escrow-vs-liability reconciliation.
-3. **Index/mark service + funding/liquidation/ADL** — live marks, funding
-   sweeps, incremental liquidation, grouped insurance and `decision_id` replay
+3. **Index/mark service + funding/liquidation/ADL** — live marks, incremental
+   liquidation, bankruptcy price, grouped insurance and `decision_id` replay
    (decision-gated by D2/D4/D6/D8).
-4. **Multi-target coalescing + replicated outbox leases** — the current
-   dispatcher/ingestor is one target per process with the ordinary pending page;
-   add leases and cross-target batching for 1,000-target fleets.
-5. **`PerpLedgerService` control-plane CRD** and the perp terminal flow.
+4. **`PerpLedgerService` control-plane CRD** and the perp terminal flow.

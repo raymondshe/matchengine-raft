@@ -1,16 +1,19 @@
 //! Replicated perpetual-ledger commands, state views and wire types.
 //!
-//! This is the perp ledger's own schema (wire/snapshot v1). It deliberately
+//! This is the perp ledger's own schema (wire/snapshot v2). It deliberately
 //! shares the compact fixed-width style of the spot ledger: ids are integers,
 //! prices/quantities are 18-scale `Fixed`, and the Raft/gRPC envelope uses
 //! postcard.
 //!
-//! The first slice covers:
-//! - instruments and margin tiers;
+//! The implemented slice covers:
+//! - instruments, margin tiers and funding notional;
 //! - perp collateral accounts/holds (USDT, perp ledger only);
 //! - idempotent bridge credit/debit by `transfer_id`;
 //! - perp order intents and a submit/cancel outbox;
-//! - ordered engine events and a basic linear-position update;
+//! - ordered engine events and the isolated margin/PnL lifecycle;
+//! - a long/short per-instrument liquidation index and risk views;
+//! - price-weighted funding state plus bounded funding sweeps;
+//! - grouped insurance-pool registration;
 //! - mark checkpoints (read/backstop only, not a tick stream).
 
 use matchengine_raft::match_result::EventId;
@@ -123,6 +126,12 @@ pub struct MarginTier {
     pub maintenance_margin_rate: Fixed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FundingNotional {
+    Mark,
+    Index,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentSpec {
     pub instrument_id: InstrumentId,
@@ -138,6 +147,7 @@ pub struct InstrumentSpec {
     pub max_leverage: u32,
     pub margin_tiers: Vec<MarginTier>,
     pub funding_interval_ms: u64,
+    pub funding_notional: FundingNotional,
     pub funding_rate_cap: Fixed,
     pub interest_rate: Fixed,
     pub liquidation_fee_rate: Fixed,
@@ -185,6 +195,71 @@ pub struct MarkPoint {
     pub index: Fixed,
     pub mark: Fixed,
     pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingState {
+    pub epoch: u64,
+    /// Price-weighted cumulative index (quote per base).
+    pub index: Fixed,
+    pub interval_ms: u64,
+    pub rate_cap: Fixed,
+}
+
+impl FundingState {
+    pub const fn new(interval_ms: u64, rate_cap: Fixed) -> Self {
+        Self {
+            epoch: 0,
+            index: Fixed::ZERO,
+            interval_ms,
+            rate_cap,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FundingSweep {
+    pub instrument: InstrumentId,
+    pub epoch: u64,
+    pub index: Fixed,
+    pub cursor: Option<UserId>,
+    pub last_chunk: u64,
+    pub settled: u32,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsuranceFund {
+    pub pool: u32,
+    pub balance: Fixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstrumentRiskView {
+    pub instrument: InstrumentId,
+    pub mark: Option<MarkPoint>,
+    pub funding: Option<FundingState>,
+    pub insurance: Option<InsuranceFund>,
+    pub open_interest: Fixed,
+    pub positions: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PositionRisk {
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub size: Fixed,
+    pub entry_price: Fixed,
+    pub margin: Fixed,
+    pub mark: Fixed,
+    pub equity: Fixed,
+    pub unrealized_pnl: Fixed,
+    pub maintenance_margin: Fixed,
+    pub health: Fixed,
+    pub liquidation_price: Fixed,
+    /// Higher means earlier in the ADL queue.
+    pub adl_rank: Fixed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +448,27 @@ pub enum PerpCommand {
         epoch: u64,
         marks: Vec<(InstrumentId, MarkPoint)>,
     },
+    /// Begin a bounded, resumable funding sweep for one instrument. The
+    /// caller supplies the price-weighted cumulative index (quote per base).
+    BeginFundingSweep {
+        instrument: InstrumentId,
+        funding_epoch: u64,
+        funding_index: Fixed,
+        timestamp_ms: u64,
+    },
+    /// Settle the next bounded user range of a funding sweep. `chunk_id` makes
+    /// a retry idempotent.
+    SettleFundingChunk {
+        instrument: InstrumentId,
+        funding_epoch: u64,
+        chunk_id: u64,
+        funding_index: Fixed,
+        max_positions: u32,
+    },
+    EndFundingSweep {
+        instrument: InstrumentId,
+        funding_epoch: u64,
+    },
     /// One Raft entry can carry several commands, preserving per-command
     /// sequences/responses.
     Batch {
@@ -393,6 +489,7 @@ pub enum PerpErrorCode {
     DuplicateClientKey,
     TransferConflict,
     StaleMark,
+    StaleFunding,
     PositionLimit,
     InvalidBatch,
 }
@@ -411,6 +508,7 @@ impl PerpErrorCode {
             Self::DuplicateClientKey => "duplicate_client_key",
             Self::TransferConflict => "transfer_conflict",
             Self::StaleMark => "stale_mark",
+            Self::StaleFunding => "stale_funding",
             Self::PositionLimit => "position_limit",
             Self::InvalidBatch => "invalid_batch",
         }
@@ -446,6 +544,12 @@ pub enum PerpOutcome {
     MarkCheckpoint {
         epoch: u64,
         instruments: u32,
+    },
+    Funding {
+        instrument: InstrumentId,
+        epoch: u64,
+        settled: u32,
+        done: bool,
     },
     Rejected {
         code: PerpErrorCode,
@@ -483,6 +587,7 @@ impl PerpResponse {
                 | PerpOutcome::Bound { .. }
                 | PerpOutcome::Ingested { .. }
                 | PerpOutcome::MarkCheckpoint { .. }
+                | PerpOutcome::Funding { .. }
                 | PerpOutcome::Batch { .. }
         )
     }
@@ -518,6 +623,8 @@ pub struct PerpStats {
     pub positions: u64,
     pub orders: u64,
     pub pending_outbox: u64,
+    pub funding_sweeps: u64,
+    pub insurance_pools: u64,
     pub seq: u64,
 }
 
@@ -567,6 +674,30 @@ impl std::fmt::Display for PerpCommand {
             }
             Self::SetMarkCheckpoint { epoch, marks } => {
                 write!(f, "set_mark_checkpoint({epoch},{})", marks.len())
+            }
+            Self::BeginFundingSweep {
+                instrument,
+                funding_epoch,
+                ..
+            } => {
+                write!(f, "begin_funding_sweep({instrument},{funding_epoch})")
+            }
+            Self::SettleFundingChunk {
+                instrument,
+                funding_epoch,
+                chunk_id,
+                ..
+            } => {
+                write!(
+                    f,
+                    "settle_funding_chunk({instrument},{funding_epoch},{chunk_id})"
+                )
+            }
+            Self::EndFundingSweep {
+                instrument,
+                funding_epoch,
+            } => {
+                write!(f, "end_funding_sweep({instrument},{funding_epoch})")
             }
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }

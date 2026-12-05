@@ -22,8 +22,10 @@ The demo has two pieces:
 a perpetual target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
 A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
-"inline"` migration fallback. Next: the full position/margin core, the spot↔perp wallet bridge, the
-index/mark service, funding/liquidation/ADL and the perp terminal/control-plane flow.
+"inline"` migration fallback. The perp ledger's #46d position/margin core (isolated margin, PnL,
+liquidation price, per-instrument risk index, funding sweeps, insurance registration) is landed.
+Next: #46e dispatcher/ingestor hardening, the spot↔perp wallet bridge, the index/mark service,
+liquidation/ADL and the perp terminal/control-plane flow.
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses
@@ -192,7 +194,8 @@ cash order for its configured symbol — it has no product, leverage or margin f
 mode the perp ledger owns the isolated margin hold, perp account and position state; the demo
 no longer treats margin as a purely local estimate. The BFF reads positions and the mark from the
 perp ledger; `perp-ingestor` applies engine fills, so positions update in the running vertical
-slice. Funding, liquidation/ADL and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
+slice. The funding-index sweep and position/risk views are landed; the live funding schedule,
+liquidation/ADL execution and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
 keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
 [`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
 [`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.

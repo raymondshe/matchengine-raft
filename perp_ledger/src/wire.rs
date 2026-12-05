@@ -1,6 +1,6 @@
 //! Versioned postcard wire encoding for the perp-ledger gRPC payloads.
 //!
-//! The perp ledger is its own schema. Wire/snapshot v1 is intentionally not
+//! The perp ledger is its own schema. Wire/snapshot v2 is intentionally not
 //! interchangeable with the spot ledger's v6; the two services roll
 //! independently.
 
@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::types::PerpCommand;
 use crate::types::PerpResponse;
 
-pub const WIRE_VERSION: u8 = 1;
+pub const WIRE_VERSION: u8 = 2;
 
 #[derive(Debug)]
 pub enum WireError {

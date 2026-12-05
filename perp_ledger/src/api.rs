@@ -361,6 +361,83 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|_| Status::invalid_argument("invalid instrument"))?;
                 serde_json::json!(self.state_machine.mark_view(instrument).await)
             }
+            ["funding", instrument] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                serde_json::json!(self.state_machine.funding_view(instrument).await)
+            }
+            ["funding_sweep", instrument, epoch] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let epoch = epoch
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid epoch"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .funding_sweep_view(instrument, epoch)
+                        .await
+                )
+            }
+            ["insurance", pool] => {
+                let pool = pool
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid pool"))?;
+                serde_json::json!(self.state_machine.insurance_view(pool).await)
+            }
+            ["instrument_risk", instrument] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                serde_json::json!(self.state_machine.instrument_risk(instrument).await)
+            }
+            ["risk", user, instrument] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .position_risk(user, instrument, matchengine_raft::order_book::Fixed::ZERO)
+                        .await
+                )
+            }
+            ["risk", user, instrument, mark] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let mark = mark
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid mark"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .position_risk(user, instrument, mark)
+                        .await
+                )
+            }
+            ["liquidations", instrument, mark, limit] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let mark = mark
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid mark"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                serde_json::json!(
+                    self.state_machine
+                        .liquidation_candidates(instrument, mark, limit)
+                        .await
+                )
+            }
             ["outbox", limit] => {
                 let limit = limit
                     .parse::<usize>()

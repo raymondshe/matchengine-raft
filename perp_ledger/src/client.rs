@@ -21,13 +21,19 @@ use crate::api::pb::SubmitRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
+use crate::types::FundingState;
+use crate::types::FundingSweep;
 use crate::types::InstrumentId;
+use crate::types::InstrumentRiskView;
 use crate::types::InstrumentSpec;
+use crate::types::InsuranceFund;
+use crate::types::MarkPoint;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
 use crate::types::PerpCommand;
 use crate::types::PerpResponse;
+use crate::types::PositionRisk;
 use crate::types::PositionView;
 use crate::types::TargetId;
 use crate::types::UserId;
@@ -36,6 +42,7 @@ use crate::wire::decode_response;
 use crate::wire::decode_value;
 use crate::wire::encode_command;
 use matchengine_raft::match_result::EventId;
+use matchengine_raft::order_book::Fixed;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -282,6 +289,91 @@ impl PerpLedgerClient {
             .map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    pub async fn risk(
+        &self,
+        user: UserId,
+        instrument: InstrumentId,
+        mark: Option<Fixed>,
+    ) -> Result<Option<PositionRisk>, ClientError> {
+        let key = match mark {
+            Some(mark) => format!("risk:{user}:{instrument}:{mark}"),
+            None => format!("risk:{user}:{instrument}"),
+        };
+        let value = self.read_json(&key).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn instrument_risk(
+        &self,
+        instrument: InstrumentId,
+    ) -> Result<Option<InstrumentRiskView>, ClientError> {
+        let value = self
+            .read_json(&format!("instrument_risk:{instrument}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn liquidations(
+        &self,
+        instrument: InstrumentId,
+        mark: Fixed,
+        limit: usize,
+    ) -> Result<Vec<PositionRisk>, ClientError> {
+        let value = self
+            .read_json(&format!("liquidations:{instrument}:{mark}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn funding(
+        &self,
+        instrument: InstrumentId,
+    ) -> Result<Option<FundingState>, ClientError> {
+        let value = self.read_json(&format!("funding:{instrument}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn funding_sweep(
+        &self,
+        instrument: InstrumentId,
+        epoch: u64,
+    ) -> Result<Option<FundingSweep>, ClientError> {
+        let value = self
+            .read_json(&format!("funding_sweep:{instrument}:{epoch}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn insurance(&self, pool: u32) -> Result<Option<InsuranceFund>, ClientError> {
+        let value = self.read_json(&format!("insurance:{pool}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
     pub async fn place_intent(&self, command: PerpCommand) -> Result<PerpResponse, ClientError> {
         self.submit(&command).await
     }
@@ -325,6 +417,61 @@ impl PerpLedgerClient {
             target,
             engine_id,
             events,
+        })
+        .await
+    }
+
+    pub async fn set_mark_checkpoint(
+        &self,
+        epoch: u64,
+        marks: Vec<(InstrumentId, MarkPoint)>,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::SetMarkCheckpoint { epoch, marks })
+            .await
+    }
+
+    pub async fn begin_funding_sweep(
+        &self,
+        instrument: InstrumentId,
+        funding_epoch: u64,
+        funding_index: Fixed,
+        timestamp_ms: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::BeginFundingSweep {
+            instrument,
+            funding_epoch,
+            funding_index,
+            timestamp_ms,
+        })
+        .await
+    }
+
+    pub async fn settle_funding_chunk(
+        &self,
+        instrument: InstrumentId,
+        funding_epoch: u64,
+        chunk_id: u64,
+        funding_index: Fixed,
+        max_positions: u32,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::SettleFundingChunk {
+            instrument,
+            funding_epoch,
+            chunk_id,
+            funding_index,
+            max_positions,
+        })
+        .await
+    }
+
+    pub async fn end_funding_sweep(
+        &self,
+        instrument: InstrumentId,
+        funding_epoch: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::EndFundingSweep {
+            instrument,
+            funding_epoch,
         })
         .await
     }

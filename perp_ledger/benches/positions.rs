@@ -1,0 +1,319 @@
+//! 1M-position margin/risk benchmark.
+//!
+//! Run with `cargo bench --bench positions`. `PERP_BENCH_POSITIONS` overrides
+//! the position count (default 1,000,000). The fixture builds the sorted
+//! canonical snapshot form directly, then times the derived-index rebuild that
+//! a restart performs, the serialized state hash, bounded liquidation queries,
+//! one 10k-position funding chunk and the fill apply p50/p99.
+
+use std::time::Instant;
+
+use matchengine_perp_ledger::state::AccountKey;
+use matchengine_perp_ledger::state::Bucket;
+use matchengine_perp_ledger::state::Buckets;
+use matchengine_perp_ledger::state::CanonicalState;
+use matchengine_perp_ledger::state::Hold;
+use matchengine_perp_ledger::state::PerpState;
+use matchengine_perp_ledger::types::FundingState;
+use matchengine_perp_ledger::types::InstrumentSpec;
+use matchengine_perp_ledger::types::InsuranceFund;
+use matchengine_perp_ledger::types::MarginTier;
+use matchengine_perp_ledger::types::OrderIntent;
+use matchengine_perp_ledger::types::OrderSide;
+use matchengine_perp_ledger::types::OrderState;
+use matchengine_perp_ledger::types::PerpCommand;
+use matchengine_perp_ledger::types::PerpEvent;
+use matchengine_perp_ledger::types::PerpEventKind;
+use matchengine_perp_ledger::types::Position;
+use matchengine_perp_ledger::types::PositionState;
+use matchengine_raft::match_result::EventId;
+use matchengine_raft::order_book::Fixed;
+
+const INSTRUMENT: u32 = 1;
+const QUOTE: u32 = 2;
+const FILL_ENTRIES: usize = 10_000;
+
+fn spec() -> InstrumentSpec {
+    InstrumentSpec {
+        instrument_id: INSTRUMENT,
+        target: 1,
+        symbol_id: 1,
+        base_asset: 1,
+        quote_asset: QUOTE,
+        settlement_asset: QUOTE,
+        price_tick: Fixed::from_units(1),
+        qty_step: Fixed::from_units(1),
+        max_leverage: 20,
+        margin_tiers: vec![MarginTier {
+            max_notional: Fixed::from_units(1_000_000),
+            max_leverage: 20,
+            maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
+        }],
+        funding_interval_ms: 8 * 60 * 60 * 1000,
+        funding_notional: matchengine_perp_ledger::types::FundingNotional::Mark,
+        funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
+        interest_rate: Fixed::ZERO,
+        liquidation_fee_rate: Fixed::ZERO,
+        maker_fee_rate: Fixed::ZERO,
+        taker_fee_rate: Fixed::ZERO,
+        max_position: Fixed::from_units(1_000_000),
+        max_order: Fixed::from_units(1_000_000),
+        price_band_bps: 500,
+        insurance_pool: 1,
+        max_mark_age_ms: 5_000,
+        max_mark_deviation_bps: 500,
+    }
+}
+
+fn order(id: u128, user: u64, side: OrderSide, hold_id: u128, sequence: u64) -> OrderIntent {
+    OrderIntent {
+        id,
+        client_key: id,
+        user,
+        instrument: INSTRUMENT,
+        side,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(FILL_ENTRIES as i128 * 2),
+        filled_volume: Fixed::ZERO,
+        reduce_only: false,
+        leverage: 10,
+        hold_id,
+        hold_asset: QUOTE,
+        hold_amount: Fixed::from_units(10_000_000),
+        state: OrderState::Open,
+        cancel_pending: false,
+        engine_id: Some(1),
+        engine_sequence: Some(sequence),
+        engine_order: matchengine_raft::order_book::Order::new(
+            match side {
+                OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+                OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+            },
+            Fixed::from_units(100),
+            Fixed::from_units(FILL_ENTRIES as i128 * 2),
+            0,
+        ),
+        created_seq: 0,
+        updated_seq: 0,
+    }
+}
+
+fn canonical(count: usize) -> CanonicalState {
+    let mut positions = Vec::with_capacity(count);
+    for index in 0..count {
+        let user = index as u64 + 3;
+        let long = index % 2 == 0;
+        let (size, liquidation_price) = if long {
+            (1, 50 + (index % 100) as i128)
+        } else {
+            (-1, 150 + (index % 100) as i128)
+        };
+        positions.push((
+            (user, INSTRUMENT),
+            Position {
+                user,
+                instrument: INSTRUMENT,
+                size: Fixed::from_units(size),
+                entry_price: Fixed::from_units(100),
+                margin: Fixed::from_units(10),
+                realized_pnl: Fixed::ZERO,
+                funding_index: Fixed::ZERO,
+                liquidation_price: Fixed::from_units(liquidation_price),
+                state: PositionState::Open,
+                opened_seq: 1,
+                updated_seq: 1,
+            },
+        ));
+    }
+    positions.sort_by_key(|(key, _)| *key);
+    let hold = |id: u128, user: u64, order_id: u128| Hold {
+        id,
+        user,
+        asset: QUOTE,
+        remaining: Fixed::from_units(10_000_000),
+        order_id: Some(order_id),
+    };
+    CanonicalState {
+        accounts: vec![
+            (
+                AccountKey::user(1, QUOTE, Bucket::Held),
+                Buckets {
+                    available: Fixed::ZERO,
+                    held: Fixed::from_units(10_000_000),
+                },
+            ),
+            (
+                AccountKey::user(2, QUOTE, Bucket::Held),
+                Buckets {
+                    available: Fixed::ZERO,
+                    held: Fixed::from_units(10_000_000),
+                },
+            ),
+            (
+                AccountKey::external(QUOTE),
+                Buckets {
+                    available: Fixed::from_units(-20_000_000),
+                    held: Fixed::ZERO,
+                },
+            ),
+        ],
+        holds: vec![(12, hold(12, 1, 10)), (22, hold(22, 2, 20))],
+        instruments: vec![(INSTRUMENT, spec())],
+        positions,
+        orders: vec![
+            (10, order(10, 1, OrderSide::Buy, 12, 1)),
+            (20, order(20, 2, OrderSide::Sell, 22, 2)),
+        ],
+        client_keys: Vec::new(),
+        sequence_orders: vec![((1, 1), 10), ((1, 2), 20)],
+        outbox: Vec::new(),
+        seen_transfers: Vec::new(),
+        seen_fills: Vec::new(),
+        engine_cursors: Vec::new(),
+        mark_checkpoint: Vec::new(),
+        funding: vec![(
+            INSTRUMENT,
+            FundingState::new(
+                8 * 60 * 60 * 1000,
+                Fixed::from_units(1) / Fixed::from_units(100),
+            ),
+        )],
+        funding_sweeps: Vec::new(),
+        insurance_pools: vec![(
+            1,
+            InsuranceFund {
+                pool: 1,
+                balance: Fixed::ZERO,
+            },
+        )],
+        mark_epoch: 0,
+        outbox_seq: 0,
+        seq: 0,
+    }
+}
+
+fn best_of<T>(rounds: usize, mut run: impl FnMut() -> T) -> (std::time::Duration, T) {
+    let mut best = std::time::Duration::MAX;
+    let mut result = None;
+    for _ in 0..rounds {
+        let started = Instant::now();
+        let value = run();
+        let elapsed = started.elapsed();
+        if elapsed < best {
+            best = elapsed;
+            result = Some(value);
+        }
+    }
+    (best, result.expect("at least one round"))
+}
+
+fn main() {
+    let count = std::env::var("PERP_BENCH_POSITIONS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(1_000_000);
+    println!(
+        "positions={count} position_bytes={} estimated_fixture_bytes={:.1} MiB",
+        std::mem::size_of::<Position>(),
+        (count * std::mem::size_of::<Position>()) as f64 / (1024.0 * 1024.0)
+    );
+
+    let fixture = canonical(count);
+    let started = Instant::now();
+    let state = PerpState::from_canonical(fixture);
+    let restore = started.elapsed();
+    println!(
+        "restore/rebuild derived indexes: {:?} ({:.1}M positions/s)",
+        restore,
+        count as f64 / restore.as_secs_f64() / 1_000_000.0
+    );
+    println!(
+        "open interest={} positions={}",
+        state.instrument_risk(INSTRUMENT).unwrap().open_interest,
+        state.instrument_risk(INSTRUMENT).unwrap().positions
+    );
+
+    let (hash_time, _hash) = best_of(1, || state.state_hash());
+    println!("canonical encode + blake3 state hash: {hash_time:?}");
+
+    let (risk_time, risk) = best_of(10, || {
+        state.position_risk(3, INSTRUMENT, Fixed::from_units(100))
+    });
+    let risk = risk.expect("filler position exists");
+    println!(
+        "single position risk: {risk_time:?} health={} liq={}",
+        risk.health, risk.liquidation_price
+    );
+
+    let (liq_time, candidates) = best_of(10, || {
+        state.liquidation_candidates(INSTRUMENT, Fixed::from_units(60), 100)
+    });
+    println!(
+        "bounded liquidation query (mark=60, limit=100): {liq_time:?} returned={}",
+        candidates.len()
+    );
+
+    let (wide_time, wide) = best_of(5, || {
+        state.liquidation_candidates(INSTRUMENT, Fixed::from_units(251), 4096)
+    });
+    println!(
+        "wide liquidation query (mark=251, limit=4096): {wide_time:?} returned={}",
+        wide.len()
+    );
+
+    let mut funded = state;
+    let _ = funded.apply(&PerpCommand::BeginFundingSweep {
+        instrument: INSTRUMENT,
+        funding_epoch: 1,
+        funding_index: Fixed::from_units(1),
+        timestamp_ms: 1,
+    });
+    let (chunk_time, _) = best_of(1, || {
+        funded.apply(&PerpCommand::SettleFundingChunk {
+            instrument: INSTRUMENT,
+            funding_epoch: 1,
+            chunk_id: 1,
+            funding_index: Fixed::from_units(1),
+            max_positions: 10_000,
+        })
+    });
+    println!("funding chunk (10,000 positions): {chunk_time:?}");
+
+    // Fill apply path: one taker+maker fill per entry on the same 1M-position
+    // state, reporting p50/p99/max over 10k entries.
+    let mut samples = Vec::with_capacity(FILL_ENTRIES);
+    for index in 0..FILL_ENTRIES as u64 {
+        let event = PerpEvent {
+            event_id: EventId {
+                log_index: index + 1,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Fill,
+            order_sequence: 1,
+            counterparty_sequence: Some(2),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        };
+        let started = Instant::now();
+        let response = funded.apply(&PerpCommand::ApplyPerpEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![event],
+        });
+        samples.push(started.elapsed());
+        assert!(response.is_ok(), "{response:?}");
+    }
+    samples.sort();
+    let p50 = samples[samples.len() / 2];
+    let p99 = samples[samples.len() * 99 / 100 - 1];
+    let max = *samples.last().unwrap();
+    println!(
+        "fill apply p50={p50:?} p99={p99:?} max={max:?} over {} entries",
+        samples.len()
+    );
+}
