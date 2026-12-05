@@ -1,0 +1,187 @@
+syntax = "proto3";
+
+package matchengine.perp.v1;
+
+// Internal ledger command/query API.
+//
+// Bodies are versioned postcard payloads carried in `bytes` fields. Protobuf
+// stays only as the gRPC envelope so the service keeps HTTP/2 multiplexing,
+// deadlines and mTLS without paying for a second field-by-field codec on the
+// command path.
+service LedgerApi {
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  // Submit 1..=128 commands as one `LedgerCommand::Batch` entry. The server
+  // returns one response per command in request order. Nested `Batch`
+  // commands are rejected; send their commands directly.
+  rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
+  rpc GetAccount(AccountRequest) returns (AccountResponse);
+  rpc GetOrder(OrderRequest) returns (OrderResponse);
+  rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
+  rpc GetCursor(CursorRequest) returns (CursorResponse);
+  // Perp read surface for instruments, positions, marks and stats. The key
+  // is a small UTF-8 string; the payload is JSON for operator/UI reads.
+  rpc Read(ReadRequest) returns (ReadResponse);
+  rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
+  // Wait for a claimable pending outbox record (or the wait deadline) using
+  // the applied-sequence watch, then return the pending page. Read-only.
+  rpc AwaitPending(AwaitPendingRequest) returns (OutboxResponse);
+  // Leader-only replicated claim for dispatcher replicas. The lease is stored
+  // in the ledger state (snapshot v6).
+  rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
+  // Bootstrap and membership administration. These are leader-routed and must
+  // be reachable only from the operator/admin network.
+  rpc Init(InitRequest) returns (AdminReply);
+  rpc AddLearner(AddLearnerRequest) returns (AdminReply);
+  rpc ChangeMembership(ChangeMembershipRequest) returns (AdminReply);
+  rpc TransferLeader(TransferLeaderRequest) returns (AdminReply);
+}
+
+message SubmitRequest {
+  bytes command = 1;
+}
+
+message SubmitResponse {
+  bytes response = 1;
+}
+
+message SubmitBatchRequest {
+  // Versioned postcard `LedgerCommand` payloads, 1..=128.
+  repeated bytes commands = 1;
+}
+
+message SubmitBatchResponse {
+  // One versioned postcard `LedgerResponse` per command, in request order.
+  repeated bytes responses = 1;
+  // Applied ledger sequence after the whole batch (the post-apply watermark).
+  uint64 seq = 2;
+}
+
+message AccountRequest {
+  uint64 user = 1;
+  uint32 asset = 2;
+  // Optional read-your-writes barrier: the serving state machine must have
+  // applied at least this sequence. A lagging follower redirects to the leader.
+  uint64 min_seq = 3;
+}
+
+message AccountResponse {
+  bytes payload = 1;
+}
+
+message OrderRequest {
+  // Versioned postcard `u128` order id.
+  bytes order_id = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+  // Bypass a follower for control-plane status reads.
+  bool leader_only = 3;
+}
+
+message OrderResponse {
+  // Versioned postcard `Option<OrderView>`; absent when the order is unknown.
+  bytes payload = 1;
+}
+
+message OutboxRequest {
+  uint32 limit = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+}
+
+message OutboxResponse {
+  // Versioned postcard `Vec<OutboxRecord>`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response. Clients use it as a
+  // staleness clock for outbox quarantine decisions.
+  uint64 seq = 2;
+}
+
+message AwaitPendingRequest {
+  // Dispatcher identity; a record leased by this worker is claimable again.
+  uint64 worker = 1;
+  // Caller wall clock in Unix milliseconds, used for lease expiry.
+  uint64 now_ms = 2;
+  // Maximum records to return.
+  uint32 limit = 3;
+  // Optional target filter; empty means every target.
+  repeated uint64 targets = 4;
+  // Maximum wait in milliseconds (server-capped at 5,000).
+  uint64 wait_ms = 5;
+  // Optional read-your-writes barrier; 0 skips.
+  uint64 min_seq = 6;
+}
+
+message OutboxClaimRequest {
+  // Stable id of the dispatcher process. A claimant may renew its own lease.
+  uint64 worker = 1;
+  // Caller wall clock in Unix milliseconds; the lease is deterministic because
+  // the value travels in the request rather than being read during apply.
+  uint64 now_ms = 2;
+  // Lease length in milliseconds (clamped by the server).
+  uint64 lease_ms = 3;
+  uint32 limit = 4;
+  // Optional target filter; empty means every configured target.
+  repeated uint64 targets = 5;
+}
+
+message SequenceRequest {
+  uint64 target = 1;
+  uint64 sequence = 2;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 3;
+  // Bypass a follower for cancel/amend intent resolution.
+  bool leader_only = 4;
+}
+
+message CursorRequest {
+  uint64 target = 1;
+  uint64 engine = 2;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 3;
+}
+
+message CursorResponse {
+  // Versioned postcard `Option<EventId>`.
+  bytes payload = 1;
+}
+
+message ReadRequest {
+  string key = 1;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 2;
+}
+
+message ReadResponse {
+  // JSON payload for operator/UI reads.
+  bytes payload = 1;
+  uint64 seq = 2;
+}
+
+message Member {
+  uint64 id = 1;
+  // Raft transport address, for example ledger-0.ledger-headless:7101.
+  string addr = 2;
+}
+
+message InitRequest {
+  // Empty is rejected; pass the full initial voter set explicitly.
+  repeated Member members = 1;
+}
+
+message AddLearnerRequest {
+  uint64 id = 1;
+  string addr = 2;
+  bool blocking = 3;
+}
+
+message ChangeMembershipRequest {
+  // Voters must already be learners with their Raft addresses registered.
+  repeated uint64 voters = 1;
+  bool retain = 2;
+}
+
+message TransferLeaderRequest {
+  uint64 id = 1;
+}
+
+message AdminReply {}

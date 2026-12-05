@@ -394,6 +394,11 @@ The operator also drives the engine lifecycle once the workload exists:
   `spec.replicas` unless `spec.autoscaling` overrides it; the Deployment omits `spec.replicas`
   while running so the HPA owns it and sets zero only while paused. An image change rolls each user
   shard with `maxUnavailable: 0` and one surge pod. No Raft quorum or leader transfer is involved.
+  Targets can be **spot** (`ledgerAddr`/`ledgerTarget`) or **perpetual**
+  (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), so one order-system deployment carries both
+  products. `requireLedger` validates the matching pair per product. **Perpetual is the next build
+  priority**: the perp ledger foundation and BFF dual-ledger path are landed; the dispatcher/
+  ingestor, funding, liquidation and perp UI are next.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally
@@ -413,7 +418,7 @@ bootstrap, rollout, retention, migration, status and label actions.
 | `GET` | `/api/v1/market-data-services/{name}` | service detail with the WebSocket endpoint and scoped validation |
 | `GET` | `/api/v1/market-data-services/{name}/manifests` | read-only rendered Deployment/Service/PDB/NetworkPolicy/ConfigMap/Ingress/HPA list |
 | `POST` | `/api/v1/market-data-services/{name}/upgrade` | write `spec.image` and optional `spec.release` to a market-data service; validates the source-shard wire version and lets the operator roll the stateless Deployment |
-| `GET/POST` | `/api/v1/order-systems` | list or upsert an `OrderSystem`; `spec.shards` ranges are capacity metadata and `spec.targets` lists every engine symbol the stateless desk may trade |
+| `GET/POST` | `/api/v1/order-systems` | list or upsert an `OrderSystem`; `spec.shards` ranges are capacity metadata and `spec.targets` lists every engine symbol the stateless desk may trade, as spot (`ledgerAddr`) or perpetual (`perpLedgerAddr`) targets |
 | `GET` | `/api/v1/order-systems/{name}` | order-system detail with the single service/URL, capacity ranges and scoped validation |
 | `GET` | `/api/v1/order-systems/{name}/manifests` | rendered ConfigMap, one Deployment/Service/PDB/HPA, and a base-host Ingress plus per-shard alias Ingresses |
 | — | `http://<shard>.<spec.ingress>/demo/` | the order system's own WebUI; the manager **order systems** table links each shard here and does not proxy order entry |

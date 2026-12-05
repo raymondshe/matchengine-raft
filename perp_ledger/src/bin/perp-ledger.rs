@@ -1,0 +1,159 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use matchengine_perp_ledger::PerpLogStore;
+use matchengine_perp_ledger::PerpStateMachine;
+use matchengine_perp_ledger::api;
+use matchengine_perp_ledger::network::grpc::LedgerGrpcNetworkFactory;
+use matchengine_perp_ledger::network::grpc::spawn_server;
+use openraft::BasicNode;
+
+#[derive(Parser, Debug)]
+#[command(about = "Raft-replicated perpetual ledger")]
+struct Opt {
+    /// Raft node id.
+    #[arg(long)]
+    id: u64,
+    /// Perp API listen address.
+    #[arg(long, default_value = "127.0.0.1:7200")]
+    api_addr: SocketAddr,
+    /// Raft peer transport listen address.
+    #[arg(long, default_value = "127.0.0.1:7201")]
+    raft_addr: SocketAddr,
+    /// Root for `<prefix>-<id>/{log,snapshot}`.
+    #[arg(long, default_value = "/tmp/matchengine-perp-ledger")]
+    data_dir: PathBuf,
+    /// Directory prefix under `--data-dir`.
+    #[arg(long, default_value = "perp")]
+    instance_prefix: String,
+    /// Initialize a fresh cluster from `--members` (or this node if empty).
+    #[arg(long)]
+    init: bool,
+    /// Comma-separated `id=raft_addr` members for `--init`.
+    #[arg(long, value_delimiter = ',')]
+    members: Vec<String>,
+    /// Snapshot after this many applied logs.
+    #[arg(long, default_value_t = 100_000)]
+    snapshot_logs: u64,
+    /// Fsync the WAL on every append. The default keeps crash durability.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    wal_sync: bool,
+    /// Fsync every N ms instead of every append. Omitted/0 keeps every-append.
+    #[arg(long, env = "PERP_WAL_FSYNC_MS", conflicts_with = "wal_sync")]
+    wal_fsync_ms: Option<u64>,
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    if opt.api_addr == opt.raft_addr {
+        anyhow::bail!("--api-addr and --raft-addr must differ");
+    }
+
+    let node_dir = opt
+        .data_dir
+        .join(format!("{}-{}", opt.instance_prefix, opt.id));
+    std::fs::create_dir_all(&node_dir).with_context(|| format!("create {}", node_dir.display()))?;
+    let fsync = if opt.wal_sync {
+        Some(Duration::from_millis(opt.wal_fsync_ms.unwrap_or(0)))
+    } else {
+        anyhow::ensure!(
+            opt.wal_fsync_ms.is_none(),
+            "--wal-sync=false conflicts with --wal-fsync-ms"
+        );
+        None
+    };
+    let log = PerpLogStore::open_with_segment_size_and_fsync(
+        node_dir.join("log"),
+        64 * 1024 * 1024,
+        fsync,
+    )
+    .with_context(|| format!("open WAL in {}", node_dir.display()))?;
+    log.start_fsync_worker()
+        .with_context(|| format!("start WAL fsync task in {}", node_dir.display()))?;
+    let state_machine = PerpStateMachine::open(node_dir.join("snapshot"))
+        .with_context(|| format!("open snapshot in {}", node_dir.display()))?;
+
+    let config = openraft::Config {
+        cluster_name: "perp-ledger".to_string(),
+        election_timeout_min: 1500,
+        election_timeout_max: 3000,
+        heartbeat_interval: 500,
+        heartbeat_min_interval: Some(500),
+        enable_pre_vote: Some(true),
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(opt.snapshot_logs),
+        ..Default::default()
+    };
+    let config = Arc::new(config.validate().context("validate Raft config")?);
+    let raft = openraft::Raft::new(
+        opt.id,
+        config,
+        LedgerGrpcNetworkFactory::new(opt.id),
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .context("create Raft node")?;
+
+    let raft_server = spawn_server(raft.clone(), opt.raft_addr)
+        .await
+        .context("serve Raft transport")?;
+    let api_server = api::spawn_at(raft.clone(), state_machine.clone(), opt.api_addr)
+        .await
+        .context("serve perp ledger API")?;
+
+    println!(
+        "perp-ledger id={} api={} raft={} data={}",
+        opt.id,
+        api_server.addr,
+        raft_server.addr,
+        node_dir.display()
+    );
+
+    if opt.init {
+        let mut members = BTreeMap::new();
+        if opt.members.is_empty() {
+            members.insert(opt.id, BasicNode::new(opt.raft_addr.to_string()));
+        } else {
+            for entry in &opt.members {
+                let (id, addr) = entry
+                    .split_once('=')
+                    .with_context(|| format!("invalid --members entry {entry:?}"))?;
+                let id = id
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid member id in {entry:?}"))?;
+                members.insert(id, BasicNode::new(addr.to_string()));
+            }
+        }
+        if raft
+            .is_initialized()
+            .await
+            .context("read perp raft state")?
+        {
+            println!("perp-ledger already initialized; keeping durable membership");
+        } else {
+            raft.initialize(members)
+                .await
+                .context("initialize perp cluster")?;
+            println!(
+                "perp-ledger initialized with {} voters",
+                opt.members.len().max(1)
+            );
+        }
+    }
+
+    tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
+    println!("perp-ledger shutting down");
+    api_server.shutdown().await;
+    raft.shutdown().await.context("shutdown Raft")?;
+    raft_server.shutdown().await;
+    Ok(())
+}

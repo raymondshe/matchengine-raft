@@ -1476,6 +1476,18 @@ pub struct OrderSystemTarget {
     /// `ledger_addr` is set so a restarted BFF and the ingestor agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_target: Option<u64>,
+    /// Perp-ledger API address for a perpetual target. Spot targets use
+    /// `ledger_addr`; the same order system can carry both products.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_ledger_addr: Option<String>,
+    /// Replicated perp instrument id. Defaults to 1 when the perp ledger is
+    /// enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_instrument: Option<u32>,
+    /// Perp-ledger engine target id. Defaults to 1 when the perp ledger is
+    /// enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_target: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -34,7 +34,9 @@ TDengine, per-symbol writer leases, and REST tail repair that closes real gaps i
 them. A stateless order-system BFF powers a React trading terminal while the book stays
 market-data-fed and clients never poll the engine. A separate in-memory asset ledger, replicated by
 its own Raft group, owns balances, freezes and settlement postings without putting a database
-transaction on the order path.
+transaction on the order path. The next product layer — a separate perpetual ledger with its own
+Raft group, plus dual-ledger routing in the BFF — is already partially landed and is the top build
+priority.
 
 Operations are part of the design, not an afterthought. A CRD-driven Kubernetes control plane elects
 an operator, bootstraps Raft, rolls pods one at a time with wire and snapshot compatibility gates,
@@ -42,10 +44,11 @@ verifies backups by restoring and hashing them, and exposes metrics, logs, alert
 The result is a system that runs in a single-node lab and scales into a sharded fleet — with no
 black boxes, no hidden state and no guessing about what the engine did.
 
-**On this page:** [why this stack](#-why-teams-pick-it) · [repository map](#-six-projects-one-stack) ·
+**On this page:** [why this stack](#-why-teams-pick-it) · [repository map](#-seven-components-one-stack) ·
 [architecture](#-architecture) · [quick start](#-quick-start) · [capabilities](#-features) ·
-[market data and bars](#-historical-bars-with-tdengine) · [terminal](#-trading-terminal) ·
-[Kubernetes](#-kubernetes-control-plane) · [security](#-security-and-deployment-boundary) ·
+[perpetual](#-next-priority-perpetual-markets) · [market data and bars](#-historical-bars-with-tdengine) ·
+[terminal](#-trading-terminal) · [Kubernetes](#-kubernetes-control-plane) ·
+[security](#-security-and-deployment-boundary) ·
 [performance](#-performance) · [observability](#-observability-ui) · [docs](#-documentation-and-testing).
 
 ## ✨ Why teams pick it
@@ -58,17 +61,45 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
 | 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
 | 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, a claim/lease dispatcher as the sole engine writer, coalesced `Submit` batching (one Raft entry per queued batch) and exact postcard wire format — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
+| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger foundation (instruments, USDT collateral, perp intents/outbox, engine-event apply, mark checkpoints, snapshots) and BFF target routing are in place; dispatcher/ingestor, funding, liquidation/ADL, collateral bridge and the perp terminal flow are next. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
-## 🧩 Six projects, one stack
+## 🚧 Next priority: perpetual markets
+
+The spot stack is implemented and exercised end to end. **The next priority is the perpetual layer.**
+The foundation is already checked in:
+
+- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v1, USDT collateral,
+  perp order intents/outbox, ordered engine-event apply, mark checkpoints and gRPC API.
+- `order_system/` — one BFF process carries spot and perpetual targets; perp targets reserve
+  margin through `PlacePerpIntent`, bind/cancel the engine sequence, and expose the perp account,
+  positions and mark in `/demo/api/state`.
+- `k8s_control_plane/` — `OrderSystemTarget` renders `perpLedgerAddr`/`perpInstrument`/`perpTarget`
+  and validates `requireLedger` per product.
+
+Still to build, in priority order:
+
+1. perp dispatcher (sole engine writer) and perp event ingestor so fills update positions;
+2. position/margin core: margin lifecycle, PnL, funding index and the per-instrument risk index;
+3. spot↔perp collateral bridge worker with escrow reconciliation;
+4. index/mark service and funding/liquidation/insurance/ADL with the risk-decision log;
+5. perp ticket/positions/PnL/funding UI, public risk streams and the control-plane perp ledger CRD;
+6. the portfolio-margin decision (D19) and multi-symbol/scale evidence.
+
+See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
+[`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md) and
+[`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md).
+
+## 🧩 Seven components, one stack
 
 | Project | What it is | Start here |
 |---|---|---|
 | 🦀 **match_engine** | Raft-replicated, deterministic matching engine: order book, WAL/snapshots, gRPC Raft, event log, market-data feed and operational console | [`match_engine/README.md`](./match_engine/README.md) |
 | ☸️ **k8s_control_plane** | CRD-backed manager, Lease-elected operator, renderer and GUI for single-symbol engine fleets | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 📡 **market_data_system** | Standalone Aeron/NATS/JSONL consumer serving Binance-style WebSocket market data and TDengine-backed historical bars | [`market_data_system/README.md`](./market_data_system/README.md) |
-| 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine/ledger clients and ledger-only placement (`202` + intent status) | [`order_system/README.md`](./order_system/README.md) |
+| 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine, spot-ledger and perp-ledger clients; one process serves spot and perpetual targets | [`order_system/README.md`](./order_system/README.md) |
 | 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, coalesced gRPC submits, a claim/lease outbox dispatcher, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
+| 🧾 **perp_ledger** | Separate Raft perpetual-ledger foundation: instruments, USDT collateral, idempotent bridge credit/debit, perp intents/outbox, engine-event apply, mark checkpoints and snapshots | [`perp_ledger/README.md`](./perp_ledger/README.md) |
 | 🖥️ **trading_terminal** | Pure React/TS Binance-style spot terminal: book, tape, chart and order ticket behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
@@ -78,6 +109,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 ├── market_data_system/    # WebSocket market-data service + historical bar writer/query
 ├── order_system/          # demo order desk and BFF
 ├── ledger/                # Raft-replicated in-memory asset ledger (OpenRaft 0.10)
+├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v1 foundation)
 ├── trading_terminal/      # React/TS terminal + nginx proxy (no Rust, own build)
 ├── docs/                  # cross-project design, API, runbook, diagrams and performance notes
 ├── scripts/               # cluster, lab and demo orchestration
@@ -172,7 +204,7 @@ Details live in [Capabilities](#-features) and [Storage](./docs/STORAGE.md).
 **📊 Operational visibility**
 - **Embedded WebUI console** at `/console/`: cluster health, Raft leadership and replication, storage/event/feed state, a leader-only event viewer and diagnostics — no build step or external assets. The applied `BASE/QUOTE` trading symbol is the page hero.
 - **Guarded Raft actions**: graceful leadership transfer over the gRPC `TransferLeader` RPC, a best-effort Pre-Vote election request, and snapshot triggering, with confirmation, action locking and audit logs.
-- **Standalone demo order desk** at [`order_system/`](./order_system/): a separate process and crate that places real orders and shows the full book, symbol configuration, a cursor-following `/events` tape and labelled demo estimates of the order-system freeze plus maker/taker fee settlement, with a demo-only linear perpetual/leverage overlay; reuses the console theme.
+- **Standalone demo order desk** at [`order_system/`](./order_system/): a separate process and crate that places real orders and shows the full book, symbol configuration, a cursor-following `/events` tape and labelled demo estimates of the order-system freeze plus maker/taker fee settlement, with a demo-only linear perpetual/leverage overlay (the real perpetual/position design is [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md)); reuses the console theme.
 - **Health and readiness probes**: `/health` reports the gRPC listener, Raft core and WAL/state-machine frontier; `/ready` additionally requires a known leader, and `/pretrade/status` reports symbol/provisioning readiness reasons, making them suitable for orchestrators and pre-trade gates.
 
 **☸️ Kubernetes fleet control (production shape)**
@@ -526,6 +558,10 @@ reconcile/rollout counters. Installation, verification and the other views are i
 - [Market-data on Kubernetes](./docs/AERON_K8S_MESSAGE_BUS.md) — market-data message bus, multicast constraints and scale-out profiles.
 - [Lab observability](./docs/OBSERVABILITY.md) — metrics-server for HPA CPU, Prometheus bridge, operator metrics, alerts, Grafana dashboard and Loki log shipping.
 - [Ledger service](./ledger/README.md) — Raft-replicated in-memory asset ledger, gRPC API, snapshots and tests.
+- [Perpetual ledger](./perp_ledger/README.md) — separate Raft perpetual-ledger foundation; next priority is the dispatcher/ingestor, funding and liquidation.
+- [Perpetual design](./docs/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and the open decisions.
+- [Perpetual scale audit](./docs/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
+- [Perpetual industry notes](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
 - [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
 - [In-memory asset design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
 - [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
@@ -541,6 +577,7 @@ cargo test --manifest-path k8s_control_plane/Cargo.toml --locked
 cargo test --manifest-path market_data_system/Cargo.toml --locked
 cargo test --manifest-path order_system/Cargo.toml --locked
 cargo test --manifest-path ledger/Cargo.toml
+cargo test --manifest-path perp_ledger/Cargo.toml --locked
 ```
 
 ## 📬 Contact and credits

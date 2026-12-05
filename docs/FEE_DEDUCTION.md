@@ -221,7 +221,8 @@ Derivatives add cash flows and risk state that this engine does not implement:
 
 Those belong to the gateway, risk and clearing layers. The matching engine can still own
 price-time matching and report gross fills and fees, but it must not claim to settle margin or
-calculate liquidation prices.
+calculate liquidation prices. The proposed integration and the open margin/funding/liquidation
+decisions are in [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md).
 
 ## 4. Baseline this design replaced
 

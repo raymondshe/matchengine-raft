@@ -1198,6 +1198,9 @@ mod tests {
             engine_members: Vec::new(),
             ledger_addr: None,
             ledger_target: None,
+            perp_ledger_addr: None,
+            perp_instrument: None,
+            perp_target: None,
             order_entry: Some(OrderEntryMode::Inline),
         }];
         let app = web::Data::new(DemoApp::new_with_config(

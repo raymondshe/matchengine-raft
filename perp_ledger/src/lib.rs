@@ -1,0 +1,63 @@
+//! Matchengine perpetual ledger service.
+//!
+//! The perp ledger owns perp collateral (USDT), positions, perp order
+//! intents/outbox, mark checkpoints and — in later slices — funding,
+//! liquidation and insurance. It is a separate Raft group from the spot ledger
+//! (wire/snapshot v1) and the spot ledger is untouched.
+//!
+//! The first slice is the foundation: instruments, collateral accounts/holds,
+//! idempotent bridge credit/debit, perp intents + submit/cancel outbox, ordered
+//! engine-event apply with a basic linear position update, mark checkpoints,
+//! snapshots and the gRPC/Raft harness.
+//!
+//! Mark rules: a live mark is an off-ledger risk observation. Normal
+//! placements/fills carry no mark; only a future risk/trigger decision carries
+//! the mark it used. `SetMarkCheckpoint` is an optional read/backstop record,
+//! not a tick stream.
+
+pub mod api;
+pub mod client;
+pub mod network;
+pub mod state;
+pub mod store;
+pub mod submit;
+pub mod types;
+pub mod wire;
+
+use openraft::BasicNode;
+
+pub use crate::types::PerpCommand;
+pub use crate::types::PerpOutcome;
+pub use crate::types::PerpResponse;
+
+openraft::declare_raft_types!(
+    /// OpenRaft type configuration for the perpetual ledger.
+    pub PerpTypeConfig:
+        D = PerpCommand,
+        R = PerpResponse,
+        Node = BasicNode,
+);
+
+pub type PerpNodeId = u64;
+pub type PerpRaft = openraft::Raft<PerpTypeConfig, crate::store::state_machine::PerpStateMachine>;
+pub type PerpLogStore = matchengine_raft::store::LogStore<PerpTypeConfig>;
+
+/// The shared Raft/API/store plumbing retains the `Ledger*` names internally.
+/// These aliases keep the perp crate's public surface explicit while a later
+/// mechanical rename removes the legacy names.
+pub type LedgerTypeConfig = PerpTypeConfig;
+pub type LedgerRaft = PerpRaft;
+pub type LedgerLogStore = PerpLogStore;
+
+pub use crate::state::PerpState;
+pub use crate::store::state_machine::PerpStateMachine;
+pub use crate::types::PerpCommand as Command;
+pub use crate::types::PerpOutcome as Outcome;
+pub use crate::types::PerpResponse as Response;
+
+// Compatibility aliases used by the copied gRPC/API plumbing.
+pub use crate::state::PerpState as LedgerState;
+pub use crate::store::state_machine::PerpStateMachine as LedgerStateMachine;
+pub use crate::types::PerpCommand as LedgerCommand;
+pub use crate::types::PerpOutcome as LedgerOutcome;
+pub use crate::types::PerpResponse as LedgerResponse;

@@ -2299,6 +2299,9 @@ struct OrderSystemTargetResolved {
     engine_members: Vec<(u64, String)>,
     ledger_addr: Option<String>,
     ledger_target: Option<u64>,
+    perp_ledger_addr: Option<String>,
+    perp_instrument: Option<u32>,
+    perp_target: Option<u64>,
 }
 
 struct OrderSystemCtx<'a> {
@@ -2367,6 +2370,15 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
             }
             if let Some(id) = target.ledger_target {
                 entry["ledgerTarget"] = json!(id);
+            }
+            if let Some(addr) = &target.perp_ledger_addr {
+                entry["perpLedgerAddr"] = json!(addr);
+            }
+            if let Some(id) = target.perp_instrument {
+                entry["perpInstrument"] = json!(id);
+            }
+            if let Some(id) = target.perp_target {
+                entry["perpTarget"] = json!(id);
             }
             entry
         })
@@ -2724,11 +2736,38 @@ pub fn render_order_system(
                 "order_system_ledger",
                 name,
                 format!(
-                    "target {} uses ledger enforcement with a non-spot product",
+                    "target {} uses spot ledgerAddr with a non-spot product",
                     target.symbol
                 ),
             ));
         }
+        if target.perp_ledger_addr.is_some() && target.product != OrderSystemProduct::Perpetual {
+            return Err(market_data_error(
+                "order_system_ledger",
+                name,
+                format!(
+                    "target {} uses perpLedgerAddr with a non-perpetual product",
+                    target.symbol
+                ),
+            ));
+        }
+        let perp_ledger_addr = target
+            .perp_ledger_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_string);
+        if target.perp_ledger_addr.is_some() && perp_ledger_addr.is_none() {
+            return Err(market_data_error(
+                "order_system_ledger",
+                name,
+                format!("target {} has an empty perpLedgerAddr", target.symbol),
+            ));
+        }
+        let perp_instrument = target
+            .perp_instrument
+            .or(perp_ledger_addr.as_ref().map(|_| 1));
+        let perp_target = target.perp_target.or(perp_ledger_addr.as_ref().map(|_| 1));
         let symbol = catalog.symbols.get(&target.symbol).ok_or_else(|| {
             market_data_error(
                 "order_system_symbol",
@@ -2807,6 +2846,9 @@ pub fn render_order_system(
             engine_members,
             ledger_addr: target.ledger_addr.clone(),
             ledger_target: target.ledger_target,
+            perp_ledger_addr,
+            perp_instrument,
+            perp_target,
         });
     }
     if targets.is_empty() {
@@ -2821,12 +2863,17 @@ pub fn render_order_system(
             .spec
             .targets
             .iter()
-            .any(|target| target.ledger_addr.is_none() || target.ledger_target.is_none())
+            .any(|target| match target.product {
+                OrderSystemProduct::Spot => {
+                    target.ledger_addr.is_none() || target.ledger_target.is_none()
+                }
+                OrderSystemProduct::Perpetual => target.perp_ledger_addr.is_none(),
+            })
     {
         return Err(market_data_error(
             "order_system_ledger_required",
             name,
-            "spec.requireLedger is true; every target needs ledgerAddr and ledgerTarget",
+            "spec.requireLedger is true; spot targets need ledgerAddr/ledgerTarget and perpetual targets need perpLedgerAddr",
         ));
     }
     let namespace = namespace
@@ -5345,6 +5392,9 @@ mod tests {
                     product: Default::default(),
                     ledger_addr: None,
                     ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -5368,6 +5418,72 @@ mod tests {
                     .any(|issue| issue.code == "order_system_ledger_required"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn order_system_renders_a_perpetual_ledger_target() {
+        use crate::model::{
+            OrderSystem, OrderSystemProduct, OrderSystemShard, OrderSystemSpec, OrderSystemTarget,
+        };
+        let mut catalog = demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:test".to_string(),
+                replicas: 1,
+                autoscaling: Default::default(),
+                port: 24300,
+                require_ledger: true,
+                targets: vec![OrderSystemTarget {
+                    symbol: "btcusdt".to_string(),
+                    label: "BTC/USDT Perp".to_string(),
+                    product: OrderSystemProduct::Perpetual,
+                    ledger_addr: None,
+                    ledger_target: None,
+                    perp_ledger_addr: Some(
+                        "perp-ledger.match-eu-1.svc.cluster.local:7200".to_string(),
+                    ),
+                    perp_instrument: Some(7),
+                    perp_target: Some(3),
+                }],
+                shards: vec![OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 9,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let objects = render_order_system(&catalog, "orders", None).unwrap();
+        let config = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["data"].get("targets.json").is_some()
+            })
+            .expect("targets ConfigMap");
+        let targets: Value =
+            serde_json::from_str(config["data"]["targets.json"].as_str().unwrap()).unwrap();
+        let target = targets["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["id"] == "btcusdt")
+            .expect("perp target");
+        assert_eq!(target["product"], "perpetual");
+        assert_eq!(
+            target["perpLedgerAddr"],
+            "perp-ledger.match-eu-1.svc.cluster.local:7200"
+        );
+        assert_eq!(target["perpInstrument"], 7);
+        assert_eq!(target["perpTarget"], 3);
+        assert!(target.get("ledgerAddr").is_none());
     }
 
     #[test]
@@ -5396,6 +5512,9 @@ mod tests {
                     product: Default::default(),
                     ledger_addr: None,
                     ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -5449,6 +5568,9 @@ mod tests {
                         product: Default::default(),
                         ledger_addr: None,
                         ledger_target: None,
+                        perp_ledger_addr: None,
+                        perp_instrument: None,
+                        perp_target: None,
                     },
                     OrderSystemTarget {
                         symbol: "btcusdt".to_string(),
@@ -5456,6 +5578,9 @@ mod tests {
                         product: Default::default(),
                         ledger_addr: Some("ledger.match-eu-1.svc.cluster.local:7000".to_string()),
                         ledger_target: Some(11),
+                        perp_ledger_addr: None,
+                        perp_instrument: None,
+                        perp_target: None,
                     },
                 ],
                 shards: vec![

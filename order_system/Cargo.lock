@@ -1667,6 +1667,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchengine-perp-ledger"
+version = "0.0.16"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "blake3",
+ "clap",
+ "crc32fast",
+ "futures",
+ "matchengine-raft",
+ "openraft",
+ "openraft-legacy",
+ "openraft-rt",
+ "openraft-rt-tokio",
+ "postcard",
+ "prost",
+ "protoc-bin-vendored",
+ "reqwest",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "matchengine-raft"
 version = "0.0.16"
 dependencies = [
@@ -1709,6 +1742,7 @@ dependencies = [
  "env_logger",
  "futures",
  "matchengine-ledger",
+ "matchengine-perp-ledger",
  "matchengine-raft",
  "openraft",
  "postcard",

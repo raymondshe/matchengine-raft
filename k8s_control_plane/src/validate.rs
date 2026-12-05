@@ -769,12 +769,19 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
                 .spec
                 .targets
                 .iter()
-                .any(|target| target.ledger_addr.is_none() || target.ledger_target.is_none())
+                .any(|target| match target.product {
+                    crate::model::OrderSystemProduct::Spot => {
+                        target.ledger_addr.is_none() || target.ledger_target.is_none()
+                    }
+                    crate::model::OrderSystemProduct::Perpetual => {
+                        target.perp_ledger_addr.is_none()
+                    }
+                })
         {
             report.error(
                 "order_system_ledger_required",
                 object,
-                "requireLedger is true; every target needs ledgerAddr and ledgerTarget",
+                "requireLedger is true; spot targets need ledgerAddr/ledgerTarget and perpetual targets need perpLedgerAddr",
             );
         }
         if system.spec.replicas == 0 {
@@ -1798,6 +1805,9 @@ mod tests {
                     product: Default::default(),
                     ledger_addr: None,
                     ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
                 }],
                 shards: Vec::new(),
                 ingress: String::new(),
@@ -1846,6 +1856,9 @@ mod tests {
                     product: Default::default(),
                     ledger_addr: None,
                     ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),

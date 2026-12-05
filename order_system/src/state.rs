@@ -51,10 +51,11 @@ use crate::freeze::validate_leverage;
 use crate::ledger_flow::AssetBalance;
 use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
+use crate::perp_flow::PerpEnforcement;
 
 pub const MAX_STATE_ORDERS: usize = 200;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
-pub const SCHEMA_VERSION: u8 = 2;
+pub const SCHEMA_VERSION: u8 = 3;
 /// Default BFF wait after a ledger intent. `0` returns as soon as
 /// `PlaceIntent`/`CancelIntent`/`AmendIntent` is durable: placement is the
 /// reservation, and the dispatcher's engine write plus settlement is
@@ -114,6 +115,16 @@ pub struct TargetSpec {
     /// inline engine write.
     #[serde(default)]
     pub order_entry: Option<OrderEntryMode>,
+    /// Perp-ledger API address for a perpetual target. Spot targets use
+    /// `ledgerAddr`; a single BFF process can carry both.
+    #[serde(default)]
+    pub perp_ledger_addr: Option<String>,
+    /// Replicated perp instrument id. Defaults to 1 for the demo.
+    #[serde(default)]
+    pub perp_instrument: Option<u32>,
+    /// Perp-ledger engine target id. Defaults to the target's ledger id.
+    #[serde(default)]
+    pub perp_target: Option<u64>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -220,6 +231,9 @@ pub struct EngineBackend {
     order_wait: Duration,
     client: EngineGrpcClient,
     ledger: Option<LedgerEnforcement>,
+    /// Perp ledger enforcement for a perpetual target. A spot target keeps
+    /// this `None`; one BFF can carry both kinds of target.
+    perp: Option<PerpEnforcement>,
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
     /// that backend's sequence. The engine has no leverage field.
     leverages: Mutex<HashMap<u64, u32>>,
@@ -264,10 +278,20 @@ impl EngineBackend {
         } else {
             None
         };
+        let perp = if target.product == Product::Perpetual {
+            target.perp_ledger_addr.as_deref().map(|addr| {
+                let perp_target = target.perp_target.unwrap_or(ledger_target);
+                let instrument = target.perp_instrument.unwrap_or(1);
+                PerpEnforcement::new(addr, perp_target, instrument, target.engine_id)
+                    .expect("perp ledger endpoint address is valid")
+            })
+        } else {
+            None
+        };
         let order_entry = target
             .order_entry
             .unwrap_or(default_mode)
-            .resolve(ledger.is_some());
+            .resolve(ledger.is_some() || perp.is_some());
         let members: Vec<(u64, String)> = target
             .engine_members
             .into_iter()
@@ -290,6 +314,7 @@ impl EngineBackend {
             order_wait,
             client,
             ledger,
+            perp,
             leverages: Mutex::new(HashMap::new()),
             book_cache: AsyncMutex::new(None),
             state_cache: AsyncMutex::new(HashMap::new()),
@@ -305,6 +330,9 @@ impl EngineBackend {
             engine_id: self.engine_id,
             http_addr: self.http_addr.clone(),
             ledger_target: self.ledger_target,
+            perp_ledger: self.perp.is_some(),
+            perp_instrument: self.perp.as_ref().map(PerpEnforcement::instrument_id),
+            perp_target: self.perp.as_ref().map(PerpEnforcement::target),
             order_entry: self.order_entry,
             order_wait_ms: self.order_wait.as_millis() as u64,
         }
@@ -467,6 +495,24 @@ impl EngineBackend {
     /// ledger returns `ledger: false`; the desk never presents its demo freeze
     /// estimate as a real balance. Non-enforced targets skip the engine read.
     async fn assets(&self, user_id: u64) -> Result<AssetsState, ApiError> {
+        if let Some(perp) = &self.perp {
+            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+            let view = perp.account(user_id, asset).await?;
+            return Ok(AssetsState {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                user_id,
+                enforced: true,
+                ledger: true,
+                source_target: self.id.clone(),
+                balances: vec![AssetBalance {
+                    asset: symbol.quote_asset.code.clone(),
+                    free: view.available,
+                    locked: view.held,
+                }],
+            });
+        }
         let Some(ledger) = &self.ledger else {
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
@@ -489,6 +535,26 @@ impl EngineBackend {
             source_target: self.id.clone(),
             balances,
         })
+    }
+
+    /// Per-user perp collateral/positions/mark for the state response. Spot
+    /// targets return `None`; a perpetual target with no perp ledger configured
+    /// also returns `None`.
+    async fn perp_view(&self, user_id: u64) -> Result<Option<PerpStateView>, ApiError> {
+        let Some(perp) = &self.perp else {
+            return Ok(None);
+        };
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
+        let account = perp.account(user_id, asset).await?;
+        let positions = perp.positions(user_id).await?;
+        let mark = perp.mark().await?;
+        Ok(Some(PerpStateView {
+            instrument: perp.instrument_id(),
+            account,
+            positions,
+            mark,
+        }))
     }
 
     /// Reads ledger balances for an arbitrary symbol through this backend's
@@ -674,6 +740,9 @@ impl EngineBackend {
     }
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        if self.perp.is_some() {
+            return self.place_perp(ticket).await;
+        }
         if self.ledger.is_some() {
             return self.place_ledger(ticket).await;
         }
@@ -701,6 +770,11 @@ impl EngineBackend {
         &self,
         tickets: Vec<PlaceTicket>,
     ) -> Result<PlaceBatchOutcome, ApiError> {
+        if self.perp.is_some() {
+            return Err(ApiError::bad_request(
+                "perp batch placement is not supported yet; submit single orders",
+            ));
+        }
         if self.ledger.is_none() {
             return Err(ApiError::bad_request(
                 "batch placement requires ledger enforcement",
@@ -998,6 +1072,133 @@ impl EngineBackend {
             results,
             bind_error,
         })
+    }
+
+    /// Perp placement: reserve margin on the perp ledger, perform the engine
+    /// write inline, then bind or reject the durable intent. The perp outbox
+    /// remains the recovery path when a dispatcher is deployed later.
+    async fn place_perp(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let Some(spec) = perp.instrument().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_instrument_missing",
+                format!(
+                    "perp instrument {} is not configured on the ledger",
+                    perp.instrument_id()
+                ),
+            ));
+        };
+        if spec.target != perp.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_target_mismatch",
+                format!(
+                    "perp instrument {} targets {} but the BFF is configured for {}",
+                    perp.instrument_id(),
+                    spec.target,
+                    perp.target()
+                ),
+            ));
+        }
+        let leverage = ticket.leverage.unwrap_or(1);
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        validate_product(&symbol, Product::Perpetual, leverage)?;
+        let order = ticket.build_order(symbol.symbol_id)?;
+        let fallback_price = if Self::needs_market_reference(&order) {
+            self.market_reference_price(&order, &symbol).await?
+        } else {
+            None
+        };
+        let economics = estimate_ticket_economics(
+            &order,
+            &symbol,
+            fallback_price,
+            Product::Perpetual,
+            leverage,
+        )
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "perp placement needs a reference price and sufficient ticket data",
+            )
+        })?;
+        let intent = perp
+            .place_intent(
+                ticket.user_id,
+                ticket.client_order_id.as_deref(),
+                &order,
+                &economics,
+                leverage,
+            )
+            .await?;
+
+        // Idempotent retry: the durable intent already exists. Never write the
+        // engine twice for the same client key.
+        if intent.state != matchengine_perp_ledger::types::OrderState::PendingSubmit {
+            return Ok(PlaceOutcome::Pending(PendingOrder {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                product: self.product,
+                intent_id: intent.order_id.to_string(),
+                state: intent.state.as_str().to_string(),
+                engine_sequence: None,
+                status_url: format!("/demo/api/orders/{}?target={}", intent.order_id, self.id),
+                message: "the perp intent already exists; poll its status".to_string(),
+            }));
+        }
+
+        let result = self
+            .write(MatchEngineRequest::Place {
+                order,
+                client_order_id: Some(format!("perp-intent:{}", intent.order_id)),
+            })
+            .await;
+        match result {
+            Ok(mut result) => {
+                result.intent_id = Some(intent.order_id.to_string());
+                let rejected = result.sequence.is_some_and(|sequence| {
+                    result.events.iter().any(|event| {
+                        event.kind == MatchEventKind::Rejected && event.order_sequence == sequence
+                    })
+                });
+                let terminal = result
+                    .sequence
+                    .and_then(|sequence| terminal_without_fill(&result.events, sequence));
+                if result.error.is_some() || rejected || result.sequence.is_none() {
+                    if let Err(error) = perp.reject(intent.order_id).await {
+                        result.error = Some(error.message);
+                    }
+                    if rejected {
+                        result.state = Some("rejected".to_string());
+                    }
+                } else if let Some(sequence) = result.sequence {
+                    if let Err(error) = perp.bind(intent.order_id, sequence).await {
+                        // The engine order exists; keep the intent pending for
+                        // the future dispatcher/reconciliation path.
+                        result.state = Some("bind_pending".to_string());
+                        result.error = Some(error.message);
+                    } else if let Some(kind) = terminal {
+                        let _ = perp.cancel_order(intent.order_id).await;
+                        result.state = Some(
+                            match kind {
+                                MatchEventKind::Cancelled => "cancelled",
+                                MatchEventKind::Expired => "expired",
+                                _ => "terminal",
+                            }
+                            .to_string(),
+                        );
+                        self.take_leverage(sequence);
+                    } else {
+                        self.remember_leverage(Some(sequence), leverage);
+                    }
+                }
+                Ok(PlaceOutcome::Accepted(result))
+            }
+            Err(error) => {
+                let _ = perp.reject(intent.order_id).await;
+                Err(error)
+            }
+        }
     }
 
     async fn place_ledger(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
@@ -1319,6 +1520,28 @@ impl EngineBackend {
     }
 
     pub async fn order_status(&self, intent_id: u128) -> Result<OrderStatusResponse, ApiError> {
+        if let Some(perp) = &self.perp {
+            let view = perp.order(intent_id).await?.ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no perp intent for {intent_id}"),
+                )
+            })?;
+            return Ok(OrderStatusResponse {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                product: self.product,
+                intent_id: view.order.id.to_string(),
+                state: view.order.state.as_str().to_string(),
+                engine_sequence: view.order.engine_sequence,
+                cancel_pending: view.order.cancel_pending,
+                amend_pending: false,
+                submit: view.submit.as_str().to_string(),
+                cancel: view.cancel.map(|state| state.as_str().to_string()),
+                amend: None,
+            });
+        }
         let ledger = self.ledger.as_ref().ok_or_else(|| {
             ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -1411,6 +1634,9 @@ impl EngineBackend {
     }
 
     pub async fn cancel(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
+        if self.perp.is_some() {
+            return self.cancel_perp(request).await;
+        }
         let sequence = request.sequence;
         self.ensure_order_owner(sequence, request.user_id).await?;
         let mut order = Order::new(request.side, request.price, Fixed::ZERO, sequence);
@@ -1486,6 +1712,60 @@ impl EngineBackend {
         Ok(result)
     }
 
+    /// Perp cancel: record the cancel intent, perform the engine cancel inline,
+    /// then finish the perp intent. The engine event ingestor remains the
+    /// authoritative fill/terminal path.
+    async fn cancel_perp(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let view = perp
+            .order_by_sequence(request.sequence)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no perp order for sequence {}", request.sequence),
+                )
+            })?;
+        if view.order.user != request.user_id {
+            return Err(ApiError::conflict(
+                "not_order_owner",
+                format!(
+                    "order {} belongs to user {}",
+                    request.sequence, view.order.user
+                ),
+            ));
+        }
+        if view.order.state.is_terminal() {
+            return Err(ApiError::conflict(
+                "order_terminal",
+                format!("order {} is already terminal", request.sequence),
+            ));
+        }
+        perp.cancel_intent(view.order.id).await?;
+        let mut order = Order::new(
+            match view.order.side {
+                matchengine_perp_ledger::types::OrderSide::Buy => OrderSide::Buy,
+                matchengine_perp_ledger::types::OrderSide::Sell => OrderSide::Sell,
+            },
+            view.order.price,
+            Fixed::ZERO,
+            request.sequence,
+        );
+        order.symbol_id = self.symbol_id().await?;
+        let result = self
+            .write(MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(engine_cancel_key(&order, view.order.id)),
+            })
+            .await?;
+        if result.error.is_none() {
+            perp.cancel_order(view.order.id).await?;
+            self.take_leverage(request.sequence);
+        }
+        Ok(result)
+    }
+
     /// Records several cancels in one ledger batch. Ledger mode returns a
     /// pending result per order; the dispatcher performs the engine cancels and
     /// the ingestor applies the terminal events.
@@ -1546,6 +1826,11 @@ impl EngineBackend {
     }
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
+        if self.perp.is_some() {
+            return Err(ApiError::bad_request(
+                "perp amend is not implemented yet; cancel and replace the order",
+            ));
+        }
         let old_sequence = request.sequence;
         self.ensure_order_owner(old_sequence, request.user_id)
             .await?;
@@ -1852,8 +2137,9 @@ impl DemoApp {
         &self.targets
     }
 
-    /// Resolves a Binance `symbol` (for example `BTCUSDT` or `btc/usdt`) to
-    /// the configured target id. The demo target id is the symbol name.
+    /// Resolves a Binance spot `symbol` (for example `BTCUSDT` or `btc/usdt`)
+    /// to the configured spot target id. The `/api/v3` surface is spot-only;
+    /// perpetual entry uses `/demo/api` targets.
     pub(crate) fn backend_by_symbol(&self, symbol: &str) -> Result<&EngineBackend, ApiError> {
         let normalized = normalize_symbol(symbol);
         if normalized.is_empty() {
@@ -1865,6 +2151,7 @@ impl DemoApp {
         }
         self.targets
             .iter()
+            .filter(|target| target.product == Product::Spot)
             .find(|target| {
                 normalize_symbol(&target.id) == normalized
                     || normalize_symbol(&target.label) == normalized
@@ -1922,6 +2209,7 @@ impl DemoApp {
             freeze: state.freeze,
             events: state.events,
             market_data: state.market_data,
+            perp: backend.perp_view(user_id.unwrap_or(0)).await?,
         })
     }
 
@@ -2410,6 +2698,15 @@ pub struct StateResponse {
     pub freeze: FreezeState,
     pub events: EventsState,
     pub market_data: MarketDataState,
+    pub perp: Option<PerpStateView>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PerpStateView {
+    pub instrument: u32,
+    pub account: matchengine_perp_ledger::types::AccountView,
+    pub positions: Vec<matchengine_perp_ledger::types::PositionView>,
+    pub mark: Option<matchengine_perp_ledger::types::MarkPoint>,
 }
 
 /// The terminal's ledger-backed balance view for one user and target. A
@@ -2442,6 +2739,9 @@ pub struct BackendInfo {
     pub engine_id: u64,
     pub http_addr: String,
     pub ledger_target: u64,
+    pub perp_ledger: bool,
+    pub perp_instrument: Option<u32>,
+    pub perp_target: Option<u64>,
     pub order_entry: OrderEntryMode,
     pub order_wait_ms: u64,
 }
@@ -2771,6 +3071,9 @@ mod tests {
             engine_members: Vec::new(),
             ledger_addr: None,
             ledger_target: None,
+            perp_ledger_addr: None,
+            perp_instrument: None,
+            perp_target: None,
             order_entry: None,
         }
     }

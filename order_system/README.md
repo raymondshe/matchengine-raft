@@ -18,6 +18,12 @@ The demo has two pieces:
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
   console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 
+**Next priority: perpetual.** The BFF is already dual-ledger: a spot target uses `ledgerAddr`,
+a perpetual target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
+The next product slice is the standalone perp dispatcher + event ingestor, followed by the
+position/margin core, the spot↔perp wallet bridge, the index/mark service, funding/liquidation/ADL
+and the perp terminal/control-plane flow.
+
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses
 `fee_asset_policy = received` while the linear Perpetual BTC/USDT uses `quote`, so the two cannot
@@ -75,6 +81,10 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 - `--engine-id`: that node's Raft id.
 - `--perp-engine`: optional HTTP/member address of a **second** engine for the legacy Perpetual target.
 - `--perp-engine-id`: the perpetual node's Raft id (default 1).
+- `--perp-ledger-addr`: optional perp-ledger API address for the legacy Perpetual target. When set,
+  the BFF reserves perp margin through the perp ledger instead of using the demo-only overlay.
+- `--perp-instrument`: replicated perp instrument id (default 1).
+- `--perp-target`: perp-ledger engine target id; defaults to the spot `--ledger-target` when set.
 - `--ledger-addr`: optional ledger API address. When set on a spot target, the BFF uses ledger-only
   order entry by default: it creates the intent and returns `202` with the intent status URL; the
   ledger dispatcher performs the engine write asynchronously. `--ledger-target` sets the stable
@@ -96,7 +106,9 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 {"targets":[
   {"id":"gbpusd","label":"GBP/USD","engine":"127.0.0.1:21002","engineId":1,"product":"spot",
    "ledgerAddr":"127.0.0.1:27000","ledgerTarget":11},
-  {"id":"btcusdt","label":"BTC/USDT","engine":"127.0.0.1:21001","engineId":1,"product":"spot"}
+  {"id":"btcusdt","label":"BTC/USDT","engine":"127.0.0.1:21001","engineId":1,"product":"spot"},
+  {"id":"perp-btcusdt","label":"BTC/USDT Perp","engine":"127.0.0.1:21003","engineId":1,
+   "product":"perpetual","perpLedgerAddr":"127.0.0.1:27200","perpInstrument":1,"perpTarget":1}
 ]}
 ```
 
@@ -151,8 +163,16 @@ reference; when that side is empty it falls back to the last trade, and without 
 estimate and a reason. A limit ticket never borrows a reference price. Every figure is labelled a
 demo estimate — it is not engine state and the engine never enforces it.
 
-**Perpetual overlay.** The **Perpetual** product is a demo-only linear quote-margined overlay that
-runs against the second engine's own book (BTC/USDT in `scripts/demo-pair.sh`). Buy opens a long,
+**Perpetual.** A Perpetual target points at its own engine/book (BTC/USDT in
+`scripts/demo-pair.sh`). It has two modes:
+
+- **demo overlay** when `perpLedgerAddr` is absent: the BFF only estimates linear quote-margined
+  margin and tracks leverage in process memory;
+- **perp-ledger enforced** when `perpLedgerAddr` is present: the BFF reserves perp margin through
+  `PlacePerpIntent`, binds the engine sequence, and exposes the perp collateral account and
+  positions. The spot ledger is not involved.
+
+The overlay math is: Buy opens a long,
 sell opens a short, and leverage is an integer `1..=100` (default 10). The preview and order detail
 show:
 
@@ -167,12 +187,15 @@ A perpetual backend requires `fee_asset_policy = quote`; on a `received`/`base` 
 shows a reason and the write returns `400` before Raft. That is why the pair script configures Spot
 EUR/USD as `received` but Perpetual BTC/USDT as `quote`. Resting perp orders use maker economics;
 the ticket preview uses the worse of maker/taker. The perpetual engine still matches an ordinary
-cash order for its configured symbol — it has no product, leverage or margin field, and the demo
-tracks no position, PnL, funding, liquidation, maintenance margin or contract multiplier. No spot
-delivery legs are shown for a perpetual. Product/leverage tags live in demo-process memory keyed by
-the backend's order sequence, so they survive a page reload but not a demo restart; after that,
-still-resting perp orders display as Perpetual with unknown leverage and no estimate. See
-[`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy.
+cash order for its configured symbol — it has no product, leverage or margin field. In enforced
+mode the perp ledger owns the isolated margin hold, perp account and position state; the demo
+no longer treats margin as a purely local estimate. The BFF reads positions and the mark from the
+perp ledger; engine fills update them through the perp event ingestor, which is the next slice (the
+BFF currently performs placement/cancel and reads the durable account/order state). Funding,
+liquidation/ADL and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
+keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
+[`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
+[`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.
 
 ## 🧾 Ledger service
 
@@ -213,12 +236,14 @@ older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the le
 `ledgerAddr` is set; the inline path exists only for a controlled rollback. The handoff contract and
 failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWNERSHIP.md).
 
-The standalone dispatcher and the inline migration fallback are implemented; the replicated
+The standalone spot dispatcher and the inline migration fallback are implemented; the replicated
 claim/lease is in snapshot v6. A separate clearing policy service and the PostgreSQL projector
-remain. Perpetual remains a
-synthetic demo overlay and is not enforced by the spot ledger; enforcement currently requires
-base-volume spot orders and a Received/Quote fee policy (a Base-policy sell holds quote collateral,
-which the current spot intent model does not represent). Deposits are an admin/custody
+remain. **One BFF process can serve both ledgers:** spot targets use `ledgerAddr` and perpetual
+targets use `perpLedgerAddr`. Perp placement currently performs the engine write inline after the
+durable `PlacePerpIntent` and then binds/rejects it; the standalone perp dispatcher and the perp
+event ingestor are the next slice. The spot and perp ledgers keep independent wire/snapshot
+versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
+Base-policy sell holds quote collateral, which the current spot intent model does not represent). Deposits are an admin/custody
 operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
 must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor;
 `scripts/cancel-engine-orders.py` clears a pre-intent book before a target starts at the engine

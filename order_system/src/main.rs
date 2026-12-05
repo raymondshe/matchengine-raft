@@ -3,10 +3,13 @@ mod engine_grpc;
 mod exchange_api;
 mod freeze;
 mod ledger_flow;
+mod perp_flow;
 mod state;
 
 #[cfg(test)]
 mod ledger_order_entry_test;
+#[cfg(test)]
+mod perp_order_entry_test;
 
 use std::fs;
 use std::path::PathBuf;
@@ -59,11 +62,24 @@ struct Opt {
     #[arg(long, default_value_t = 1)]
     perp_engine_id: u64,
 
-    /// Ledger API address (`host:port` or an `http://` URI). When set, spot
-    /// orders reserve funds before the engine write; only the legacy spot
+    /// Spot ledger API address (`host:port` or an `http://` URI). When set,
+    /// spot orders reserve funds before the engine write; only the legacy spot
     /// target uses this flag.
     #[arg(long, env = "LEDGER_ADDR")]
     ledger_addr: Option<String>,
+
+    /// Perp ledger API address for the legacy perpetual target. A single BFF
+    /// can serve the spot and perp ledgers at the same time.
+    #[arg(long, env = "PERP_LEDGER_ADDR")]
+    perp_ledger_addr: Option<String>,
+
+    /// Replicated perp instrument id for the legacy perpetual target.
+    #[arg(long, default_value_t = 1)]
+    perp_instrument: u32,
+
+    /// Perp-ledger engine target id for the legacy perpetual target.
+    #[arg(long)]
+    perp_target: Option<u64>,
 
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
@@ -127,9 +143,12 @@ async fn main() -> anyhow::Result<()> {
             engine_id: opt.engine_id,
             product: Product::Spot,
             engine_members: Vec::new(),
-            ledger_addr: opt.ledger_addr,
+            ledger_addr: opt.ledger_addr.clone(),
             ledger_target: opt.ledger_target,
             order_entry: None,
+            perp_ledger_addr: None,
+            perp_instrument: None,
+            perp_target: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -142,6 +161,9 @@ async fn main() -> anyhow::Result<()> {
                 ledger_addr: None,
                 ledger_target: None,
                 order_entry: None,
+                perp_ledger_addr: opt.perp_ledger_addr.clone(),
+                perp_instrument: Some(opt.perp_instrument),
+                perp_target: opt.perp_target.or(opt.ledger_target),
             });
         }
         targets
@@ -156,6 +178,22 @@ async fn main() -> anyhow::Result<()> {
         }
         if target.engine.trim().is_empty() {
             anyhow::bail!("target {} needs a non-empty engine address", target.id);
+        }
+        if target.product == crate::freeze::Product::Spot && target.perp_ledger_addr.is_some() {
+            anyhow::bail!("target {} sets perpLedgerAddr on a spot target", target.id);
+        }
+        if target.product == crate::freeze::Product::Perpetual && target.ledger_addr.is_some() {
+            anyhow::bail!(
+                "target {} sets spot ledgerAddr on a perpetual target",
+                target.id
+            );
+        }
+        if target
+            .perp_ledger_addr
+            .as_deref()
+            .is_some_and(|addr| addr.trim().is_empty())
+        {
+            anyhow::bail!("target {} has an empty perpLedgerAddr", target.id);
         }
     }
     let app = state::DemoApp::new_with_config(

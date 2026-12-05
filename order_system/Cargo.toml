@@ -14,6 +14,7 @@ env_logger = "0.11.11"
 futures = "0.3"
 matchengine-raft = { path = "../match_engine" }
 matchengine-ledger = { path = "../ledger" }
+matchengine-perp-ledger = { path = "../perp_ledger" }
 blake3 = "1"
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 serde = { version = "1", features = ["derive"] }

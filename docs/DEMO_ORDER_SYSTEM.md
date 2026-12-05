@@ -67,9 +67,14 @@ recovery worker cannot apply the same operation twice. The ledger ingestor ignor
 for an already-terminal order and keeps an order open when the engine rejects a cancel/amend, so a
 duplicate or stale request cannot close a live order. A pre-intent book must still be cleared before
 a target starts at the engine tail (`scripts/cancel-engine-orders.py`). The
-`OrderSystem` CR sets `spec.requireLedger: true` so every target must carry
-`ledgerAddr`/`ledgerTarget`. Perpetual remains a synthetic demo overlay and is not enforced by the
-spot ledger.
+`OrderSystem` CR sets `spec.requireLedger: true`; spot targets then need
+`ledgerAddr`/`ledgerTarget`, while perpetual targets need `perpLedgerAddr` (with optional
+`perpInstrument`/`perpTarget`, default 1). One BFF process can carry both target kinds at the same
+time. A perpetual target without `perpLedgerAddr` remains the legacy synthetic demo overlay; with it,
+the BFF reserves isolated perp margin through `PlacePerpIntent`, performs the engine write inline,
+then binds/rejects the intent, and exposes the perp account/positions/mark through `/demo/api/state`
+and `/demo/api/assets`. The standalone perp dispatcher and event ingestor are the next slice, so
+engine fills do not yet update perp positions in this demo path.
 
 The design reuses the operational console's architecture:
 
@@ -118,6 +123,9 @@ The design reuses the operational console's architecture:
 - Contract multipliers, inverse/coin-margined contracts, third-asset margin, funding payments,
   maintenance margin, liquidation and cross/isolated position management. Only a linear
   quote-margined perpetual with a zero maintenance buffer is modelled.
+The design for the real perpetual/position system — linear isolated v1, position/margin ledger,
+mark price, funding, liquidation and the open decisions — is
+[`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md).
 - Multi-symbol trading inside one engine. One engine process/cluster = one symbol, per the engine's
   contract; the desk reaches a second symbol by running a second engine and backend.
 - Historical charts, market-data Aeron integration, long-term storage or reporting.
@@ -575,8 +583,9 @@ validated/typed requests and remain behind the write header; it is useful for de
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "product": "spot",
+  "perp": null,
   "backend": {
     "product": "spot",
     "engine_id": 1,
@@ -733,7 +742,7 @@ debug view:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "product": "spot",
   "market_seq": 44,
   "counts": {"bids": 642, "asks": 642, "stops": 2},
@@ -775,7 +784,7 @@ backend's `EngineGrpcClient::events`:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "product": "spot",
   "events": [
     {
@@ -856,7 +865,7 @@ Response:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "sequence": 12,
   "log_index": 34,
   "events": ["...MatchEvent objects..."],
@@ -878,7 +887,7 @@ demo estimate without writing anything:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "economics": {
     "product": "spot",
     "freeze": {
@@ -909,7 +918,7 @@ request; the response replaces the spot legs with margin terms:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "economics": {
     "product": "perpetual",
     "freeze": {
