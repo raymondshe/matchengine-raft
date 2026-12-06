@@ -24,6 +24,10 @@ thousands of symbols and ~1M positions is in
 [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md); its transferable practices are
 folded into §6.4, §7.1–§7.3 and the D2/D4/D6–D9/D19–D21 decisions.
 
+[![Perpetual architecture with HA design highlighted](perp-ha.png)](perp-ha.html)
+
+*Interactive [architecture diagram](perp-ha.html) — HA modes are shown on each component.*
+
 **D1 decision record:** the unified ledger is rejected for v1. It is the fallback only if a single
 spot+perp margin account becomes a near-term hard requirement (D19). The position-only-over-spot-
 collateral hybrid is rejected for production.

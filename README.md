@@ -67,6 +67,11 @@ black boxes, no hidden state and no guessing about what the engine did.
 ## 🚧 Next priority: perpetual markets
 
 The spot stack is implemented and exercised end to end. **The next priority is the perpetual layer.**
+
+[![Perpetual architecture with HA design highlighted](docs/perp-ha.png)](docs/perp-ha.html)
+
+*Interactive [architecture diagram](docs/perp-ha.html) — HA modes are shown on each component.*
+
 The foundation is already checked in:
 
 - `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v3, USDT collateral,

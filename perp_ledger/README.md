@@ -16,6 +16,10 @@ index, bounded funding sweeps and grouped insurance pools. Next is perp amend /
 TP-SL, then the spot↔perp bridge, the index/mark service and
 liquidation/ADL. **Perpetual is the next build priority.**
 
+[![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
+
+*Interactive [architecture diagram](../docs/perp-ha.html) — HA modes are shown on each component.*
+
 ## What is implemented
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
