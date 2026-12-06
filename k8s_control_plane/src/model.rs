@@ -1736,6 +1736,278 @@ fn default_true() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Perpetual ledger service
+// ---------------------------------------------------------------------------
+
+/// A Raft-replicated perpetual ledger cell.
+///
+/// The cell owns perp collateral, positions, intents/outbox, funding and
+/// insurance state for one or more perp markets. It references an existing
+/// `TradingSymbol`/`SymbolShard` for the matching engine and a `LedgerService`
+/// for the spot escrow account used by the collateral bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpLedgerService {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: PerpLedgerServiceSpec,
+    #[serde(default)]
+    pub status: PerpLedgerServiceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpLedgerServiceSpec {
+    pub cell: String,
+    pub image: String,
+    #[serde(default)]
+    pub release: PerpLedgerRelease,
+    /// Voter count. One is the V1 default; 3 is reserved for a leader-aware
+    /// perp client (the current client does not follow ForwardToLeader).
+    /// Even voter counts are rejected.
+    #[serde(default = "default_perp_ledger_replicas")]
+    pub replicas: u16,
+    #[serde(default = "default_ledger_storage")]
+    pub storage: StorageSpec,
+    #[serde(default = "default_perp_ledger_api_port")]
+    pub api_port: u16,
+    #[serde(default = "default_perp_ledger_instance_prefix")]
+    pub instance_prefix: String,
+    /// `LedgerService` name that holds the spot escrow account. The bridge
+    /// worker resolves `<name>.<namespace>.svc.cluster.local:<apiPort>`.
+    pub spot_ledger: String,
+    /// Reserved spot user that holds the perp escrow balance.
+    #[serde(default = "default_escrow_user")]
+    pub escrow_user: u64,
+    /// Collateral asset code (for example USDT).
+    #[serde(default = "default_perp_asset")]
+    pub asset: String,
+    /// Fsync every append. The lab profile disables this for throughput; the
+    /// production default keeps the WAL durable.
+    #[serde(default = "default_true")]
+    pub wal_sync: bool,
+    /// Perp markets served by this cell. Each market references a
+    /// `TradingSymbol` and an engine target id.
+    #[serde(default)]
+    pub markets: Vec<PerpMarket>,
+    #[serde(default)]
+    pub workers: PerpLedgerWorkers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpLedgerRelease {
+    pub wire_version: u16,
+    pub snapshot_version: u16,
+}
+
+impl Default for PerpLedgerRelease {
+    fn default() -> Self {
+        Self {
+            wire_version: 6,
+            snapshot_version: 6,
+        }
+    }
+}
+
+impl PerpLedgerRelease {
+    pub fn can_roll_to(&self, target: &Self) -> bool {
+        self.wire_version == target.wire_version && self.snapshot_version == target.snapshot_version
+    }
+}
+
+/// One perp market served by a `PerpLedgerService`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpMarket {
+    /// `TradingSymbol` name. The renderer resolves its engine deployment and
+    /// shard leader address from the catalog.
+    pub symbol: String,
+    /// Stable perp-ledger target id shared by the dispatcher, ingestor and BFF.
+    #[serde(default = "default_perp_market_target")]
+    pub target: u64,
+    /// Replicated perp instrument id.
+    #[serde(default = "default_perp_market_instrument")]
+    pub instrument: u32,
+    /// Stable engine id stored on bind/cursor records. Defaults to `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<u64>,
+    #[serde(default = "default_perp_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_zero_decimal")]
+    pub maker_fee: String,
+    #[serde(default = "default_zero_decimal")]
+    pub taker_fee: String,
+    #[serde(default = "default_perp_max_position")]
+    pub max_position: String,
+    #[serde(default = "default_perp_max_order")]
+    pub max_order: String,
+    #[serde(default = "default_perp_maintenance_margin")]
+    pub maintenance_margin: String,
+    #[serde(default = "default_perp_price_band_bps")]
+    pub price_band_bps: u32,
+    #[serde(default = "default_perp_insurance_pool")]
+    pub insurance_pool: u32,
+    #[serde(default = "default_perp_funding_interval_ms")]
+    pub funding_interval_ms: u64,
+    #[serde(default = "default_perp_funding_rate_cap")]
+    pub funding_rate_cap: String,
+    #[serde(default = "default_zero_decimal")]
+    pub interest_rate: String,
+    #[serde(default = "default_zero_decimal")]
+    pub liquidation_fee_rate: String,
+    #[serde(default = "default_perp_max_mark_age_ms")]
+    pub max_mark_age_ms: u64,
+    #[serde(default = "default_perp_max_mark_deviation_bps")]
+    pub max_mark_deviation_bps: u32,
+}
+
+impl PerpMarket {
+    pub fn engine_id(&self) -> u64 {
+        self.engine_id.unwrap_or(self.target)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpLedgerWorkers {
+    #[serde(default = "default_true")]
+    pub dispatcher: bool,
+    #[serde(default = "default_true")]
+    pub ingestor: bool,
+    #[serde(default = "default_true")]
+    pub bridge: bool,
+    #[serde(default = "default_perp_worker_poll_ms")]
+    pub poll_ms: u64,
+    #[serde(default = "default_perp_worker_page_limit")]
+    pub page_limit: u32,
+    /// Start each target at the oldest retained engine event when no cursor
+    /// exists. A restarted ingestor resumes from its replicated cursor.
+    #[serde(default = "default_true")]
+    pub start_at_oldest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+}
+
+impl Default for PerpLedgerWorkers {
+    fn default() -> Self {
+        Self {
+            dispatcher: true,
+            ingestor: true,
+            bridge: true,
+            poll_ms: default_perp_worker_poll_ms(),
+            page_limit: default_perp_worker_page_limit(),
+            start_at_oldest: true,
+            resources: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PerpLedgerServiceStatus {
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub replicas: u16,
+    #[serde(default)]
+    pub ready_replicas: u16,
+    #[serde(default)]
+    pub markets: u32,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_image: Option<String>,
+}
+
+fn default_perp_ledger_replicas() -> u16 {
+    1
+}
+
+fn default_perp_ledger_api_port() -> u16 {
+    7200
+}
+
+fn default_perp_ledger_instance_prefix() -> String {
+    "perp".to_string()
+}
+
+fn default_escrow_user() -> u64 {
+    u64::MAX
+}
+
+fn default_perp_asset() -> String {
+    "USDT".to_string()
+}
+
+fn default_perp_market_target() -> u64 {
+    1
+}
+
+fn default_perp_market_instrument() -> u32 {
+    1
+}
+
+fn default_perp_max_leverage() -> u32 {
+    20
+}
+
+fn default_zero_decimal() -> String {
+    "0".to_string()
+}
+
+fn default_perp_max_position() -> String {
+    "1000000".to_string()
+}
+
+fn default_perp_max_order() -> String {
+    "100000".to_string()
+}
+
+fn default_perp_maintenance_margin() -> String {
+    "0.01".to_string()
+}
+
+fn default_perp_price_band_bps() -> u32 {
+    500
+}
+
+fn default_perp_insurance_pool() -> u32 {
+    1
+}
+
+fn default_perp_funding_interval_ms() -> u64 {
+    8 * 60 * 60 * 1000
+}
+
+fn default_perp_funding_rate_cap() -> String {
+    "0.01".to_string()
+}
+
+fn default_perp_max_mark_age_ms() -> u64 {
+    5_000
+}
+
+fn default_perp_max_mark_deviation_bps() -> u32 {
+    500
+}
+
+fn default_perp_worker_poll_ms() -> u64 {
+    100
+}
+
+fn default_perp_worker_page_limit() -> u32 {
+    128
+}
+
+// ---------------------------------------------------------------------------
 // Trading terminal
 // ---------------------------------------------------------------------------
 

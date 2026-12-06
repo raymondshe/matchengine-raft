@@ -10,7 +10,7 @@ state.
 18-scale `Fixed` values, the full v11 order-type set with STP and asset-aware fees, a replicated
 event log, local-lease reads, bounded admission and Aeron/NATS market-data egress. One process or
 cluster trades one symbol; multi-symbol isolation is deployment-level. The control plane manages
-nine `matching.io/v1` CRDs through the API server, with a Lease-elected operator, one-pod-at-a-time
+ten `matching.io/v1` CRDs through the API server, with a Lease-elected operator, one-pod-at-a-time
 rolls, release/capacity gates, cross-shard migration, scheduled signed backups and a manager GUI
 with create/edit/scale/rollback and read-only preview plans for shards, market-data services and the
 terminal. Four fast-only market-data services and one global terminal service feed the React
@@ -140,7 +140,7 @@ gates: they stay in the queue but do not count as progress in this lab.
 |---:|---:|---:|---|---|---|---|---|---|
 | 1 | #46c | #46 | P1 | Perp/Risk | Instrument/target registry + index/mark service | open | partial | Three-reference live mark at 1–3 s, deviation/price band, optional `SetMarkCheckpoint`; normal placements/fills carry no mark. External oracle sources are lab-limited. |
 | 2 | #46f | #46 | P1 | Perp/Risk | Funding + liquidation/insurance/ADL | blocked on D4/D6/D8 | partial | Incremental partial-first liquidation, bankruptcy price, grouped insurance pools, ADL ranked by leveraged PnL, `decision_id` replay; mass-liquidation drill. |
-| 3 | #46g | #46 | P1 | Perp/Product | Perp UI, wallet transfer, control plane, evidence | in progress (BFF) | partial | V1 MVP landed: one-command spot-ledger + perp-ledger + engine + dispatcher + ingestor + bridge + demo desk (`scripts/demo-perp-mvp.sh`), plus the React trading terminal's PERP ticket (leverage, market/limit, reduce-only), collateral wallet and positions tab. Remaining: mark-based PnL, funding/risk/ADL panels, `PerpLedgerService`/oracle/bridge CRDs, scale/chaos/compliance. |
+| 3 | #46g | #46 | P1 | Perp/Product | Perp UI, wallet transfer, control plane, evidence | in progress (BFF) | partial | V1 MVP landed: one-command spot-ledger + perp-ledger + engine + dispatcher + ingestor + bridge + demo desk (`scripts/demo-perp-mvp.sh`), the React trading terminal's PERP ticket (leverage, market/limit, reduce-only), collateral wallet and positions tab, and the Kubernetes `PerpLedgerService` CRD with manager API/GUI, operator renderer, instrument bootstrap and OrbStack smoke (`scripts/perp-mvp-k8s-smoke.sh`). Remaining: mark-based PnL, funding/risk/ADL panels, oracle/`PerpLedgerService` scale/rollout drills, scale/chaos/compliance. |
 | 4 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
 | 5 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
 | 6 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
@@ -225,7 +225,7 @@ landed; #46f waits for D4/D6/D8; #46c's external-oracle evidence is lab-limited.
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
 - **#46e (done)** — Perp order path and fill ingestion: `PlacePerpIntent`/cancel/amend, pre-trade margin, bind/reject, `perp-dispatcher` as sole engine writer, `perp-ingestor` applying ordered fills, the BFF ledger-only default, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing (one engine `Batch` + one ledger `Batch` per target page), rejected-cancel lifecycle handling, `PerpIngestorSet` (one process for many targets), `PlacePerpConditional`/`CancelPerpConditional` with the `TriggerPerpConditional` decision log (snapshot/wire v5), and the D21 sequence→cell router with cross-cell postings. An accepted amend is confirmed by the ingestor's replicated `Amended` event, so a fill ordered before that event still applies old terms. The pipeline test runs place→fill→position, amend→engine→ingestor→confirm and a mark-triggered TP/SL through the dispatcher; a two-target/two-engine test runs one process for both; `perp_router.rs` splits a cross-cell fill, skips duplicate postings and moves unbound targets close-only. `target_scale.rs` claims/binds 1,000 targets and advances 1,000 cursors. The live mark-trigger worker runs with the #46c mark service.
 - **#46f (open, blocked on D4/D6/D8)** — Funding and liquidation: funding interval/premium/cap with `8/N` normalization and bounded/resumable settlement; per-instrument mark-price liquidation, `decision_id` idempotency/replay, a per-cell liquidation budget, **incremental partial-first** IOC orders, bankruptcy-price accounting, grouped insurance pools, ADL ranked by leveraged PnL and a socialized-loss/backstop fallback. Done when a mass-mark-crash drill (10k–100k liquidatable positions) and an insurance-depletion drill have a deterministic, balanced outcome.
-- **#46g (in progress, BFF dual-ledger)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, perp account/positions/mark in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. Remaining: user-range shard routing, perp ticket/PnL/funding/liquidation/ADL UI with conditional-order entry, public risk streams, portfolio-margin gap/D19, PerpLedgerService/oracle/bridge CRDs, rollout/runbooks, load/chaos and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
+- **#46g (in progress, BFF dual-ledger)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, perp account/positions/mark in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. Remaining: user-range shard routing, perp ticket/PnL/funding/liquidation/ADL UI with conditional-order entry, public risk streams, portfolio-margin gap/D19, oracle/mark worker, deeper PerpLedgerService rollout/scale drills and runbooks, load/chaos and compliance. The PerpLedgerService CRD, manager API/GUI, operator renderer, instrument bootstrap and OrbStack smoke are landed. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
 
 **#43 — ledger scale and storage (P1)**
 - **#43a (open, immediate)** — Terminal-order retention cap with a snapshot-version migration. Done when open/terminal counts are bounded and restart preserves state.
@@ -366,6 +366,19 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   escrow/bridge, #46c index/mark, #46f funding/liquidation, #46g perp product/control plane. The
   spot/ledger platform queue follows. Foundation and BFF dual-ledger work are landed; #46f stays
   gated by D4/D6/D8.
+- **2026-12-06 — PerpLedgerService control plane + OrbStack integration.** Added the
+  `PerpLedgerService` CRD/model/renderer/operator path: it references a dedicated perp
+  `TradingSymbol`/`SymbolShard` and a spot `LedgerService`, renders the perp-ledger
+  StatefulSet/Services/PDB/NetworkPolicy, an instrument bootstrap ConfigMap and
+  dispatcher/ingestor/bridge Deployments, and rolls stale voters one at a time. The perp-ledger
+  binary applies `--bootstrap-instruments` on the elected leader; the engine NetworkPolicy admits
+  `match-perp-ledger` workers on gRPC, and the spot ledger policy admits the perp bridge. The
+  manager exposes `/api/v1/perp-ledger-services` (+ detail/manifests/upgrade/images) and a
+  **perpetual** GUI view. `k8s_control_plane/deploy/perp-btcusdt.yaml` deploys the full market
+  (engine shard, NATS market data, perp ledger, BFF, terminal) in OrbStack; the live smoke
+  (`USER_A=103 USER_B=104 SEED=1 scripts/perp-mvp-k8s-smoke.sh http://127.0.0.1:24310`) passed
+  limit + market + reduce-only close + deposit/withdraw. The market-data NATS source now ignores
+  the engine's pre-configuration symbol-0 reset, matching the JSONL feed.
 - **2026-12-06 — perpetual trading terminal.** The React terminal now selects a
   `product: "perpetual"` target as a real perp UI: `PERP`/isolated header, 1–20x
   leverage, base-volume limit/market orders, reduce-only, a collateral wallet

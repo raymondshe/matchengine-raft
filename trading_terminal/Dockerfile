@@ -12,6 +12,12 @@ RUN npm run build
 FROM docker.io/nginxinc/nginx-unprivileged:1.27-alpine
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx/default.conf.template /etc/nginx/templates/default.conf.template
+# The deployment runs as UID 10001 (the control-plane convention), while the
+# stock image owns the config directory as root. Make the template output
+# directory writable so the entrypoint can render default.conf at startup.
+USER root
+RUN chown -R 10001:10001 /etc/nginx/conf.d /etc/nginx/templates
+USER nginx
 ENV MD_UPSTREAM=http://global-marketdata.match-eu-1.svc.cluster.local:24804 \
     DESK_UPSTREAM=http://orders.match-eu-1.svc.cluster.local:24300 \
     DNS_UPSTREAM=127.0.0.11

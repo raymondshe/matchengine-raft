@@ -62,6 +62,70 @@ It prints
 `MVP smoke OK: limit+market+reduce-only close; deposit/withdraw complete (flat)`
 and exits. A failed run leaves the component logs in the data directory.
 
+## Kubernetes / OrbStack
+
+The control plane now owns the perp market through the `PerpLedgerService`
+CRD. Apply [`k8s_control_plane/deploy/perp-btcusdt.yaml`](../k8s_control_plane/deploy/perp-btcusdt.yaml)
+to create a dedicated BTC/USDT perp engine shard (`me-perp-btcusdt`), the
+perp-ledger StatefulSet, the instrument bootstrap ConfigMap, the
+dispatcher/ingestor/bridge workers, a NATS-fed market-data service, a dedicated
+the shared `orders` BFF and shared terminal carry the perp target. The manager API is:
+
+```text
+GET/POST /api/v1/perp-ledger-services
+GET      /api/v1/perp-ledger-services/{name}
+GET      /api/v1/perp-ledger-services/{name}/manifests
+POST     /api/v1/perp-ledger-services/{name}/upgrade
+GET      /api/v1/images?perpLedgerService={name}
+```
+
+The operator resolves each market's engine leader Service from the referenced
+`TradingSymbol`/`SymbolShard`, resolves the spot escrow address from
+`spec.spotLedger`, and renders the perp NetworkPolicy admits the bridge to the
+spot ledger and `match-perp-ledger` workers to the engine gRPC listener. The
+elected perp-ledger pod reads `/etc/perp/instruments.json` and configures the
+instrument idempotently.
+
+The OrbStack integration test seeds two spot users, then runs the real BFF:
+
+```sh
+kubectl apply -f k8s_control_plane/deploy/perp-btcusdt.yaml
+USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
+```
+
+The smoke output is
+`K8s perp smoke OK: limit+market+reduce-only close; deposit/withdraw complete (flat)`.
+The lab runs one perp-ledger voter. The perp client does not yet follow
+`ForwardToLeader`, so a multi-voter perp cell needs a leader-aware client; the
+CRD emits a warning for `replicas > 1` until that follow-up lands.
+
+The namespace-scoped lab endpoints are:
+
+| Endpoint | URL |
+|---|---|
+| Shared trading terminal | `http://terminal.match-eu-1.example/` |
+| Manager console and API | `http://console.match-eu-1.example/` |
+| Shared order BFF | `http://orders.match-eu-1.example/demo/` |
+| Perp market data (HTTP) | `http://ws-perp-btcusdt.match-eu-1.example/` |
+| Perp market data (WebSocket) | `ws://ws-perp-btcusdt.match-eu-1.example/ws` |
+| Perp ledger API (in-cluster) | `perp-btcusdt.match-eu-1.svc.cluster.local:7200` |
+
+The shared terminal serves both products: use the **Spot / Perpetual**
+switch or the grouped market menu to move between the spot and perp books.
+The dedicated perp-only BFF/terminal are no longer part of this path; the same
+`orders` BFF carries the perp target.
+
+The market-data service is NATS-fed (`md.eu-1.perp`, stream base 2001) and
+serves both profiles: raw `/ws/<symbol>@<stream>`, combined
+`/stream?streams=...`, terminal `/ws`, plus `/info`, `/health`, `/ready` and
+TDengine-backed `/klines`/`/bars`. Its streams are `bookTicker`, `trade`,
+`depth@100ms`/`depth@1000ms`, `depth5/10/20` and `kline_1s`/`kline_1m` for
+`btcusdt-perp` (symbol id 9). The terminal proxies the same service at
+`http://terminal.match-eu-1.example/md/*`. The OrbStack example enables TDengine history for the
+perp feed (`spec.history` in the manifest), so the chart loads bars from the
+existing `market_bars` database; uPnL stays `—` until the #46c mark service
+supplies a checkpoint.
+
 ## Trading terminal
 
 `trading_terminal/` is the full Binance-style UI. The MVP launcher also starts
@@ -121,8 +185,10 @@ Without the browser:
   user collateral; cancels/reductions still work.
 - Wallet and position views in the order desk; `/demo/api/assets`,
   `/demo/api/wallet/transfers` and `/demo/api/perp/positions` for clients.
-- One engine voter, no external oracle/mark, no funding/liquidation/ADL, no
-  control-plane CRD and no TLS/auth. Those are V1 follow-up slices.
+- One engine voter and one perp-ledger voter in the lab; the Kubernetes
+  `PerpLedgerService` CRD is implemented. No external oracle/mark, no
+  funding/liquidation/ADL and no TLS/auth. Multi-voter perp cells wait for a
+  leader-aware client; those are V1 follow-up slices.
 - The launcher uses `--wal-sync false` for the two demo ledgers so the local
   stack starts quickly; use the normal fsync configuration for durability or
   crash-recovery evidence. The bridge/recovery tests run with fsync enabled.

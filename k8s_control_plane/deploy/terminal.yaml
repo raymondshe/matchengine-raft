@@ -42,11 +42,14 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: terminal
-          image: matchengine-trading-terminal:arm64-v13
+          image: matchengine-trading-terminal:arm64-v15
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

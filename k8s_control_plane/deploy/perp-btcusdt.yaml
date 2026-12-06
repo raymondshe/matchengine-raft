@@ -1,0 +1,216 @@
+# Perpetual V1 MVP market in the OrbStack lab.
+#
+# Apply after the control-plane CRDs and the operator image that understands
+# PerpLedgerService:
+#   kubectl apply -f k8s_control_plane/deploy/perp-btcusdt.yaml
+#
+# It creates a dedicated BTC/USDT perp engine shard, a NATS-fed market-data
+# service, a perp ledger cell with dispatcher/ingestor/bridge workers, a
+# dedicated order-system BFF and a terminal.
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: btcusdt-perp
+  namespace: match-eu-1
+spec:
+  symbolId: 9
+  base:
+    code: BTC
+    class: crypto
+    decimals: 8
+  quote:
+    code: USDT
+    class: stablecoin
+    decimals: 6
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.0001"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: perp-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: me-perp-btcusdt
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:k8s-nats-arm64-v12
+  replicas: 3
+  defaultProcessResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  network:
+    httpBasePort: 21401
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+    logMaxBytes: 67108864
+    logMaxFiles: 4
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 262144
+      maxInflightWrites: 1024
+  storage:
+    className: local-path
+    size: 2Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: btcusdt-perp-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: btcusdt-perp
+  generation: 1
+  shardRef: me-perp-btcusdt
+  placement:
+    slot: 0
+    httpPort: 21401
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: btcusdt-perp
+  namespace: match-eu-1
+spec:
+  symbolRef: btcusdt-perp
+  cellRef: eu-1
+  activeDeploymentRef: btcusdt-perp-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: MarketDataService
+metadata:
+  name: perp-btcusdt-marketdata
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  feedGroups:
+    - name: perp
+      symbols:
+        - btcusdt-perp
+      streamBase: 2001
+  image: matchengine-marketdata:history-arm64-v26
+  history:
+    url: http://tdengine.match-eu-1.svc.cluster.local:6041
+    database: market_bars
+    leasePrefix: historical-bars
+    readOnly: false
+    sealLagMs: 1500
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  replicas: 1
+  transport:
+    mode: nats
+    natsUrl: nats://nats.match-eu-1.svc.cluster.local:4222
+  websocket:
+    port: 24810
+    ingress: ws-perp-btcusdt.match-eu-1.example
+    fastOnly: false
+    maxConnections: 4096
+    maxStreamsPerConnection: 1024
+    queue: 1024
+    heartbeatTimeoutSecs: 30
+    terminalConflationMs: 100
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 1
+    targetCpuUtilization: 70
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: PerpLedgerService
+metadata:
+  name: perp-btcusdt
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  image: matchengine-perp-ledger:arm64-v1
+  release:
+    wireVersion: 6
+    snapshotVersion: 6
+  replicas: 1
+  storage:
+    className: local-path
+    size: 2Gi
+  apiPort: 7200
+  instancePrefix: perp
+  spotLedger: ledger-ha
+  escrowUser: 4294967295
+  asset: USDT
+  walSync: false
+  markets:
+    - symbol: btcusdt-perp
+      target: 1
+      instrument: 1
+      maxLeverage: 20
+      makerFee: "0"
+      takerFee: "0"
+      maxPosition: "1000000"
+      maxOrder: "100000"
+      maintenanceMargin: "0.01"
+      priceBandBps: 500
+      insurancePool: 1
+      fundingIntervalMs: 28800000
+      fundingRateCap: "0.01"
+      interestRate: "0"
+      liquidationFeeRate: "0"
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    pollMs: 100
+    pageLimit: 128
+    startAtOldest: true
+    resources:
+      requests:
+        cpu: 25m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  paused: false
+
+# The shared orders OrderSystem (spot + this perp target) and the shared
+# terminal at terminal.match-eu-1.example are configured outside this market
+# manifest. The perp target is added to that OrderSystem so one terminal can
+# switch between Spot and Perpetual.

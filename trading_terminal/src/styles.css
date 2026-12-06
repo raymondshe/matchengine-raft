@@ -66,6 +66,24 @@ body {
 .brand-rest { color: var(--text); }
 .brand .badge { background: var(--panel-2); }
 
+.terminal-switch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.terminal-switch button {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 5px 10px;
+  font: 600 10px/1.2 var(--sans);
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+.terminal-switch button.active { background: var(--panel-3); color: var(--text); }
+.terminal-switch button:disabled { opacity: 0.4; cursor: default; }
+
 .pair-block { display: flex; flex-direction: column; gap: 1px; }
 .pair-select {
   background: transparent;

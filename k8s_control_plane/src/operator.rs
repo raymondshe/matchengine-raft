@@ -34,16 +34,17 @@ use crate::metrics::Metrics;
 use crate::model::{
     CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus,
     MarketDataService, MarketDataSymbolStatus, OrderSystemShardStatus, OrderSystemStatus,
-    PackingMode, Phase, Release, ReleaseBlock, RouteState, RouteStatus, ShardClass,
-    ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment,
-    SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus, TradingTerminal,
-    TradingTerminalStatus, desired_config_hash, dns_label,
+    PackingMode, PerpLedgerServiceStatus, Phase, Release, ReleaseBlock, RouteState, RouteStatus,
+    ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
+    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus,
+    TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label,
 };
 use crate::reconcile::MarketDataObservation;
 use crate::render::{
-    LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, ORDER_SYSTEM_LABEL, Profile,
-    RenderOptions, TRADING_TERMINAL_LABEL, render_ledger_service, render_market_data_service,
-    render_order_system, render_shard, render_trading_terminal,
+    LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, ORDER_SYSTEM_LABEL,
+    PERP_LEDGER_SERVICE_LABEL, Profile, RenderOptions, TRADING_TERMINAL_LABEL,
+    render_ledger_service, render_market_data_service, render_order_system,
+    render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::store::Catalog;
 use crate::validate::{parse_cpu_millis, parse_memory_bytes, per_pod_totals};
@@ -136,6 +137,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     market_data_services = stats.market_data_services,
                     order_systems = stats.order_systems,
                     ledger_services = stats.ledger_services,
+                    perp_ledger_services = stats.perp_ledger_services,
                     trading_terminals = stats.trading_terminals,
                     trading_terminal_statuses = stats.trading_terminal_statuses,
                     desired_objects = stats.desired_objects,
@@ -491,6 +493,7 @@ struct ReconcileStats {
     market_data_services: usize,
     order_systems: usize,
     ledger_services: usize,
+    perp_ledger_services: usize,
     trading_terminals: usize,
     trading_terminal_statuses: usize,
     desired_objects: usize,
@@ -502,6 +505,7 @@ struct ReconcileStats {
     config_writes: usize,
     rollouts: usize,
     ledger_rollouts: usize,
+    perp_ledger_rollouts: usize,
     capacity_blocks: usize,
     retention_marks: usize,
     retention_deletes: usize,
@@ -584,6 +588,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         market_data_services: view.catalog.market_data_services.len(),
         order_systems: view.catalog.order_systems.len(),
         ledger_services: view.catalog.ledger_services.len(),
+        perp_ledger_services: view.catalog.perp_ledger_services.len(),
         trading_terminals: view.catalog.trading_terminals.len(),
         ..ReconcileStats::default()
     };
@@ -592,6 +597,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let mut failed_market_data = BTreeSet::new();
     let mut failed_order_systems = BTreeSet::new();
     let mut failed_ledger_services = BTreeSet::new();
+    let mut failed_perp_ledger_services = BTreeSet::new();
     let mut failed_trading_terminals = BTreeSet::new();
 
     for shard in view.catalog.shards.values() {
@@ -662,6 +668,24 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             }
         }
     }
+    for service in view.catalog.perp_ledger_services.values() {
+        match render_perp_ledger_service(&view.catalog, &service.name, None) {
+            Ok(objects) => {
+                for object in objects.into_iter().filter(|object| !object.is_null()) {
+                    let key = workload_key(&object)?;
+                    desired.insert(key, object);
+                }
+            }
+            Err(error) => {
+                warn!(
+                    service = %service.name,
+                    error = %format!("{error:?}"),
+                    "cannot render perp ledger service; skipping apply/prune"
+                );
+                failed_perp_ledger_services.insert(service.name.clone());
+            }
+        }
+    }
     for terminal in view.catalog.trading_terminals.values() {
         match render_trading_terminal(&view.catalog, &terminal.name, "") {
             Ok(objects) => {
@@ -703,6 +727,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_market_data,
             &failed_order_systems,
             &failed_ledger_services,
+            &failed_perp_ledger_services,
             &failed_trading_terminals,
             options.namespace.as_deref(),
         )
@@ -722,6 +747,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let market_data_observations = observe_market_data(client, &view.catalog, options).await;
     let order_system_statuses = observe_order_systems(client, &view.catalog).await;
     let ledger_observations = observe_ledger_services(client, &view.catalog).await;
+    let perp_ledger_observations = observe_perp_ledger_services(client, &view.catalog).await;
     let trading_terminal_statuses = observe_trading_terminals(client, &view.catalog).await;
     stats.trading_terminal_statuses = trading_terminal_statuses.len();
     if !options.dry_run {
@@ -742,6 +768,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         stats.rollouts = rollout.actions;
         stats.ledger_rollouts =
             rollout_ledger_services(client, &view.catalog, &ledger_observations).await?;
+        stats.perp_ledger_rollouts = rollout_perp_ledger_services(client, &view.catalog).await?;
         stats.status_writes = write_statuses(
             client,
             &view,
@@ -771,6 +798,13 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_ledger_services,
         )
         .await?;
+        stats.status_writes += write_perp_ledger_service_statuses(
+            client,
+            &view,
+            &perp_ledger_observations,
+            &failed_perp_ledger_services,
+        )
+        .await?;
         stats.status_writes += write_trading_terminal_statuses(
             client,
             &view,
@@ -785,6 +819,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             market_data = market_data_observations.len(),
             order_systems = order_system_statuses.len(),
             ledger_services = ledger_observations.len(),
+            perp_ledger_services = perp_ledger_observations.len(),
             trading_terminals = trading_terminal_statuses.len(),
             "dry-run: skipping status writes, leader labels and bootstrap/config actions"
         );
@@ -846,6 +881,7 @@ async fn prune_objects(
     failed_market_data: &BTreeSet<String>,
     failed_order_systems: &BTreeSet<String>,
     failed_ledger_services: &BTreeSet<String>,
+    failed_perp_ledger_services: &BTreeSet<String>,
     failed_trading_terminals: &BTreeSet<String>,
     namespace: Option<&str>,
 ) -> Result<usize> {
@@ -931,6 +967,15 @@ async fn prune_objects(
                 .as_ref()
                 .and_then(|labels| labels.get(LEDGER_SERVICE_LABEL))
                 .is_some_and(|service| failed_ledger_services.contains(service))
+            {
+                continue;
+            }
+            if object
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(PERP_LEDGER_SERVICE_LABEL))
+                .is_some_and(|service| failed_perp_ledger_services.contains(service))
             {
                 continue;
             }
@@ -4004,6 +4049,174 @@ async fn write_ledger_service_statuses(
     Ok(writes)
 }
 
+/// Roll one stale perp voter at a time. A voter set that is not fully ready
+/// is left alone so a bad image cannot take the cell below quorum.
+async fn rollout_perp_ledger_services(client: &Client, catalog: &Catalog) -> Result<usize> {
+    let mut actions = 0;
+    for service in catalog.perp_ledger_services.values() {
+        if service.spec.paused {
+            continue;
+        }
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let stateful_set = match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => stateful_set,
+            Err(kube::Error::Api(error)) if error.code == 404 => continue,
+            Err(error) => return Err(error).context("get perp ledger StatefulSet for rollout"),
+        };
+        let update_revision = stateful_set
+            .status
+            .as_ref()
+            .and_then(|status| status.update_revision.clone());
+        let Some(update_revision) = update_revision else {
+            continue;
+        };
+        let pods = Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default().labels(&format!(
+                "app.kubernetes.io/name=match-perp-ledger,app.kubernetes.io/instance={},apps.kubernetes.io/pod-index",
+                service.name
+            )))
+            .await
+            .context("list perp ledger pods for rollout")?;
+        let ready = pods.items.iter().filter(|pod| pod_ready(pod)).count();
+        if ready < service.spec.replicas as usize {
+            continue;
+        }
+        let stale = pods.items.iter().find(|pod| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("controller-revision-hash"))
+                != Some(&update_revision)
+        });
+        let Some(pod) = stale else { continue };
+        let Some(pod_name) = pod.metadata.name.clone() else {
+            continue;
+        };
+        Api::<Pod>::namespaced(client.clone(), namespace)
+            .delete(&pod_name, &DeleteParams::default())
+            .await
+            .with_context(|| format!("delete perp voter {namespace}/{pod_name} for rollout"))?;
+        info!(namespace, name = %pod_name, "deleted stale perp voter for one-at-a-time rollout");
+        actions += 1;
+    }
+    Ok(actions)
+}
+
+#[derive(Debug, Clone, Default)]
+struct PerpLedgerObservation {
+    replicas: u16,
+    ready_replicas: u16,
+    error: Option<String>,
+}
+
+async fn observe_perp_ledger_services(
+    client: &Client,
+    catalog: &Catalog,
+) -> BTreeMap<String, PerpLedgerObservation> {
+    let mut observations = BTreeMap::new();
+    for service in catalog.perp_ledger_services.values() {
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let mut observation = PerpLedgerObservation::default();
+        match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => {
+                let status = stateful_set.status.clone().unwrap_or_default();
+                observation.replicas = status.replicas.max(0) as u16;
+                observation.ready_replicas = status.ready_replicas.unwrap_or(0).max(0) as u16;
+            }
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => observation.error = Some(format!("{name}: {error}")),
+        }
+        observations.insert(service.name.clone(), observation);
+    }
+    observations
+}
+
+fn perp_ledger_service_status(
+    service: &crate::model::PerpLedgerService,
+    observation: &PerpLedgerObservation,
+    failed: bool,
+) -> PerpLedgerServiceStatus {
+    let replicas = observation.replicas;
+    let ready = observation.ready_replicas.min(replicas);
+    let phase = if failed {
+        Phase::Failed
+    } else if service.spec.paused {
+        Phase::Disabled
+    } else if replicas == 0 {
+        Phase::Pending
+    } else if observation.error.is_some() {
+        Phase::Degraded
+    } else if ready == replicas {
+        Phase::Ready
+    } else if ready > 0 {
+        Phase::Progressing
+    } else {
+        Phase::Degraded
+    };
+    PerpLedgerServiceStatus {
+        phase,
+        conditions: vec![Condition {
+            kind: "Available".to_string(),
+            status: if phase == Phase::Ready {
+                "True"
+            } else {
+                "False"
+            }
+            .to_string(),
+            reason: (phase != Phase::Ready).then(|| "VotersNotReady".to_string()),
+            message: Some(format!("{ready}/{replicas} voters ready")),
+        }],
+        replicas,
+        ready_replicas: ready,
+        markets: service.spec.markets.len() as u32,
+        message: if failed {
+            "render rejected; see operator logs for the validation error".to_string()
+        } else if let Some(error) = &observation.error {
+            error.clone()
+        } else if service.spec.paused {
+            "paused by spec".to_string()
+        } else {
+            format!(
+                "{ready}/{replicas} voters ready; {} market(s)",
+                service.spec.markets.len()
+            )
+        },
+        previous_image: service.status.previous_image.clone(),
+    }
+}
+
+async fn write_perp_ledger_service_statuses(
+    client: &Client,
+    view: &CrdView,
+    observations: &BTreeMap<String, PerpLedgerObservation>,
+    failed: &BTreeSet<String>,
+) -> Result<usize> {
+    let mut writes = 0;
+    for service in view.catalog.perp_ledger_services.values() {
+        let observation = observations.get(&service.name).cloned().unwrap_or_default();
+        let status =
+            perp_ledger_service_status(service, &observation, failed.contains(&service.name));
+        writes += write_status(
+            client,
+            view,
+            CrdKind::PerpLedgerService,
+            &service.namespace,
+            &service.name,
+            &status,
+        )
+        .await?;
+    }
+    Ok(writes)
+}
+
 /// Roll one stale voter at a time. Non-leaders go first; the leader is only
 /// replaced after every follower is on the desired template.
 async fn rollout_ledger_services(
@@ -5182,6 +5395,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &BTreeSet::new(),
             None,
         )
         .await
@@ -5207,6 +5421,7 @@ mod tests {
         let pruned = prune_objects(
             &client,
             &BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),

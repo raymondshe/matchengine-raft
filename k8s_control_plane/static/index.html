@@ -237,6 +237,7 @@
     <button class="view" type="button" data-view="marketdata" aria-selected="false" title="Terminal and fast WebSocket fan-out tiers">market data</button>
     <button class="view" type="button" data-view="ordersystem" aria-selected="false" title="User-ID sharded order-entry services">order systems</button>
     <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated ledger cells and workers">ledger</button>
+    <button class="view" type="button" data-view="perp" aria-selected="false" title="Raft-replicated perpetual ledger cells, bridge and workers">perpetual</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
   </nav>
   <div class="stats" id="stats"></div>
@@ -500,6 +501,29 @@
         </div>
       </div>
       <div id="ledgerRows"></div>
+    </div>
+  </section>
+</main>
+
+<main id="perpView" class="workspace market-view" hidden>
+  <section class="content">
+    <div class="headline">
+      <h2>Perpetual ledger services</h2>
+      <span class="sub">isolated-margin cells, collateral bridge and order workers</span>
+      <button id="perpRefresh" title="Reload the perp-ledger list" style="margin-left:auto">refresh</button>
+    </div>
+    <div class="grid" id="perpCards" style="margin-bottom:14px"></div>
+    <div class="card">
+      <div class="aside-head">
+        <div>
+          <h3>Perp markets</h3>
+          <p class="muted" style="margin:0">Each <span class="mono">PerpLedgerService</span> renders a
+            perp-ledger StatefulSet, an instrument bootstrap ConfigMap and the
+            dispatcher/ingestor/bridge workers. The bridge moves USDT between the
+            referenced spot ledger's escrow account and perp collateral.</p>
+        </div>
+      </div>
+      <div id="perpRows"></div>
     </div>
   </section>
 </main>
@@ -928,6 +952,8 @@ let orderSystemItems = [];
 let orderSystemLoading = false;
 let ledgerItems = [];
 let ledgerLoading = false;
+let perpItems = [];
+let perpLoading = false;
 let tradingTerminalItems = [];
 let tradingTerminalLoading = false;
 
@@ -979,6 +1005,8 @@ function setView(view) {
     currentView = "ordersystem";
   } else if (view === "ledger") {
     currentView = "ledger";
+  } else if (view === "perp") {
+    currentView = "perp";
   } else if (view === "tradingterminal") {
     currentView = "tradingterminal";
   } else {
@@ -993,6 +1021,7 @@ function setView(view) {
   $("marketDataView").hidden = currentView !== "marketdata";
   $("orderSystemView").hidden = currentView !== "ordersystem";
   $("ledgerView").hidden = currentView !== "ledger";
+  $("perpView").hidden = currentView !== "perp";
   $("tradingTerminalView").hidden = currentView !== "tradingterminal";
   if (currentView === "marketdata") {
     setMarketDataTab(marketDataTab, false);
@@ -1004,6 +1033,9 @@ function setView(view) {
   } else if (currentView === "ledger") {
     history.replaceState(null, "", "#ledger");
     loadLedgerServices();
+  } else if (currentView === "perp") {
+    history.replaceState(null, "", "#perp");
+    loadPerpLedgerServices();
   } else if (currentView === "tradingterminal") {
     history.replaceState(null, "", "#tradingterminal");
     loadTradingTerminals();
@@ -1620,6 +1652,93 @@ async function upgradeLedgerService(name) {
     });
     toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
     loadLedgerServices();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function loadPerpLedgerServices() {
+  if (perpLoading) return;
+  perpLoading = true;
+  try {
+    const result = await api("/api/v1/perp-ledger-services");
+    perpItems = result.items || [];
+    renderPerpLedgerServices();
+  } catch (error) {
+    $("perpRows").innerHTML = `<div class="issue warning">cannot load perp ledger services: ${esc(error.message)}</div>`;
+  } finally {
+    perpLoading = false;
+  }
+}
+
+function renderPerpLedgerServices() {
+  const ready = perpItems.filter((service) => (service.status?.phase || "") === "Ready").length;
+  const voters = perpItems.reduce((count, service) => count + Number(service.status?.readyReplicas ?? 0), 0);
+  const markets = perpItems.reduce((count, service) => count + (service.spec?.markets || []).length, 0);
+  const bridges = perpItems.filter((service) => service.spec?.workers?.bridge !== false).length;
+  const cards = [
+    ["cells", perpItems.length, `${ready} ready`],
+    ["ready voters", voters, `${perpItems.reduce((count, service) => count + Number(service.spec?.replicas ?? 0), 0)} desired`],
+    ["markets", markets, "instruments"],
+    ["bridges", bridges, "spot escrow"],
+  ];
+  $("perpCards").innerHTML = cards.map(([label, value, note]) =>
+    `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
+  ).join("");
+  const rows = perpItems.map((service) => {
+    const spec = service.spec || {};
+    const status = service.status || {};
+    const phase = status.phase || (spec.paused ? "Paused" : "Pending");
+    const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
+    const marketRows = (spec.markets || []).map((market) =>
+      `${esc(market.symbol)} <span class="muted mono">target ${esc(market.target ?? "—")} · instrument ${esc(market.instrument ?? "—")}</span>`).join("<br>");
+    const workers = [
+      spec.workers?.dispatcher !== false ? "dispatcher" : null,
+      spec.workers?.ingestor !== false ? "ingestor" : null,
+      spec.workers?.bridge !== false ? "bridge" : null,
+    ].filter(Boolean).join(" · ") || "none";
+    return `<tr>
+      <td><div class="service-name">${esc(service.name)}</div>
+        <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
+        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        <div style="margin-top:6px">
+          <button type="button" data-perp-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
+        </div></td>
+      <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
+      <td>${marketRows || "—"}</td>
+      <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
+      <td><span class="badge ${phaseClass}">${esc(phase)}</span>
+        <div class="muted">${esc(status.message || "")}</div></td>
+    </tr>`;
+  }).join("");
+  $("perpRows").innerHTML = rows
+    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:18px 0">No <span class="mono">PerpLedgerService</span> objects yet. Create one with
+       <span class="mono">POST /api/v1/perp-ledger-services</span>.</div>`;
+  document.querySelectorAll("[data-perp-upgrade]").forEach((button) => {
+    button.addEventListener("click", () => upgradePerpLedgerService(button.dataset.perpUpgrade));
+  });
+}
+
+async function upgradePerpLedgerService(name) {
+  const service = perpItems.find((item) => item.name === name);
+  let current = service?.spec?.image || "";
+  try {
+    const inventory = await api(`/api/v1/images?perpLedgerService=${encodeURIComponent(name)}`);
+    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
+    if (choices.length) current = choices.slice(0, 3).join("\n");
+  } catch (_) {}
+  const image = window.prompt(`Target perp-ledger image for ${name}`, current);
+  if (!image || image.trim() === "") return;
+  try {
+    const result = await api(`/api/v1/perp-ledger-services/${encodeURIComponent(name)}/upgrade`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ image: image.trim() }),
+    });
+    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
+    loadPerpLedgerServices();
   } catch (error) {
     toast(error.message, true);
   }
@@ -2931,6 +3050,7 @@ function bind() {
   $("mdPlanBtn").addEventListener("click", loadMarketDataPlan);
   $("orderSystemRefresh").addEventListener("click", loadOrderSystems);
   $("ledgerRefresh").addEventListener("click", loadLedgerServices);
+  $("perpRefresh").addEventListener("click", loadPerpLedgerServices);
   $("tradingTerminalRefresh").addEventListener("click", loadTradingTerminals);
   document.querySelectorAll(".md-tab").forEach((tab) => {
     tab.addEventListener("click", () => setMarketDataTab(tab.dataset.mdTab));
@@ -2989,13 +3109,16 @@ async function boot() {
     await loadShard();
     const requestedView = new URLSearchParams(location.search).get("view");
     const initialView = requestedView === "ordersystem" || requestedView === "tradingterminal"
+      || requestedView === "ledger" || requestedView === "perp"
       || requestedView === "marketdata-fast" || requestedView === "marketdata-terminal" || requestedView === "engine"
       ? requestedView
       : location.hash === "#marketdata-fast" ? "marketdata-fast"
         : location.hash === "#marketdata-terminal" || location.hash === "#marketdata" ? "marketdata-terminal"
           : location.hash === "#ordersystem" ? "ordersystem"
-            : location.hash === "#tradingterminal" ? "tradingterminal"
-              : "engine";
+            : location.hash === "#ledger" ? "ledger"
+              : location.hash === "#perp" ? "perp"
+                : location.hash === "#tradingterminal" ? "tradingterminal"
+                  : "engine";
     setView(initialView);
     loadAudit();
   } catch (error) {
@@ -3041,6 +3164,7 @@ async function refreshLive() {
     if (currentView === "marketdata" && liveTicks % 3 === 0) await loadMarketData();
     if (currentView === "ordersystem" && liveTicks % 3 === 0) await loadOrderSystems();
     if (currentView === "ledger" && liveTicks % 3 === 0) await loadLedgerServices();
+    if (currentView === "perp" && liveTicks % 3 === 0) await loadPerpLedgerServices();
     if (currentView === "tradingterminal" && liveTicks % 3 === 0) await loadTradingTerminals();
     loadAudit();
     liveTicks += 1;

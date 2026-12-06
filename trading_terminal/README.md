@@ -167,11 +167,11 @@ npm run build        # dist/
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v13 .
+docker build -t matchengine-trading-terminal:arm64-v15 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v13","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v15","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

@@ -27,6 +27,7 @@ rules:
       - marketdataservices
       - ordersystems
       - ledgerservices
+      - perp-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["matching.io"]
@@ -39,6 +40,7 @@ rules:
       - marketdataservices/status
       - ordersystems/status
       - ledgerservices/status
+      - perp-ledgerservices/status
       - tradingterminals/status
     verbs: ["get", "update", "patch"]
   # Read-only image inventory for the manager's upgrade picker. The manager lists nodes to read
@@ -108,6 +110,7 @@ rules:
       - marketdataservices
       - ordersystems
       - ledgerservices
+      - perp-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "patch", "update"]
   - apiGroups: ["matching.io"]
@@ -120,6 +123,7 @@ rules:
       - marketdataservices/status
       - ordersystems/status
       - ledgerservices/status
+      - perp-ledgerservices/status
       - tradingterminals/status
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]

@@ -450,3 +450,34 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
     harness.raft.shutdown().await.unwrap();
     let _ = harness.state_machine;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_configures_instruments_idempotently() {
+    let harness = open().await;
+    let spec = spec();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        matchengine_perp_ledger::bootstrap::apply(harness.raft.clone(), 1, vec![spec.clone()]),
+    )
+    .await
+    .expect("bootstrap should configure the instrument");
+    let configured = harness
+        .state_machine
+        .instrument_view(spec.instrument_id)
+        .await
+        .expect("instrument is configured");
+    assert_eq!(configured.target, spec.target);
+    assert_eq!(configured.price_tick, spec.price_tick);
+
+    // A second bootstrap run sees InstrumentExists and completes without a
+    // duplicate write.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        matchengine_perp_ledger::bootstrap::apply(harness.raft.clone(), 1, vec![spec]),
+    )
+    .await
+    .expect("bootstrap should be idempotent");
+
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+}

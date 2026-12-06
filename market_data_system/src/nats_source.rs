@@ -18,7 +18,9 @@ use async_nats::ConnectOptions;
 use async_nats::Event;
 use futures_util::StreamExt;
 use matchengine_raft::market_data::MarketMessage;
+use matchengine_raft::market_data::MessageBody;
 use matchengine_raft::market_data::STREAM_TRADE;
+use matchengine_raft::market_data::flags;
 use matchengine_raft::market_data::request::SnapshotRequest;
 use matchengine_raft::market_data::wire;
 use tokio::sync::mpsc;
@@ -274,15 +276,24 @@ fn decode_nats_frame(
         .with_stream_id(stream));
     }
     if message.symbol_id != symbol_id {
-        return Err(SourceError::semantic(
-            "nats",
-            format!(
-                "frame symbol_id {} does not match configured symbol_id {symbol_id}",
-                message.symbol_id
-            ),
-        )
-        .with_symbol_id(symbol_id)
-        .with_stream_id(stream));
+        // The engine can publish its empty start-up reset before
+        // ConfigureSymbol assigns the configured id. It is not a misrouted
+        // instrument frame; the feed ignores it and waits for the configured
+        // reset.
+        let pre_config_reset = message.symbol_id == 0
+            && message.flags & flags::RESET != 0
+            && matches!(message.body, MessageBody::DepthSnapshot(_));
+        if !pre_config_reset {
+            return Err(SourceError::semantic(
+                "nats",
+                format!(
+                    "frame symbol_id {} does not match configured symbol_id {symbol_id}",
+                    message.symbol_id
+                ),
+            )
+            .with_symbol_id(symbol_id)
+            .with_stream_id(stream));
+        }
     }
     Ok(message)
 }
@@ -342,6 +353,28 @@ mod tests {
         // A feed with a non-2001 base maps the canonical stream onto its
         // subject range: a trade on base 2011 travels as subject 2011.
         assert!(decode_nats_frame(2011, 2011, 7, &bytes).is_ok());
+    }
+
+    #[test]
+    fn pre_configuration_reset_with_symbol_zero_is_not_a_mismatch() {
+        let message = MarketMessage {
+            stream: matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT,
+            flags: flags::RESET,
+            market_seq: 0,
+            sub_seq: 0,
+            log_index: 0,
+            ordinal: 0,
+            epoch: 0,
+            leader_id: 0,
+            ts_ms: 1_000,
+            symbol_id: 0,
+            body: MessageBody::DepthSnapshot(matchengine_raft::market_data::DepthSnapshotRecord {
+                bids: Vec::new(),
+                asks: Vec::new(),
+            }),
+        };
+        let bytes = wire::encode(&message);
+        assert!(decode_nats_frame(2003, 2001, 9, &bytes).is_ok());
     }
 
     #[test]

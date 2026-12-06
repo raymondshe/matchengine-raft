@@ -14,9 +14,9 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, MarketDataTransportMode, OrderSystem,
-    OrderSystemProduct, PackingMode, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment,
-    SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
-    is_multicast_ipv4, port_name,
+    OrderSystemProduct, PackingMode, PerpLedgerService, RAFT_PORT_OFFSET, Resources, ShardClass,
+    SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint,
+    dns_label, fingerprint, is_multicast_ipv4, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -721,6 +721,16 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
                     // dispatcher submits recovered orders over gRPC.
                     "from": [{ "podSelector": { "matchLabels": {
                         "app.kubernetes.io/name": "match-ledger"
+                    } } }],
+                    "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
+                },
+                {
+                    // The perpetual dispatcher/ingestor use the same engine
+                    // write/event APIs as the spot workers but run from the
+                    // perp ledger image. Allow them to reach the gRPC listener
+                    // (HTTP port + 1000) without opening the HTTP edge.
+                    "from": [{ "podSelector": { "matchLabels": {
+                        "app.kubernetes.io/name": "match-perp-ledger"
                     } } }],
                     "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
                 },
@@ -1940,6 +1950,7 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
             { "namespaceSelector": { "matchLabels": { "matching.io/role": "observability" } } },
             { "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } },
             { "podSelector": { "matchLabels": labels_value(&market_data_selector(ctx)) } },
+            { "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-terminal" } } },
         ],
         "ports": [{ "protocol": "TCP", "port": ws.port }],
     })];
@@ -2911,6 +2922,8 @@ pub fn render_order_system(
 
 /// Label that ties worker Deployments to one `LedgerService`.
 pub const LEDGER_SERVICE_LABEL: &str = "matching.io/ledger-service";
+/// Label that ties perp voters and workers to one `PerpLedgerService`.
+pub const PERP_LEDGER_SERVICE_LABEL: &str = "matching.io/perp-ledger-service";
 
 struct LedgerCtx<'a> {
     service: &'a LedgerService,
@@ -3094,6 +3107,15 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                     },
                     {
                         "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                        "ports": [{ "port": api, "protocol": "TCP" }],
+                    },
+                    {
+                        // The collateral bridge moves USDT between the spot
+                        // escrow account and the perp ledger. It runs in the
+                        // same namespace as this ledger and carries a fixed
+                        // role label so the policy does not depend on the
+                        // perp-cell name.
+                        "from": [{ "podSelector": { "matchLabels": { "matching.io/perp-bridge": "true" } } }],
                         "ports": [{ "port": api, "protocol": "TCP" }],
                     },
                     {
@@ -3671,6 +3693,847 @@ pub fn render_ledger_service(
 }
 
 // ---------------------------------------------------------------------------
+// Perpetual ledger service
+// ---------------------------------------------------------------------------
+
+struct PerpLedgerCtx<'a> {
+    service: &'a PerpLedgerService,
+    cell: &'a Cell,
+    namespace: String,
+    spot_addr: String,
+    markets: Vec<ResolvedPerpMarket>,
+}
+
+struct ResolvedPerpMarket {
+    market: crate::model::PerpMarket,
+    engine_addr: String,
+    engine_id: u64,
+    symbol_id: u32,
+    base: String,
+    quote: String,
+    price_tick: String,
+    qty_step: String,
+}
+
+impl PerpLedgerCtx<'_> {
+    fn name(&self) -> String {
+        dns_label(&self.service.name)
+    }
+
+    fn api_port(&self) -> u16 {
+        self.service.spec.api_port
+    }
+
+    fn raft_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(1)
+    }
+
+    fn headless(&self) -> String {
+        format!("{}-headless", self.name())
+    }
+}
+
+fn perp_ledger_selector(ctx: &PerpLedgerCtx<'_>) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "app.kubernetes.io/name".to_string(),
+            "match-perp-ledger".to_string(),
+        ),
+        (
+            "app.kubernetes.io/instance".to_string(),
+            ctx.service.name.clone(),
+        ),
+    ])
+}
+
+fn perp_ledger_labels(ctx: &PerpLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = perp_ledger_selector(ctx);
+    labels.insert(
+        PERP_LEDGER_SERVICE_LABEL.to_string(),
+        ctx.service.name.clone(),
+    );
+    labels.insert("matching.io/cell".to_string(), ctx.cell.name.clone());
+    labels.insert(
+        "matching.io/cluster-id".to_string(),
+        ctx.cell.spec.cluster_id.clone(),
+    );
+    labels
+}
+
+fn perp_ledger_meta_labels(ctx: &PerpLedgerCtx<'_>) -> BTreeMap<String, String> {
+    let mut labels = perp_ledger_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    labels
+}
+
+fn perp_ledger_resources(ctx: &PerpLedgerCtx<'_>) -> Resources {
+    ctx.service
+        .spec
+        .resources
+        .clone()
+        .unwrap_or_else(|| Resources::new("200m", "1Gi", "2", "4Gi"))
+}
+
+fn perp_ledger_worker_resources(ctx: &PerpLedgerCtx<'_>) -> Resources {
+    ctx.service
+        .spec
+        .workers
+        .resources
+        .clone()
+        .unwrap_or_else(|| Resources::new("50m", "64Mi", "500m", "256Mi"))
+}
+
+fn perp_ledger_services(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&perp_ledger_selector(ctx));
+    let labels = labels_value(&perp_ledger_meta_labels(ctx));
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    vec![
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": headless,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "clusterIP": "None",
+                "publishNotReadyAddresses": true,
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                    { "name": "raft", "port": raft, "targetPort": "raft" },
+                ],
+            },
+        }),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels,
+            },
+            "spec": {
+                "selector": selector,
+                "ports": [
+                    { "name": "api", "port": api, "targetPort": "api" },
+                ],
+            },
+        }),
+    ]
+}
+
+fn perp_ledger_pdb(ctx: &PerpLedgerCtx<'_>) -> Value {
+    json!({
+        "apiVersion": "policy/v1",
+        "kind": "PodDisruptionBudget",
+        "metadata": {
+            "name": ctx.name(),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&perp_ledger_meta_labels(ctx)),
+        },
+        "spec": {
+            "minAvailable": ctx.service.spec.replicas.saturating_sub(1).max(1),
+            "selector": { "matchLabels": labels_value(&perp_ledger_selector(ctx)) },
+        },
+    })
+}
+
+fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
+    let selector = labels_value(&perp_ledger_selector(ctx));
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": ctx.name(),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&perp_ledger_meta_labels(ctx)),
+        },
+        "spec": {
+            "podSelector": { "matchLabels": selector },
+            "policyTypes": ["Ingress"],
+            "ingress": [
+                {
+                    "from": [{ "podSelector": { "matchLabels": selector } }],
+                    "ports": [
+                        { "port": api, "protocol": "TCP" },
+                        { "port": raft, "protocol": "TCP" },
+                    ],
+                },
+                {
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                    "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+            ],
+        },
+    })
+}
+
+fn perp_ledger_bootstrap_config(ctx: &PerpLedgerCtx<'_>) -> Value {
+    let instruments: Vec<Value> = ctx
+        .markets
+        .iter()
+        .map(|resolved| {
+            let market = &resolved.market;
+            json!({
+                "instrument": market.instrument,
+                "target": market.target,
+                "symbolId": resolved.symbol_id,
+                "base": resolved.base,
+                "quote": resolved.quote,
+                "priceTick": resolved.price_tick,
+                "qtyStep": resolved.qty_step,
+                "maxLeverage": market.max_leverage,
+                "makerFee": market.maker_fee,
+                "takerFee": market.taker_fee,
+                "maxPosition": market.max_position,
+                "maxOrder": market.max_order,
+                "maintenanceMargin": market.maintenance_margin,
+                "priceBandBps": market.price_band_bps,
+                "insurancePool": market.insurance_pool,
+                "fundingIntervalMs": market.funding_interval_ms,
+                "fundingRateCap": market.funding_rate_cap,
+                "interestRate": market.interest_rate,
+                "liquidationFeeRate": market.liquidation_fee_rate,
+                "maxMarkAgeMs": market.max_mark_age_ms,
+                "maxMarkDeviationBps": market.max_mark_deviation_bps,
+            })
+        })
+        .collect();
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-bootstrap", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&perp_ledger_meta_labels(ctx)),
+        },
+        "data": {
+            "instruments.json": serde_json::to_string_pretty(&instruments).unwrap_or_default(),
+        },
+    })
+}
+
+fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
+    let name = ctx.name();
+    let headless = ctx.headless();
+    let selector = labels_value(&perp_ledger_selector(ctx));
+    let labels = labels_value(&perp_ledger_meta_labels(ctx));
+    let template_labels = labels_value(&perp_ledger_labels(ctx));
+    let resources = perp_ledger_resources(ctx);
+    let api = ctx.api_port();
+    let raft = ctx.raft_port();
+    let replicas = if ctx.service.spec.paused {
+        0
+    } else {
+        ctx.service.spec.replicas
+    };
+    let members = (0..ctx.service.spec.replicas)
+        .map(|ordinal| {
+            format!(
+                "{ordinal}={name}-{ordinal}.{headless}.${{POD_NAMESPACE}}.svc.cluster.local:{raft}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let wal_sync = if ctx.service.spec.wal_sync {
+        String::new()
+    } else {
+        " \\\n  --wal-sync false".to_string()
+    };
+    let script = format!(
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
+        prefix = ctx.service.spec.instance_prefix,
+    );
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": name,
+            "namespace": ctx.namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "serviceName": headless,
+            "replicas": replicas,
+            "podManagementPolicy": "Parallel",
+            "updateStrategy": { "type": "OnDelete" },
+            "persistentVolumeClaimRetentionPolicy": {
+                "whenDeleted": "Retain",
+                "whenScaled": "Retain",
+            },
+            "selector": { "matchLabels": selector },
+            "template": {
+                "metadata": {
+                    "labels": template_labels,
+                    "annotations": {
+                        "prometheus.io/scrape": "false",
+                    },
+                },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "terminationGracePeriodSeconds": 30,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "fsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [{
+                                "weight": 100,
+                                "podAffinityTerm": {
+                                    "topologyKey": "kubernetes.io/hostname",
+                                    "labelSelector": { "matchLabels": selector },
+                                },
+                            }],
+                        },
+                    },
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "kubernetes.io/hostname",
+                        "whenUnsatisfiable": "ScheduleAnyway",
+                        "labelSelector": { "matchLabels": selector },
+                    }],
+                    "containers": [{
+                        "name": "perp-ledger",
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/bin/sh", "-c"],
+                        "args": [script],
+                        "env": [
+                            {
+                                "name": "POD_ORDINAL",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.labels['apps.kubernetes.io/pod-index']" } },
+                            },
+                            {
+                                "name": "POD_NAMESPACE",
+                                "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } },
+                            },
+                        ],
+                        "ports": [
+                            { "name": "api", "containerPort": api },
+                            { "name": "raft", "containerPort": raft },
+                        ],
+                        "startupProbe": {
+                            "tcpSocket": { "port": "api" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 5,
+                            "timeoutSeconds": 3,
+                            "failureThreshold": 120
+                        },
+                        "readinessProbe": {
+                            "tcpSocket": { "port": "api" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 2,
+                        },
+                        "livenessProbe": {
+                            "tcpSocket": { "port": "api" },
+                            "initialDelaySeconds": 5,
+                            "periodSeconds": 10,
+                            "failureThreshold": 6,
+                        },
+                        "resources": {
+                            "requests": {
+                                "cpu": resources.requests.cpu,
+                                "memory": resources.requests.memory,
+                            },
+                            "limits": {
+                                "cpu": resources.limits.cpu,
+                                "memory": resources.limits.memory,
+                            },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            { "name": "data", "mountPath": "/data" },
+                            { "name": "bootstrap", "mountPath": "/etc/perp", "readOnly": true },
+                            { "name": "tmp", "mountPath": "/tmp" },
+                        ],
+                    }],
+                    "volumes": [
+                        { "name": "tmp", "emptyDir": {} },
+                        {
+                            "name": "bootstrap",
+                            "configMap": { "name": format!("{}-bootstrap", ctx.name()) },
+                        },
+                    ],
+                },
+            },
+            "volumeClaimTemplates": [{
+                "metadata": { "name": "data" },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": ctx.service.spec.storage.class_name,
+                    "resources": { "requests": { "storage": ctx.service.spec.storage.size } },
+                },
+            }],
+        },
+    })
+}
+
+fn perp_ledger_worker_labels(
+    ctx: &PerpLedgerCtx<'_>,
+    role: &str,
+    bridge: bool,
+) -> BTreeMap<String, String> {
+    let mut labels = perp_ledger_labels(ctx);
+    labels.insert("matching.io/perp-role".to_string(), role.to_string());
+    if bridge {
+        labels.insert("matching.io/perp-bridge".to_string(), "true".to_string());
+    }
+    labels
+}
+
+fn perp_ledger_worker_deployment(
+    ctx: &PerpLedgerCtx<'_>,
+    name: &str,
+    role: &str,
+    binary: &str,
+    args: Vec<Value>,
+    bridge: bool,
+) -> Value {
+    let labels = perp_ledger_worker_labels(ctx, role, bridge);
+    let mut meta = labels.clone();
+    meta.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    let resources = perp_ledger_worker_resources(ctx);
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": name,
+            "namespace": ctx.namespace,
+            "labels": labels_value(&meta),
+        },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": labels_value(&labels) },
+            "template": {
+                "metadata": { "labels": labels_value(&labels) },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": role,
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": [format!("/usr/local/bin/{binary}")],
+                        "args": args,
+                        "resources": {
+                            "requests": {
+                                "cpu": resources.requests.cpu,
+                                "memory": resources.requests.memory,
+                            },
+                            "limits": {
+                                "cpu": resources.limits.cpu,
+                                "memory": resources.limits.memory,
+                            },
+                        },
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [{ "name": "tmp", "mountPath": "/tmp" }],
+                    }],
+                    "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                },
+            },
+        },
+    })
+}
+
+fn perp_ledger_worker_objects(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
+    let spec = &ctx.service.spec;
+    if spec.paused || spec.markets.is_empty() {
+        return Vec::new();
+    }
+    let ledger_addr = format!(
+        "{}.{}.svc.cluster.local:{}",
+        ctx.name(),
+        ctx.namespace,
+        ctx.api_port()
+    );
+    let mut objects = Vec::new();
+    if spec.workers.dispatcher {
+        let mut args = vec![
+            json!("--ledger-addr"),
+            json!(ledger_addr),
+            json!("--page-limit"),
+            json!(spec.workers.page_limit.to_string()),
+            json!("--poll-ms"),
+            json!(spec.workers.poll_ms.to_string()),
+            json!("--cell"),
+            json!("0"),
+        ];
+        for resolved in &ctx.markets {
+            args.push(json!("--engine"));
+            args.push(json!(format!(
+                "{}={}={}",
+                resolved.market.target, resolved.engine_addr, resolved.engine_id
+            )));
+        }
+        objects.push(perp_ledger_worker_deployment(
+            ctx,
+            &format!("{}-dispatcher", ctx.name()),
+            "dispatcher",
+            "perp-dispatcher",
+            args,
+            false,
+        ));
+    }
+    if spec.workers.ingestor {
+        let mut args = vec![
+            json!("--ledger-addr"),
+            json!(ledger_addr),
+            json!("--page-limit"),
+            json!(spec.workers.page_limit.to_string()),
+            json!("--poll-ms"),
+            json!(spec.workers.poll_ms.to_string()),
+        ];
+        if spec.workers.start_at_oldest {
+            args.push(json!("--start-at-oldest"));
+        }
+        for resolved in &ctx.markets {
+            args.push(json!("--ingest"));
+            args.push(json!(format!(
+                "{}={}={}={}",
+                resolved.market.target,
+                resolved.engine_addr,
+                resolved.engine_id,
+                resolved.market.instrument
+            )));
+        }
+        objects.push(perp_ledger_worker_deployment(
+            ctx,
+            &format!("{}-ingestor", ctx.name()),
+            "ingestor",
+            "perp-ingestor",
+            args,
+            false,
+        ));
+    }
+    if spec.workers.bridge {
+        let args = vec![
+            json!("--perp-addr"),
+            json!(ledger_addr),
+            json!("--spot-addr"),
+            json!(ctx.spot_addr),
+            json!("--escrow-user"),
+            json!(spec.escrow_user.to_string()),
+            json!("--asset"),
+            json!(spec.asset),
+            json!("--poll-ms"),
+            json!(spec.workers.poll_ms.to_string()),
+            json!("run"),
+        ];
+        objects.push(perp_ledger_worker_deployment(
+            ctx,
+            &format!("{}-bridge", ctx.name()),
+            "bridge",
+            "perp-bridge",
+            args,
+            true,
+        ));
+    }
+    objects
+}
+
+/// Render one perpetual ledger cell: voters, API/headless Services, PDB,
+/// NetworkPolicy, the instrument bootstrap ConfigMap and optional
+/// dispatcher/ingestor/bridge workers.
+pub fn render_perp_ledger_service(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    let service = catalog.perp_ledger_services.get(name).ok_or_else(|| {
+        ApiError::not_found(
+            "perp_ledger_service_not_found",
+            format!("unknown perp ledger service {name}"),
+        )
+    })?;
+    let cell = catalog.cells.get(&service.spec.cell).ok_or_else(|| {
+        market_data_error(
+            "perp_ledger_service_cell",
+            name,
+            format!("cell {} is not registered", service.spec.cell),
+        )
+    })?;
+    if service.spec.image.trim().is_empty() {
+        return Err(market_data_error(
+            "perp_ledger_service_image",
+            name,
+            "spec.image is required",
+        ));
+    }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        return Err(market_data_error(
+            "perp_ledger_service_image",
+            name,
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
+    if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 {
+        return Err(market_data_error(
+            "perp_ledger_service_replicas",
+            name,
+            "spec.replicas must be an odd number (1, 3 or 5)",
+        ));
+    }
+    if service.spec.replicas > 9 {
+        return Err(market_data_error(
+            "perp_ledger_service_replicas",
+            name,
+            "spec.replicas must be at most 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || u32::from(service.spec.api_port) + 1 > u32::from(u16::MAX) {
+        return Err(market_data_error(
+            "perp_ledger_service_ports",
+            name,
+            "spec.apiPort must leave room for the derived raft port",
+        ));
+    }
+    if service.spec.instance_prefix.trim().is_empty() {
+        return Err(market_data_error(
+            "perp_ledger_service_instance_prefix",
+            name,
+            "spec.instancePrefix is required",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(market_data_error(
+            "perp_ledger_service_storage",
+            name,
+            "spec.storage.size is required",
+        ));
+    }
+    if service.spec.markets.is_empty() {
+        return Err(market_data_error(
+            "perp_ledger_service_markets",
+            name,
+            "declare at least one market",
+        ));
+    }
+    if service.spec.spot_ledger.trim().is_empty() {
+        return Err(market_data_error(
+            "perp_ledger_service_spot_ledger",
+            name,
+            "spec.spotLedger is required",
+        ));
+    }
+    if !(1..=128).contains(&service.spec.workers.page_limit) {
+        return Err(market_data_error(
+            "perp_ledger_service_workers",
+            name,
+            "spec.workers.pageLimit must be 1..=128",
+        ));
+    }
+    if service.spec.workers.poll_ms > 60_000 {
+        return Err(market_data_error(
+            "perp_ledger_service_workers",
+            name,
+            "spec.workers.pollMs must be at most 60000",
+        ));
+    }
+    let namespace = namespace
+        .map(str::to_string)
+        .filter(|namespace| !namespace.is_empty())
+        .or_else(|| {
+            if service.namespace.is_empty() {
+                Some(cell.namespace.clone())
+            } else {
+                Some(service.namespace.clone())
+            }
+        })
+        .unwrap_or_default();
+    let spot = catalog
+        .ledger_services
+        .get(&service.spec.spot_ledger)
+        .ok_or_else(|| {
+            market_data_error(
+                "perp_ledger_service_spot_ledger",
+                name,
+                format!(
+                    "spot ledger {} is not in the catalog",
+                    service.spec.spot_ledger
+                ),
+            )
+        })?;
+    let spot_namespace = if spot.namespace.is_empty() {
+        cell.namespace.clone()
+    } else {
+        spot.namespace.clone()
+    };
+    if spot_namespace != namespace {
+        return Err(market_data_error(
+            "perp_ledger_service_spot_ledger",
+            name,
+            format!(
+                "spot ledger {} is in namespace {spot_namespace}; the bridge requires the same namespace as the perp ledger ({namespace})",
+                spot.name
+            ),
+        ));
+    }
+    let spot_addr = format!(
+        "{}.{}.svc.cluster.local:{}",
+        dns_label(&spot.name),
+        spot_namespace,
+        spot.spec.api_port
+    );
+    let mut targets = BTreeSet::new();
+    let mut instruments = BTreeSet::new();
+    let mut markets = Vec::new();
+    for market in &service.spec.markets {
+        if market.target == 0 {
+            return Err(market_data_error(
+                "perp_ledger_service_market",
+                name,
+                "market target must be non-zero",
+            ));
+        }
+        if market.instrument == 0 {
+            return Err(market_data_error(
+                "perp_ledger_service_market",
+                name,
+                format!("market {} instrument must be non-zero", market.symbol),
+            ));
+        }
+        if !targets.insert(market.target) {
+            return Err(market_data_error(
+                "perp_ledger_service_market",
+                name,
+                format!("target {} is declared more than once", market.target),
+            ));
+        }
+        if !instruments.insert(market.instrument) {
+            return Err(market_data_error(
+                "perp_ledger_service_market",
+                name,
+                format!(
+                    "instrument {} is declared more than once",
+                    market.instrument
+                ),
+            ));
+        }
+        let symbol = catalog.symbols.get(&market.symbol).ok_or_else(|| {
+            market_data_error(
+                "perp_ledger_service_symbol",
+                name,
+                format!("unknown symbol {}", market.symbol),
+            )
+        })?;
+        let deployment = catalog
+            .deployments
+            .values()
+            .find(|deployment| {
+                deployment.spec.symbol_ref == market.symbol
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            })
+            .ok_or_else(|| {
+                market_data_error(
+                    "perp_ledger_service_symbol",
+                    name,
+                    format!("symbol {} has no active engine deployment", market.symbol),
+                )
+            })?;
+        let shard = catalog
+            .shards
+            .get(&deployment.spec.shard_ref)
+            .ok_or_else(|| {
+                market_data_error(
+                    "perp_ledger_service_shard",
+                    name,
+                    format!(
+                        "deployment {} references unknown shard {}",
+                        deployment.name, deployment.spec.shard_ref
+                    ),
+                )
+            })?;
+        let shard_namespace = if shard.namespace.is_empty() {
+            cell.namespace.clone()
+        } else {
+            shard.namespace.clone()
+        };
+        if shard_namespace != namespace {
+            return Err(market_data_error(
+                "perp_ledger_service_shard",
+                name,
+                format!(
+                    "symbol {} engine shard {} is in namespace {shard_namespace}; the perp ledger must share that namespace",
+                    market.symbol, shard.name
+                ),
+            ));
+        }
+        if shard.spec.class != ShardClass::Dedicated
+            || catalog.shard_deployments(&shard.name).len() != 1
+        {
+            return Err(market_data_error(
+                "perp_ledger_service_shard",
+                name,
+                format!(
+                    "symbol {} must run in a dedicated single-symbol shard so the leader Service is stable",
+                    market.symbol
+                ),
+            ));
+        }
+        let engine_addr = format!(
+            "{}-leader.{}.svc.cluster.local:{}",
+            dns_label(&shard.name),
+            shard_namespace,
+            deployment.spec.placement.http_port
+        );
+        markets.push(ResolvedPerpMarket {
+            market: market.clone(),
+            engine_addr,
+            engine_id: market.engine_id(),
+            symbol_id: symbol.spec.symbol_id,
+            base: symbol.spec.base.code.clone(),
+            quote: symbol.spec.quote.code.clone(),
+            price_tick: symbol.spec.price_tick.clone(),
+            qty_step: symbol.spec.base_lot.clone(),
+        });
+    }
+    let ctx = PerpLedgerCtx {
+        service,
+        cell,
+        namespace,
+        spot_addr,
+        markets,
+    };
+    let mut objects = perp_ledger_services(&ctx);
+    objects.push(perp_ledger_pdb(&ctx));
+    objects.push(perp_ledger_network_policy(&ctx));
+    objects.push(perp_ledger_bootstrap_config(&ctx));
+    objects.push(perp_ledger_stateful_set(&ctx));
+    objects.extend(perp_ledger_worker_objects(&ctx));
+    Ok(objects)
+}
+
+// ---------------------------------------------------------------------------
 // Trading terminal
 // ---------------------------------------------------------------------------
 
@@ -3770,6 +4633,32 @@ fn trading_terminal_upstream_port(upstream: &str, default: u16) -> u16 {
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .unwrap_or(default)
+}
+
+/// The market-data Service selected by a terminal's `mdUpstream`.
+///
+/// The rendered pod label is the `MarketDataService` name, which is the first
+/// DNS label of the upstream host. IPs and bare custom endpoints fall back to
+/// the historical global service name so the supplementary policy remains
+/// valid for old manifests.
+fn trading_terminal_md_service(upstream: &str) -> String {
+    let authority = upstream
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(upstream)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = authority
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(authority);
+    let service = host.split('.').next().unwrap_or_default();
+    if service.is_empty() || service.parse::<std::net::IpAddr>().is_ok() {
+        "global-marketdata".to_string()
+    } else {
+        service.to_string()
+    }
 }
 
 fn trading_terminal_deployment(ctx: &TradingTerminalCtx<'_>) -> Value {
@@ -4002,9 +4891,13 @@ fn trading_terminal_network_policies(ctx: &TradingTerminalCtx<'_>) -> Vec<Value>
             ],
         },
     });
-    // The operator-rendered global-marketdata policy admits only gateway,
-    // observability and control-plane namespaces. NetworkPolicies are additive,
-    // so this supplementary rule unions the terminal as one more ingress source.
+    // The operator-rendered market-data policy admits only gateway,
+    // observability, control-plane and peer market-data namespaces.
+    // NetworkPolicies are additive, so this supplementary rule unions the
+    // terminal as one more ingress source for the service its `mdUpstream`
+    // actually names (global-marketdata for the legacy profile, or a dedicated
+    // perp feed).
+    let md_service = trading_terminal_md_service(&ctx.terminal.spec.md_upstream);
     let marketdata_ingress = json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -4016,7 +4909,7 @@ fn trading_terminal_network_policies(ctx: &TradingTerminalCtx<'_>) -> Vec<Value>
         "spec": {
             "podSelector": { "matchLabels": {
                 "app.kubernetes.io/name": "match-marketdata",
-                MARKET_DATA_LABEL: "global-marketdata",
+                MARKET_DATA_LABEL: md_service,
             } },
             "policyTypes": ["Ingress"],
             "ingress": [{
@@ -4150,6 +5043,32 @@ mod tests {
             .trading_terminals
             .insert(terminal.name.clone(), terminal.clone());
         terminal
+    }
+
+    #[test]
+    fn trading_terminal_marketdata_policy_tracks_the_upstream_service() {
+        let mut catalog = demo_catalog();
+        demo_terminal(&mut catalog, "perp-terminal");
+        catalog
+            .trading_terminals
+            .get_mut("perp-terminal")
+            .expect("terminal")
+            .spec
+            .md_upstream =
+            "http://perp-btcusdt-marketdata.match-eu-1.svc.cluster.local:24810".to_string();
+        let objects = render_trading_terminal(&catalog, "perp-terminal", "").unwrap();
+        let ingress = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "NetworkPolicy"
+                    && object["metadata"]["name"] == "perp-terminal-marketdata-ingress"
+            })
+            .expect("supplementary market-data policy");
+        assert_eq!(
+            ingress["spec"]["podSelector"]["matchLabels"][MARKET_DATA_LABEL],
+            "perp-btcusdt-marketdata"
+        );
+        assert_eq!(ingress["spec"]["ingress"][0]["ports"][0]["port"], 24810);
     }
 
     #[test]
@@ -4640,6 +5559,13 @@ mod tests {
             Some("match-ledger")
         );
         assert_eq!(policy["spec"]["ingress"][5]["ports"][0]["port"], 22001);
+        assert_eq!(
+            policy["spec"]["ingress"][6]["from"][0]["podSelector"]["matchLabels"]
+                ["app.kubernetes.io/name"]
+                .as_str(),
+            Some("match-perp-ledger")
+        );
+        assert_eq!(policy["spec"]["ingress"][6]["ports"][0]["port"], 22001);
     }
 
     #[test]

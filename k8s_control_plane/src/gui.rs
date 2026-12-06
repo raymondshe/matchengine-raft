@@ -248,6 +248,18 @@ mod tests {
     }
 
     #[test]
+    fn perp_view_lists_markets_workers_and_bridge() {
+        assert!(INDEX.contains("data-view=\"perp\""));
+        assert!(INDEX.contains("id=\"perpView\""));
+        assert!(INDEX.contains("function loadPerpLedgerServices"));
+        assert!(INDEX.contains("function renderPerpLedgerServices"));
+        assert!(INDEX.contains("/api/v1/perp-ledger-services"));
+        assert!(INDEX.contains("function upgradePerpLedgerService"));
+        assert!(INDEX.contains("spotLedger"));
+        assert!(INDEX.contains("bridges"));
+    }
+
+    #[test]
     fn ledger_view_lists_voters_targets_and_actions() {
         assert!(INDEX.contains("data-view=\"ledger\""));
         assert!(INDEX.contains(">ledger</button>"));

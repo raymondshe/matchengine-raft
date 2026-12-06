@@ -872,7 +872,7 @@ impl PerpRouter {
             };
             let ops = match ops {
                 Ok(ops) => ops,
-                Err(sequence) if !grace.is_zero() => {
+                Err(_) if !grace.is_zero() => {
                     self.stats.unbound_retries += 1;
                     sleep(self.unbound_retry).await;
                     grace = grace.saturating_sub(self.unbound_retry);

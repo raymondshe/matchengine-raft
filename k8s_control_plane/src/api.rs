@@ -28,7 +28,8 @@ use crate::error::ApiError;
 use crate::model::dns_label;
 use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, MarketDataServiceSpec, OrderSystem,
-    Release, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    PerpLedgerService, Release, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol,
+    TradingTerminal,
 };
 use crate::provision::{self, CreateSymbolRequest};
 use crate::reconcile::{
@@ -37,7 +38,7 @@ use crate::reconcile::{
 };
 use crate::render::{
     Profile, RenderOptions, as_list, render_ledger_service, render_market_data_service,
-    render_order_system, render_shard, render_trading_terminal,
+    render_order_system, render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::store::{AuditEntry, Catalog, Store, now_epoch};
 use crate::validate::{Report, per_pod_totals, validate_bundle, validate_catalog, validate_symbol};
@@ -161,6 +162,22 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             post(upgrade_ledger_service),
         )
         .route(
+            "/api/v1/perp-ledger-services",
+            get(perp_ledger_services).post(create_perp_ledger_service),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}",
+            get(perp_ledger_service_detail),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}/manifests",
+            get(perp_ledger_service_manifests),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}/upgrade",
+            post(upgrade_perp_ledger_service),
+        )
+        .route(
             "/api/v1/trading-terminals",
             get(trading_terminals).post(create_trading_terminal),
         )
@@ -242,6 +259,8 @@ struct ImagesQuery {
     #[serde(default)]
     ledger_service: Option<String>,
     #[serde(default)]
+    perp_ledger_service: Option<String>,
+    #[serde(default)]
     trading_terminal: Option<String>,
 }
 
@@ -258,12 +277,13 @@ async fn images(
         query.market_data_service.is_some(),
         query.order_system.is_some(),
         query.ledger_service.is_some(),
+        query.perp_ledger_service.is_some(),
         query.trading_terminal.is_some(),
     ];
     if selectors.iter().filter(|selected| **selected).count() > 1 {
         return Err(ApiError::bad_request(
             "images_query",
-            "pass only one of shard, marketDataService, orderSystem, ledgerService or tradingTerminal",
+            "pass only one of shard, marketDataService, orderSystem, ledgerService, perpLedgerService or tradingTerminal",
         ));
     }
     let inventory = match (
@@ -271,13 +291,15 @@ async fn images(
         query.market_data_service.as_deref(),
         query.order_system.as_deref(),
         query.ledger_service.as_deref(),
+        query.perp_ledger_service.as_deref(),
         query.trading_terminal.as_deref(),
     ) {
-        (_, Some(name), _, _, _) => store.available_market_data_images(name).await?,
-        (_, _, Some(name), _, _) => store.available_order_system_images(name).await?,
-        (_, _, _, Some(name), _) => store.available_ledger_service_images(name).await?,
-        (_, _, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
-        (shard, None, None, None, None) => store.available_images(shard).await?,
+        (_, Some(name), _, _, _, _) => store.available_market_data_images(name).await?,
+        (_, _, Some(name), _, _, _) => store.available_order_system_images(name).await?,
+        (_, _, _, Some(name), _, _) => store.available_ledger_service_images(name).await?,
+        (_, _, _, _, Some(name), _) => store.available_perp_ledger_service_images(name).await?,
+        (_, _, _, _, _, Some(name)) => store.available_trading_terminal_images(name).await?,
+        (shard, None, None, None, None, None) => store.available_images(shard).await?,
     };
     Ok(Json(json!(inventory)))
 }
@@ -297,6 +319,7 @@ fn counts(catalog: &Catalog) -> Value {
         "marketDataServices": catalog.market_data_services.len(),
         "orderSystems": catalog.order_systems.len(),
         "ledgerServices": catalog.ledger_services.len(),
+        "perpLedgerServices": catalog.perp_ledger_services.len(),
         "tradingTerminals": catalog.trading_terminals.len(),
         "processes": active_processes,
     })
@@ -318,6 +341,7 @@ fn catalog_value(catalog: &Catalog, report: &Report) -> Value {
         "marketDataServices": catalog.market_data_services,
         "orderSystems": catalog.order_systems,
         "ledgerServices": catalog.ledger_services,
+        "perpLedgerServices": catalog.perp_ledger_services,
         "tradingTerminals": catalog.trading_terminals,
         "counts": counts(catalog),
         "validation": report,
@@ -2045,7 +2069,7 @@ fn validate_ledger_service_spec(service: &LedgerService) -> Result<(), ApiError>
             "spec.replicas must be an odd number from 1 to 9",
         ));
     }
-    if service.spec.api_port < 1024 || service.spec.api_port >= u16::MAX - 2 {
+    if service.spec.api_port < 1024 || service.spec.api_port == u16::MAX - 2 {
         return Err(ApiError::bad_request(
             "invalid_port",
             "spec.apiPort must leave room for the derived raft and status ports",
@@ -2301,6 +2325,279 @@ async fn upgrade_ledger_service(
                     "apply the new ledger image to the StatefulSet",
                     "delete one voter at a time, followers first, and wait for Ready",
                     "verify the API Service and /ready on every voter"
+                ],
+            });
+            Ok(())
+        })
+        .await?;
+    Ok(Json(result))
+}
+
+async fn perp_ledger_services(State(store): State<Arc<Store>>) -> Json<Value> {
+    let catalog = store.snapshot();
+    Json(json!({
+        "items": catalog.perp_ledger_services.values().collect::<Vec<_>>(),
+    }))
+}
+
+fn validate_perp_ledger_service_spec(service: &PerpLedgerService) -> Result<(), ApiError> {
+    if service.name.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_name",
+            "perp-ledger-service name is required",
+        ));
+    }
+    if service.spec.cell.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "cell_required",
+            "spec.cell is required",
+        ));
+    }
+    if service.spec.image.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "spec.image is required",
+        ));
+    }
+    if service.spec.image.chars().any(char::is_whitespace) {
+        return Err(ApiError::bad_request(
+            "invalid_image",
+            "spec.image must be one image reference without whitespace",
+        ));
+    }
+    if service.spec.replicas == 0
+        || service.spec.replicas.is_multiple_of(2)
+        || service.spec.replicas > 9
+    {
+        return Err(ApiError::bad_request(
+            "invalid_replicas",
+            "spec.replicas must be an odd number from 1 to 9",
+        ));
+    }
+    if service.spec.api_port < 1024 || service.spec.api_port == u16::MAX {
+        return Err(ApiError::bad_request(
+            "invalid_port",
+            "spec.apiPort must leave room for the derived raft port",
+        ));
+    }
+    if service.spec.instance_prefix.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "invalid_instance_prefix",
+            "spec.instancePrefix is required",
+        ));
+    }
+    if service.spec.storage.size.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "storage_required",
+            "spec.storage.size is required",
+        ));
+    }
+    if service.spec.spot_ledger.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "spot_ledger_required",
+            "spec.spotLedger is required",
+        ));
+    }
+    if service.spec.markets.is_empty() {
+        return Err(ApiError::bad_request(
+            "markets_required",
+            "declare at least one perp market",
+        ));
+    }
+    if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
+        return Err(ApiError::bad_request(
+            "invalid_page_limit",
+            "spec.workers.pageLimit must be 1..=128",
+        ));
+    }
+    if service.spec.workers.poll_ms > 60_000 {
+        return Err(ApiError::bad_request(
+            "invalid_poll_ms",
+            "spec.workers.pollMs must be at most 60000",
+        ));
+    }
+    Ok(())
+}
+
+async fn create_perp_ledger_service(
+    State(store): State<Arc<Store>>,
+    Json(mut service): Json<PerpLedgerService>,
+) -> Result<Json<Value>, ApiError> {
+    service.name = service.name.trim().to_string();
+    validate_perp_ledger_service_spec(&service)?;
+    let name = service.name.clone();
+    store
+        .mutate(|catalog| {
+            if !catalog.cells.contains_key(&service.spec.cell) {
+                return Err(ApiError::bad_request(
+                    "unknown_cell",
+                    format!("cell {} is not in the catalog", service.spec.cell),
+                ));
+            }
+            if service.namespace.is_empty() {
+                service.namespace = catalog
+                    .cells
+                    .get(&service.spec.cell)
+                    .map(|cell| cell.namespace.clone())
+                    .unwrap_or_default();
+            }
+            if catalog.perp_ledger_services.contains_key(&name) {
+                return Err(ApiError::bad_request(
+                    "duplicate_name",
+                    format!("perp ledger service {name} already exists"),
+                ));
+            }
+            catalog
+                .perp_ledger_services
+                .insert(name.clone(), service.clone());
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({ "perpLedgerService": service })))
+}
+
+async fn perp_ledger_service_detail(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let service = catalog.perp_ledger_services.get(&name).ok_or_else(|| {
+        ApiError::not_found(
+            "perp_ledger_service_not_found",
+            format!("unknown perp ledger service {name}"),
+        )
+    })?;
+    let report = validate_catalog(&catalog);
+    let mut scope = BTreeSet::new();
+    scope.insert(name.clone());
+    let api = format!(
+        "{}.{}.svc.cluster.local:{}",
+        dns_label(&service.name),
+        service.namespace,
+        service.spec.api_port
+    );
+    let raft = format!(
+        "{}-headless.{}.svc.cluster.local:{}",
+        dns_label(&service.name),
+        service.namespace,
+        service.spec.api_port.saturating_add(1)
+    );
+    let spot = catalog
+        .ledger_services
+        .get(&service.spec.spot_ledger)
+        .map(|spot| {
+            format!(
+                "{}.{}.svc.cluster.local:{}",
+                dns_label(&spot.name),
+                spot.namespace,
+                spot.spec.api_port
+            )
+        });
+    Ok(Json(json!({
+        "perpLedgerService": service,
+        "urls": {
+            "api": api,
+            "raft": raft,
+            "spotLedger": spot,
+        },
+        "validation": report.scoped(&scope),
+    })))
+}
+
+async fn perp_ledger_service_manifests(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let objects = render_perp_ledger_service(&catalog, &name, None)?;
+    let mut list = as_list(objects);
+    list["metadata"] = json!({
+        "name": format!("{name}-manifests"),
+        "annotations": { "matching.io/rendered-by": "k8s_control_plane" },
+    });
+    Ok(Json(list))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpgradePerpLedgerServiceRequest {
+    image: String,
+}
+
+async fn upgrade_perp_ledger_service(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Json(request): Json<UpgradePerpLedgerServiceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let image = request.image.trim().to_string();
+    if image.is_empty() {
+        return Err(ApiError::bad_request(
+            "image_required",
+            "target image must not be empty",
+        ));
+    }
+    let mut result = Value::Null;
+    store
+        .mutate(|catalog| {
+            let service = catalog
+                .perp_ledger_services
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "perp_ledger_service_not_found",
+                        format!("unknown perp ledger service {name}"),
+                    )
+                })?;
+            if service.spec.paused {
+                return Err(ApiError::conflict(
+                    "perp_ledger_service_paused",
+                    format!(
+                        "perp ledger service {name} is paused; resume it before changing the image"
+                    ),
+                ));
+            }
+            if service.spec.image == image {
+                result = json!({
+                    "perpLedgerService": name,
+                    "image": image,
+                    "changed": false,
+                    "steps": [],
+                    "notes": ["the perp ledger service already has this image"],
+                });
+                return Ok(());
+            }
+            if let Some(target) = catalog.perp_ledger_services.get_mut(&name) {
+                target.spec.image = image.clone();
+                target.status.previous_image = Some(service.spec.image.clone());
+                target.status.phase = crate::model::Phase::Pending;
+                target.status.message =
+                    "image update requested; operator rolling the perp ledger voters".to_string();
+                target.status.conditions.clear();
+            }
+            let report = validate_catalog(catalog);
+            let mut scope = BTreeSet::new();
+            scope.insert(name.clone());
+            let scoped = report.scoped(&scope);
+            if !scoped.is_ok() {
+                return Err(ApiError::unprocessable(scoped));
+            }
+            result = json!({
+                "perpLedgerService": name,
+                "image": image,
+                "previousImage": service.spec.image,
+                "changed": true,
+                "steps": [
+                    "apply the new perp-ledger image to the StatefulSet",
+                    "delete one voter at a time and wait for readiness",
+                    "verify the API Service and perp instrument bootstrap"
                 ],
             });
             Ok(())
@@ -4588,6 +4885,142 @@ mod tests {
         assert_eq!(
             detail["ledgerService"]["status"]["previousImage"],
             "matchengine-ledger:arm64-v10"
+        );
+    }
+
+    #[tokio::test]
+    async fn perp_ledger_service_can_be_created_rendered_and_upgraded() {
+        let app = app();
+        let spot = json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:arm64-v40",
+                "replicas": 3,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7100,
+                "instancePrefix": "ledger",
+                "targets": [],
+                "workers": { "ingestor": false, "dispatcher": false }
+            }
+        });
+        let (status, body) = post_json_to(app.clone(), "/api/v1/ledger-services", spot).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let body = json!({
+            "name": "perp-btcusdt",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-perp-ledger:mvp-v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7200,
+                "instancePrefix": "perp",
+                "spotLedger": "ledger-ha",
+                "escrowUser": 18446744073709551615u64,
+                "asset": "USDT",
+                "walSync": false,
+                "markets": [{
+                    "symbol": "btcusdt",
+                    "target": 1,
+                    "instrument": 1,
+                    "maxLeverage": 20,
+                    "takerFee": "0.0004"
+                }],
+                "workers": {
+                    "dispatcher": true,
+                    "ingestor": true,
+                    "bridge": true,
+                    "pollMs": 100,
+                    "pageLimit": 128,
+                    "startAtOldest": true
+                }
+            }
+        });
+        let (status, created) =
+            post_json_to(app.clone(), "/api/v1/perp-ledger-services", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["perpLedgerService"]["spec"]["replicas"], 1);
+
+        let (status, list) = get_json_from(app.clone(), "/api/v1/perp-ledger-services").await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+
+        let (status, detail) =
+            get_json_from(app.clone(), "/api/v1/perp-ledger-services/perp-btcusdt").await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["urls"]["api"],
+            "perp-btcusdt.match-eu-1.svc.cluster.local:7200"
+        );
+        assert_eq!(
+            detail["urls"]["spotLedger"],
+            "ledger-ha.match-eu-1.svc.cluster.local:7100"
+        );
+
+        let (status, manifests) = get_json_from(
+            app.clone(),
+            "/api/v1/perp-ledger-services/perp-btcusdt/manifests",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{manifests}");
+        let items = manifests["items"].as_array().unwrap();
+        let kinds: Vec<&str> = items
+            .iter()
+            .map(|item| item["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"StatefulSet"), "{kinds:?}");
+        assert_eq!(
+            kinds.iter().filter(|kind| **kind == "Deployment").count(),
+            3,
+            "{kinds:?}"
+        );
+        let stateful_set = items
+            .iter()
+            .find(|item| item["kind"] == "StatefulSet")
+            .expect("StatefulSet");
+        let script = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"][0]
+            .as_str()
+            .unwrap();
+        assert!(script.contains("--bootstrap-instruments /etc/perp/instruments.json"));
+        assert!(script.contains("--wal-sync false"));
+        let bridge = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "Deployment" && item["metadata"]["name"] == "perp-btcusdt-bridge"
+            })
+            .expect("bridge Deployment");
+        assert_eq!(
+            bridge["spec"]["template"]["metadata"]["labels"]["matching.io/perp-bridge"],
+            "true"
+        );
+        let config = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap" && item["data"].get("instruments.json").is_some()
+            })
+            .expect("bootstrap ConfigMap");
+        let instruments: Value =
+            serde_json::from_str(config["data"]["instruments.json"].as_str().unwrap()).unwrap();
+        assert_eq!(instruments[0]["symbolId"], 3);
+        assert_eq!(instruments[0]["target"], 1);
+        assert_eq!(instruments[0]["base"], "BTC");
+        assert_eq!(instruments[0]["quote"], "USDT");
+
+        let (status, body) = post_json_to(
+            app.clone(),
+            "/api/v1/perp-ledger-services/perp-btcusdt/upgrade",
+            json!({ "image": "matchengine-perp-ledger:mvp-v2" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previousImage"], "matchengine-perp-ledger:mvp-v1");
+        let (_, detail) = get_json_from(app, "/api/v1/perp-ledger-services/perp-btcusdt").await;
+        assert_eq!(
+            detail["perpLedgerService"]["status"]["previousImage"],
+            "matchengine-perp-ledger:mvp-v1"
         );
     }
 }

@@ -152,13 +152,50 @@ PodDisruptionBudget, NetworkPolicy) and enforces restricted Pod Security; the la
 single-dnode `emptyDir` profile. Backup Secrets are templated as `*.yaml.example` and wired by
 `scripts/install-control-plane.sh`; `scripts/backup-local-lab.sh` remains the lab shortcut.
 
+## ♾️ Perpetual ledger service
+
+`PerpLedgerService` deploys an isolated-margin perp cell independently of the
+spot ledger. It references a dedicated-symbol engine shard through
+`spec.markets[].symbol`, a spot `LedgerService` through `spec.spotLedger`, and
+renders:
+
+- a `perp-ledger` StatefulSet with an API Service, headless Service, PDB,
+  NetworkPolicy and one PVC per voter;
+- a `bootstrap` ConfigMap mounted at `/etc/perp/instruments.json`, which the
+  elected leader applies idempotently;
+- optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments.
+
+The V1 perp client does not follow `ForwardToLeader`, so the lab uses
+`replicas: 1`; the CRD warns when a multi-voter cell is requested and that
+requires a leader-aware client first.
+
+The manager API is `GET/POST /api/v1/perp-ledger-services`, with
+`GET .../{name}`, `GET .../{name}/manifests`, `POST .../{name}/upgrade` and
+`GET /api/v1/images?perpLedgerService={name}`. The lab manifest
+[`deploy/perp-btcusdt.yaml`](./deploy/perp-btcusdt.yaml) creates a complete
+BTC/USDT market (dedicated `me-perp-btcusdt` shard, perp ledger, NATS market
+data; the shared `orders` BFF and shared terminal carry the perp target):
+
+```sh
+kubectl apply -f deploy/perp-btcusdt.yaml
+USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
+```
+
+The smoke script drives the real BFF: spot seed, collateral deposit, limit and
+market fills, a reduce-only close and a withdrawal. The namespace hosts are
+`http://terminal.match-eu-1.example/` (shared spot/perp terminal),
+`http://console.match-eu-1.example/` (manager/API),
+`http://orders.match-eu-1.example/demo/` (shared spot/perp BFF) and
+`ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
+
 ## 🧩 CRD-backed desired state
 
 The manager has two persistence backends behind the `CatalogStore` abstraction:
 
 - **JSON/memory** (default): `serve` or `serve --state <file>` for the offline demo.
 - **CRD**: `serve --crd --crd-namespace <ns>` writes `TradingSymbol`, `SymbolShard`,
-  `SymbolDeployment`, `SymbolRoute`, `Cell` and `MarketDataService` CRs through the Kubernetes API server. etcd stores
+  `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`, `OrderSystem`,
+  `LedgerService`, `PerpLedgerService` and `TradingTerminal` CRs through the Kubernetes API server. etcd stores
   them underneath, but the manager never opens an etcd connection. The concrete key layout, live
   inventory and size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md).
 
@@ -232,7 +269,7 @@ manifests, event data or engine payloads in CRs.
 
 ### Backup and restore
 
-`backup` writes one self-verifying bundle: `catalog.json` (all nine CRDs), `backup.json`
+`backup` writes one self-verifying bundle: `catalog.json` (all ten CRDs), `backup.json`
 (snapshot names, per-file SHA-256 checksums, restore tests), `SHA256SUMS`, and an optional
 externally produced etcd snapshot. It creates a CSI `VolumeGroupSnapshot`, or one `VolumeSnapshot`
 per PVC with `--mode volume`, then restores each snapshot into a temporary PVC and hashes every
@@ -306,7 +343,7 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the nine CRDs, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the ten CRDs, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default

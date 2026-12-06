@@ -1,15 +1,20 @@
 import { useMarketFeed } from "../hooks/useMarketFeed";
+import type { DeskTarget } from "../lib/types";
 
 function trim(value: number): string {
   if (!Number.isFinite(value)) return "—";
   return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export function Header({ isPerp }: { isPerp: boolean }) {
+export function Header({ isPerp, targets }: { isPerp: boolean; targets: DeskTarget[] }) {
   const { symbols, symbol, setSymbol, status, connDetail, bbo, ready, frameCount, statusFrame, trades } =
     useMarketFeed();
 
   const info = symbols.find((entry) => entry.symbol === symbol);
+  const targetById = new Map(targets.map((target) => [target.id, target]));
+  const productOf = (entry: { symbol: string }) => targetById.get(entry.symbol)?.product ?? "spot";
+  const spotSymbols = symbols.filter((entry) => productOf(entry) !== "perpetual");
+  const perpSymbols = symbols.filter((entry) => productOf(entry) === "perpetual");
   const symbolReady = ready?.symbols?.[symbol ?? ""]?.ready ?? ready?.ready ?? false;
   const spread = bbo.bid !== null && bbo.ask !== null ? Number(bbo.ask) - Number(bbo.bid) : null;
   const mid = bbo.bid !== null && bbo.ask !== null ? (Number(bbo.ask) + Number(bbo.bid)) / 2 : null;
@@ -30,6 +35,28 @@ export function Header({ isPerp }: { isPerp: boolean }) {
         <span className="brand-rest">terminal</span>
         <span className={`badge ${isPerp ? "perp" : ""}`}>{isPerp ? "PERP" : "SPOT"}</span>
       </div>
+      <div className="terminal-switch" role="group" aria-label="Trading terminal">
+        <button
+          type="button"
+          className={!isPerp ? "active" : ""}
+          disabled={spotSymbols.length === 0}
+          onClick={() => {
+            if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
+          }}
+        >
+          Spot
+        </button>
+        <button
+          type="button"
+          className={isPerp ? "active" : ""}
+          disabled={perpSymbols.length === 0}
+          onClick={() => {
+            if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
+          }}
+        >
+          Perpetual
+        </button>
+      </div>
       <div className="pair-block">
         <select
           className="pair-select"
@@ -37,11 +64,24 @@ export function Header({ isPerp }: { isPerp: boolean }) {
           onChange={(event) => setSymbol(event.target.value)}
           aria-label="Market"
         >
-          {symbols.map((entry) => (
-            <option key={entry.symbol} value={entry.symbol}>
-              {entry.base_asset}/{entry.quote_asset}
-            </option>
-          ))}
+          {spotSymbols.length > 0 ? (
+            <optgroup label="Spot">
+              {spotSymbols.map((entry) => (
+                <option key={entry.symbol} value={entry.symbol}>
+                  {entry.base_asset}/{entry.quote_asset}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+          {perpSymbols.length > 0 ? (
+            <optgroup label="Perpetual">
+              {perpSymbols.map((entry) => (
+                <option key={entry.symbol} value={entry.symbol}>
+                  {entry.base_asset}/{entry.quote_asset} · PERP
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
         </select>
         <div className="pair-meta muted">{info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}</div>
       </div>

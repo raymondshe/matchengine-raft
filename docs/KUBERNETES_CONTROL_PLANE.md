@@ -987,10 +987,13 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs nine kinds
+management cluster. The reference implementation currently installs ten kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
-`MarketDataService`, `OrderSystem`, `LedgerService`, `TradingTerminal`); `ClusterTemplate`,
+`MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
+`TradingTerminal`); `ClusterTemplate`,
 `Backup` and `Operation` remain design-level contracts.
+
+`PerpLedgerService` is the perpetual-market contract. It references a `TradingSymbol` (which must run in a dedicated single-symbol `SymbolShard`) and a spot `LedgerService` for the escrow account. The operator renders a perp-ledger StatefulSet (API/Raft, one PVC per voter, PDB and NetworkPolicy), an instrument bootstrap ConfigMap mounted at `/etc/perp/instruments.json`, and optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments. Every voter waits until it is the Raft leader and then configures the declared instruments idempotently; `spec.markets[].symbol/target/instrument` resolve the engine leader Service from the catalog. The bridge carries a fixed `matching.io/perp-bridge=true` label so the spot ledger NetworkPolicy can admit the collateral worker, and the engine NetworkPolicy admits `match-perp-ledger` pods on the gRPC listener. The manager exposes `GET/POST /api/v1/perp-ledger-services`, detail/manifests/upgrade endpoints and `GET /api/v1/images?perpLedgerService={name}`; the **perpetual** GUI view lists markets, workers and the spot escrow.
 
 `LedgerService` is the ledger cell contract. The operator renders a StatefulSet with one PVC per
 voter, API/headless Services (API, Raft and status/console ports), a PDB and a NetworkPolicy, plus
@@ -1294,7 +1297,7 @@ status:
 ```
 
 The reference CLI writes a self-verifying bundle instead of relying on the `Backup` object alone:
-`catalog.json` (all nine CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
+`catalog.json` (all ten CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
 restore tests), `SHA256SUMS` and an optional externally produced etcd snapshot. `backup` creates
 one `VolumeGroupSnapshot` (or one `VolumeSnapshot` per PVC), restores each snapshot into a
 temporary PVC, hashes every file and records the result. `backup-verify` checks the bundle, and
@@ -1302,7 +1305,7 @@ temporary PVC, hashes every file and records the result. `backup-verify` checks 
 Snapshots are crash-consistent; the CLI does not quiesce writes, so drain the gateway route first
 when a quiesced point is required.
 
-The desired-state catalog lives in the nine CRDs (etcd via the API server). Postgres stores
+The desired-state catalog lives in the ten CRDs (etcd via the API server). Postgres stores
 approvals, audit events and read-model caches; it is not a second desired-state source of truth.
 
 ### 6.6 Status conditions

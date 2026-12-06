@@ -12,9 +12,9 @@ use serde::Serialize;
 
 use crate::bundle::ShardBundle;
 use crate::model::{
-    AssetClass, Cell, FeeAssetPolicy, FsyncMode, MarketDataTransportMode, PackingMode, ShardClass,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, WalFsync, aeron_channel_endpoint,
-    aeron_channel_param, dns_label, is_multicast_ipv4,
+    AssetClass, Cell, DeploymentState, FeeAssetPolicy, FsyncMode, MarketDataTransportMode,
+    PackingMode, ShardClass, SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, WalFsync,
+    aeron_channel_endpoint, aeron_channel_param, dns_label, is_multicast_ipv4,
 };
 use crate::store::Catalog;
 
@@ -173,6 +173,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Report {
     validate_market_data_services(catalog, &mut report);
     validate_order_systems(catalog, &mut report);
     validate_ledger_services(catalog, &mut report);
+    validate_perp_ledger_services(catalog, &mut report);
     validate_trading_terminals(catalog, &mut report);
     report
 }
@@ -676,7 +677,7 @@ fn validate_ledger_services(catalog: &Catalog, report: &mut Report) {
                 "replicas must be an odd number from 1 to 9 (3 is the production default)",
             );
         }
-        if service.spec.api_port < 1024 || service.spec.api_port >= u16::MAX - 2 {
+        if service.spec.api_port < 1024 || service.spec.api_port == u16::MAX - 2 {
             report.error(
                 "ledger_service_port",
                 object,
@@ -736,6 +737,222 @@ fn validate_ledger_services(catalog: &Catalog, report: &mut Report) {
                     "ingestorCpuPercent must be 1..=100",
                 );
             }
+        }
+    }
+}
+
+fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
+    for service in catalog.perp_ledger_services.values() {
+        let object = &service.name;
+        if service.name.trim().is_empty()
+            || dns_label(&service.name) != service.name
+            || service.name.len() > 63
+        {
+            report.error(
+                "perp_ledger_service_name",
+                object,
+                "name must be a lowercase DNS label of at most 63 characters",
+            );
+        }
+        if !catalog.cells.contains_key(&service.spec.cell) {
+            report.error(
+                "perp_ledger_service_cell",
+                object,
+                format!("cell {} is not in the catalog", service.spec.cell),
+            );
+        }
+        if service.spec.image.trim().is_empty() {
+            report.error(
+                "perp_ledger_service_image",
+                object,
+                "spec.image is required",
+            );
+        } else if !service.spec.image.contains("@sha256:") {
+            report.warn(
+                "perp_ledger_service_image_tag",
+                object,
+                "pin the perp-ledger image by digest in production; a mutable tag cannot gate an image roll",
+            );
+        }
+        if service.spec.replicas == 0
+            || service.spec.replicas.is_multiple_of(2)
+            || service.spec.replicas > 9
+        {
+            report.error(
+                "perp_ledger_service_replicas",
+                object,
+                "replicas must be an odd number from 1 to 9",
+            );
+        } else if service.spec.replicas > 1 {
+            report.warn(
+                "perp_ledger_service_replicas",
+                object,
+                "the perp client does not yet follow ForwardToLeader; a multi-voter cell needs a leader-aware client, so the V1 lab runs one voter",
+            );
+        }
+        if service.spec.api_port < 1024 || service.spec.api_port == u16::MAX {
+            report.error(
+                "perp_ledger_service_port",
+                object,
+                "apiPort must leave room for the derived raft port",
+            );
+        }
+        if service.spec.instance_prefix.trim().is_empty() {
+            report.error(
+                "perp_ledger_service_instance_prefix",
+                object,
+                "instancePrefix is required",
+            );
+        }
+        if service.spec.storage.size.trim().is_empty() {
+            report.error(
+                "perp_ledger_service_storage",
+                object,
+                "storage.size is required",
+            );
+        }
+        if service.spec.spot_ledger.trim().is_empty() {
+            report.error(
+                "perp_ledger_service_spot_ledger",
+                object,
+                "spec.spotLedger is required",
+            );
+        } else if let Some(spot) = catalog.ledger_services.get(&service.spec.spot_ledger) {
+            let perp_ns = if service.namespace.is_empty() {
+                catalog
+                    .cells
+                    .get(&service.spec.cell)
+                    .map(|cell| cell.namespace.as_str())
+                    .unwrap_or_default()
+            } else {
+                service.namespace.as_str()
+            };
+            let spot_ns = if spot.namespace.is_empty() {
+                catalog
+                    .cells
+                    .get(&spot.spec.cell)
+                    .map(|cell| cell.namespace.as_str())
+                    .unwrap_or_default()
+            } else {
+                spot.namespace.as_str()
+            };
+            if perp_ns != spot_ns {
+                report.error(
+                    "perp_ledger_service_spot_ledger",
+                    object,
+                    format!(
+                        "spot ledger {} is in namespace {spot_ns}; the bridge requires the perp ledger in the same namespace",
+                        spot.name
+                    ),
+                );
+            }
+        } else {
+            report.error(
+                "perp_ledger_service_spot_ledger",
+                object,
+                format!(
+                    "spot ledger {} is not in the catalog",
+                    service.spec.spot_ledger
+                ),
+            );
+        }
+        if service.spec.markets.is_empty() {
+            report.error(
+                "perp_ledger_service_markets",
+                object,
+                "declare at least one market",
+            );
+        }
+        let mut targets = BTreeSet::new();
+        let mut instruments = BTreeSet::new();
+        for market in &service.spec.markets {
+            if !targets.insert(market.target) {
+                report.error(
+                    "perp_ledger_service_market",
+                    object,
+                    format!("target {} is declared more than once", market.target),
+                );
+            }
+            if !instruments.insert(market.instrument) {
+                report.error(
+                    "perp_ledger_service_market",
+                    object,
+                    format!(
+                        "instrument {} is declared more than once",
+                        market.instrument
+                    ),
+                );
+            }
+            if market.target == 0 || market.instrument == 0 {
+                report.error(
+                    "perp_ledger_service_market",
+                    object,
+                    "market target and instrument must be non-zero",
+                );
+            }
+            let Some(symbol) = catalog.symbols.get(&market.symbol) else {
+                report.error(
+                    "perp_ledger_service_symbol",
+                    object,
+                    format!("unknown symbol {}", market.symbol),
+                );
+                continue;
+            };
+            let Some(deployment) = catalog.deployments.values().find(|deployment| {
+                deployment.spec.symbol_ref == market.symbol
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            }) else {
+                report.error(
+                    "perp_ledger_service_symbol",
+                    object,
+                    format!("symbol {} has no active engine deployment", market.symbol),
+                );
+                continue;
+            };
+            let Some(shard) = catalog.shards.get(&deployment.spec.shard_ref) else {
+                report.error(
+                    "perp_ledger_service_shard",
+                    object,
+                    format!(
+                        "deployment {} references unknown shard {}",
+                        deployment.name, deployment.spec.shard_ref
+                    ),
+                );
+                continue;
+            };
+            if shard.spec.class != ShardClass::Dedicated
+                || catalog.shard_deployments(&shard.name).len() != 1
+            {
+                report.error(
+                    "perp_ledger_service_shard",
+                    object,
+                    format!(
+                        "symbol {} must run in a dedicated single-symbol shard so the leader Service is stable",
+                        market.symbol
+                    ),
+                );
+            }
+            if symbol.spec.symbol_id == 0 {
+                report.error(
+                    "perp_ledger_service_symbol_id",
+                    object,
+                    format!("symbol {} has symbolId 0", market.symbol),
+                );
+            }
+        }
+        if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
+            report.error(
+                "perp_ledger_service_workers",
+                object,
+                "workers.pageLimit must be 1..=128",
+            );
+        }
+        if service.spec.workers.poll_ms > 60_000 {
+            report.error(
+                "perp_ledger_service_workers",
+                object,
+                "workers.pollMs must be at most 60000",
+            );
         }
     }
 }

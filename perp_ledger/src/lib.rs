@@ -19,6 +19,7 @@
 //! not a tick stream.
 
 pub mod api;
+pub mod bootstrap;
 pub mod bridge;
 pub mod client;
 pub mod dispatch;

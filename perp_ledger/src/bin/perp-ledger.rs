@@ -12,6 +12,7 @@ use matchengine_perp_ledger::api;
 use matchengine_perp_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_perp_ledger::network::grpc::spawn_server;
 use openraft::BasicNode;
+use tracing::info;
 
 #[derive(Parser, Debug)]
 #[command(about = "Raft-replicated perpetual ledger")]
@@ -37,6 +38,10 @@ struct Opt {
     /// Comma-separated `id=raft_addr` members for `--init`.
     #[arg(long, value_delimiter = ',')]
     members: Vec<String>,
+    /// JSON array of instruments to configure once this node is the leader.
+    /// Rendered by the Kubernetes control plane and mounted as a ConfigMap.
+    #[arg(long)]
+    bootstrap_instruments: Option<PathBuf>,
     /// Snapshot after this many applied logs.
     #[arg(long, default_value_t = 100_000)]
     snapshot_logs: u64,
@@ -148,6 +153,24 @@ async fn main() -> anyhow::Result<()> {
                 opt.members.len().max(1)
             );
         }
+    }
+
+    if let Some(path) = &opt.bootstrap_instruments {
+        let instruments = matchengine_perp_ledger::bootstrap::load(path)?;
+        let specs = instruments
+            .iter()
+            .map(|instrument| instrument.spec())
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        info!(
+            instruments = specs.len(),
+            path = %path.display(),
+            "waiting for leadership to bootstrap perp instruments"
+        );
+        tokio::spawn(matchengine_perp_ledger::bootstrap::apply(
+            raft.clone(),
+            opt.id,
+            specs,
+        ));
     }
 
     tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
