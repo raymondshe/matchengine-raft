@@ -23,9 +23,18 @@ a perpetual target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one 
 A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
 "inline"` migration fallback. The perp ledger's #46d position/margin core (isolated margin, PnL,
-liquidation price, per-instrument risk index, funding sweeps, insurance registration) is landed.
-Next: #46e dispatcher/ingestor hardening, the spot↔perp wallet bridge, the index/mark service,
-liquidation/ADL and the perp terminal/control-plane flow.
+liquidation price, per-instrument risk index, funding sweeps, insurance registration) and the #46e
+lease/coalescing/multi-target/amend hardening and the mark-based TP/SL decision log plus the D21
+sequence→cell router are landed. Perp amend is ledger-only: the BFF returns a pending amend and the
+ingestor confirms the replicated `Amended` event. Conditional TP/SL orders are accepted by the perp
+ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the #46c mark worker.
+`perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
+idempotent legs and a `bridge_not_backed` risk gate. The demo desk now has a **Collateral wallet**
+panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfers` and
+`GET /demo/api/perp/positions`, so a user can deposit, trade and withdraw from the browser. The
+full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
+[`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). Next: the index/mark service,
+liquidation/ADL and the perp control-plane flow (#46g).
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses

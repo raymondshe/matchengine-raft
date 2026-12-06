@@ -304,6 +304,67 @@ export interface DeskAssets {
   balances: DeskBalance[];
 }
 
+export interface DeskPerpMark {
+  index: string;
+  mark: string;
+  timestamp_ms: number;
+}
+
+export interface DeskPerpPosition {
+  position: {
+    user: number;
+    instrument: number;
+    size: string;
+    entry_price: string;
+    margin: string;
+    realized_pnl: string;
+    funding_index: string;
+    liquidation_price: string;
+    state: string;
+    opened_seq: number;
+    updated_seq: number;
+  };
+  mark: DeskPerpMark | null;
+}
+
+export interface DeskWalletTransfer {
+  transfer_id: string;
+  user: number;
+  asset: number;
+  amount: string;
+  direction: "deposit" | "withdraw";
+  state: string;
+  reason: string;
+  created_ms: number;
+  updated_ms: number;
+  updated_seq: number;
+}
+
+export interface DeskWalletTransferResult {
+  schema_version: number;
+  target: string;
+  user_id: number;
+  transfer_id: string;
+  client_transfer_id: string;
+  direction: string;
+  asset: number;
+  state: string;
+}
+
+export interface DeskOrderStatus {
+  schema_version: number;
+  target: string;
+  product?: string;
+  intent_id: string;
+  state: string;
+  engine_sequence: number | null;
+  cancel_pending: boolean;
+  amend_pending: boolean;
+  submit: string;
+  cancel: string | null;
+  amend: string | null;
+}
+
 export interface DeskEvent {
   event_id: { log_index: number; ordinal: number };
   kind: string;
@@ -329,11 +390,17 @@ export interface DeskEventPage {
 }
 
 export interface DeskWriteResult {
+  schema_version?: number;
   product?: string;
   sequence?: number;
   log_index?: number;
   events?: DeskEvent[];
+  events_truncated?: boolean;
   error?: string;
+  intent_id?: string;
+  state?: string;
+  status_url?: string;
+  message?: string;
 }
 
 // ---------- order ticket ----------
@@ -351,6 +418,7 @@ export interface TicketForm {
   volume: string;
   volumeUnit: VolumeUnit;
   postOnly: boolean;
+  reduceOnly: boolean;
   iceberg: boolean;
   displayVolume: string;
   stopPrice: string;
@@ -369,6 +437,7 @@ export interface PlaceBody {
   volume: string;
   volume_unit: VolumeUnit;
   post_only?: boolean;
+  reduce_only?: boolean;
   maker_fee_rate?: string;
   taker_fee_rate?: string;
   price?: string;

@@ -12,6 +12,9 @@ use matchengine_perp_ledger::client::PerpLedgerClient;
 use matchengine_perp_ledger::ingest::EngineEvents;
 use matchengine_perp_ledger::ingest::PerpIngestor;
 use matchengine_perp_ledger::ingest::PerpIngestorSet;
+use matchengine_perp_ledger::ingest::PerpRouter;
+use matchengine_perp_ledger::ingest::RouterCell;
+use matchengine_perp_ledger::ingest::RouterSet;
 use matchengine_perp_ledger::types::TargetId;
 
 #[derive(Parser, Debug)]
@@ -36,6 +39,11 @@ struct Opt {
     /// `target=engine_http_addr=engine_id=instrument`.
     #[arg(long = "ingest", value_parser = parse_ingest)]
     ingest: Vec<(TargetId, String, u64, u32)>,
+    /// Repeatable router cell mapping `cell=ledger_addr`. When present, the
+    /// process runs the D21 sequence→cell router instead of a single-cell
+    /// ingestor. Every cell is an independent perp Raft group.
+    #[arg(long = "cell", value_parser = parse_cell)]
+    cell: Vec<(u32, String)>,
     /// Event page size (1..=1000).
     #[arg(long, default_value_t = 500)]
     page_limit: usize,
@@ -78,6 +86,23 @@ fn parse_ingest(value: &str) -> Result<(TargetId, String, u64, u32), String> {
     Ok((target, http_addr, engine_id, instrument))
 }
 
+fn parse_cell(value: &str) -> Result<(u32, String), String> {
+    let mut parts = value.split('=');
+    let cell = parts
+        .next()
+        .ok_or_else(|| "cell must be cell=ledger_addr".to_string())?
+        .parse::<u32>()
+        .map_err(|error| format!("invalid cell: {error}"))?;
+    let addr = parts
+        .next()
+        .ok_or_else(|| "cell must be cell=ledger_addr".to_string())?
+        .to_string();
+    if parts.next().is_some() || addr.is_empty() {
+        return Err("cell must be cell=ledger_addr".to_string());
+    }
+    Ok((cell, addr))
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -92,6 +117,99 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(opt.max_inflight > 0, "--max-inflight must be positive");
     let ledger =
         PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr).context("build perp ledger client")?;
+
+    if !opt.cell.is_empty() {
+        let mut seen_cells = HashMap::new();
+        let mut cells = Vec::with_capacity(opt.cell.len());
+        for (cell, addr) in &opt.cell {
+            if seen_cells.insert(*cell, ()).is_some() {
+                anyhow::bail!("duplicate router cell {cell}");
+            }
+            let ledger = PerpLedgerClient::connect_lazy_uri(addr)
+                .with_context(|| format!("build cell {cell} client"))?;
+            cells.push(RouterCell {
+                cell: *cell,
+                ledger,
+            });
+        }
+        let mappings: Vec<(TargetId, String, u64, u32)> = if opt.ingest.is_empty() {
+            let engine_addr = opt
+                .engine
+                .clone()
+                .context("--engine is required unless --ingest is used")?;
+            vec![(
+                opt.target.unwrap_or(1),
+                engine_addr,
+                opt.engine_id.unwrap_or(1),
+                opt.instrument.unwrap_or(1),
+            )]
+        } else {
+            if opt.engine.is_some() {
+                anyhow::bail!("use either --engine or repeated --ingest, not both");
+            }
+            opt.ingest.clone()
+        };
+        let mut seen_targets = HashMap::new();
+        let mut routers = Vec::with_capacity(mappings.len());
+        for (target, engine_addr, engine_id, instrument) in &mappings {
+            if seen_targets.insert(*target, *instrument).is_some() {
+                anyhow::bail!("duplicate target {target} in --ingest");
+            }
+            for cell in &cells {
+                matchengine_perp_ledger::ingest::verify_instrument(
+                    &cell.ledger,
+                    *instrument,
+                    *target,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "verify perp instrument {instrument} target {target} in cell {}",
+                        cell.cell
+                    )
+                })?;
+            }
+            let engine = EngineEvents::connect(engine_addr).context("build engine event client")?;
+            let mut router = PerpRouter::new(
+                engine,
+                cells.clone(),
+                *target,
+                *engine_id,
+                opt.page_limit,
+                Duration::from_millis(opt.poll_ms),
+            )
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            router
+                .start(!opt.start_at_oldest)
+                .await
+                .with_context(|| format!("start perp router target {target}"))?;
+            routers.push(router);
+        }
+        let mut set = RouterSet::new(routers).with_max_inflight(opt.max_inflight);
+        println!(
+            "perp router: cells={} targets={} cursors={:?}",
+            cells.len(),
+            set.len(),
+            set.cursors()
+        );
+        set.run_until(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        let stats = set.stats();
+        println!(
+            "perp router stopped: pages={} events={} applied={} postings={} cross_cell={} failures={} unbound_retries={} halted={}",
+            stats.pages,
+            stats.events,
+            stats.events_applied,
+            stats.postings,
+            stats.cross_cell,
+            stats.failures,
+            stats.unbound_retries,
+            stats.halted
+        );
+        return Ok(());
+    }
 
     if !opt.ingest.is_empty() {
         if opt.engine.is_some() {
@@ -134,13 +252,14 @@ async fn main() -> anyhow::Result<()> {
         .await;
         let stats = set.stats();
         println!(
-            "perp ingestor set stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={}",
+            "perp ingestor set stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={} halted={}",
             stats.pages,
             stats.events,
             stats.applied,
             stats.skipped,
             stats.failures,
-            stats.unbound_retries
+            stats.unbound_retries,
+            stats.halted
         );
         return Ok(());
     }
@@ -184,13 +303,14 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = ingestor.stats();
     println!(
-        "perp ingestor stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={}",
+        "perp ingestor stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={} halted={}",
         stats.pages,
         stats.events,
         stats.applied,
         stats.skipped,
         stats.failures,
-        stats.unbound_retries
+        stats.unbound_retries,
+        stats.halted
     );
     Ok(())
 }

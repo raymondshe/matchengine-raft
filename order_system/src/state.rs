@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use actix_web::http::StatusCode;
 use serde::Deserialize;
@@ -21,6 +23,9 @@ use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::engine_amend_key;
 use matchengine_ledger::types::engine_cancel_key;
+use matchengine_perp_ledger::types::BRIDGE_REF_NAMESPACE;
+use matchengine_perp_ledger::types::BridgeDirection;
+use matchengine_perp_ledger::types::BridgeTransferView;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -56,6 +61,7 @@ use crate::perp_flow::PerpEnforcement;
 pub const MAX_STATE_ORDERS: usize = 200;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 3;
+static NEXT_WALLET_REF: AtomicU64 = AtomicU64::new(1);
 /// Default BFF wait after a ledger intent. `0` returns as soon as
 /// `PlaceIntent`/`CancelIntent`/`AmendIntent` is durable: placement is the
 /// reservation, and the dispatcher's engine write plus settlement is
@@ -203,6 +209,30 @@ struct CachedBook {
 struct CachedState {
     fetched_at: Instant,
     state: EngineState,
+}
+
+fn default_wallet_transfer_ref() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    format!(
+        "ui-{now}-{}",
+        NEXT_WALLET_REF.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Map a browser retry key to the perp ledger's u128 transfer id. The high bit
+/// is reserved for spot external refs, so mask it off.
+fn wallet_transfer_id(user: u64, target: &str, client_ref: &str) -> u128 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"matchengine-perp-wallet-v1");
+    hasher.update(&user.to_le_bytes());
+    hasher.update(target.as_bytes());
+    hasher.update(client_ref.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    (u128::from_le_bytes(bytes) & !BRIDGE_REF_NAMESPACE).max(1)
 }
 
 fn default_ledger_target(id: &str) -> u64 {
@@ -1102,6 +1132,24 @@ impl EngineBackend {
             ));
         }
         let leverage = ticket.leverage.unwrap_or(1);
+        if ticket.volume_unit != VolumeUnit::Base {
+            return Err(ApiError::bad_request(
+                "perp orders use base volume; set volume_unit=base",
+            ));
+        }
+        if ticket.stop_price.is_some_and(|price| price > Fixed::ZERO) {
+            return Err(ApiError::bad_request(
+                "perp stop orders are not supported yet; use a reduce-only close",
+            ));
+        }
+        if ticket
+            .display_volume
+            .is_some_and(|volume| volume > Fixed::ZERO)
+        {
+            return Err(ApiError::bad_request(
+                "perp iceberg orders are not supported yet",
+            ));
+        }
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, Product::Perpetual, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
@@ -1129,6 +1177,7 @@ impl EngineBackend {
                 &order,
                 &economics,
                 leverage,
+                ticket.reduce_only,
             )
             .await?;
 
@@ -1839,6 +1888,59 @@ impl EngineBackend {
         Ok(result)
     }
 
+    async fn amend_perp(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let view = perp
+            .order_by_sequence(request.sequence)
+            .await?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "order_not_found",
+                    format!("no perp order for sequence {}", request.sequence),
+                )
+            })?;
+        if view.order.user != request.user_id {
+            return Err(ApiError::conflict(
+                "not_order_owner",
+                format!(
+                    "order {} belongs to user {}",
+                    request.sequence, view.order.user
+                ),
+            ));
+        }
+        if view.order.state.is_terminal() {
+            return Err(ApiError::conflict(
+                "order_terminal",
+                format!("order {} is already terminal", request.sequence),
+            ));
+        }
+        if view.order.cancel_pending || view.order.pending_amend.is_some() {
+            return Err(ApiError::conflict(
+                "amend_pending",
+                format!("order {} has a pending cancel or amend", request.sequence),
+            ));
+        }
+        if self.order_entry != OrderEntryMode::Ledger {
+            return Err(ApiError::bad_request(
+                "perp amend requires ledger order entry",
+            ));
+        }
+        let new_price = request.new_price.unwrap_or(view.order.price);
+        let new_open = request
+            .new_volume
+            .unwrap_or_else(|| view.order.open_volume());
+        if new_price <= Fixed::ZERO || new_open <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "perp amend needs a positive price and open volume",
+            ));
+        }
+        let new_hold = perp.amended_hold(&view.order, new_price, new_open).await?;
+        perp.amend_intent(view.order.id, new_price, new_open, new_hold)
+            .await?;
+        Ok(self.ledger_pending_result(view.order.id, view.order.engine_sequence, "pending_amend"))
+    }
+
     /// Records several cancels in one ledger batch. Ledger mode returns a
     /// pending result per order; the dispatcher performs the engine cancels and
     /// the ingestor applies the terminal events.
@@ -1900,9 +2002,7 @@ impl EngineBackend {
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
         if self.perp.is_some() {
-            return Err(ApiError::bad_request(
-                "perp amend is not implemented yet; cancel and replace the order",
-            ));
+            return self.amend_perp(request).await;
         }
         let old_sequence = request.sequence;
         self.ensure_order_owner(old_sequence, request.user_id)
@@ -2288,6 +2388,82 @@ impl DemoApp {
 
     pub async fn book(&self, target: &str, limit: usize) -> Result<FullBookResponse, ApiError> {
         self.backend(target)?.book(limit).await
+    }
+
+    /// Create a durable collateral transfer through the perp ledger. The
+    /// bridge worker processes it asynchronously; this call only creates the
+    /// replicated record and returns its id/state.
+    pub async fn wallet_transfer(
+        &self,
+        ticket: WalletTransferTicket,
+    ) -> Result<WalletTransferResult, ApiError> {
+        let backend = self.backend(&ticket.target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("wallet transfers require a perpetual target"))?;
+        let direction = match ticket.direction.as_str() {
+            "deposit" => BridgeDirection::Deposit,
+            "withdraw" => BridgeDirection::Withdraw,
+            other => {
+                return Err(ApiError::bad_request(format!(
+                    "invalid wallet direction {other:?}; expected deposit or withdraw"
+                )));
+            }
+        };
+        if ticket.amount <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "wallet transfer amount must be positive",
+            ));
+        }
+        let client_transfer_id = ticket
+            .client_transfer_id
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(default_wallet_transfer_ref);
+        let transfer_id = wallet_transfer_id(ticket.user_id, &backend.id, &client_transfer_id);
+        let transfer = perp
+            .begin_transfer(transfer_id, ticket.user_id, ticket.amount, direction)
+            .await?;
+        Ok(WalletTransferResult {
+            schema_version: SCHEMA_VERSION,
+            target: backend.id.clone(),
+            user_id: ticket.user_id,
+            transfer_id: transfer.transfer_id.to_string(),
+            client_transfer_id,
+            direction: direction.as_str().to_string(),
+            asset: transfer.asset,
+            state: transfer.state.as_str().to_string(),
+        })
+    }
+
+    /// Current positions for one user on the selected perpetual target.
+    pub async fn perp_positions(
+        &self,
+        target: &str,
+        user_id: u64,
+    ) -> Result<Vec<matchengine_perp_ledger::types::PositionView>, ApiError> {
+        let backend = self.backend(target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perp positions require a perpetual target"))?;
+        perp.positions(user_id).await
+    }
+
+    /// Recent transfers for one user on the selected perpetual target.
+    pub async fn wallet_transfers(
+        &self,
+        target: &str,
+        user_id: u64,
+        limit: usize,
+    ) -> Result<Vec<BridgeTransferView>, ApiError> {
+        let backend = self.backend(target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("wallet transfers require a perpetual target"))?;
+        let transfers = perp.transfers(user_id, limit).await?;
+        Ok(transfers.iter().map(BridgeTransferView::from).collect())
     }
 
     pub async fn assets(&self, target: &str, user_id: u64) -> Result<AssetsState, ApiError> {
@@ -2785,6 +2961,30 @@ pub struct PerpStateView {
 /// The terminal's ledger-backed balance view for one user and target. A
 /// target without `ledgerAddr` returns `ledger: false` and an empty list, so
 /// the UI can say that enforcement is off instead of showing stale numbers.
+#[derive(Deserialize)]
+pub struct WalletTransferTicket {
+    pub user_id: u64,
+    #[serde(default)]
+    pub target: String,
+    pub direction: String,
+    pub amount: Fixed,
+    #[serde(default)]
+    pub client_transfer_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct WalletTransferResult {
+    pub schema_version: u8,
+    pub target: String,
+    pub user_id: u64,
+    /// Decimal string: browsers lose precision above 2^53.
+    pub transfer_id: String,
+    pub client_transfer_id: String,
+    pub direction: String,
+    pub asset: u32,
+    pub state: String,
+}
+
 #[derive(Serialize)]
 pub struct AssetsState {
     pub schema_version: u8,
@@ -3055,6 +3255,10 @@ pub struct PlaceTicket {
     pub volume_unit: VolumeUnit,
     #[serde(default)]
     pub post_only: bool,
+    /// Perpetual only: reduce or close the current position without reserving
+    /// initial margin and without allowing a flip.
+    #[serde(default)]
+    pub reduce_only: bool,
     #[serde(default)]
     pub stop_price: Option<Fixed>,
     #[serde(default)]

@@ -30,6 +30,8 @@ use crate::PerpTypeConfig;
 use crate::state::CanonicalState;
 use crate::state::PerpState;
 use crate::types::AccountView;
+use crate::types::ConditionalOrder;
+use crate::types::DecisionRecord;
 use crate::types::FundingState;
 use crate::types::InstrumentId;
 use crate::types::InstrumentRiskView;
@@ -43,12 +45,15 @@ use crate::types::PerpResponse;
 use crate::types::PerpStats;
 use crate::types::PositionRisk;
 use crate::types::PositionView;
+use crate::types::RouterBinding;
 use crate::types::TargetId;
+use crate::types::TargetStatus;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRPPSNAP";
-/// Perp ledger snapshot schema v3. It is not the spot ledger's v6.
-const SNAPSHOT_VERSION: u32 = 3;
+/// Perp ledger snapshot schema v6 (collateral bridge transfers/backing). It
+/// is not the spot ledger's v6.
+const SNAPSHOT_VERSION: u32 = 6;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -250,6 +255,96 @@ impl PerpStateMachine {
             .await
             .state
             .liquidation_candidates(instrument, mark, limit)
+    }
+
+    pub async fn conditional(&self, order_id: OrderId) -> Option<ConditionalOrder> {
+        self.inner.lock().await.state.conditional(order_id)
+    }
+
+    pub async fn decision(&self, decision_id: crate::types::DecisionId) -> Option<DecisionRecord> {
+        self.inner.lock().await.state.decision(decision_id)
+    }
+
+    pub async fn triggerable(
+        &self,
+        instrument: InstrumentId,
+        mark: matchengine_raft::order_book::Fixed,
+        cursor: Option<OrderId>,
+        limit: usize,
+    ) -> Vec<ConditionalOrder> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .triggerable(instrument, mark, cursor, limit)
+    }
+
+    pub async fn target_status(&self, target: TargetId) -> Option<TargetStatus> {
+        self.inner.lock().await.state.target_status(target)
+    }
+
+    pub async fn bridge_transfer(
+        &self,
+        transfer_id: crate::types::TransferId,
+    ) -> Option<crate::types::BridgeTransfer> {
+        self.inner.lock().await.state.bridge_transfer(transfer_id)
+    }
+
+    pub async fn pending_bridge_transfers(
+        &self,
+        limit: usize,
+    ) -> Vec<crate::types::BridgeTransfer> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .pending_bridge_transfers(limit)
+    }
+
+    pub async fn bridge_transfers_by_state(
+        &self,
+        state: Option<crate::types::BridgeState>,
+        limit: usize,
+    ) -> Vec<crate::types::BridgeTransfer> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .bridge_transfers_by_state(state, limit)
+    }
+
+    pub async fn bridge_stats(&self) -> crate::types::BridgeStats {
+        self.inner.lock().await.state.bridge_stats()
+    }
+
+    pub async fn bridge_liability(
+        &self,
+        asset: crate::types::AssetId,
+    ) -> matchengine_raft::order_book::Fixed {
+        self.inner.lock().await.state.bridge_liability(asset)
+    }
+
+    pub async fn bridge_backing(
+        &self,
+        asset: crate::types::AssetId,
+    ) -> Option<crate::types::BridgeBacking> {
+        self.inner.lock().await.state.bridge_backing(asset)
+    }
+
+    pub async fn bindings_since(&self, after_seq: u64, limit: usize) -> Vec<RouterBinding> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .bindings_since(after_seq, limit)
+    }
+
+    pub async fn posting_applied(&self, target: TargetId, log_index: u64, ordinal: u32) -> bool {
+        self.inner
+            .lock()
+            .await
+            .state
+            .posting_applied(target, log_index, ordinal)
     }
 
     async fn build_snapshot_inner(&mut self) -> io::Result<SnapshotOf<PerpTypeConfig, Arc<[u8]>>> {
@@ -568,20 +663,24 @@ mod tests {
             reduce_only: false,
             hold_id,
             hold_amount: Fixed::from_units(10),
-            engine_order: matchengine_raft::order_book::Order::new(
-                match side {
-                    OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
-                    OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
-                },
-                Fixed::from_units(100),
-                Fixed::from_units(1),
-                0,
-            ),
+            engine_order: {
+                let mut order = matchengine_raft::order_book::Order::new(
+                    match side {
+                        OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+                        OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+                    },
+                    Fixed::from_units(100),
+                    Fixed::from_units(1),
+                    0,
+                );
+                order.symbol_id = 1;
+                order
+            },
         }
     }
 
     #[test]
-    fn v3_snapshot_round_trips_collateral_and_position() {
+    fn v6_snapshot_round_trips_positions_conditionals_router_and_bridge_state() {
         let mut state = PerpState::default();
         assert!(
             state
@@ -608,6 +707,7 @@ mod tests {
                     order_id: 10,
                     engine_id: 1,
                     engine_sequence: 1,
+                    cell: 0,
                 })
                 .is_ok()
         );
@@ -617,6 +717,7 @@ mod tests {
                     order_id: 20,
                     engine_id: 1,
                     engine_sequence: 2,
+                    cell: 0,
                 })
                 .is_ok()
         );
@@ -628,6 +729,7 @@ mod tests {
             kind: crate::types::PerpEventKind::Fill,
             order_sequence: 1,
             counterparty_sequence: Some(2),
+            previous_sequence: None,
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             volume: Fixed::from_units(1),
@@ -653,11 +755,95 @@ mod tests {
             Fixed::from_units(-1)
         );
 
+        assert!(
+            state
+                .apply(&PerpCommand::PlacePerpConditional {
+                    order_id: 30,
+                    client_key: 30,
+                    user: 7,
+                    instrument: 1,
+                    side: OrderSide::Sell,
+                    price: Fixed::from_units(110),
+                    volume: Fixed::from_units(1),
+                    leverage: 10,
+                    reduce_only: false,
+                    trigger_kind: crate::types::TriggerKind::TakeProfit,
+                    trigger_price: Fixed::from_units(110),
+                    trigger_source: crate::types::TriggerSource::Mark,
+                    engine_order: {
+                        let mut order = matchengine_raft::order_book::Order::new(
+                            matchengine_raft::order_book::OrderSide::Sell,
+                            Fixed::from_units(110),
+                            Fixed::from_units(1),
+                            0,
+                        );
+                        order.symbol_id = 1;
+                        order
+                    },
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 900,
+                    order_id: 30,
+                    trigger_kind: crate::types::TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(111),
+                    reason: "take-profit crossed".to_string(),
+                    evidence: "oracle-a=111".to_string(),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::SetTargetStatus {
+                    target: 1,
+                    close_only: true,
+                    reason: "test".to_string(),
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::BeginBridgeTransfer {
+                    transfer_id: 42,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(50),
+                    direction: crate::types::BridgeDirection::Deposit,
+                    now_ms: 1_000,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::AdvanceBridgeTransfer {
+                    transfer_id: 42,
+                    to: crate::types::BridgeState::SpotSourceApplied,
+                    now_ms: 1_100,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::SetBridgeBacking {
+                    asset: 2,
+                    spot_escrow: Fixed::from_units(50),
+                    liability: Fixed::from_units(50),
+                    reason: "test backing".to_string(),
+                    now_ms: 1_200,
+                })
+                .is_ok()
+        );
+
         let body = encode_snapshot(&meta(), &state).unwrap();
         let loaded = decode_snapshot::<PerpTypeConfig>(&body).unwrap();
         assert_eq!(loaded.seq(), state.seq());
-        assert_eq!(loaded.available(7, 2), Fixed::from_units(990));
-        assert_eq!(loaded.held(7, 2), Fixed::from_units(10));
+        assert_eq!(loaded.available(7, 2), state.available(7, 2));
+        assert_eq!(loaded.held(7, 2), state.held(7, 2));
         assert_eq!(
             loaded.position_view(7, 1).unwrap().position.margin,
             Fixed::from_units(10)
@@ -670,6 +856,25 @@ mod tests {
             loaded.position_view(8, 1).unwrap().position.size,
             Fixed::from_units(-1)
         );
+        assert_eq!(
+            loaded.conditional(30).unwrap().state,
+            crate::types::ConditionalState::Triggered
+        );
+        assert_eq!(loaded.decision(900).unwrap().mark, Fixed::from_units(111));
+        assert!(loaded.target_status(1).unwrap().close_only);
+        let bindings = loaded.bindings_since(0, 16);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].engine_sequence, 1);
+        assert_eq!(bindings[1].engine_sequence, 2);
+        assert_eq!(loaded.stats().conditional_orders, 1);
+        assert_eq!(loaded.stats().decisions, 1);
+        let bridge = loaded.bridge_transfer(42).unwrap();
+        assert_eq!(bridge.state, crate::types::BridgeState::SpotSourceApplied);
+        assert_eq!(bridge.user, 7);
+        assert_eq!(loaded.bridge_stats().pending, 1);
+        let backing = loaded.bridge_backing(2).unwrap();
+        assert!(backing.backed);
+        assert_eq!(backing.spot_escrow, Fixed::from_units(50));
         loaded.validate().unwrap();
     }
 

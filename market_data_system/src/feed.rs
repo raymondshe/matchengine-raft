@@ -905,6 +905,18 @@ impl Feed {
     }
 
     fn apply(&mut self, message: MarketMessage) {
+        if message.symbol_id == 0
+            && self.symbol.symbol_id != 0
+            && message.flags & flags::RESET != 0
+            && matches!(message.body, MessageBody::DepthSnapshot(_))
+        {
+            // The engine can publish its start-up reset before ConfigureSymbol
+            // assigns a non-zero id. It is an empty pre-config snapshot, not a
+            // misrouted instrument frame; ignore it and wait for the config
+            // reset instead of quarantining the feed.
+            self.stats.foreign_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if message.symbol_id != self.symbol.symbol_id {
             let foreign = self
                 .configured_symbol_ids
@@ -1466,16 +1478,65 @@ fn update_range(first_seq: u64, last_seq: u64, previous: Option<u64>) -> (u64, u
 #[cfg(test)]
 mod tests {
     use super::DepthWindow;
+    use super::Feed;
     use super::Registry;
+    use super::SharedState;
     use super::Stats;
     use super::update_range;
+    use crate::config::SymbolSpec;
+    use matchengine_raft::market_data::DepthSnapshotRecord;
     use matchengine_raft::market_data::LevelUpdate;
     use matchengine_raft::market_data::MarketMessage;
     use matchengine_raft::market_data::MessageBody;
     use matchengine_raft::market_data::STREAM_DEPTH_DELTA;
+    use matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT;
+    use matchengine_raft::market_data::flags;
     use matchengine_raft::order_book::DepthLevel;
     use matchengine_raft::order_book::Fixed;
     use matchengine_raft::order_book::OrderSide;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    fn test_feed(symbol_id: u32) -> Feed {
+        Feed::new(
+            SymbolSpec {
+                symbol: "btcusdt".to_string(),
+                symbol_id,
+                base_asset: "BTC".to_string(),
+                quote_asset: "USDT".to_string(),
+            },
+            Vec::new(),
+            true,
+            true,
+            10,
+            Duration::from_secs(30),
+            Arc::new(Mutex::new(SharedState::default())),
+            Arc::new(Mutex::new(Registry::default())),
+            Arc::new(Stats::default()),
+            None,
+        )
+    }
+
+    fn reset_snapshot(symbol_id: u32) -> MarketMessage {
+        MarketMessage {
+            stream: STREAM_DEPTH_SNAPSHOT,
+            flags: flags::RESET,
+            market_seq: 0,
+            sub_seq: 0,
+            log_index: 0,
+            ordinal: 0,
+            epoch: 0,
+            leader_id: 0,
+            ts_ms: 1_100,
+            symbol_id,
+            body: MessageBody::DepthSnapshot(DepthSnapshotRecord {
+                bids: Vec::new(),
+                asks: Vec::new(),
+            }),
+        }
+    }
 
     fn depth_message(market_seq: u64) -> MarketMessage {
         MarketMessage {
@@ -1502,6 +1563,28 @@ mod tests {
                 orders: 1,
             },
         }
+    }
+
+    #[test]
+    fn pre_configuration_reset_with_symbol_zero_is_ignored() {
+        let mut feed = test_feed(1);
+        feed.apply(reset_snapshot(0));
+        assert!(
+            feed.shared.lock().unwrap().semantic_error.is_none(),
+            "the engine's start-up reset is not a misrouted frame"
+        );
+        assert_eq!(1, feed.stats.foreign_frames.load(Ordering::Relaxed));
+        assert_eq!(0, feed.stats.identity_rejections.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn symbol_zero_without_the_reset_flag_still_quarantines() {
+        let mut feed = test_feed(1);
+        let mut message = reset_snapshot(0);
+        message.flags = 0;
+        feed.apply(message);
+        assert!(feed.shared.lock().unwrap().semantic_error.is_some());
+        assert_eq!(1, feed.stats.identity_rejections.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -9,7 +9,11 @@ import type {
   DeskAssets,
   DeskBackends,
   DeskEventPage,
+  DeskOrderStatus,
+  DeskPerpPosition,
   DeskState,
+  DeskWalletTransfer,
+  DeskWalletTransferResult,
   DeskWriteResult,
   PlaceBody,
 } from "./types";
@@ -72,6 +76,38 @@ export function getState(target: string, depth = 20, userId?: number): Promise<D
 export function getAssets(target: string, userId: number): Promise<DeskAssets> {
   return fetchJSON<DeskAssets>(
     `/demo/api/assets?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+  );
+}
+
+export function getPerpPositions(target: string, userId: number): Promise<DeskPerpPosition[]> {
+  return fetchJSON<DeskPerpPosition[]>(
+    `/demo/api/perp/positions?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+  );
+}
+
+export function getWalletTransfers(
+  target: string,
+  userId: number,
+  limit = 16,
+): Promise<DeskWalletTransfer[]> {
+  return fetchJSON<DeskWalletTransfer[]>(
+    `/demo/api/wallet/transfers?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
+  );
+}
+
+export function walletTransfer(body: {
+  user_id: number;
+  target: string;
+  direction: "deposit" | "withdraw";
+  amount: string;
+  client_transfer_id: string;
+}): Promise<DeskWalletTransferResult> {
+  return postJSON<DeskWalletTransferResult>("/demo/api/wallet/transfer", body);
+}
+
+export function getOrderStatus(target: string, intentId: string): Promise<DeskOrderStatus> {
+  return fetchJSON<DeskOrderStatus>(
+    `/demo/api/orders/${encodeURIComponent(intentId)}?target=${encodeURIComponent(target)}`,
   );
 }
 

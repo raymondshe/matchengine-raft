@@ -5,7 +5,7 @@
 // the engine is never called from the browser.
 
 import { useEffect, useMemo, useState } from "react";
-import { newClientId } from "../lib/desk";
+import { getOrderStatus, newClientId } from "../lib/desk";
 import { formatAmount } from "../lib/format";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
@@ -28,13 +28,14 @@ const DEFAULT_FORM: TicketForm = {
   volume: "",
   volumeUnit: "base",
   postOnly: false,
+  reduceOnly: false,
   iceberg: false,
   displayVolume: "",
   stopPrice: "",
   expiry: "",
   makerFeeRate: "",
   takerFeeRate: "",
-  leverage: 1,
+  leverage: 10,
 };
 
 function buildPlaceBody(
@@ -42,14 +43,21 @@ function buildPlaceBody(
   userId: number,
   target: string,
   withClientId: boolean,
+  isPerp: boolean,
 ): { body?: PlaceBody; error?: string } {
   const volume = form.volume.trim();
   if (!volume) return { error: "Volume is required" };
   const price = form.price.trim();
   if (form.type === "Limit" && !price) return { error: "Price is required for a limit order" };
   const leverage = Math.floor(form.leverage);
-  if (!Number.isFinite(leverage) || leverage < 1 || leverage > 100) {
-    return { error: "Leverage must be between 1 and 100" };
+  if (!Number.isFinite(leverage) || leverage < 1 || leverage > (isPerp ? 20 : 100)) {
+    return { error: `Leverage must be between 1 and ${isPerp ? 20 : 100}` };
+  }
+  if (isPerp && form.stopPrice.trim()) {
+    return { error: "Perp stop orders are not supported yet; use a reduce-only close" };
+  }
+  if (isPerp && form.iceberg) {
+    return { error: "Perp iceberg orders are not supported yet" };
   }
   const body: PlaceBody = {
     side: form.side,
@@ -80,6 +88,13 @@ function buildPlaceBody(
   }
   if (withClientId) body.client_order_id = newClientId();
   return { body };
+}
+
+function stateLabel(state: string): string {
+  return state
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
 
 function trim(value: number): string {
@@ -130,12 +145,23 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
     onConsumePrice();
   }, [pendingPrice, onConsumePrice]);
 
+  // The perp engine rejects stop/iceberg and quote-volume shapes. Clear any
+  // values carried over from a spot ticket when switching markets.
+  useEffect(() => {
+    if (!isPerp) return;
+    setForm((previous) =>
+      previous.stopPrice || previous.iceberg || previous.volumeUnit !== "base"
+        ? { ...previous, stopPrice: "", iceberg: false, displayVolume: "", volumeUnit: "base" }
+        : previous,
+    );
+  }, [isPerp]);
+
   const update = <K extends keyof TicketForm>(key: K, value: TicketForm[K]) =>
     setForm((previous) => ({ ...previous, [key]: value }));
 
   const previewBody = useMemo(() => {
     if (!target || !userId || userId < 0) return null;
-    const built = buildPlaceBody(form, userId, target, false);
+    const built = buildPlaceBody(form, userId, target, false, isPerp);
     return built.body ?? null;
   }, [form, userId, target]);
 
@@ -147,7 +173,7 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!target) return;
-    const built = buildPlaceBody(form, userId, target, true);
+    const built = buildPlaceBody(form, userId, target, true, isPerp);
     if (built.error || !built.body) {
       setResult({ ok: false, title: "Invalid ticket", text: built.error ?? "invalid ticket" });
       return;
@@ -155,17 +181,45 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
     setSubmitting(true);
     try {
       const response = await desk.place(built.body);
-      const rejected = (response.events ?? []).some((event) => event.kind === "rejected");
-      const sequence = response.sequence ?? "—";
-      const detail =
-        response.error ??
-        (response.events ?? []).find((event) => event.kind === "rejected")?.reason ??
-        `${response.events?.length ?? 0} event(s) · log_index ${response.log_index ?? "—"}`;
-      setResult({
-        ok: !rejected && !response.error,
-        title: `${rejected || response.error ? "Rejected" : "Accepted"} · sequence ${sequence}`,
-        text: detail,
-      });
+      const intentId = response.intent_id;
+      if (intentId && (!response.sequence || response.state?.startsWith("pending"))) {
+        // The perp and ledger paths return 202: the engine write is performed
+        // by the dispatcher. Poll the durable intent so the ticket reports the
+        // real final state instead of "accepted" with no sequence.
+        let finalState = response.state ?? "pending_submit";
+        let engineSequence: number | null = null;
+        for (let attempt = 0; attempt < 60; attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          try {
+            const status = await getOrderStatus(target, intentId);
+            finalState = status.state;
+            engineSequence = status.engine_sequence;
+            if (!finalState.startsWith("pending")) break;
+          } catch {
+            // The next attempt may see the intent after the dispatcher binds.
+          }
+        }
+        const rejected = finalState === "rejected";
+        setResult({
+          ok: !rejected,
+          title: `${stateLabel(finalState)} · intent ${intentId}`,
+          text: engineSequence !== null
+            ? `engine sequence ${engineSequence} · ${finalState.replaceAll("_", " ")}`
+            : response.message ?? finalState.replaceAll("_", " "),
+        });
+      } else {
+        const rejected = (response.events ?? []).some((event) => event.kind === "rejected");
+        const sequence = response.sequence ?? "—";
+        const detail =
+          response.error ??
+          (response.events ?? []).find((event) => event.kind === "rejected")?.reason ??
+          `${response.events?.length ?? 0} event(s) · log_index ${response.log_index ?? "—"}`;
+        setResult({
+          ok: !rejected && !response.error,
+          title: `${rejected || response.error ? "Rejected" : "Accepted"} · sequence ${sequence}`,
+          text: detail,
+        });
+      }
     } catch (error) {
       setResult({ ok: false, title: "Rejected", text: error instanceof Error ? error.message : String(error) });
     } finally {
@@ -176,10 +230,11 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   const market = form.type === "Market";
   const quote = config?.quote_asset.code ?? "quote";
   const base = config?.base_asset.code ?? "base";
+  const effectiveUnit = isPerp ? "base" : form.volumeUnit;
   const total =
-    form.price && form.volume && form.volumeUnit === "base"
+    form.price && form.volume && effectiveUnit === "base"
       ? Number(form.price) * Number(form.volume)
-      : form.volumeUnit === "quote" && form.volume
+      : effectiveUnit === "quote" && form.volume
         ? Number(form.volume)
         : null;
 
@@ -187,20 +242,44 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   // a buy, base for a sell) and a `Max` button that floors to the lot/tick.
   const balances = desk.assets?.balances ?? [];
   const enforced = desk.assets?.enforced === true;
-  const spendAsset = form.side === "Buy" ? quote : base;
+  // Perp margin is quote collateral for both a long and a short. Spot spends
+  // quote on a buy and base on a sell.
+  const spendAsset = isPerp ? quote : form.side === "Buy" ? quote : base;
   const spendBalance = balances.find((balance) => balance.asset === spendAsset) ?? null;
   const spendFree = Number(spendBalance?.free ?? "0");
   const referencePrice = Number(form.price || (form.side === "Buy" ? bbo.ask : bbo.bid) || 0);
-  const maxDisabled =
-    !enforced ||
-    !spendBalance ||
-    !Number.isFinite(spendFree) ||
-    spendFree <= 0 ||
-    (form.side === "Buy" && form.volumeUnit === "base" && !(referencePrice > 0)) ||
-    (form.side === "Sell" && form.volumeUnit === "quote" && !(referencePrice > 0));
+  const reducePosition = form.reduceOnly
+    ? (desk.positions ?? []).find((entry) => {
+        const size = Number(entry.position.size);
+        return form.side === "Buy" ? size < 0 : size > 0;
+      }) ?? null
+    : null;
+  const maxDisabled = isPerp
+    ? !enforced ||
+      (form.reduceOnly
+        ? !reducePosition
+        : !spendBalance ||
+          !Number.isFinite(spendFree) ||
+          spendFree <= 0 ||
+          !(referencePrice > 0))
+    : !enforced ||
+      !spendBalance ||
+      !Number.isFinite(spendFree) ||
+      spendFree <= 0 ||
+      !(referencePrice > 0) ||
+      (form.side === "Sell" && form.volumeUnit === "quote" && !(referencePrice > 0));
 
   const fillMax = () => {
-    if (maxDisabled || !spendBalance) return;
+    if (maxDisabled) return;
+    if (isPerp) {
+      const raw = form.reduceOnly
+        ? Math.abs(Number(reducePosition?.position.size ?? 0))
+        : (spendFree * Math.max(1, Math.floor(form.leverage))) / referencePrice;
+      const amount = floorToStep(raw, config?.base_lot);
+      if (amount > 0) update("volume", formatStep(amount, stepDecimals(config?.base_lot)));
+      return;
+    }
+    if (!spendBalance) return;
     if (form.volumeUnit === "base") {
       const raw = form.side === "Buy" ? spendFree / referencePrice : spendFree;
       const amount = floorToStep(raw, config?.base_lot);
@@ -225,7 +304,7 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
             onChange={(event) => onUserId(Math.max(0, Math.floor(Number(event.target.value) || 0)))}
           />
         </label>
-        <span className="muted small">{isPerp ? "Cross · demo perp" : "Spot"}</span>
+        <span className="muted small">{isPerp ? "Isolated · perpetual" : "Spot"}</span>
       </div>
 
       <div className="side-tabs">
@@ -260,15 +339,26 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
             <input
               type="number"
               min={1}
-              max={100}
+              max={20}
               step={1}
               value={form.leverage}
               onChange={(event) => {
                 const next = Number(event.target.value);
-                update("leverage", Number.isFinite(next) ? Math.min(100, Math.max(1, Math.floor(next))) : 1);
+                update("leverage", Number.isFinite(next) ? Math.min(20, Math.max(1, Math.floor(next))) : 1);
               }}
             />
             <span className="line-unit">x</span>
+          </label>
+        ) : null}
+
+        {isPerp ? (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={form.reduceOnly}
+              onChange={(event) => update("reduceOnly", event.target.checked)}
+            />
+            Reduce-only (close or reduce; no new initial margin)
           </label>
         ) : null}
 
@@ -311,7 +401,11 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
             onChange={(event) => update("volume", event.target.value)}
           />
           <span className="line-unit">
-            <select value={form.volumeUnit} onChange={(event) => update("volumeUnit", event.target.value as VolumeUnit)}>
+            <select
+              value={isPerp ? "base" : form.volumeUnit}
+              disabled={isPerp}
+              onChange={(event) => update("volumeUnit", event.target.value as VolumeUnit)}
+            >
               <option value="base">{base}</option>
               <option value="quote">{quote}</option>
             </select>
@@ -343,8 +437,37 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
           </div>
         ) : null}
 
+        {isPerp && preview.perpetual ? (
+          <div className="perp-terms">
+            <div>
+              <span>{form.reduceOnly ? "Reduce-only" : "Position"}</span>
+              <strong>
+                {form.reduceOnly
+                  ? "yes"
+                  : preview.perpetual.position.charAt(0).toUpperCase() + preview.perpetual.position.slice(1)}
+              </strong>
+            </div>
+            {!form.reduceOnly ? (
+              <>
+                <div>
+                  <span>Initial margin</span>
+                  <strong>{formatAmount(preview.perpetual.initial_margin)} {preview.perpetual.fee.asset}</strong>
+                </div>
+                <div>
+                  <span>Notional</span>
+                  <strong>{formatAmount(preview.perpetual.notional)} {preview.perpetual.fee.asset}</strong>
+                </div>
+              </>
+            ) : null}
+            <div>
+              <span>Fee</span>
+              <strong>{formatAmount(preview.perpetual.fee.amount)} {preview.perpetual.fee.asset}</strong>
+            </div>
+          </div>
+        ) : null}
+
         <details className="advanced">
-          <summary className="muted small">Advanced — TIF, post-only, iceberg, stop, fees</summary>
+          <summary className="muted small">{isPerp ? "Advanced — TIF, post-only, fees" : "Advanced — TIF, post-only, iceberg, stop, fees"}</summary>
           <div className="advanced-body">
             <label className="line-field">
               <span className="line-label">TIF</span>
@@ -369,29 +492,35 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
                   <input type="checkbox" checked={form.postOnly} onChange={(event) => update("postOnly", event.target.checked)} />
                   Post-only (maker only, refuses to cross)
                 </label>
-                <label className="check">
-                  <input type="checkbox" checked={form.iceberg} onChange={(event) => update("iceberg", event.target.checked)} />
-                  Iceberg (show only the display tranche)
-                </label>
-                {form.iceberg ? (
-                  <label className="line-field">
-                    <span className="line-label">Display tranche</span>
-                    <input value={form.displayVolume} inputMode="decimal" onChange={(event) => update("displayVolume", event.target.value)} />
-                    <span className="line-unit">{base}</span>
-                  </label>
+                {!isPerp ? (
+                  <>
+                    <label className="check">
+                      <input type="checkbox" checked={form.iceberg} onChange={(event) => update("iceberg", event.target.checked)} />
+                      Iceberg (show only the display tranche)
+                    </label>
+                    {form.iceberg ? (
+                      <label className="line-field">
+                        <span className="line-label">Display tranche</span>
+                        <input value={form.displayVolume} inputMode="decimal" onChange={(event) => update("displayVolume", event.target.value)} />
+                        <span className="line-unit">{base}</span>
+                      </label>
+                    ) : null}
+                  </>
                 ) : null}
               </>
             ) : null}
-            <label className="line-field">
-              <span className="line-label">Stop trigger</span>
-              <input
-                value={form.stopPrice}
-                inputMode="decimal"
-                placeholder="0 = not a stop"
-                onChange={(event) => update("stopPrice", event.target.value)}
-              />
-              <span className="line-unit">{quote}</span>
-            </label>
+            {!isPerp ? (
+              <label className="line-field">
+                <span className="line-label">Stop trigger</span>
+                <input
+                  value={form.stopPrice}
+                  inputMode="decimal"
+                  placeholder="0 = not a stop"
+                  onChange={(event) => update("stopPrice", event.target.value)}
+                />
+                <span className="line-unit">{quote}</span>
+              </label>
+            ) : null}
             <div className="fee-grid">
               <label className="line-field">
                 <span className="line-label">Maker fee</span>
@@ -409,9 +538,15 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
 
         <div className="freeze-preview">
           <div className="freeze-row">
-            <span className="muted small">Estimated freeze</span>
+            <span className="muted small">
+              {isPerp ? (form.reduceOnly ? "Estimated fee" : "Estimated margin + fee") : "Estimated freeze"}
+            </span>
             <span className="freeze-value mono">
-              {preview.freeze ? `${preview.freeze.amount} ${preview.freeze.asset}` : "—"}
+              {form.reduceOnly && preview.perpetual
+                ? `${preview.perpetual.fee.amount} ${preview.perpetual.fee.asset}`
+                : preview.freeze
+                  ? `${preview.freeze.amount} ${preview.freeze.asset}`
+                  : "—"}
             </span>
           </div>
           <div className="muted small">
@@ -420,7 +555,7 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
                 ? `${preview.maker ? "worst-case maker" : "taker"} · ${preview.freeze.basis} · fee ${percent(preview.freeze.fee_rate)} · ref ${preview.freeze.reference_price}`
                 : "Fill the ticket to preview the order-system freeze.")}
           </div>
-          <div className="muted small">demo estimate · engine holds no balances</div>
+          <div className="muted small">{isPerp ? "isolated margin held by the perp ledger" : "demo estimate · engine holds no balances"}</div>
         </div>
 
         <button type="submit" className={`submit ${form.side === "Buy" ? "buy" : "sell"}`} disabled={submitting}>

@@ -6,9 +6,10 @@
 
 import { useState } from "react";
 import type { DeskSnapshot } from "../hooks/useDesk";
-import type { DeskEvent, DeskOrderEntry } from "../lib/types";
+import type { DeskEvent, DeskOrderEntry, DeskPerpPosition } from "../lib/types";
+import { formatAmount } from "../lib/format";
 
-type Tab = "orders" | "stops" | "fills";
+type Tab = "orders" | "stops" | "positions" | "fills";
 
 export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
   const [tab, setTab] = useState<Tab>("orders");
@@ -17,6 +18,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
 
   const orders = state?.orders.items ?? [];
   const stops = state?.stops.items ?? [];
+  const positions = (desk.positions ?? []).filter((entry) => Number(entry.position.size) !== 0);
 
   return (
     <div className="panel orders-panel">
@@ -28,6 +30,11 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
           <button type="button" className={tab === "stops" ? "active" : ""} onClick={() => setTab("stops")}>
             Parked stops <span className="count">{stops.length}</span>
           </button>
+          {desk.isPerp ? (
+            <button type="button" className={tab === "positions" ? "active" : ""} onClick={() => setTab("positions")}>
+              Positions <span className="count">{positions.length}</span>
+            </button>
+          ) : null}
           <button type="button" className={tab === "fills" ? "active" : ""} onClick={() => setTab("fills")}>
             Fills & events <span className="count">{desk.events.length}</span>
           </button>
@@ -49,6 +56,7 @@ export function OrdersPanel({ desk }: { desk: DeskSnapshot }) {
       {tab === "stops" ? (
         <OrdersTable entries={stops} onCancel={desk.cancelOrder} onAmend={setAmendEntry} empty="No parked stops" stops />
       ) : null}
+      {tab === "positions" ? <PositionsTable positions={positions} /> : null}
       {tab === "fills" ? <FillsTable events={desk.events} /> : null}
 
       {amendEntry ? (
@@ -136,6 +144,76 @@ function OrdersTable({
         )}
       </tbody>
     </table>
+  );
+}
+
+function PositionsTable({ positions }: { positions: DeskPerpPosition[] }) {
+  let totalPnl = 0;
+  let totalMargin = 0;
+  let marked = false;
+  for (const entry of positions) {
+    const size = Number(entry.position.size);
+    const mark = Number(entry.mark?.mark ?? 0);
+    const entryPrice = Number(entry.position.entry_price);
+    if (mark > 0) {
+      totalPnl += (mark - entryPrice) * size;
+      marked = true;
+    }
+    totalMargin += Number(entry.position.margin);
+  }
+  return (
+    <>
+      <div className="positions-summary">
+        <span className="muted small">Unrealized PnL</span>
+        <span className={`mono ${totalPnl >= 0 ? "buy" : "sell"}`}>{marked ? totalPnl.toFixed(4) : "—"}</span>
+        <span className="muted small">Margin</span>
+        <span className="mono">{totalMargin.toFixed(4)}</span>
+      </div>
+      <table className="data-table positions-table">
+        <thead>
+          <tr>
+            <th>Inst</th>
+            <th>Side</th>
+            <th className="num">Size</th>
+            <th className="num">Entry</th>
+            <th className="num">Mark</th>
+            <th className="num">uPnL</th>
+            <th className="num">Margin</th>
+            <th className="num">Liq</th>
+          </tr>
+        </thead>
+        <tbody>
+          {positions.length === 0 ? (
+            <tr>
+              <td colSpan={8} className="empty">No open positions</td>
+            </tr>
+          ) : (
+            positions.map((entry) => {
+              const position = entry.position;
+              const size = Number(position.size);
+              const mark = Number(entry.mark?.mark ?? 0);
+              const entryPrice = Number(position.entry_price);
+              const pnl = mark > 0 ? (mark - entryPrice) * size : null;
+              return (
+                <tr key={`${position.user}:${position.instrument}`}>
+                  <td className="mono">{position.instrument}</td>
+                  <td className={size > 0 ? "buy" : "sell"}>{size > 0 ? "Long" : "Short"}</td>
+                  <td className="num mono">{formatAmount(position.size)}</td>
+                  <td className="num mono">{formatAmount(position.entry_price)}</td>
+                  <td className="num mono">{entry.mark?.mark ? formatAmount(entry.mark.mark) : "—"}</td>
+                  <td className={`num mono ${pnl === null ? "muted" : pnl >= 0 ? "buy" : "sell"}`}>
+                    {pnl === null ? "—" : pnl.toFixed(4)}
+                  </td>
+                  <td className="num mono">{formatAmount(position.margin)}</td>
+                  <td className="num mono">{formatAmount(position.liquidation_price)}</td>
+                  <td className="num mono">{formatAmount(position.realized_pnl)}</td>
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+      </table>
+    </>
   );
 }
 

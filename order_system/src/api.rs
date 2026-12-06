@@ -21,6 +21,7 @@ use crate::state::MAX_STATE_ORDERS;
 use crate::state::PlaceBatchTicket;
 use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
+use crate::state::WalletTransferTicket;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -138,6 +139,70 @@ pub async fn assets(app: Data<DemoApp>, query: Query<AssetsQuery>) -> HttpRespon
         .await
     {
         Ok(body) => HttpResponse::Ok().json(body),
+        Err(error) => api_error(error),
+    }
+}
+
+#[post("/demo/api/wallet/transfer")]
+pub async fn wallet_transfer(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    body: Json<WalletTransferTicket>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    match app.wallet_transfer(body.into_inner()).await {
+        Ok(result) => HttpResponse::Accepted().json(result),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct WalletTransfersQuery {
+    #[serde(default, alias = "product")]
+    pub target: Option<String>,
+    pub user_id: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+#[get("/demo/api/wallet/transfers")]
+pub async fn wallet_transfers(
+    app: Data<DemoApp>,
+    query: Query<WalletTransfersQuery>,
+) -> HttpResponse {
+    match app
+        .wallet_transfers(
+            query.target.as_deref().unwrap_or(""),
+            query.user_id.unwrap_or(0),
+            query.limit.unwrap_or(32),
+        )
+        .await
+    {
+        Ok(transfers) => HttpResponse::Ok().json(transfers),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct PerpPositionsQuery {
+    #[serde(default, alias = "product")]
+    pub target: Option<String>,
+    pub user_id: Option<u64>,
+}
+
+#[get("/demo/api/perp/positions")]
+pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>) -> HttpResponse {
+    match app
+        .perp_positions(
+            query.target.as_deref().unwrap_or(""),
+            query.user_id.unwrap_or(0),
+        )
+        .await
+    {
+        Ok(positions) => HttpResponse::Ok().json(positions),
         Err(error) => api_error(error),
     }
 }

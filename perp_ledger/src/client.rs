@@ -21,6 +21,13 @@ use crate::api::pb::SubmitRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
+use crate::types::AssetId;
+use crate::types::BridgeBacking;
+use crate::types::BridgeDirection;
+use crate::types::BridgeState;
+use crate::types::BridgeStats;
+use crate::types::BridgeTransfer;
+use crate::types::BridgeTransferView;
 use crate::types::FundingState;
 use crate::types::FundingSweep;
 use crate::types::InstrumentId;
@@ -36,6 +43,7 @@ use crate::types::PerpResponse;
 use crate::types::PositionRisk;
 use crate::types::PositionView;
 use crate::types::TargetId;
+use crate::types::TransferId;
 use crate::types::UserId;
 use crate::wire::WireError;
 use crate::wire::decode_response;
@@ -124,6 +132,38 @@ impl PerpLedgerClient {
             .await?
             .into_inner();
         decode_response(&response.response).map_err(ClientError::Wire)
+    }
+
+    pub async fn credit_collateral(
+        &self,
+        transfer_id: TransferId,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::CreditCollateral {
+            transfer_id,
+            user,
+            asset,
+            amount,
+        })
+        .await
+    }
+
+    pub async fn debit_collateral(
+        &self,
+        transfer_id: TransferId,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::DebitCollateral {
+            transfer_id,
+            user,
+            asset,
+            amount,
+        })
+        .await
     }
 
     pub async fn submit_batch(
@@ -402,6 +442,13 @@ impl PerpLedgerClient {
         self.submit(&command).await
     }
 
+    pub async fn place_conditional(
+        &self,
+        command: PerpCommand,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&command).await
+    }
+
     pub async fn bind(
         &self,
         order_id: OrderId,
@@ -412,6 +459,7 @@ impl PerpLedgerClient {
             order_id,
             engine_id,
             engine_sequence,
+            cell: 0,
         })
         .await
     }
@@ -424,6 +472,30 @@ impl PerpLedgerClient {
     pub async fn cancel_intent(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
         self.submit(&PerpCommand::CancelPerpIntent { order_id })
             .await
+    }
+
+    pub async fn amend_intent(
+        &self,
+        order_id: OrderId,
+        new_price: Fixed,
+        new_volume: Fixed,
+        new_hold_amount: Fixed,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::AmendPerpIntent {
+            order_id,
+            new_price,
+            new_volume,
+            new_hold_amount,
+        })
+        .await
+    }
+
+    pub async fn confirm_amend(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::ConfirmAmend { order_id }).await
+    }
+
+    pub async fn reject_amend(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::RejectAmend { order_id }).await
     }
 
     pub async fn cancel_order(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
@@ -443,6 +515,259 @@ impl PerpLedgerClient {
             events,
         })
         .await
+    }
+
+    pub async fn apply_postings(
+        &self,
+        target: TargetId,
+        engine_id: u64,
+        cursor: EventId,
+        postings: Vec<crate::types::PerpPosting>,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::ApplyPerpPostings {
+            target,
+            engine_id,
+            cursor,
+            postings,
+        })
+        .await
+    }
+
+    pub async fn begin_bridge_transfer(
+        &self,
+        transfer_id: TransferId,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+        direction: BridgeDirection,
+        now_ms: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::BeginBridgeTransfer {
+            transfer_id,
+            user,
+            asset,
+            amount,
+            direction,
+            now_ms,
+        })
+        .await
+    }
+
+    pub async fn advance_bridge_transfer(
+        &self,
+        transfer_id: TransferId,
+        to: BridgeState,
+        now_ms: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::AdvanceBridgeTransfer {
+            transfer_id,
+            to,
+            now_ms,
+        })
+        .await
+    }
+
+    pub async fn fail_bridge_transfer(
+        &self,
+        transfer_id: TransferId,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::FailBridgeTransfer {
+            transfer_id,
+            reason: reason.to_string(),
+            now_ms,
+        })
+        .await
+    }
+
+    pub async fn set_bridge_backing(
+        &self,
+        asset: AssetId,
+        spot_escrow: Fixed,
+        liability: Fixed,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::SetBridgeBacking {
+            asset,
+            spot_escrow,
+            liability,
+            reason: reason.to_string(),
+            now_ms,
+        })
+        .await
+    }
+
+    pub async fn bridge_transfer(
+        &self,
+        transfer_id: TransferId,
+    ) -> Result<Option<BridgeTransfer>, ClientError> {
+        let value = self.read_json(&format!("bridge:{transfer_id}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let view: BridgeTransferView = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        view.into_transfer().map(Some).map_err(ClientError::Decode)
+    }
+
+    pub async fn pending_bridge_transfers(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<BridgeTransfer>, ClientError> {
+        let value = self.read_json(&format!("bridges:pending:{limit}")).await?;
+        let views: Vec<BridgeTransferView> = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        views
+            .into_iter()
+            .map(BridgeTransferView::into_transfer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ClientError::Decode)
+    }
+
+    pub async fn bridge_transfers(
+        &self,
+        state: &str,
+        limit: usize,
+    ) -> Result<Vec<BridgeTransfer>, ClientError> {
+        let value = self.read_json(&format!("bridges:{state}:{limit}")).await?;
+        let views: Vec<BridgeTransferView> = serde_json::from_value(value)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        views
+            .into_iter()
+            .map(BridgeTransferView::into_transfer)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ClientError::Decode)
+    }
+
+    pub async fn bridge_stats(&self) -> Result<BridgeStats, ClientError> {
+        let value = self.read_json("bridge_stats").await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn bridge_liability(&self, asset: AssetId) -> Result<Fixed, ClientError> {
+        let value = self.read_json(&format!("bridge_liability:{asset}")).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn bridge_backing(
+        &self,
+        asset: AssetId,
+    ) -> Result<Option<BridgeBacking>, ClientError> {
+        let value = self.read_json(&format!("bridge_backing:{asset}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn set_target_status(
+        &self,
+        target: TargetId,
+        close_only: bool,
+        reason: &str,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::SetTargetStatus {
+            target,
+            close_only,
+            reason: reason.to_string(),
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn trigger_conditional(
+        &self,
+        decision_id: crate::types::DecisionId,
+        order_id: OrderId,
+        trigger_kind: crate::types::TriggerKind,
+        position_seq: u64,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::TriggerPerpConditional {
+            decision_id,
+            order_id,
+            trigger_kind,
+            position_seq,
+            mark_epoch,
+            mark,
+            reason: reason.to_string(),
+            evidence: evidence.to_string(),
+        })
+        .await
+    }
+
+    pub async fn cancel_conditional(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::CancelPerpConditional { order_id })
+            .await
+    }
+
+    pub async fn conditional(
+        &self,
+        order_id: OrderId,
+    ) -> Result<Option<crate::types::ConditionalOrder>, ClientError> {
+        let value = self.read_json(&format!("conditional:{order_id}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn decision(
+        &self,
+        decision_id: crate::types::DecisionId,
+    ) -> Result<Option<crate::types::DecisionRecord>, ClientError> {
+        let value = self.read_json(&format!("decision:{decision_id}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn triggerable(
+        &self,
+        instrument: InstrumentId,
+        mark: Fixed,
+        limit: usize,
+    ) -> Result<Vec<crate::types::ConditionalOrder>, ClientError> {
+        let value = self
+            .read_json(&format!("triggerable:{instrument}:{mark}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn target_status(
+        &self,
+        target: TargetId,
+    ) -> Result<Option<crate::types::TargetStatus>, ClientError> {
+        let value = self.read_json(&format!("target:{target}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn bindings_since(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<crate::types::RouterBinding>, ClientError> {
+        let value = self
+            .read_json(&format!("bindings:{after_seq}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
     }
 
     pub async fn set_mark_checkpoint(

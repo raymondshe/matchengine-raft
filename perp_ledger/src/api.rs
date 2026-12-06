@@ -32,10 +32,12 @@ use crate::LedgerRaft;
 use crate::LedgerStateMachine;
 use crate::submit::SubmitBatcher;
 use crate::types::AccountView;
+use crate::types::BridgeTransferView;
 use crate::types::LedgerCommand;
 use crate::types::OrderId;
 use crate::types::OrderView;
 use crate::types::OutboxRecord;
+use crate::types::TargetId;
 use crate::wire;
 use crate::wire::decode_command;
 use crate::wire::decode_value;
@@ -437,6 +439,145 @@ impl LedgerApi for LedgerApiService {
                         .liquidation_candidates(instrument, mark, limit)
                         .await
                 )
+            }
+            ["conditional", order_id] => {
+                let order_id = order_id
+                    .parse::<crate::types::OrderId>()
+                    .map_err(|_| Status::invalid_argument("invalid order id"))?;
+                serde_json::json!(self.state_machine.conditional(order_id).await)
+            }
+            ["decision", decision_id] => {
+                let decision_id = decision_id
+                    .parse::<crate::types::DecisionId>()
+                    .map_err(|_| Status::invalid_argument("invalid decision id"))?;
+                serde_json::json!(self.state_machine.decision(decision_id).await)
+            }
+            ["triggerable", instrument, mark, limit] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let mark = mark
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid mark"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                serde_json::json!(
+                    self.state_machine
+                        .triggerable(instrument, mark, None, limit)
+                        .await
+                )
+            }
+            ["triggerable", instrument, mark, cursor, limit] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let mark = mark
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid mark"))?;
+                let cursor = cursor
+                    .parse::<crate::types::OrderId>()
+                    .map_err(|_| Status::invalid_argument("invalid cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                serde_json::json!(
+                    self.state_machine
+                        .triggerable(instrument, mark, Some(cursor), limit)
+                        .await
+                )
+            }
+            ["target", target] => {
+                let target = target
+                    .parse::<TargetId>()
+                    .map_err(|_| Status::invalid_argument("invalid target"))?;
+                serde_json::json!(self.state_machine.target_status(target).await)
+            }
+            ["bindings", after, limit] => {
+                let after = after
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid binding cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 8192);
+                serde_json::json!(self.state_machine.bindings_since(after, limit).await)
+            }
+            ["posting", target, log_index, ordinal] => {
+                let target = target
+                    .parse::<TargetId>()
+                    .map_err(|_| Status::invalid_argument("invalid target"))?;
+                let log_index = log_index
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid log index"))?;
+                let ordinal = ordinal
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid ordinal"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .posting_applied(target, log_index, ordinal)
+                        .await
+                )
+            }
+            ["bridge", transfer_id] => {
+                let transfer_id = transfer_id
+                    .parse::<crate::types::TransferId>()
+                    .map_err(|_| Status::invalid_argument("invalid bridge transfer id"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .bridge_transfer(transfer_id)
+                        .await
+                        .map(|transfer| BridgeTransferView::from(&transfer))
+                )
+            }
+            ["bridges", "pending", limit] => {
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let transfers: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .pending_bridge_transfers(limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(transfers)
+            }
+            ["bridges", state, limit] => {
+                let state = match *state {
+                    "complete" => Some(crate::types::BridgeState::Complete),
+                    "failed" => Some(crate::types::BridgeState::Failed),
+                    "all" => None,
+                    _ => return Err(Status::invalid_argument("invalid bridge state")),
+                };
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let transfers: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .bridge_transfers_by_state(state, limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(transfers)
+            }
+            ["bridge_stats"] => serde_json::json!(self.state_machine.bridge_stats().await),
+            ["bridge_liability", asset] => {
+                let asset = asset
+                    .parse::<crate::types::AssetId>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!(self.state_machine.bridge_liability(asset).await)
+            }
+            ["bridge_backing", asset] => {
+                let asset = asset
+                    .parse::<crate::types::AssetId>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!(self.state_machine.bridge_backing(asset).await)
             }
             ["outbox", limit] => {
                 let limit = limit

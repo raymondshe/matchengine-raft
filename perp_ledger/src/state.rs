@@ -11,6 +11,8 @@
 //! the log; normal placements/fills carry no mark.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
@@ -21,7 +23,17 @@ use serde::Serialize;
 
 use crate::types::AccountView;
 use crate::types::AssetId;
+use crate::types::BRIDGE_REF_NAMESPACE;
+use crate::types::BridgeBacking;
+use crate::types::BridgeDirection;
+use crate::types::BridgeState;
+use crate::types::BridgeStats;
+use crate::types::BridgeTransfer;
 use crate::types::ClientKey;
+use crate::types::ConditionalOrder;
+use crate::types::ConditionalState;
+use crate::types::DecisionId;
+use crate::types::DecisionRecord;
 use crate::types::FillKey;
 use crate::types::FundingState;
 use crate::types::FundingSweep;
@@ -39,21 +51,28 @@ use crate::types::OutboxKind;
 use crate::types::OutboxLease;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
+use crate::types::PendingAmend;
 use crate::types::PerpCommand;
 use crate::types::PerpErrorCode;
 use crate::types::PerpEvent;
 use crate::types::PerpEventKind;
 use crate::types::PerpOutcome;
+use crate::types::PerpPosting;
 use crate::types::PerpResponse;
 use crate::types::PerpStats;
 use crate::types::Position;
 use crate::types::PositionRisk;
 use crate::types::PositionState;
 use crate::types::PositionView;
+use crate::types::RouterBinding;
 use crate::types::TargetId;
+use crate::types::TargetStatus;
 use crate::types::TransferId;
 use crate::types::TransferRecord;
+use crate::types::TriggerKind;
+use crate::types::TriggerSource;
 use crate::types::UserId;
+use crate::types::bridge_next;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum AccountOwner {
@@ -156,6 +175,47 @@ impl RiskIndex {
     }
 }
 
+/// Bounded retention for mark-decision audit records. Old decisions are
+/// evicted from the read surface; replay determinism does not depend on them.
+pub const MAX_DECISIONS: usize = 65_536;
+/// Bounded replicated sequence→cell binding log used by the D21 router.
+pub const MAX_BINDINGS: usize = 1_000_000;
+/// Maximum bytes for a decision reason or evidence string.
+pub const MAX_DECISION_TEXT: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct TriggerKey {
+    kind: TriggerKind,
+    side: OrderSide,
+    price: Fixed,
+    order_id: OrderId,
+}
+
+impl TriggerKey {
+    const fn new(order: &ConditionalOrder) -> Self {
+        Self {
+            kind: order.trigger_kind,
+            side: order.side,
+            price: order.trigger_price,
+            order_id: order.id,
+        }
+    }
+}
+
+/// True when `mark` crosses the conditional trigger. A take-profit sell and a
+/// stop-loss buy trigger at or above the trigger price; a take-profit buy and a
+/// stop-loss sell trigger at or below it.
+fn trigger_crossed(kind: TriggerKind, side: OrderSide, trigger_price: Fixed, mark: Fixed) -> bool {
+    match (kind, side) {
+        (TriggerKind::TakeProfit, OrderSide::Sell) | (TriggerKind::StopLoss, OrderSide::Buy) => {
+            mark >= trigger_price
+        }
+        (TriggerKind::TakeProfit, OrderSide::Buy) | (TriggerKind::StopLoss, OrderSide::Sell) => {
+            mark <= trigger_price
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub id: HoldId,
@@ -186,9 +246,23 @@ pub struct CanonicalState {
     pub mark_epoch: u64,
     pub outbox_seq: u64,
     pub seq: u64,
-    /// Replicated dispatcher leases (snapshot v3). Appended after `seq` so a
+    /// Replicated dispatcher leases (snapshot v4). Appended after `seq` so a
     /// future schema can accept a trailing defaulted field.
     pub outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    /// Mark-price conditionals and their client-key namespace (snapshot v5).
+    pub conditionals: Vec<(OrderId, ConditionalOrder)>,
+    pub conditional_client_keys: Vec<((UserId, ClientKey), OrderId)>,
+    /// Bounded decision audit records in insertion order.
+    pub decisions: Vec<DecisionRecord>,
+    /// Per-target close-only gates.
+    pub target_status: Vec<(TargetId, TargetStatus)>,
+    /// Sequence→cell bindings in append order (the router's replay log).
+    pub bindings: Vec<RouterBinding>,
+    pub router_seq: u64,
+    /// Collateral bridge transfers and the worker's last backing observation
+    /// (snapshot v6).
+    pub bridge_transfers: Vec<(TransferId, BridgeTransfer)>,
+    pub bridge_backing: Vec<(AssetId, BridgeBacking)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,7 +273,24 @@ pub struct PerpState {
     positions: FxHashMap<(UserId, InstrumentId), Position>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
+    conditionals: FxHashMap<OrderId, ConditionalOrder>,
+    conditional_client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
+    conditional_index: FxHashMap<InstrumentId, BTreeSet<TriggerKey>>,
+    decisions: FxHashMap<DecisionId, DecisionRecord>,
+    decision_queue: VecDeque<DecisionId>,
     sequence_orders: FxHashMap<(TargetId, u64), OrderId>,
+    bindings: FxHashMap<(TargetId, u64), RouterBinding>,
+    binding_log: VecDeque<RouterBinding>,
+    router_seq: u64,
+    target_status: FxHashMap<TargetId, TargetStatus>,
+    /// Durable collateral-bridge transfer table (snapshot v6). The spot leg
+    /// uses the existing spot Deposit/Withdraw primitives; the escrow account
+    /// is a reserved spot user id, so the spot ledger schema is unchanged.
+    bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
+    /// Pending transfers ordered by `(created_ms, transfer_id)` for the worker.
+    bridge_pending: BTreeSet<(u64, TransferId)>,
+    /// Last reconciliation observation per collateral asset.
+    bridge_backing: FxHashMap<AssetId, BridgeBacking>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
     outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
     seen_transfers: FxHashMap<TransferId, TransferRecord>,
@@ -230,6 +321,9 @@ impl PerpState {
             instruments: self.instruments.len() as u64,
             positions: self.position_counts.values().sum(),
             orders: self.orders.len() as u64,
+            conditional_orders: self.conditionals.len() as u64,
+            decisions: self.decisions.len() as u64,
+            bindings: self.bindings.len() as u64,
             pending_outbox: self
                 .outbox
                 .values()
@@ -238,6 +332,21 @@ impl PerpState {
             outbox_leases: self.outbox_leases.len() as u64,
             funding_sweeps: self.funding_sweeps.len() as u64,
             insurance_pools: self.insurance_pools.len() as u64,
+            bridge_pending: self
+                .bridge_transfers
+                .values()
+                .filter(|transfer| transfer.state == BridgeState::Pending)
+                .count() as u64,
+            bridge_complete: self
+                .bridge_transfers
+                .values()
+                .filter(|transfer| transfer.state == BridgeState::Complete)
+                .count() as u64,
+            bridge_failed: self
+                .bridge_transfers
+                .values()
+                .filter(|transfer| transfer.state == BridgeState::Failed)
+                .count() as u64,
             seq: self.seq,
         }
     }
@@ -348,12 +457,184 @@ impl PerpState {
                 .outbox
                 .get(&(order_id, OutboxKind::Cancel))
                 .map(|record| record.state),
+            amend: self
+                .outbox
+                .get(&(order_id, OutboxKind::Amend))
+                .map(|record| record.state),
         })
     }
 
     pub fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         let order_id = *self.sequence_orders.get(&(target, sequence))?;
         self.order_view(order_id)
+    }
+
+    pub fn conditional(&self, order_id: OrderId) -> Option<ConditionalOrder> {
+        self.conditionals.get(&order_id).cloned()
+    }
+
+    pub fn decision(&self, decision_id: DecisionId) -> Option<DecisionRecord> {
+        self.decisions.get(&decision_id).cloned()
+    }
+
+    /// Bounded page of pending conditionals whose trigger is crossed by
+    /// `mark`. The four ranges are the ordered-index scan described in the
+    /// design; the trigger service never scans every conditional order.
+    pub fn triggerable(
+        &self,
+        instrument: InstrumentId,
+        mark: Fixed,
+        cursor: Option<OrderId>,
+        limit: usize,
+    ) -> Vec<ConditionalOrder> {
+        if mark <= Fixed::ZERO {
+            return Vec::new();
+        }
+        let Some(index) = self.conditional_index.get(&instrument) else {
+            return Vec::new();
+        };
+        let min = Fixed::from_raw(i128::MIN);
+        let max = Fixed::from_raw(i128::MAX);
+        let mut ids = Vec::new();
+        for kind in [TriggerKind::TakeProfit, TriggerKind::StopLoss] {
+            for side in [OrderSide::Buy, OrderSide::Sell] {
+                let crossed_below = matches!(
+                    (kind, side),
+                    (TriggerKind::TakeProfit, OrderSide::Buy)
+                        | (TriggerKind::StopLoss, OrderSide::Sell)
+                );
+                // `crossed_below` fires when `mark <= trigger_price`, so the
+                // crossed trigger prices are `[mark, MAX]`; otherwise they are
+                // `[MIN, mark]`.
+                let (start_price, end_price) = if crossed_below {
+                    (mark, max)
+                } else {
+                    (min, mark)
+                };
+                let start = TriggerKey {
+                    kind,
+                    side,
+                    price: start_price,
+                    order_id: 0,
+                };
+                let end = TriggerKey {
+                    kind,
+                    side,
+                    price: end_price,
+                    order_id: OrderId::MAX,
+                };
+                for key in index.range(start..=end) {
+                    ids.push(key.order_id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if let Some(cursor) = cursor {
+            ids.retain(|order_id| *order_id > cursor);
+        }
+        ids.truncate(limit.clamp(1, 4096));
+        ids.into_iter()
+            .filter_map(|order_id| self.conditionals.get(&order_id).cloned())
+            .collect()
+    }
+
+    pub fn target_status(&self, target: TargetId) -> Option<TargetStatus> {
+        self.target_status.get(&target).cloned()
+    }
+
+    pub fn binding(&self, target: TargetId, sequence: u64) -> Option<RouterBinding> {
+        self.bindings.get(&(target, sequence)).copied()
+    }
+
+    /// Replays the replicated sequence→cell binding log after `after_seq`.
+    pub fn bindings_since(&self, after_seq: u64, limit: usize) -> Vec<RouterBinding> {
+        self.binding_log
+            .iter()
+            .filter(|binding| binding.seq > after_seq)
+            .take(limit.clamp(1, 8192))
+            .copied()
+            .collect()
+    }
+
+    /// True when this cell has applied `(target, log_index, ordinal)`. This is
+    /// the cross-cell completeness receipt exposed to the router.
+    pub fn posting_applied(&self, target: TargetId, log_index: u64, ordinal: u32) -> bool {
+        self.seen_fills.contains(&(target, log_index, ordinal))
+    }
+
+    pub fn bridge_transfer(&self, transfer_id: TransferId) -> Option<BridgeTransfer> {
+        self.bridge_transfers.get(&transfer_id).cloned()
+    }
+
+    /// Pending transfers in creation order, bounded by `limit`.
+    pub fn pending_bridge_transfers(&self, limit: usize) -> Vec<BridgeTransfer> {
+        self.bridge_pending
+            .iter()
+            .take(limit.clamp(1, 4096))
+            .filter_map(|(_, transfer_id)| self.bridge_transfers.get(transfer_id).cloned())
+            .collect()
+    }
+
+    pub fn bridge_transfers_by_state(
+        &self,
+        state: Option<BridgeState>,
+        limit: usize,
+    ) -> Vec<BridgeTransfer> {
+        let mut transfers: Vec<_> = self
+            .bridge_transfers
+            .values()
+            .filter(|transfer| state.is_none_or(|state| transfer.state == state))
+            .cloned()
+            .collect();
+        transfers.sort_by_key(|transfer| (transfer.created_ms, transfer.transfer_id));
+        transfers.truncate(limit.clamp(1, 4096));
+        transfers
+    }
+
+    pub fn bridge_stats(&self) -> BridgeStats {
+        let mut stats = BridgeStats {
+            total: self.bridge_transfers.len() as u64,
+            ..BridgeStats::default()
+        };
+        for transfer in self.bridge_transfers.values() {
+            if transfer.is_pending() {
+                stats.pending += 1;
+                stats.pending_amount += transfer.amount;
+            } else if transfer.state == BridgeState::Complete {
+                stats.complete += 1;
+            } else {
+                stats.failed += 1;
+            }
+        }
+        stats.oldest_pending_ms = self
+            .bridge_pending
+            .first()
+            .map(|(created_ms, _)| *created_ms);
+        stats
+    }
+
+    /// Total user collateral that the spot escrow must back. User holds and
+    /// position margin are both part of the same liability.
+    pub fn bridge_liability(&self, asset: AssetId) -> Fixed {
+        self.accounts
+            .iter()
+            .filter(|(key, _)| key.asset == asset && matches!(key.owner, AccountOwner::User(_)))
+            .map(|(_, buckets)| buckets.available + buckets.held)
+            .fold(Fixed::ZERO, |total, value| total + value)
+    }
+
+    pub fn bridge_backing(&self, asset: AssetId) -> Option<BridgeBacking> {
+        self.bridge_backing.get(&asset).cloned()
+    }
+
+    /// Missing backing data is treated as healthy so a pure perp-ledger test or
+    /// a not-yet-reconciled unit can trade; an explicit under-backed observation
+    /// blocks new risk.
+    pub fn bridge_backed(&self, asset: AssetId) -> bool {
+        self.bridge_backing
+            .get(&asset)
+            .is_none_or(|backing| backing.backed)
     }
 
     pub fn order(&self, order_id: OrderId) -> Option<OrderIntent> {
@@ -565,14 +846,88 @@ impl PerpState {
                 seq,
             ),
             PerpCommand::CancelPerpIntent { order_id } => self.cancel_intent(*order_id, seq),
+            PerpCommand::AmendPerpIntent {
+                order_id,
+                new_price,
+                new_volume,
+                new_hold_amount,
+            } => self.amend_intent(*order_id, *new_price, *new_volume, *new_hold_amount, seq),
+            PerpCommand::PlacePerpConditional {
+                order_id,
+                client_key,
+                user,
+                instrument,
+                side,
+                price,
+                volume,
+                leverage,
+                reduce_only,
+                trigger_kind,
+                trigger_price,
+                trigger_source,
+                engine_order,
+            } => self.place_conditional(
+                *order_id,
+                *client_key,
+                *user,
+                *instrument,
+                *side,
+                *price,
+                *volume,
+                *leverage,
+                *reduce_only,
+                *trigger_kind,
+                *trigger_price,
+                *trigger_source,
+                *engine_order,
+                seq,
+            ),
+            PerpCommand::CancelPerpConditional { order_id } => {
+                self.cancel_conditional(*order_id, seq)
+            }
+            PerpCommand::TriggerPerpConditional {
+                decision_id,
+                order_id,
+                trigger_kind,
+                position_seq,
+                mark_epoch,
+                mark,
+                reason,
+                evidence,
+            } => self.trigger_conditional(
+                *decision_id,
+                *order_id,
+                *trigger_kind,
+                *position_seq,
+                *mark_epoch,
+                *mark,
+                reason,
+                evidence,
+                seq,
+            ),
+            PerpCommand::SetTargetStatus {
+                target,
+                close_only,
+                reason,
+            } => self.set_target_status(*target, *close_only, reason, seq),
+            PerpCommand::ApplyPerpPostings {
+                target,
+                engine_id,
+                cursor,
+                postings,
+            } => self.apply_postings(*target, *engine_id, *cursor, postings, seq),
             PerpCommand::BindPerpOrder {
                 order_id,
                 engine_id,
                 engine_sequence,
-            } => self.bind_order(*order_id, *engine_id, *engine_sequence, seq),
+                cell,
+            } => self.bind_order(*order_id, *engine_id, *engine_sequence, *cell, seq),
             PerpCommand::RejectPerpOrder { order_id } => {
                 self.terminate_order(*order_id, OrderState::Rejected, seq)
             }
+            PerpCommand::ConfirmAmend { order_id } => self.confirm_amend(*order_id, seq),
+            PerpCommand::RejectAmend { order_id } => self.reject_amend(*order_id, seq),
+            PerpCommand::AckAmendDispatch { order_id } => self.ack_amend_dispatch(*order_id, seq),
             PerpCommand::CancelPerpOrder { order_id } => {
                 self.terminate_order(*order_id, OrderState::Cancelled, seq)
             }
@@ -584,6 +939,39 @@ impl PerpState {
                 engine_id,
                 events,
             } => self.apply_events(*target, *engine_id, events, seq),
+            PerpCommand::BeginBridgeTransfer {
+                transfer_id,
+                user,
+                asset,
+                amount,
+                direction,
+                now_ms,
+            } => self.begin_bridge_transfer(
+                *transfer_id,
+                *user,
+                *asset,
+                *amount,
+                *direction,
+                *now_ms,
+                seq,
+            ),
+            PerpCommand::AdvanceBridgeTransfer {
+                transfer_id,
+                to,
+                now_ms,
+            } => self.advance_bridge_transfer(*transfer_id, *to, *now_ms, seq),
+            PerpCommand::FailBridgeTransfer {
+                transfer_id,
+                reason,
+                now_ms,
+            } => self.fail_bridge_transfer(*transfer_id, reason, *now_ms, seq),
+            PerpCommand::SetBridgeBacking {
+                asset,
+                spot_escrow,
+                liability,
+                reason,
+                now_ms,
+            } => self.set_bridge_backing(*asset, *spot_escrow, *liability, reason, *now_ms, seq),
             PerpCommand::SetMarkCheckpoint { epoch, marks } => {
                 self.set_mark_checkpoint(*epoch, marks)
             }
@@ -698,6 +1086,163 @@ impl PerpState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn begin_bridge_transfer(
+        &mut self,
+        transfer_id: TransferId,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+        direction: BridgeDirection,
+        now_ms: u64,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if amount <= Fixed::ZERO || transfer_id & BRIDGE_REF_NAMESPACE != 0 {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if let Some(existing) = self.bridge_transfers.get(&transfer_id) {
+            if existing.user != user
+                || existing.asset != asset
+                || existing.amount != amount
+                || existing.direction != direction
+            {
+                return Err(PerpErrorCode::TransferConflict);
+            }
+            return Ok(PerpOutcome::BridgeTransfer {
+                transfer_id,
+                direction: existing.direction,
+                state: existing.state,
+            });
+        }
+        let transfer = BridgeTransfer {
+            transfer_id,
+            user,
+            asset,
+            amount,
+            direction,
+            state: BridgeState::Pending,
+            reason: String::new(),
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            updated_seq: seq,
+        };
+        self.bridge_pending.insert((now_ms, transfer_id));
+        self.bridge_transfers.insert(transfer_id, transfer);
+        Ok(PerpOutcome::BridgeTransfer {
+            transfer_id,
+            direction,
+            state: BridgeState::Pending,
+        })
+    }
+
+    fn advance_bridge_transfer(
+        &mut self,
+        transfer_id: TransferId,
+        to: BridgeState,
+        now_ms: u64,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        let transfer = self
+            .bridge_transfers
+            .get(&transfer_id)
+            .ok_or(PerpErrorCode::UnknownBridgeTransfer)?;
+        if transfer.state == to {
+            return Ok(PerpOutcome::BridgeTransfer {
+                transfer_id,
+                direction: transfer.direction,
+                state: transfer.state,
+            });
+        }
+        if bridge_next(transfer.direction, transfer.state) != Some(to) {
+            return Err(PerpErrorCode::InvalidBridgeTransition);
+        }
+        let (created_ms, direction, terminal) = {
+            let transfer = self
+                .bridge_transfers
+                .get_mut(&transfer_id)
+                .ok_or(PerpErrorCode::UnknownBridgeTransfer)?;
+            transfer.state = to;
+            transfer.updated_ms = now_ms;
+            transfer.updated_seq = seq;
+            (transfer.created_ms, transfer.direction, to.is_terminal())
+        };
+        if terminal {
+            self.bridge_pending.remove(&(created_ms, transfer_id));
+        }
+        Ok(PerpOutcome::BridgeTransfer {
+            transfer_id,
+            direction,
+            state: to,
+        })
+    }
+
+    fn fail_bridge_transfer(
+        &mut self,
+        transfer_id: TransferId,
+        reason: &str,
+        now_ms: u64,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if reason.len() > MAX_DECISION_TEXT {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let transfer = self
+            .bridge_transfers
+            .get(&transfer_id)
+            .ok_or(PerpErrorCode::UnknownBridgeTransfer)?;
+        if transfer.state == BridgeState::Complete {
+            return Err(PerpErrorCode::InvalidBridgeTransition);
+        }
+        let (created_ms, direction) = {
+            let transfer = self
+                .bridge_transfers
+                .get_mut(&transfer_id)
+                .ok_or(PerpErrorCode::UnknownBridgeTransfer)?;
+            if transfer.state != BridgeState::Failed {
+                transfer.reason = reason.to_string();
+                transfer.updated_ms = now_ms;
+                transfer.updated_seq = seq;
+            }
+            transfer.state = BridgeState::Failed;
+            (transfer.created_ms, transfer.direction)
+        };
+        self.bridge_pending.remove(&(created_ms, transfer_id));
+        Ok(PerpOutcome::BridgeTransfer {
+            transfer_id,
+            direction,
+            state: BridgeState::Failed,
+        })
+    }
+
+    fn set_bridge_backing(
+        &mut self,
+        asset: AssetId,
+        spot_escrow: Fixed,
+        liability: Fixed,
+        reason: &str,
+        now_ms: u64,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if spot_escrow < Fixed::ZERO || liability < Fixed::ZERO || reason.len() > MAX_DECISION_TEXT
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let backed = spot_escrow >= liability;
+        self.bridge_backing.insert(
+            asset,
+            BridgeBacking {
+                asset,
+                spot_escrow,
+                liability,
+                backed,
+                reason: reason.to_string(),
+                updated_ms: now_ms,
+                updated_seq: seq,
+            },
+        );
+        Ok(PerpOutcome::BridgeBacking { asset, backed })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn place_intent(
         &mut self,
         order_id: OrderId,
@@ -719,18 +1264,19 @@ impl PerpState {
             .get(&instrument)
             .cloned()
             .ok_or(PerpErrorCode::UnknownInstrument)?;
+        validate_engine_order(&engine_order, side, price, volume, &spec)?;
         if price <= Fixed::ZERO
             || volume <= Fixed::ZERO
             || volume > spec.max_order
-            || hold_amount <= Fixed::ZERO
+            || hold_amount < Fixed::ZERO
             || leverage == 0
             || leverage > spec.max_leverage
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
         // The client key is the idempotency key. A retry with the same terms
-        // returns the existing intent; a different order under the same key is
-        // a conflict. This mirrors the spot ledger's PlaceIntent behavior.
+        // returns the existing intent even after the target moved close-only;
+        // only a genuinely new order is gated.
         if let Some(existing_id) = self.client_keys.get(&(user, client_key)).copied() {
             let existing = self
                 .orders
@@ -752,6 +1298,12 @@ impl PerpState {
                 available: view.available,
                 held: view.held,
             });
+        }
+        if self.target_closed(spec.target) && !reduce_only {
+            return Err(PerpErrorCode::TargetClosed);
+        }
+        if !reduce_only && !self.bridge_backed(spec.quote_asset) {
+            return Err(PerpErrorCode::BridgeNotBacked);
         }
         if self.orders.contains_key(&order_id) {
             return Err(PerpErrorCode::InvalidOrder);
@@ -792,16 +1344,18 @@ impl PerpState {
 
         self.user_available(user, spec.quote_asset).available -= hold_amount;
         self.user_held(user, spec.quote_asset).held += hold_amount;
-        self.holds.insert(
-            hold_id,
-            Hold {
-                id: hold_id,
-                user,
-                asset: spec.quote_asset,
-                remaining: hold_amount,
-                order_id: Some(order_id),
-            },
-        );
+        if hold_amount > Fixed::ZERO {
+            self.holds.insert(
+                hold_id,
+                Hold {
+                    id: hold_id,
+                    user,
+                    asset: spec.quote_asset,
+                    remaining: hold_amount,
+                    order_id: Some(order_id),
+                },
+            );
+        }
         let order = OrderIntent {
             id: order_id,
             client_key,
@@ -818,8 +1372,11 @@ impl PerpState {
             hold_amount,
             state: OrderState::PendingSubmit,
             cancel_pending: false,
+            pending_amend: None,
             engine_id: None,
             engine_sequence: None,
+            cell: 0,
+            decision_id: None,
             engine_order,
             created_seq: seq,
             updated_seq: seq,
@@ -837,6 +1394,580 @@ impl PerpState {
         })
     }
 
+    /// Creates a durable mark-price TP/SL condition, reserving its initial
+    /// margin and a worst-case fee reserve. A `Last` trigger source is an engine
+    /// stop order and is refused here so it cannot bypass the engine log.
+    #[allow(clippy::too_many_arguments)]
+    fn place_conditional(
+        &mut self,
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        leverage: u32,
+        reduce_only: bool,
+        trigger_kind: TriggerKind,
+        trigger_price: Fixed,
+        trigger_source: TriggerSource,
+        engine_order: matchengine_raft::order_book::Order,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        let spec = self
+            .instruments
+            .get(&instrument)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownInstrument)?;
+        if trigger_source == TriggerSource::Last {
+            return Err(PerpErrorCode::TriggerSourceUnsupported);
+        }
+        validate_engine_order(&engine_order, side, price, volume, &spec)?;
+        if price <= Fixed::ZERO
+            || trigger_price <= Fixed::ZERO
+            || volume <= Fixed::ZERO
+            || volume > spec.max_order
+            || leverage == 0
+            || leverage > spec.max_leverage
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if let Some(existing_id) = self
+            .conditional_client_keys
+            .get(&(user, client_key))
+            .copied()
+        {
+            let existing = self
+                .conditionals
+                .get(&existing_id)
+                .cloned()
+                .ok_or(PerpErrorCode::UnknownConditional)?;
+            if existing.instrument != instrument
+                || existing.side != side
+                || existing.price != price
+                || existing.volume != volume
+                || existing.reduce_only != reduce_only
+                || existing.trigger_kind != trigger_kind
+                || existing.trigger_price != trigger_price
+            {
+                return Err(PerpErrorCode::DuplicateClientKey);
+            }
+            let view = self.account_view(user, existing.hold_asset);
+            return Ok(PerpOutcome::Conditional {
+                order_id: existing.id,
+                hold_id: existing.hold_id,
+                state: existing.state,
+                available: view.available,
+                held: view.held,
+            });
+        }
+        if self.target_closed(spec.target) && !reduce_only {
+            return Err(PerpErrorCode::TargetClosed);
+        }
+        if !reduce_only && !self.bridge_backed(spec.quote_asset) {
+            return Err(PerpErrorCode::BridgeNotBacked);
+        }
+        if self.orders.contains_key(&order_id) || self.conditionals.contains_key(&order_id) {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+
+        let notional = price * volume;
+        let required = if reduce_only {
+            Fixed::ZERO
+        } else {
+            spec.initial_margin(notional, leverage)
+                .ok_or(PerpErrorCode::InvalidOrder)?
+        };
+        let fee_rate = spec
+            .maker_fee_rate
+            .raw()
+            .max(spec.taker_fee_rate.raw())
+            .max(0);
+        let hold_amount = required + notional * Fixed::from_raw(fee_rate);
+        if self.available(user, spec.quote_asset) < hold_amount {
+            return Err(PerpErrorCode::InsufficientCollateral);
+        }
+        if hold_amount > Fixed::ZERO {
+            self.user_available(user, spec.quote_asset).available -= hold_amount;
+            self.user_held(user, spec.quote_asset).held += hold_amount;
+            self.holds.insert(
+                order_id,
+                Hold {
+                    id: order_id,
+                    user,
+                    asset: spec.quote_asset,
+                    remaining: hold_amount,
+                    order_id: Some(order_id),
+                },
+            );
+        }
+        let conditional = ConditionalOrder {
+            id: order_id,
+            client_key,
+            user,
+            instrument,
+            side,
+            price,
+            volume,
+            leverage,
+            reduce_only,
+            trigger_kind,
+            trigger_price,
+            trigger_source,
+            hold_id: order_id,
+            hold_asset: spec.quote_asset,
+            hold_amount,
+            decision_id: None,
+            engine_order,
+            state: ConditionalState::Pending,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.conditional_index
+            .entry(instrument)
+            .or_default()
+            .insert(TriggerKey::new(&conditional));
+        self.conditionals.insert(order_id, conditional);
+        self.conditional_client_keys
+            .insert((user, client_key), order_id);
+        let view = self.account_view(user, spec.quote_asset);
+        Ok(PerpOutcome::Conditional {
+            order_id,
+            hold_id: order_id,
+            state: ConditionalState::Pending,
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    fn cancel_conditional(
+        &mut self,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        let mut conditional = self
+            .conditionals
+            .get(&order_id)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownConditional)?;
+        match conditional.state {
+            ConditionalState::Cancelled => {
+                let view = self.account_view(conditional.user, conditional.hold_asset);
+                return Ok(PerpOutcome::Conditional {
+                    order_id,
+                    hold_id: conditional.hold_id,
+                    state: conditional.state,
+                    available: view.available,
+                    held: view.held,
+                });
+            }
+            ConditionalState::Triggered => {
+                // The trigger already created the order; cancel that instead.
+                return Err(PerpErrorCode::InvalidOrder);
+            }
+            ConditionalState::Pending => {}
+        }
+        let user = conditional.user;
+        let hold_id = conditional.hold_id;
+        let hold_asset = conditional.hold_asset;
+        if let Some(hold) = self.holds.get(&hold_id).copied() {
+            self.release_hold_amount(hold_id, hold.remaining)?;
+        }
+        self.remove_conditional_index(&conditional);
+        conditional.state = ConditionalState::Cancelled;
+        conditional.updated_seq = seq;
+        self.conditionals.insert(order_id, conditional);
+        let view = self.account_view(user, hold_asset);
+        Ok(PerpOutcome::Conditional {
+            order_id,
+            hold_id,
+            state: ConditionalState::Cancelled,
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    /// Applies a mark-price TP/SL decision. The decision record and the
+    /// submitted order/outbox record are created in the same apply. A stale
+    /// mark epoch or position sequence is rejected so the trigger service
+    /// re-reads instead of silently acting on old state.
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_conditional(
+        &mut self,
+        decision_id: DecisionId,
+        order_id: OrderId,
+        trigger_kind: TriggerKind,
+        position_seq: u64,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if reason.len() > MAX_DECISION_TEXT || evidence.len() > MAX_DECISION_TEXT {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let mut conditional = self
+            .conditionals
+            .get(&order_id)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownConditional)?;
+        if conditional.trigger_kind != trigger_kind {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        match conditional.state {
+            ConditionalState::Triggered => {
+                if conditional.decision_id == Some(decision_id) {
+                    let state = self
+                        .orders
+                        .get(&order_id)
+                        .map_or(OrderState::PendingSubmit, |order| order.state);
+                    let view = self.account_view(conditional.user, conditional.hold_asset);
+                    return Ok(PerpOutcome::Triggered {
+                        decision_id,
+                        order_id,
+                        state,
+                        available: view.available,
+                        held: view.held,
+                    });
+                }
+                return Err(PerpErrorCode::DecisionConflict);
+            }
+            ConditionalState::Cancelled => return Err(PerpErrorCode::InvalidOrder),
+            ConditionalState::Pending => {}
+        }
+        if mark <= Fixed::ZERO || mark_epoch == 0 {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if mark_epoch < self.mark_epoch {
+            return Err(PerpErrorCode::StaleMark);
+        }
+        if !trigger_crossed(
+            conditional.trigger_kind,
+            conditional.side,
+            conditional.trigger_price,
+            mark,
+        ) {
+            return Err(PerpErrorCode::TriggerNotCrossed);
+        }
+        if conditional.trigger_source != TriggerSource::Mark {
+            return Err(PerpErrorCode::TriggerSourceUnsupported);
+        }
+        let spec = self
+            .instruments
+            .get(&conditional.instrument)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownInstrument)?;
+        if self.target_closed(spec.target) && !conditional.reduce_only {
+            return Err(PerpErrorCode::TargetClosed);
+        }
+        if !conditional.reduce_only && !self.bridge_backed(spec.quote_asset) {
+            return Err(PerpErrorCode::BridgeNotBacked);
+        }
+
+        let position = self
+            .positions
+            .get(&(conditional.user, conditional.instrument))
+            .copied();
+        if let Some(position) = position
+            && position.is_open()
+            && position_seq != 0
+            && position.updated_seq != position_seq
+        {
+            return Err(PerpErrorCode::StalePosition);
+        }
+        if conditional.reduce_only {
+            let Some(position) = position.filter(Position::is_open) else {
+                return Err(PerpErrorCode::StalePosition);
+            };
+            if position.updated_seq != position_seq
+                || position.size.raw().signum() == conditional.side.sign()
+                || conditional.volume > position.size.abs()
+            {
+                return Err(PerpErrorCode::StalePosition);
+            }
+        } else {
+            let current = position.map_or(Fixed::ZERO, |position| position.size);
+            let projected =
+                current + Fixed::from_raw(conditional.volume.raw() * conditional.side.sign());
+            if projected.abs() > spec.max_position {
+                return Err(PerpErrorCode::PositionLimit);
+            }
+        }
+        if conditional.hold_amount > Fixed::ZERO
+            && self
+                .holds
+                .get(&conditional.hold_id)
+                .is_none_or(|hold| hold.remaining < conditional.hold_amount)
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+
+        let order = OrderIntent {
+            id: conditional.id,
+            client_key: conditional.client_key,
+            user: conditional.user,
+            instrument: conditional.instrument,
+            side: conditional.side,
+            price: conditional.price,
+            volume: conditional.volume,
+            filled_volume: Fixed::ZERO,
+            reduce_only: conditional.reduce_only,
+            leverage: conditional.leverage,
+            hold_id: conditional.hold_id,
+            hold_asset: conditional.hold_asset,
+            hold_amount: conditional.hold_amount,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: None,
+            engine_sequence: None,
+            cell: 0,
+            decision_id: Some(decision_id),
+            engine_order: conditional.engine_order,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.orders.insert(order_id, order);
+        self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
+        self.remove_conditional_index(&conditional);
+        conditional.state = ConditionalState::Triggered;
+        conditional.decision_id = Some(decision_id);
+        conditional.updated_seq = seq;
+        let user = conditional.user;
+        let hold_asset = conditional.hold_asset;
+        self.conditionals.insert(order_id, conditional);
+        self.push_decision(DecisionRecord {
+            decision_id,
+            order_id,
+            user,
+            instrument: self
+                .conditionals
+                .get(&order_id)
+                .map_or(0, |conditional| conditional.instrument),
+            trigger_kind,
+            trigger_price: self
+                .conditionals
+                .get(&order_id)
+                .map_or(Fixed::ZERO, |conditional| conditional.trigger_price),
+            position_seq,
+            mark_epoch,
+            mark,
+            reason: reason.to_string(),
+            evidence: evidence.to_string(),
+            created_seq: seq,
+        });
+        self.mark_epoch = self.mark_epoch.max(mark_epoch);
+        let view = self.account_view(user, hold_asset);
+        Ok(PerpOutcome::Triggered {
+            decision_id,
+            order_id,
+            state: OrderState::PendingSubmit,
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    fn set_target_status(
+        &mut self,
+        target: TargetId,
+        close_only: bool,
+        reason: &str,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if target == 0 || reason.len() > MAX_DECISION_TEXT {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        self.target_status.insert(
+            target,
+            TargetStatus {
+                target,
+                close_only,
+                reason: reason.to_string(),
+                updated_seq: seq,
+            },
+        );
+        Ok(PerpOutcome::TargetStatus { target, close_only })
+    }
+
+    fn target_closed(&self, target: TargetId) -> bool {
+        self.target_status
+            .get(&target)
+            .is_some_and(|status| status.close_only)
+    }
+
+    fn remove_conditional_index(&mut self, conditional: &ConditionalOrder) {
+        let empty = if let Some(index) = self.conditional_index.get_mut(&conditional.instrument) {
+            index.remove(&TriggerKey::new(conditional));
+            index.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.conditional_index.remove(&conditional.instrument);
+        }
+    }
+
+    fn push_decision(&mut self, record: DecisionRecord) {
+        let decision_id = record.decision_id;
+        self.decisions.insert(decision_id, record);
+        self.decision_queue.push_back(decision_id);
+        while self.decision_queue.len() > MAX_DECISIONS {
+            if let Some(evicted) = self.decision_queue.pop_front() {
+                self.decisions.remove(&evicted);
+            }
+        }
+    }
+
+    /// One cell's side of routed engine events. This is the cross-cell path:
+    /// each posting applies to a single local order and carries the fee for the
+    /// local role. Same-cell fills still use [`Self::apply_events`] so both
+    /// sides remain one atomic state transition.
+    fn apply_postings(
+        &mut self,
+        target: TargetId,
+        engine_id: u64,
+        cursor: EventId,
+        postings: &[PerpPosting],
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if let Some(existing) = self.engine_cursors.get(&(target, engine_id))
+            && cursor < *existing
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let mut skipped = 0u32;
+        for posting in postings {
+            let key = (target, posting.event_id.log_index, posting.event_id.ordinal);
+            if self.seen_fills.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            let order_id = *self
+                .sequence_orders
+                .get(&(target, posting.order_sequence))
+                .ok_or(PerpErrorCode::UnknownSequence)?;
+            let order = self
+                .orders
+                .get(&order_id)
+                .ok_or(PerpErrorCode::UnknownOrder)?;
+            if posting.kind == PerpEventKind::Fill {
+                let expected_side = match posting.role {
+                    crate::types::PostingRole::Taker => posting.side,
+                    crate::types::PostingRole::Maker => posting.side.opposite(),
+                };
+                if order.side != expected_side
+                    || posting.price <= Fixed::ZERO
+                    || posting.volume <= Fixed::ZERO
+                    || posting.volume > order.open_volume()
+                {
+                    return Err(PerpErrorCode::InvalidOrder);
+                }
+            }
+        }
+
+        let mut applied = 0u32;
+        let mut last = self.engine_cursors.get(&(target, engine_id)).copied();
+        for posting in postings {
+            let key = (target, posting.event_id.log_index, posting.event_id.ordinal);
+            if self.seen_fills.contains(&key) {
+                continue;
+            }
+            applied += 1;
+            let order_id = self.sequence_orders[&(target, posting.order_sequence)];
+            match posting.kind {
+                PerpEventKind::Fill => {
+                    self.apply_fill_to_order(
+                        order_id,
+                        posting.price,
+                        posting.volume,
+                        posting.fee,
+                        seq,
+                    )?;
+                }
+                PerpEventKind::Rested => {
+                    if let Some(order) = self.orders.get_mut(&order_id)
+                        && !order.state.is_terminal()
+                    {
+                        order.state = OrderState::Open;
+                        order.updated_seq = seq;
+                    }
+                }
+                PerpEventKind::Cancelled | PerpEventKind::Expired => {
+                    let state = match posting.kind {
+                        PerpEventKind::Cancelled => OrderState::Cancelled,
+                        _ => OrderState::Expired,
+                    };
+                    self.terminate_order(order_id, state, seq)?;
+                }
+                PerpEventKind::Rejected => {
+                    let order = *self
+                        .orders
+                        .get(&order_id)
+                        .ok_or(PerpErrorCode::UnknownOrder)?;
+                    if order.state.is_terminal() {
+                        // A stale cancel/amend rejection after settlement.
+                    } else if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
+                    {
+                        self.terminate_order(order_id, OrderState::Rejected, seq)?;
+                    } else if order.cancel_pending {
+                        if let Some(current) = self.orders.get_mut(&order_id) {
+                            current.cancel_pending = false;
+                            current.updated_seq = seq;
+                        }
+                        self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                    }
+                }
+                PerpEventKind::Triggered => {}
+                PerpEventKind::Amended => {
+                    let previous_sequence =
+                        posting.previous_sequence.unwrap_or(posting.order_sequence);
+                    let found = self
+                        .sequence_orders
+                        .get(&(target, previous_sequence))
+                        .copied()
+                        .or_else(|| {
+                            self.sequence_orders
+                                .get(&(target, posting.order_sequence))
+                                .copied()
+                        });
+                    if let Some(order_id) = found {
+                        let order = *self
+                            .orders
+                            .get(&order_id)
+                            .ok_or(PerpErrorCode::UnknownOrder)?;
+                        if let Some(pending) = order.pending_amend
+                            && pending.new_price == posting.price
+                            && pending.new_volume == posting.volume
+                        {
+                            self.confirm_amend(order_id, seq)?;
+                        }
+                        if posting.order_sequence != previous_sequence {
+                            self.bind_order(
+                                order_id,
+                                engine_id,
+                                posting.order_sequence,
+                                order.cell,
+                                seq,
+                            )?;
+                        }
+                    }
+                }
+            }
+            self.seen_fills.insert(key);
+            last = Some(posting.event_id);
+        }
+        let final_cursor = last.map_or(cursor, |last| last.max(cursor));
+        self.engine_cursors
+            .insert((target, engine_id), final_cursor);
+        Ok(PerpOutcome::PostingsIngested {
+            applied,
+            skipped,
+            cursor: final_cursor,
+        })
+    }
+
     fn cancel_intent(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
         let (user, hold_asset) = {
             let order = self
@@ -845,6 +1976,9 @@ impl PerpState {
                 .ok_or(PerpErrorCode::UnknownOrder)?;
             if order.state.is_terminal() {
                 return Err(PerpErrorCode::InvalidOrder);
+            }
+            if order.pending_amend.is_some() {
+                return Err(PerpErrorCode::AmendPending);
             }
             if !order.cancel_pending {
                 order.cancel_pending = true;
@@ -862,11 +1996,259 @@ impl PerpState {
         })
     }
 
+    fn amend_intent(
+        &mut self,
+        order_id: OrderId,
+        new_price: Fixed,
+        new_volume: Fixed,
+        new_hold_amount: Fixed,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        if order.state.is_terminal()
+            || matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
+            || order.engine_sequence.is_none()
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if order.cancel_pending {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if order.pending_amend.is_some() {
+            return Err(PerpErrorCode::AmendPending);
+        }
+        if new_price <= Fixed::ZERO || new_volume <= Fixed::ZERO || new_hold_amount <= Fixed::ZERO {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let spec = self
+            .instruments
+            .get(&order.instrument)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownInstrument)?;
+        if new_volume > spec.max_order {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if self.target_closed(spec.target)
+            && !order.reduce_only
+            && (new_volume > order.open_volume()
+                || new_price * new_volume > order.price * order.open_volume())
+        {
+            return Err(PerpErrorCode::TargetClosed);
+        }
+        if !self.bridge_backed(spec.quote_asset)
+            && !order.reduce_only
+            && (new_volume > order.open_volume()
+                || new_price * new_volume > order.price * order.open_volume())
+        {
+            return Err(PerpErrorCode::BridgeNotBacked);
+        }
+        let required = if order.reduce_only {
+            Fixed::ZERO
+        } else {
+            let Some(required) = spec.initial_margin(new_price * new_volume, order.leverage) else {
+                return Err(PerpErrorCode::InvalidOrder);
+            };
+            required
+        };
+        if new_hold_amount < required {
+            return Err(PerpErrorCode::InsufficientCollateral);
+        }
+        let current = self
+            .positions
+            .get(&(order.user, order.instrument))
+            .map_or(Fixed::ZERO, |position| position.size);
+        if order.reduce_only
+            && (current == Fixed::ZERO
+                || current.raw().signum() == order.side.sign()
+                || new_volume > current.abs())
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let projected = current + Fixed::from_raw(new_volume.raw() * order.side.sign());
+        if projected.abs() > spec.max_position {
+            return Err(PerpErrorCode::PositionLimit);
+        }
+
+        let current_hold = self
+            .holds
+            .get(&order.hold_id)
+            .map_or(Fixed::ZERO, |hold| hold.remaining);
+        let mut delta_hold = Fixed::ZERO;
+        let mut release_pending = Fixed::ZERO;
+        if new_hold_amount > current_hold {
+            delta_hold = new_hold_amount
+                .checked_sub(current_hold)
+                .ok_or(PerpErrorCode::InvalidOrder)?;
+            if self.available(order.user, order.hold_asset) < delta_hold {
+                return Err(PerpErrorCode::InsufficientCollateral);
+            }
+            self.user_available(order.user, order.hold_asset).available -= delta_hold;
+            self.user_held(order.user, order.hold_asset).held += delta_hold;
+            if let Some(hold) = self.holds.get_mut(&order.hold_id) {
+                hold.remaining = new_hold_amount;
+            } else {
+                self.holds.insert(
+                    order.hold_id,
+                    Hold {
+                        id: order.hold_id,
+                        user: order.user,
+                        asset: order.hold_asset,
+                        remaining: delta_hold,
+                        order_id: Some(order.id),
+                    },
+                );
+            }
+        } else if new_hold_amount < current_hold {
+            release_pending = current_hold
+                .checked_sub(new_hold_amount)
+                .ok_or(PerpErrorCode::InvalidOrder)?;
+        }
+
+        let order = self
+            .orders
+            .get_mut(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        order.pending_amend = Some(PendingAmend {
+            new_price,
+            new_volume,
+            target_hold: new_hold_amount,
+            previous_price: order.price,
+            previous_volume: order.volume,
+            previous_hold: current_hold,
+            delta_hold,
+            release_pending,
+        });
+        order.updated_seq = seq;
+        let user = order.user;
+        let asset = order.hold_asset;
+        self.outbox_leases.remove(&(order_id, OutboxKind::Amend));
+        self.outbox.insert(
+            (order_id, OutboxKind::Amend),
+            OutboxRecord {
+                order_id,
+                kind: OutboxKind::Amend,
+                state: OutboxState::Pending,
+                attempts: 0,
+                seq,
+            },
+        );
+        let view = self.account_view(user, asset);
+        Ok(PerpOutcome::Applied {
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    fn confirm_amend(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        let Some(pending) = order.pending_amend else {
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+            let view = self.account_view(order.user, order.hold_asset);
+            return Ok(PerpOutcome::Applied {
+                available: view.available,
+                held: view.held,
+            });
+        };
+        if pending.release_pending > Fixed::ZERO {
+            let remaining = self
+                .holds
+                .get(&order.hold_id)
+                .map_or(Fixed::ZERO, |hold| hold.remaining);
+            self.release_hold_amount(order.hold_id, pending.release_pending.min(remaining))?;
+        }
+        let (user, asset) = {
+            let order = self
+                .orders
+                .get_mut(&order_id)
+                .ok_or(PerpErrorCode::UnknownOrder)?;
+            order.price = pending.new_price;
+            order.volume = Fixed::from_raw(
+                order
+                    .filled_volume
+                    .raw()
+                    .checked_add(pending.new_volume.raw())
+                    .ok_or(PerpErrorCode::InvalidOrder)?,
+            );
+            order.hold_amount = pending.target_hold;
+            order.pending_amend = None;
+            order.updated_seq = seq;
+            (order.user, order.hold_asset)
+        };
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        let view = self.account_view(user, asset);
+        Ok(PerpOutcome::Applied {
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    fn ack_amend_dispatch(
+        &mut self,
+        order_id: OrderId,
+        _seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        let view = self.account_view(order.user, order.hold_asset);
+        Ok(PerpOutcome::Applied {
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    fn reject_amend(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
+        let order = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        let Some(pending) = order.pending_amend else {
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
+            let view = self.account_view(order.user, order.hold_asset);
+            return Ok(PerpOutcome::Applied {
+                available: view.available,
+                held: view.held,
+            });
+        };
+        if pending.delta_hold > Fixed::ZERO {
+            let remaining = self
+                .holds
+                .get(&order.hold_id)
+                .map_or(Fixed::ZERO, |hold| hold.remaining);
+            self.release_hold_amount(order.hold_id, pending.delta_hold.min(remaining))?;
+        }
+        let (user, asset) = {
+            let order = self
+                .orders
+                .get_mut(&order_id)
+                .ok_or(PerpErrorCode::UnknownOrder)?;
+            order.hold_amount = pending.previous_hold;
+            order.pending_amend = None;
+            order.updated_seq = seq;
+            (order.user, order.hold_asset)
+        };
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
+        let view = self.account_view(user, asset);
+        Ok(PerpOutcome::Applied {
+            available: view.available,
+            held: view.held,
+        })
+    }
+
     fn bind_order(
         &mut self,
         order_id: OrderId,
         engine_id: u64,
         engine_sequence: u64,
+        cell: u32,
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
         let instrument = self
@@ -874,6 +2256,11 @@ impl PerpState {
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?
             .instrument;
+        let user = self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?
+            .user;
         let target = self
             .instruments
             .get(&instrument)
@@ -891,17 +2278,53 @@ impl PerpState {
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
+        let previous_sequence = order.engine_sequence;
         order.engine_id = Some(engine_id);
         order.engine_sequence = Some(engine_sequence);
+        order.cell = cell;
         order.state = OrderState::Open;
         order.updated_seq = seq;
+        if let Some(previous) = previous_sequence
+            && previous != engine_sequence
+        {
+            self.sequence_orders.remove(&(target, previous));
+        }
         self.sequence_orders
             .insert((target, engine_sequence), order_id);
+        self.record_binding(target, engine_sequence, order_id, user, cell);
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         Ok(PerpOutcome::Bound {
             order_id,
             engine_sequence,
         })
+    }
+
+    /// Appends the replicated sequence→cell binding the D21 router replays.
+    fn record_binding(
+        &mut self,
+        target: TargetId,
+        engine_sequence: u64,
+        order_id: OrderId,
+        user: UserId,
+        cell: u32,
+    ) {
+        self.router_seq += 1;
+        let binding = RouterBinding {
+            target,
+            engine_sequence,
+            order_id,
+            user,
+            cell,
+            seq: self.router_seq,
+        };
+        self.bindings.insert((target, engine_sequence), binding);
+        self.binding_log.push_back(binding);
+        while self.binding_log.len() > MAX_BINDINGS {
+            if let Some(evicted) = self.binding_log.pop_front() {
+                self.bindings
+                    .remove(&(evicted.target, evicted.engine_sequence));
+            }
+        }
     }
 
     fn terminate_order(
@@ -930,10 +2353,12 @@ impl PerpState {
             let order = self.orders.get_mut(&order_id).expect("checked");
             order.state = state;
             order.cancel_pending = false;
+            order.pending_amend = None;
             order.updated_seq = seq;
         }
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
         let view = self.account_view(order.user, order.hold_asset);
         Ok(PerpOutcome::Applied {
             available: view.available,
@@ -985,14 +2410,18 @@ impl PerpState {
                 | PerpEventKind::Rejected
                 | PerpEventKind::Expired
                 | PerpEventKind::Rested
-                | PerpEventKind::Triggered
-                | PerpEventKind::Amended => {
+                | PerpEventKind::Triggered => {
                     if !self
                         .sequence_orders
                         .contains_key(&(target, event.order_sequence))
                     {
                         return Err(PerpErrorCode::UnknownSequence);
                     }
+                }
+                PerpEventKind::Amended => {
+                    // The previous or the new sequence may be the bound one;
+                    // an amend for a never-bound order carries no postings and
+                    // is ignored by the apply pass.
                 }
             }
         }
@@ -1067,12 +2496,48 @@ impl PerpState {
                         }
                     }
                 }
-                PerpEventKind::Triggered | PerpEventKind::Amended => {}
+                PerpEventKind::Triggered => {}
+                PerpEventKind::Amended => {
+                    let previous_sequence = event.previous_sequence.unwrap_or(event.order_sequence);
+                    let order_id = match self.sequence_orders.get(&(target, previous_sequence)) {
+                        Some(order_id) => Some(*order_id),
+                        None => self
+                            .sequence_orders
+                            .get(&(target, event.order_sequence))
+                            .copied(),
+                    };
+                    if let Some(order_id) = order_id {
+                        let order = *self
+                            .orders
+                            .get(&order_id)
+                            .ok_or(PerpErrorCode::UnknownOrder)?;
+                        if let Some(pending) = order.pending_amend {
+                            // Confirm only the matching pending amend. A
+                            // dispatcher/BFF may already have confirmed a
+                            // later amend before the ingestor consumes this
+                            // event; the stale event is already reflected.
+                            if pending.new_price == event.price
+                                && pending.new_volume == event.volume
+                            {
+                                self.confirm_amend(order_id, seq)?;
+                            }
+                        }
+                        if event.order_sequence != previous_sequence {
+                            let cell = self.orders.get(&order_id).map_or(0, |order| order.cell);
+                            self.bind_order(order_id, _engine_id, event.order_sequence, cell, seq)?;
+                        }
+                    }
+                }
             }
             self.seen_fills.insert(key);
             cursor = Some(event.event_id);
         }
         if let Some(cursor) = cursor {
+            let cursor = self
+                .engine_cursors
+                .get(&(target, _engine_id))
+                .copied()
+                .map_or(cursor, |existing| existing.max(cursor));
             self.engine_cursors.insert((target, _engine_id), cursor);
         }
         Ok(PerpOutcome::Ingested {
@@ -1291,6 +2756,27 @@ impl PerpState {
         if order_full && let Some(order) = self.orders.get(&order_id).copied() {
             self.release_hold(&order);
         }
+        Ok(())
+    }
+
+    fn release_hold_amount(&mut self, hold_id: HoldId, amount: Fixed) -> Result<(), PerpErrorCode> {
+        if amount <= Fixed::ZERO {
+            return Ok(());
+        }
+        let Some(hold) = self.holds.get(&hold_id).copied() else {
+            return Err(PerpErrorCode::InvalidOrder);
+        };
+        if hold.remaining < amount {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let remaining = hold.remaining - amount;
+        if remaining <= Fixed::ZERO {
+            self.holds.remove(&hold_id);
+        } else if let Some(stored) = self.holds.get_mut(&hold_id) {
+            stored.remaining = remaining;
+        }
+        self.user_available(hold.user, hold.asset).available += amount;
+        self.user_held(hold.user, hold.asset).held -= amount;
         Ok(())
     }
 
@@ -1865,6 +3351,42 @@ impl PerpState {
         insurance_pools.sort_by_key(|(key, _)| *key);
         let mut outbox_leases: Vec<_> = self.outbox_leases.iter().map(|(k, v)| (*k, *v)).collect();
         outbox_leases.sort_by_key(|(key, _)| *key);
+        let mut conditionals: Vec<_> = self
+            .conditionals
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        conditionals.sort_by_key(|(key, _)| *key);
+        let mut conditional_client_keys: Vec<_> = self
+            .conditional_client_keys
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect();
+        conditional_client_keys.sort_by_key(|(key, _)| *key);
+        let mut target_status: Vec<_> = self
+            .target_status
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        target_status.sort_by_key(|(key, _)| *key);
+        let decisions: Vec<_> = self
+            .decision_queue
+            .iter()
+            .filter_map(|id| self.decisions.get(id).cloned())
+            .collect();
+        let bindings: Vec<_> = self.binding_log.iter().copied().collect();
+        let mut bridge_transfers: Vec<_> = self
+            .bridge_transfers
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        bridge_transfers.sort_by_key(|(key, _)| *key);
+        let mut bridge_backing: Vec<_> = self
+            .bridge_backing
+            .iter()
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        bridge_backing.sort_by_key(|(key, _)| *key);
         CanonicalState {
             accounts,
             holds,
@@ -1885,10 +3407,32 @@ impl PerpState {
             outbox_seq: self.outbox_seq,
             seq: self.seq,
             outbox_leases,
+            conditionals,
+            conditional_client_keys,
+            decisions,
+            target_status,
+            bindings,
+            router_seq: self.router_seq,
+            bridge_transfers,
+            bridge_backing,
         }
     }
 
     pub fn from_canonical(state: CanonicalState) -> Self {
+        let mut decisions = FxHashMap::default();
+        let mut decision_queue = VecDeque::new();
+        for record in state.decisions {
+            decision_queue.push_back(record.decision_id);
+            decisions.insert(record.decision_id, record);
+        }
+        let mut bindings = FxHashMap::default();
+        let mut binding_log = VecDeque::new();
+        let mut router_seq = state.router_seq;
+        for binding in state.bindings {
+            router_seq = router_seq.max(binding.seq);
+            bindings.insert((binding.target, binding.engine_sequence), binding);
+            binding_log.push_back(binding);
+        }
         let mut state = Self {
             accounts: state.accounts.into_iter().collect(),
             holds: state.holds.into_iter().collect(),
@@ -1896,7 +3440,19 @@ impl PerpState {
             positions: state.positions.into_iter().collect(),
             orders: state.orders.into_iter().collect(),
             client_keys: state.client_keys.into_iter().collect(),
+            conditionals: state.conditionals.into_iter().collect(),
+            conditional_client_keys: state.conditional_client_keys.into_iter().collect(),
+            conditional_index: FxHashMap::default(),
+            decisions,
+            decision_queue,
             sequence_orders: state.sequence_orders.into_iter().collect(),
+            bindings,
+            binding_log,
+            router_seq,
+            target_status: state.target_status.into_iter().collect(),
+            bridge_transfers: state.bridge_transfers.into_iter().collect(),
+            bridge_pending: BTreeSet::new(),
+            bridge_backing: state.bridge_backing.into_iter().collect(),
             outbox: state.outbox.into_iter().collect(),
             outbox_leases: state.outbox_leases.into_iter().collect(),
             seen_transfers: state.seen_transfers.into_iter().collect(),
@@ -1919,10 +3475,26 @@ impl PerpState {
     }
 
     fn rebuild_derived(&mut self) {
+        self.bridge_pending.clear();
+        for transfer in self.bridge_transfers.values() {
+            if transfer.is_pending() {
+                self.bridge_pending
+                    .insert((transfer.created_ms, transfer.transfer_id));
+            }
+        }
         self.open_interest.clear();
         self.position_counts.clear();
         self.instrument_positions.clear();
         self.risk_index.clear();
+        self.conditional_index.clear();
+        for conditional in self.conditionals.values() {
+            if conditional.state == ConditionalState::Pending {
+                self.conditional_index
+                    .entry(conditional.instrument)
+                    .or_default()
+                    .insert(TriggerKey::new(conditional));
+            }
+        }
         for ((user, instrument), position) in &self.positions {
             if position.size == Fixed::ZERO {
                 continue;
@@ -1979,6 +3551,7 @@ impl PerpState {
             }
             if let Some(order_id) = hold.order_id
                 && !self.orders.contains_key(&order_id)
+                && !self.conditionals.contains_key(&order_id)
             {
                 return Err(format!("hold {hold_id} points at missing order {order_id}"));
             }
@@ -2035,8 +3608,100 @@ impl PerpState {
                 // The hold may be released on terminal; not an error.
             }
         }
+        for (transfer_id, transfer) in &self.bridge_transfers {
+            if transfer.transfer_id != *transfer_id || transfer.amount <= Fixed::ZERO {
+                return Err(format!("invalid bridge transfer {transfer_id}"));
+            }
+            if !bridge_state_reachable(transfer.direction, transfer.state) {
+                return Err(format!(
+                    "bridge transfer {transfer_id} has unreachable state {:?}",
+                    transfer.state
+                ));
+            }
+            let queued = self
+                .bridge_pending
+                .contains(&(transfer.created_ms, *transfer_id));
+            if queued != transfer.is_pending() {
+                return Err(format!(
+                    "bridge transfer {transfer_id} pending queue mismatch"
+                ));
+            }
+        }
+        for (asset, backing) in &self.bridge_backing {
+            if backing.asset != *asset
+                || backing.spot_escrow < Fixed::ZERO
+                || backing.liability < Fixed::ZERO
+                || backing.backed != (backing.spot_escrow >= backing.liability)
+            {
+                return Err(format!("invalid bridge backing for asset {asset}"));
+            }
+        }
         Ok(())
     }
+}
+
+fn bridge_state_reachable(direction: BridgeDirection, state: BridgeState) -> bool {
+    if state == BridgeState::Failed {
+        return true;
+    }
+    let mut current = BridgeState::Pending;
+    loop {
+        if current == state {
+            return true;
+        }
+        let Some(next) = bridge_next(direction, current) else {
+            return false;
+        };
+        current = next;
+    }
+}
+
+/// Perp ingestion resolves an engine sequence to one order and applies fills
+/// by that order's terms, so the submitted engine order must match the intent
+/// exactly and must not take a lifecycle the ingestor cannot bind (stop-child,
+/// trailing or peg re-insertion). Plain base-quantity limit and market orders
+/// are the v1 contract: a market intent carries the reference price used to
+/// size the hold, while the engine order has no price. IOC/FOK/GTD/post-only
+/// limit flavours stay on the same sequence; stop/trailing/peg/market-to-limit/
+/// iceberg lifecycles remain rejected.
+fn validate_engine_order(
+    order: &matchengine_raft::order_book::Order,
+    side: OrderSide,
+    price: Fixed,
+    volume: Fixed,
+    spec: &InstrumentSpec,
+) -> Result<(), PerpErrorCode> {
+    let side_matches = matches!(
+        (order.side, side),
+        (matchengine_raft::order_book::OrderSide::Buy, OrderSide::Buy)
+            | (
+                matchengine_raft::order_book::OrderSide::Sell,
+                OrderSide::Sell
+            )
+    );
+    let plain = order.volume_unit == matchengine_raft::order_book::VolumeUnit::Base
+        && order.stop_price == Fixed::ZERO
+        && order.trail_offset == Fixed::ZERO
+        && order.peg.is_none()
+        && !order.market_to_limit
+        && order.display_volume == Fixed::ZERO
+        && order.hidden_volume == Fixed::ZERO;
+    // A market order carries only the reference price in the intent; the
+    // engine order itself has no price. A limit order must match the intent
+    // price exactly because the ledger sizes the hold from those terms.
+    let price_matches = match order.live {
+        matchengine_raft::order_book::OrderType::Limit => order.price == price,
+        matchengine_raft::order_book::OrderType::Market => order.price == Fixed::ZERO,
+    };
+    if !plain
+        || !side_matches
+        || !price_matches
+        || order.symbol_id != spec.symbol_id
+        || order.volume != volume
+    {
+        return Err(PerpErrorCode::InvalidOrder);
+    }
+    Ok(())
 }
 
 fn liquidation_price(entry: Fixed, size: Fixed, margin: Fixed, spec: &InstrumentSpec) -> Fixed {
@@ -2073,6 +3738,8 @@ fn liquidation_price(entry: Fixed, size: Fixed, margin: Fixed, spec: &Instrument
 mod tests {
     use super::*;
     use crate::types::MarginTier;
+    use crate::types::MarkPoint;
+    use crate::types::PostingRole;
 
     fn spec() -> InstrumentSpec {
         InstrumentSpec {
@@ -2111,7 +3778,7 @@ mod tests {
         price: Fixed,
         volume: Fixed,
     ) -> matchengine_raft::order_book::Order {
-        matchengine_raft::order_book::Order::new(
+        let mut order = matchengine_raft::order_book::Order::new(
             match side {
                 OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
                 OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
@@ -2119,7 +3786,9 @@ mod tests {
             price,
             volume,
             0,
-        )
+        );
+        order.symbol_id = 1;
+        order
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2157,6 +3826,7 @@ mod tests {
             order_id,
             engine_id: 1,
             engine_sequence,
+            cell: 0,
         }
     }
 
@@ -2176,6 +3846,7 @@ mod tests {
             kind: PerpEventKind::Fill,
             order_sequence,
             counterparty_sequence: Some(counterparty_sequence),
+            previous_sequence: None,
             side,
             price: Fixed::from_units(i128::from(price)),
             volume: Fixed::from_units(i128::from(volume)),
@@ -2205,6 +3876,823 @@ mod tests {
             );
         }
         state
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conditional(
+        order_id: OrderId,
+        user: UserId,
+        side: OrderSide,
+        price: u64,
+        volume: u64,
+        leverage: u32,
+        reduce_only: bool,
+        trigger_kind: TriggerKind,
+        trigger_price: u64,
+        trigger_source: TriggerSource,
+    ) -> PerpCommand {
+        let price = Fixed::from_units(i128::from(price));
+        let volume = Fixed::from_units(i128::from(volume));
+        PerpCommand::PlacePerpConditional {
+            order_id,
+            client_key: order_id,
+            user,
+            instrument: 1,
+            side,
+            price,
+            volume,
+            leverage,
+            reduce_only,
+            trigger_kind,
+            trigger_price: Fixed::from_units(i128::from(trigger_price)),
+            trigger_source,
+            engine_order: engine_order(side, price, volume),
+        }
+    }
+
+    #[test]
+    fn place_rejects_mismatched_or_unsupported_engine_orders() {
+        let mut state = two_user_state();
+
+        let mut mismatched = place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10);
+        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut mismatched {
+            engine_order.price = Fixed::from_units(101);
+        }
+        assert!(matches!(
+            state.apply(&mismatched).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+
+        let mut stop = place(11, 7, OrderSide::Buy, 100, 1, 10, false, 13, 10);
+        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut stop {
+            engine_order.stop_price = Fixed::from_units(99);
+        }
+        assert!(matches!(
+            state.apply(&stop).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+
+        let mut quote = place(12, 7, OrderSide::Buy, 100, 1, 10, false, 14, 10);
+        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut quote {
+            engine_order.volume_unit = matchengine_raft::order_book::VolumeUnit::Quote;
+        }
+        assert!(matches!(
+            state.apply(&quote).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+    }
+
+    #[test]
+    fn market_intents_use_a_reference_price_but_the_engine_order_has_none() {
+        let mut state = two_user_state();
+        let mut order = engine_order(OrderSide::Buy, Fixed::from_units(100), Fixed::from_units(1));
+        order.live = matchengine_raft::order_book::OrderType::Market;
+        order.price = Fixed::ZERO;
+        let market = PerpCommand::PlacePerpIntent {
+            order_id: 30,
+            client_key: 30,
+            user: 7,
+            instrument: 1,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            leverage: 10,
+            reduce_only: false,
+            hold_id: 30,
+            hold_amount: Fixed::from_units(10),
+            engine_order: order,
+        };
+        assert!(matches!(
+            state.apply(&market).outcome,
+            PerpOutcome::Intent {
+                order_id: 30,
+                state: OrderState::PendingSubmit,
+                ..
+            }
+        ));
+
+        let mut priced_market = order;
+        priced_market.price = Fixed::from_units(100);
+        let rejected = PerpCommand::PlacePerpIntent {
+            order_id: 31,
+            client_key: 31,
+            user: 7,
+            instrument: 1,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            leverage: 10,
+            reduce_only: false,
+            hold_id: 31,
+            hold_amount: Fixed::from_units(10),
+            engine_order: priced_market,
+        };
+        assert!(matches!(
+            state.apply(&rejected).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+    }
+
+    #[test]
+    fn close_only_blocks_risk_increasing_amends_but_allows_reductions() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::SetTargetStatus {
+                    target: 1,
+                    close_only: true,
+                    reason: "test close-only".to_string(),
+                })
+                .is_ok()
+        );
+
+        let increased = state.apply(&PerpCommand::AmendPerpIntent {
+            order_id: 10,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(3),
+            new_hold_amount: Fixed::from_units(31),
+        });
+        assert!(matches!(
+            increased.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TargetClosed
+            }
+        ));
+
+        let reduced = state.apply(&PerpCommand::AmendPerpIntent {
+            order_id: 10,
+            new_price: Fixed::from_units(99),
+            new_volume: Fixed::from_units(1),
+            new_hold_amount: Fixed::from_units(10),
+        });
+        assert!(matches!(reduced.outcome, PerpOutcome::Applied { .. }));
+        assert_eq!(
+            state.order(10).unwrap().pending_amend.unwrap().new_volume,
+            Fixed::from_units(1)
+        );
+    }
+
+    #[test]
+    fn bridge_transfers_follow_direction_states_and_gate_new_risk() {
+        let mut state = two_user_state();
+        let begin = PerpCommand::BeginBridgeTransfer {
+            transfer_id: 1,
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(100),
+            direction: BridgeDirection::Deposit,
+            now_ms: 1_000,
+        };
+        assert!(matches!(
+            state.apply(&begin).outcome,
+            PerpOutcome::BridgeTransfer {
+                state: BridgeState::Pending,
+                ..
+            }
+        ));
+        assert!(matches!(
+            state.apply(&begin).outcome,
+            PerpOutcome::BridgeTransfer {
+                state: BridgeState::Pending,
+                ..
+            }
+        ));
+        let invalid = PerpCommand::BeginBridgeTransfer {
+            transfer_id: crate::types::BRIDGE_REF_NAMESPACE,
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(1),
+            direction: BridgeDirection::Deposit,
+            now_ms: 1_500,
+        };
+        assert!(matches!(
+            state.apply(&invalid).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+        let conflict = PerpCommand::BeginBridgeTransfer {
+            transfer_id: 1,
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(1),
+            direction: BridgeDirection::Deposit,
+            now_ms: 2_000,
+        };
+        assert!(matches!(
+            state.apply(&conflict).outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TransferConflict
+            }
+        ));
+
+        let deposit = |to| PerpCommand::AdvanceBridgeTransfer {
+            transfer_id: 1,
+            to,
+            now_ms: 1_100,
+        };
+        // Skipping the source leg is rejected.
+        assert!(matches!(
+            state
+                .apply(&deposit(BridgeState::SpotDestinationApplied))
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidBridgeTransition
+            }
+        ));
+        assert!(
+            state
+                .apply(&deposit(BridgeState::SpotSourceApplied))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&deposit(BridgeState::SpotDestinationApplied))
+                .is_ok()
+        );
+        assert!(state.apply(&deposit(BridgeState::Complete)).is_ok());
+        assert_eq!(state.bridge_stats().complete, 1);
+        assert_eq!(state.bridge_stats().pending, 0);
+
+        // A withdrawal starts with the perp leg.
+        assert!(
+            state
+                .apply(&PerpCommand::BeginBridgeTransfer {
+                    transfer_id: 2,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(40),
+                    direction: BridgeDirection::Withdraw,
+                    now_ms: 2_000,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::AdvanceBridgeTransfer {
+                    transfer_id: 2,
+                    to: BridgeState::PerpApplied,
+                    now_ms: 2_100,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::FailBridgeTransfer {
+                    transfer_id: 2,
+                    reason: "test".to_string(),
+                    now_ms: 2_200,
+                })
+                .is_ok()
+        );
+        assert_eq!(state.bridge_stats().failed, 1);
+
+        // The gate blocks a new non-reduce-only placement when the escrow does
+        // not cover perp liabilities, and clears when reconciliation says it is
+        // backed.
+        assert_eq!(state.bridge_liability(2), Fixed::from_units(2_000));
+        assert!(
+            state
+                .apply(&PerpCommand::SetBridgeBacking {
+                    asset: 2,
+                    spot_escrow: Fixed::from_units(1_000),
+                    liability: Fixed::from_units(2_000),
+                    reason: "under".to_string(),
+                    now_ms: 3_000,
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::BridgeNotBacked
+            }
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::SetBridgeBacking {
+                    asset: 2,
+                    spot_escrow: Fixed::from_units(2_000),
+                    liability: Fixed::from_units(2_000),
+                    reason: "backed".to_string(),
+                    now_ms: 3_100,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn close_only_keeps_idempotent_retries_and_allows_reduce_only_conditionals() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::SetTargetStatus {
+                    target: 1,
+                    close_only: true,
+                    reason: "test close-only".to_string(),
+                })
+                .is_ok()
+        );
+
+        // A retry of the already-accepted placement resolves to the existing
+        // intent instead of failing the close-only gate.
+        let retry = state.apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10));
+        assert!(matches!(
+            retry.outcome,
+            PerpOutcome::Intent { order_id: 10, .. }
+        ));
+
+        // A genuinely new non-reduce-only placement is still gated.
+        let rejected = state.apply(&place(11, 7, OrderSide::Buy, 99, 1, 10, false, 13, 10));
+        assert!(matches!(
+            rejected.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TargetClosed
+            }
+        ));
+
+        // A protective reduce-only conditional adds no risk and is allowed.
+        let protective = state.apply(&conditional(
+            20,
+            7,
+            OrderSide::Sell,
+            110,
+            1,
+            10,
+            true,
+            TriggerKind::TakeProfit,
+            111,
+            TriggerSource::Mark,
+        ));
+        assert!(matches!(
+            protective.outcome,
+            PerpOutcome::Conditional { order_id: 20, .. }
+        ));
+
+        // An entry conditional still adds risk and stays gated.
+        let entry = state.apply(&conditional(
+            21,
+            7,
+            OrderSide::Buy,
+            100,
+            1,
+            10,
+            false,
+            TriggerKind::StopLoss,
+            90,
+            TriggerSource::Mark,
+        ));
+        assert!(matches!(
+            entry.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TargetClosed
+            }
+        ));
+    }
+
+    #[test]
+    fn cross_cell_postings_apply_one_side_and_skip_duplicates() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        let event_id = EventId {
+            log_index: 9,
+            ordinal: 1,
+        };
+        let posting = PerpPosting {
+            event_id,
+            kind: PerpEventKind::Fill,
+            order_sequence: 1,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            fee: Fixed::ZERO,
+            role: PostingRole::Taker,
+        };
+        let response = state.apply(&PerpCommand::ApplyPerpPostings {
+            target: 1,
+            engine_id: 1,
+            cursor: event_id,
+            postings: vec![posting],
+        });
+        assert!(matches!(
+            response.outcome,
+            PerpOutcome::PostingsIngested { applied: 1, .. }
+        ));
+        assert_eq!(
+            state.order_view(10).unwrap().order.filled_volume,
+            Fixed::from_units(1)
+        );
+        assert_eq!(
+            state.position_view(7, 1).unwrap().position.size,
+            Fixed::from_units(1)
+        );
+
+        let response = state.apply(&PerpCommand::ApplyPerpPostings {
+            target: 1,
+            engine_id: 1,
+            cursor: event_id,
+            postings: vec![posting],
+        });
+        assert!(matches!(
+            response.outcome,
+            PerpOutcome::PostingsIngested { skipped: 1, .. }
+        ));
+        assert_eq!(
+            state.order_view(10).unwrap().order.filled_volume,
+            Fixed::from_units(1)
+        );
+        assert!(state.posting_applied(1, 9, 1));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn maker_posting_uses_the_opposite_side() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        let posting = PerpPosting {
+            event_id: EventId {
+                log_index: 10,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Fill,
+            order_sequence: 2,
+            counterparty_sequence: Some(1),
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::from_units(100),
+            fee: Fixed::ZERO,
+            role: PostingRole::Maker,
+        };
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpPostings {
+                    target: 1,
+                    engine_id: 1,
+                    cursor: EventId {
+                        log_index: 10,
+                        ordinal: 0
+                    },
+                    postings: vec![posting],
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.position_view(8, 1).unwrap().position.size,
+            Fixed::from_units(-1)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn conditional_trigger_logs_a_decision_and_reuses_the_hold() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&conditional(
+                    100,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::TakeProfit,
+                    110,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(990));
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        assert_eq!(state.stats().conditional_orders, 1);
+        assert!(
+            state
+                .triggerable(1, Fixed::from_units(109), None, 10)
+                .is_empty()
+        );
+        assert_eq!(
+            state.triggerable(1, Fixed::from_units(110), None, 10).len(),
+            1
+        );
+
+        let response = state.apply(&PerpCommand::TriggerPerpConditional {
+            decision_id: 500,
+            order_id: 100,
+            trigger_kind: TriggerKind::TakeProfit,
+            position_seq: 0,
+            mark_epoch: 1,
+            mark: Fixed::from_units(111),
+            reason: "mark crossed take-profit".to_string(),
+            evidence: "oracle-a=111".to_string(),
+        });
+        assert!(matches!(response.outcome, PerpOutcome::Triggered { .. }));
+        assert_eq!(state.stats().decisions, 1);
+        assert_eq!(state.available(7, 2), Fixed::from_units(990));
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        let order = state.order_view(100).expect("triggered order");
+        assert_eq!(order.order.state, OrderState::PendingSubmit);
+        assert_eq!(order.order.decision_id, Some(500));
+        let decision = state.decision(500).expect("decision");
+        assert_eq!(decision.mark, Fixed::from_units(111));
+        assert_eq!(decision.position_seq, 0);
+        assert!(
+            state
+                .pending_outbox(10)
+                .iter()
+                .any(|record| record.order_id == 100 && record.kind == OutboxKind::Submit)
+        );
+
+        // The same decision retried is idempotent; a different one conflicts.
+        assert!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 500,
+                    order_id: 100,
+                    trigger_kind: TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(111),
+                    reason: "retry".to_string(),
+                    evidence: "retry".to_string(),
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 501,
+                    order_id: 100,
+                    trigger_kind: TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(111),
+                    reason: "duplicate".to_string(),
+                    evidence: "duplicate".to_string(),
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::DecisionConflict
+            }
+        ));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn conditional_cancel_releases_the_hold_and_stale_marks_are_rejected() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&conditional(
+                    200,
+                    7,
+                    OrderSide::Buy,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::TakeProfit,
+                    90,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        assert!(
+            state
+                .apply(&PerpCommand::CancelPerpConditional { order_id: 200 })
+                .is_ok()
+        );
+        assert_eq!(state.held(7, 2), Fixed::ZERO);
+        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+        assert_eq!(
+            state.conditional(200).unwrap().state,
+            ConditionalState::Cancelled
+        );
+        assert!(
+            state
+                .triggerable(1, Fixed::from_units(80), None, 10)
+                .is_empty()
+        );
+
+        assert!(
+            state
+                .apply(&PerpCommand::SetMarkCheckpoint {
+                    epoch: 5,
+                    marks: vec![(
+                        1,
+                        MarkPoint {
+                            index: Fixed::from_units(100),
+                            mark: Fixed::from_units(100),
+                            timestamp_ms: 1,
+                        },
+                    )],
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&conditional(
+                    210,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::TakeProfit,
+                    110,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 600,
+                    order_id: 210,
+                    trigger_kind: TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 4,
+                    mark: Fixed::from_units(111),
+                    reason: "stale".to_string(),
+                    evidence: "stale".to_string(),
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::StaleMark
+            }
+        ));
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 601,
+                    order_id: 210,
+                    trigger_kind: TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 5,
+                    mark: Fixed::from_units(100),
+                    reason: "not crossed".to_string(),
+                    evidence: "not crossed".to_string(),
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TriggerNotCrossed
+            }
+        ));
+        assert!(matches!(
+            state
+                .apply(&conditional(
+                    220,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::StopLoss,
+                    90,
+                    TriggerSource::Last,
+                ))
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::TriggerSourceUnsupported
+            }
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 602,
+                    order_id: 210,
+                    trigger_kind: TriggerKind::TakeProfit,
+                    position_seq: 0,
+                    mark_epoch: 5,
+                    mark: Fixed::from_units(111),
+                    reason: "mark crossed".to_string(),
+                    evidence: "oracle-a=111".to_string(),
+                })
+                .is_ok()
+        );
+        assert_eq!(state.decision(602).unwrap().mark_epoch, 5);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn reduce_only_trigger_requires_the_current_position_sequence() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                })
+                .is_ok()
+        );
+        let position_seq = state.position_view(7, 1).unwrap().position.updated_seq;
+        assert!(
+            state
+                .apply(&conditional(
+                    300,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    true,
+                    TriggerKind::StopLoss,
+                    90,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 700,
+                    order_id: 300,
+                    trigger_kind: TriggerKind::StopLoss,
+                    position_seq: position_seq + 1,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(89),
+                    reason: "stale position".to_string(),
+                    evidence: "test".to_string(),
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::StalePosition
+            }
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 701,
+                    order_id: 300,
+                    trigger_kind: TriggerKind::StopLoss,
+                    position_seq,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(89),
+                    reason: "stop-loss".to_string(),
+                    evidence: "oracle-a=89".to_string(),
+                })
+                .is_ok()
+        );
+        let order = state.order_view(300).expect("reduce-only order");
+        assert!(order.order.reduce_only);
+        state.validate().unwrap();
     }
 
     fn position(user: UserId, size: i128, entry: i128, margin: i128, liq: i128) -> Position {
@@ -2287,6 +4775,14 @@ mod tests {
             outbox_seq: 0,
             seq: 0,
             outbox_leases: Vec::new(),
+            conditionals: Vec::new(),
+            conditional_client_keys: Vec::new(),
+            decisions: Vec::new(),
+            target_status: Vec::new(),
+            bindings: Vec::new(),
+            router_seq: 0,
+            bridge_transfers: Vec::new(),
+            bridge_backing: Vec::new(),
         }
     }
 
@@ -2407,11 +4903,10 @@ mod tests {
                     reduce_only: false,
                     hold_id: 12,
                     hold_amount: Fixed::from_units(10),
-                    engine_order: matchengine_raft::order_book::Order::new(
-                        matchengine_raft::order_book::OrderSide::Buy,
+                    engine_order: engine_order(
+                        OrderSide::Buy,
                         Fixed::from_units(100),
                         Fixed::from_units(1),
-                        0,
                     ),
                 })
                 .is_ok()
@@ -2425,6 +4920,205 @@ mod tests {
         );
         assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
         assert_eq!(state.held(7, 2), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    fn amended_event(
+        log_index: u64,
+        previous_sequence: u64,
+        order_sequence: u64,
+        price: i64,
+        volume: i64,
+    ) -> PerpEvent {
+        PerpEvent {
+            event_id: EventId {
+                log_index,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Amended,
+            order_sequence,
+            counterparty_sequence: None,
+            previous_sequence: Some(previous_sequence),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(i128::from(price)),
+            volume: Fixed::from_units(i128::from(volume)),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        }
+    }
+
+    #[test]
+    fn amend_reserves_delta_and_confirms_new_terms() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(100, 1)).is_ok());
+
+        assert!(
+            state
+                .apply(&PerpCommand::AmendPerpIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(101),
+                    new_volume: Fixed::from_units(2),
+                    new_hold_amount: Fixed::from_units(21),
+                })
+                .is_ok()
+        );
+        let pending = state.order(100).unwrap();
+        assert!(pending.pending_amend.is_some());
+        assert_eq!(pending.state, OrderState::Open);
+        assert_eq!(state.available(7, 2), Fixed::from_units(979));
+        assert_eq!(state.held(7, 2), Fixed::from_units(21));
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Pending)
+        );
+        // The dispatcher closes the engine-write outbox record but leaves the
+        // terms pending for the ingestor's replicated Amended event.
+        assert!(
+            state
+                .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
+                .is_ok()
+        );
+        assert!(state.order(100).unwrap().pending_amend.is_some());
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        state.validate().unwrap();
+
+        assert!(
+            state
+                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        let amended = state.order(100).unwrap();
+        assert_eq!(amended.price, Fixed::from_units(101));
+        assert_eq!(amended.volume, Fixed::from_units(2));
+        assert_eq!(amended.hold_amount, Fixed::from_units(21));
+        assert!(amended.pending_amend.is_none());
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        // Duplicate confirmation is idempotent.
+        assert!(
+            state
+                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(979));
+        assert_eq!(state.held(7, 2), Fixed::from_units(21));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn amend_release_waits_for_confirm_and_reject_restores_the_delta() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(100, 1)).is_ok());
+
+        assert!(
+            state
+                .apply(&PerpCommand::AmendPerpIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(100),
+                    new_volume: Fixed::from_units(1),
+                    new_hold_amount: Fixed::from_units(10),
+                })
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(980));
+        assert_eq!(state.held(7, 2), Fixed::from_units(20));
+        assert!(
+            state
+                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(990));
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(1));
+
+        // An increase reserves immediately; a rejection releases the delta.
+        assert!(
+            state
+                .apply(&PerpCommand::AmendPerpIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(100),
+                    new_volume: Fixed::from_units(2),
+                    new_hold_amount: Fixed::from_units(20),
+                })
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(980));
+        assert_eq!(state.held(7, 2), Fixed::from_units(20));
+        assert!(
+            state
+                .apply(&PerpCommand::RejectAmend { order_id: 100 })
+                .is_ok()
+        );
+        assert_eq!(state.available(7, 2), Fixed::from_units(990));
+        assert_eq!(state.held(7, 2), Fixed::from_units(10));
+        let restored = state.order(100).unwrap();
+        assert_eq!(restored.volume, Fixed::from_units(1));
+        assert_eq!(restored.hold_amount, Fixed::from_units(10));
+        assert!(restored.pending_amend.is_none());
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Dead)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn amended_event_confirms_pending_terms_and_moves_the_sequence() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(100, 1)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::AmendPerpIntent {
+                    order_id: 100,
+                    new_price: Fixed::from_units(101),
+                    new_volume: Fixed::from_units(2),
+                    new_hold_amount: Fixed::from_units(21),
+                })
+                .is_ok()
+        );
+
+        let event = amended_event(1, 1, 2, 101, 2);
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![event],
+                })
+                .is_ok()
+        );
+        let order = state.order(100).unwrap();
+        assert_eq!(order.price, Fixed::from_units(101));
+        assert_eq!(order.volume, Fixed::from_units(2));
+        assert_eq!(order.engine_sequence, Some(2));
+        assert!(order.pending_amend.is_none());
+        assert_eq!(
+            state.order_view(100).unwrap().amend,
+            Some(OutboxState::Done)
+        );
+        assert!(state.order_by_sequence(1, 1).is_none());
+        assert_eq!(state.order_by_sequence(1, 2).unwrap().order.id, 100);
         state.validate().unwrap();
     }
 
@@ -2465,6 +5159,7 @@ mod tests {
             kind: PerpEventKind::Rejected,
             order_sequence: 1,
             counterparty_sequence: None,
+            previous_sequence: None,
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             volume: Fixed::from_units(1),

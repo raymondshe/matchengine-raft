@@ -59,9 +59,9 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🛡️ **Durability and consensus** | OpenRaft 0.10 over gRPC with Pre-Vote and leadership transfer, a segmented checksummed WAL with selectable fsync, atomic snapshots and snapshot + WAL-tail recovery. | [Storage](./docs/STORAGE.md) · [API](./docs/API.md) |
 | 📡 **Market data** | A bounded, leader-gated trade feed over Aeron or NATS, Binance-style WebSocket streams with conflation, and exact TDengine historical bars with Lease-guarded writers and REST gap repair. | [Historical bars](#-historical-bars-with-tdengine) · [Market-data system](./market_data_system/README.md) |
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
-| 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
+| 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal for spot and isolated perpetuals — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
 | 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, a claim/lease dispatcher as the sole engine writer, coalesced `Submit` batching (one Raft entry per queued batch) and exact postcard wire format — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
-| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger, BFF target routing and the dispatcher→engine→ingestor→position path are in place; the #46d margin/risk core and #46e lease/coalescing/multi-target hardening are landed. The collateral bridge, live mark service, funding/liquidation/ADL and perp UI remain. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
+| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger, BFF target routing and the dispatcher→engine→ingestor→position path are in place; the #46b collateral bridge, #46d margin/risk core, #46e leases/coalescing/amend, mark-based TP/SL decisions and the D21 sequence→cell router are landed. The V1 MVP (wallet bridge, demo desk and positions) is runnable; the live mark-trigger worker, funding/liquidation/ADL, full PnL/funding UI and control-plane CRD remain. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
 ## 🚧 Next priority: perpetual markets
@@ -72,12 +72,28 @@ The spot stack is implemented and exercised end to end. **The next priority is t
 
 *Interactive [architecture diagram](docs/perp-ha.html) — HA modes are shown on each component.*
 
+**V1 MVP:** one command runs the spot ledger, perp ledger, engine, dispatcher,
+ingestor, collateral bridge and demo desk together:
+
+```sh
+./scripts/demo-perp-mvp.sh          # http://127.0.0.1:24500/demo/
+MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # self-test and exit
+```
+
+See [`docs/PERPETUAL_MVP.md`](docs/PERPETUAL_MVP.md) for the ports, manual
+deposit→trade→withdraw flow and current scope.
+
 The foundation is already checked in:
 
-- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v3, USDT collateral,
-  perp order intents/outbox, ordered engine-event apply, mark checkpoints and gRPC API. The #46d
-  position/margin core tracks isolated margin, PnL, liquidation prices, a per-instrument risk
-  index, bounded funding sweeps and open interest.
+- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v6, USDT collateral,
+  perp order intents/outbox, ordered engine-event apply, mark checkpoints, the replicated bridge
+  transfer table and gRPC API. The #46d position/margin core tracks isolated margin, PnL,
+  liquidation prices, a per-instrument risk index, bounded funding sweeps and open interest; #46e
+  adds mark-based TP/SL decisions and the D21 sequence→cell router; #46b adds the
+  spot escrow/collateral bridge with a reconciliation gate.
+- `perp-bridge` — moves USDT between the spot escrow account and perp collateral with idempotent,
+  crash-resumable legs. It stores `spot_escrow` vs perp liability and pauses new risk with
+  `bridge_not_backed` when the escrow is short; pending/failed/stuck transfers are observable.
 - `perp-dispatcher` / `perp-ingestor` — the sole engine writer and the ordered fill ingestor; the
   dispatcher uses replicated outbox leases and per-target engine batches, and one ingestor process
   can cover many targets. A place→fill→position pipeline runs end to end, including 1,000-target
@@ -90,12 +106,11 @@ The foundation is already checked in:
 
 Still to build, in priority order:
 
-1. perp amend and the mark-based TP/SL decision log;
-2. spot↔perp collateral bridge worker with escrow reconciliation;
-3. live index/mark service, funding schedule and liquidation/insurance/ADL;
-4. perp ticket/positions/PnL/funding UI, public risk streams and the `PerpLedgerService` CRD;
-5. the sequence→cell router and multi-cell evidence for user-range sharding;
-6. the portfolio-margin decision (D19) and scale/compliance evidence.
+1. live index/mark service and the mark-trigger worker that pages TP/SL decisions;
+2. funding schedule and liquidation/insurance/ADL execution;
+3. full perp PnL/funding/risk UI, conditional-order entry, public risk streams and the
+   `PerpLedgerService` CRD;
+4. the portfolio-margin decision (D19) and scale/compliance evidence.
 
 See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md) and
@@ -111,7 +126,7 @@ See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 | 🧾 **order_system** | Stateless order-entry BFF/WebUI with gRPC engine, spot-ledger and perp-ledger clients; one process serves spot and perpetual targets | [`order_system/README.md`](./order_system/README.md) |
 | 🧾 **ledger** | Raft-replicated in-memory asset ledger: double-entry accounts, holds/freezes, coalesced gRPC submits, a claim/lease outbox dispatcher, snapshots and a node binary | [`ledger/README.md`](./ledger/README.md) |
 | 🧾 **perp_ledger** | Separate Raft perpetual ledger: instruments, USDT collateral, perp intents/outbox, `perp-dispatcher`, `perp-ingestor`, fill→position apply, mark checkpoints and snapshots | [`perp_ledger/README.md`](./perp_ledger/README.md) |
-| 🖥️ **trading_terminal** | Pure React/TS Binance-style spot terminal: book, tape, chart and order ticket behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
+| 🖥️ **trading_terminal** | Pure React/TS Binance-style spot/perpetual terminal: book, tape, chart, order ticket, wallet bridge and positions behind nginx | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
 .
@@ -120,7 +135,7 @@ See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 ├── market_data_system/    # WebSocket market-data service + historical bar writer/query
 ├── order_system/          # demo order desk and BFF
 ├── ledger/                # Raft-replicated in-memory asset ledger (OpenRaft 0.10)
-├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v3, margin/risk core)
+├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v6, margin/risk, TP/SL, D21, bridge)
 ├── trading_terminal/      # React/TS terminal + nginx proxy (no Rust, own build)
 ├── docs/                  # cross-project design, API, runbook, diagrams and performance notes
 ├── scripts/               # cluster, lab and demo orchestration
@@ -374,7 +389,7 @@ PNG is a still capture of that export for inline viewing.
 
 ## 🖥️ Trading terminal
 
-[`trading_terminal/`](./trading_terminal/) is a Binance-style spot trading UI and a **pure
+[`trading_terminal/`](./trading_terminal/) is a Binance-style spot **and perpetual** trading UI and a **pure
 frontend**: React + TypeScript with its own Vite build, no Rust dependency and no crate embedding.
 nginx is deployment plumbing only; it serves the SPA and reverse-proxies `/md/*` to the global
 market-data service and `/demo/api/*` to the order-system BFF on one origin, so the BFF's
@@ -385,6 +400,12 @@ The book ladder keeps the spread vertically centred with asks bottom-aligned abo
 top-aligned below it. The chart seeds up to 500 candles from the TDengine-backed `/md/klines`
 endpoint on every symbol/interval change, then overlays live trade and `kline` frames without
 reopening closed bars; the header reports the seeded count (`HISTORY 500` below).
+
+Perpetual targets switch the header to `PERP`/isolated and add leverage,
+base-volume limit/market orders, a reduce-only toggle, a ledger-backed
+collateral wallet (deposit/withdraw) and a **Positions** tab. The local V1
+stack is [`scripts/demo-perp-mvp.sh`](./scripts/demo-perp-mvp.sh); see
+[`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md).
 
 ![Trading terminal with TDengine-backed historical candles](./docs/trading-terminal-history.png)
 
@@ -569,14 +590,15 @@ reconcile/rollout counters. Installation, verification and the other views are i
 - [Market-data on Kubernetes](./docs/AERON_K8S_MESSAGE_BUS.md) — market-data message bus, multicast constraints and scale-out profiles.
 - [Lab observability](./docs/OBSERVABILITY.md) — metrics-server for HPA CPU, Prometheus bridge, operator metrics, alerts, Grafana dashboard and Loki log shipping.
 - [Ledger service](./ledger/README.md) — Raft-replicated in-memory asset ledger, gRPC API, snapshots and tests.
-- [Perpetual ledger](./perp_ledger/README.md) — separate Raft perpetual-ledger foundation; next priority is the dispatcher/ingestor, funding and liquidation.
+- [Perpetual ledger](./perp_ledger/README.md) — separate Raft perpetual ledger; dispatcher/ingestor hardening, leases, amend, the margin/risk core, mark-based TP/SL decisions, the D21 router and the spot escrow/collateral bridge are landed; next is the live mark service.
+- [Perpetual V1 MVP](./docs/PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position walkthrough.
 - [Perpetual design](./docs/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and the open decisions.
 - [Perpetual scale audit](./docs/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
 - [Perpetual industry notes](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
 - [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
 - [In-memory asset design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
 - [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
-- [Trading terminal](./trading_terminal/README.md) — the React/TS client, deployment proxy and TDengine-seeded chart.
+- [Trading terminal](./trading_terminal/README.md) — the React/TS spot/perpetual client, wallet bridge, positions, deployment proxy and TDengine-seeded chart.
 - [Historical bars](./docs/HISTORICAL_BARS.md) — TDengine schema, exact-decimal contract, HA contract and measurements; the [interactive Archify export](./docs/historical-bars-tdengine.html) is checked in beside its PNG preview.
 - [Runbook](./docs/RUNBOOK.md) — cluster, upgrade, migration and recovery procedures.
 - [Third-party investigations](./docs/THIRD_PARTY_INVESTIGATION.md) — external engine reviews.

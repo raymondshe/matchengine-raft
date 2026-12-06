@@ -55,12 +55,21 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 🧾 **客户端与 API** | leader 感知客户端、`/events` 游标、批量写入、local-lease 读与 `ReadIndex` 回退、按节点写入准入。 | [API](./docs/API.md) · [撮合结果](./docs/MATCH_RESULTS.md) |
 | 🖥️ **交易界面** | 无状态下单 BFF + 纯 React/TS 终端；订单簿来自行情 feed，浏览器绝不调用引擎 `/write`。 | [终端](#-交易终端) · [下单系统](./order_system/README.md) |
 | 🧾 **资产** | Raft 复制的内存复式账本，支持冻结、claim/lease dispatcher（唯一引擎写入者）、`Submit` 合批（一个 Raft entry 覆盖一批排队命令）和精确 postcard 线格式；数据库设计为异步投影，不是下单路径的权威。 | [资产账本](#-资产账本) · [设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
-| 🚧 **永续** | **下一优先级。** 独立永续账本、BFF target 路由和 dispatcher→engine→ingestor→position 链路已就位；#46d 保证金/风险核心与 #46e lease/合批/多 target 加固已完成。抵押桥、实时 mark 服务、funding/liquidation/ADL 和永续 UI 仍在建设中。 | [永续账本](./perp_ledger/README.md) · [设计](./docs/PERPETUAL_DESIGN.md) |
+| 🚧 **永续** | **下一优先级。** 独立永续账本、BFF target 路由和 dispatcher→engine→ingestor→position 链路已就位；#46b 抵押桥、#46d 保证金/风险核心、#46e 的 lease/合批/amend、mark 触发 TP/SL 决策和 D21 sequence→cell 路由已完成。V1 MVP（钱包桥、demo 前端和仓位）已可运行；实时 mark 触发 worker、funding/liquidation/ADL、完整 PnL/funding UI 和控制面 CRD 仍在建设中。 | [永续账本](./perp_ledger/README.md) · [设计](./docs/PERPETUAL_DESIGN.md) |
 | ☸️ **运维** | 内置控制台、探针、指标、重放工具、CRD 集群控制、逐 Pod 滚动、可校验备份和现成可观测栈。 | [Kubernetes](#-kubernetes-控制平面) · [可观测性](#-可观测性界面) |
 
 ## 🚧 下一优先级：永续市场
 
 现货栈已经完整实现并端到端验证。**下一优先级是永续层。**
+
+**V1 MVP：** 一条命令同时启动现货账本、永续账本、撮合引擎、perp dispatcher、ingestor、抵押桥和 demo 前端：
+
+```sh
+./scripts/demo-perp-mvp.sh          # http://127.0.0.1:24500/demo/
+MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # 自测后退出
+```
+
+详见 [`docs/PERPETUAL_MVP.md`](docs/PERPETUAL_MVP.md)。
 
 [![突出显示 HA 设计的永续架构](docs/perp-ha.png)](docs/perp-ha.html)
 
@@ -68,9 +77,13 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 
 基础部分已经就位：
 
-- `perp_ledger/` — 独立 OpenRaft group，自带 wire/snapshot v3、USDT 抵押、永续 intent/outbox、
-  有序引擎事件 apply、mark checkpoint 和 gRPC API。#46d 仓位/保证金核心已跟踪逐仓保证金、PnL、
-  强平价、逐 instrument 风险索引、有界 funding sweep 和 open interest。
+- `perp_ledger/` — 独立 OpenRaft group，自带 wire/snapshot v6、USDT 抵押、永续 intent/outbox、
+  有序引擎事件 apply、mark checkpoint、复制的桥 transfer 表和 gRPC API。#46d 仓位/保证金核心已跟踪
+  逐仓保证金、PnL、强平价、逐 instrument 风险索引、有界 funding sweep 和 open interest；#46e 增加
+  mark 触发的 TP/SL 决策和 D21 sequence→cell 路由；#46b 增加 spot escrow/抵押桥与对账门禁。
+- `perp-bridge` — 在现货 escrow 与永续抵押之间移动 USDT，每一步幂等、崩溃可恢复；记录
+  `spot_escrow` 与永续负债，escrow 不足时以 `bridge_not_backed` 暂停新增风险，并暴露 pending/
+  failed/stuck transfer。
 - `perp-dispatcher` / `perp-ingestor` — 唯一引擎写入者和有序成交 ingestor；dispatcher 使用复制
   outbox lease 和按 target 的 engine batch，一个 ingestor 进程可覆盖多个 target。
   place→fill→position 链路已端到端运行，并有 1,000-target claim/bind/cursor 证据。
@@ -81,12 +94,10 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 
 仍待建设，按优先级：
 
-1. perp amend 和基于 mark 的 TP/SL decision log；
-2. spot↔perp 抵押桥 worker 与 escrow 对账；
-3. 实时 index/mark 服务、funding 计划与 liquidation/insurance/ADL；
-4. perp ticket/仓位/PnL/funding UI、公开风险流和 `PerpLedgerService` CRD；
-5. user-range 分片的 sequence→cell router 与多 cell 证据；
-6. portfolio-margin 决策（D19）以及规模/合规证据。
+1. 实时 index/mark 服务，以及读取 mark 并提交 TP/SL 决策的触发 worker；
+2. funding 计划与 liquidation/insurance/ADL 执行；
+3. 完整 perp PnL/funding/risk UI、条件单入口、公开风险流和 `PerpLedgerService` CRD；
+4. portfolio-margin 决策（D19）以及规模/合规证据。
 
 详见 [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md)、
 [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md) 和
@@ -102,7 +113,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 | 🧾 **order_system** | 无状态下单 BFF/WebUI，使用 gRPC 引擎、现货账本和永续账本客户端；一个进程同时服务现货与永续 target | [`order_system/README.md`](./order_system/README.md) |
 | 🧾 **ledger** | Raft 复制的内存资产账本：复式账户、冻结、合批 gRPC submit、claim/lease outbox dispatcher、快照与节点二进制 | [`ledger/README.md`](./ledger/README.md) |
 | 🧾 **perp_ledger** | 独立 Raft 永续账本：instrument、USDT 抵押、永续 intent/outbox、`perp-dispatcher`、`perp-ingestor`、fill→position apply、mark checkpoint 和快照 | [`perp_ledger/README.md`](./perp_ledger/README.md) |
-| 🖥️ **trading_terminal** | 纯 React/TS 的 Binance 风格现货终端：订单簿、成交、K 线和下单票据，经 nginx 部署 | [`trading_terminal/README.md`](./trading_terminal/README.md) |
+| 🖥️ **trading_terminal** | 纯 React/TS 的 Binance 风格现货/永续终端：订单簿、成交、K 线、下单票据、钱包桥和仓位，经 nginx 部署 | [`trading_terminal/README.md`](./trading_terminal/README.md) |
 
 ```text
 .
@@ -111,7 +122,7 @@ WebSocket 服务，背后是 TDengine 中的精确历史 K 线、按 symbol 分�
 ├── market_data_system/    # WebSocket 行情服务 + 历史 K 线写入/查询
 ├── order_system/          # 演示下单系统
 ├── ledger/                # Raft 复制的内存资产账本（OpenRaft 0.10）
-├── perp_ledger/           # 独立 Raft 永续账本（wire/snapshot v3、保证金/风险核心）
+├── perp_ledger/           # 独立 Raft 永续账本（wire/snapshot v6、保证金/风险、TP/SL、D21、bridge）
 ├── trading_terminal/      # React/TS 交易终端 + nginx 代理（无 Rust，独立构建）
 ├── docs/                  # 跨项目设计、API、runbook、架构图和性能文档
 ├── scripts/               # 集群、实验环境和 demo 编排
@@ -332,7 +343,7 @@ cargo run --manifest-path ledger/Cargo.toml --bin ledger -- \
 
 ## 🖥️ 交易终端
 
-[`trading_terminal/`](./trading_terminal/) 是 Binance 风格现货交易界面，也是**纯前端项目**：React +
+[`trading_terminal/`](./trading_terminal/) 是 Binance 风格现货**和永续**交易界面，也是**纯前端项目**：React +
 TypeScript 独立 Vite 构建，不依赖 Rust crate，也不嵌入任何 Rust 二进制。nginx 仅作部署管道：静态托管
 SPA，并把同源 `/md/*` 代理到全局行情服务、`/demo/api/*` 代理到下单 BFF，因此 BFF 的同源
 `Origin` 校验无需 CORS 改动即可通过。下单走 BFF 的 `X-Demo-Action: submit`，浏览器从不直接调用
@@ -490,7 +501,7 @@ payload/purge、async WAL 或 thin LTO，它们都没有超过默认配置。详
 - [队列套队列合批](./docs/QUEUE_OF_QUEUES.md) — 已实现的 submit 合批与 dispatcher/ingestor 合批设计。
 - [Kubernetes 行情消息总线](./docs/AERON_K8S_MESSAGE_BUS.md) — 行情消息总线、multicast 限制和扩展方案。
 - [实验室可观测性](./docs/OBSERVABILITY.md) — HPA CPU 的 metrics-server、Prometheus 桥接、operator 指标、告警、Grafana 面板和 Loki 日志收集。
-- [永续账本](./perp_ledger/README.md) — 独立 Raft 永续账本、dispatcher/ingestor、保证金/风险核心、HA 与快照。
+- [永续账本](./perp_ledger/README.md) — 独立 Raft 永续账本、dispatcher/ingestor、amend、保证金/风险核心、HA 与快照。
 - [永续设计](./docs/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、抵押桥和开放决策。
 - [永续规模审计](./docs/PERPETUAL_SCALE_AUDIT.md) — 数千 symbol、~1M 仓位、WAL/快照与分片测算。
 - [永续行业笔记](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit 机制与来源。
@@ -498,7 +509,7 @@ payload/purge、async WAL 或 thin LTO，它们都没有超过默认配置。详
 - [账本恢复矩阵](./docs/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离与重放场景。
 - [内存资产设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
 - [账本 Raft 实现](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、阶段和性能。
-- [交易终端](./trading_terminal/README.md) — React/TS 客户端、部署代理和由 TDengine 种子的图表。
+- [交易终端](./trading_terminal/README.md) — React/TS 现货/永续客户端、钱包桥、仓位、部署代理和由 TDengine 种子的图表。
 - [历史 K 线](./docs/HISTORICAL_BARS.md) — TDengine schema、精确小数契约、HA 契约和实测数据；[可交互 Archify 导出](./docs/historical-bars-tdengine.html)与 PNG 预览已一并检入。
 - [Runbook](./docs/zh-CN/RUNBOOK.md) — 集群、升级、迁移和恢复流程。
 - [第三方调研](./docs/THIRD_PARTY_INVESTIGATION.md) — 外部引擎 review。

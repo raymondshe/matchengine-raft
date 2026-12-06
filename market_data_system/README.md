@@ -68,6 +68,7 @@ The production path is built for a live feed, not a request/response API:
 - **Never on the matching path**: `apply` only appends the visible-depth
   journal and `try_send`s into a bounded tap. A full queue drops frames and
   emits `GAP`; consensus latency is independent of subscribers.
+- **Startup reset:** the engine can emit an empty pre-configuration reset snapshot with `symbol_id: 0` before `ConfigureSymbol`; the feed ignores that frame instead of quarantining the symbol, then accepts the configured-id reset.
 - **Deterministic content**: `(symbol_id, stream_id, market_seq, sub_seq)` keys
   are identical on leader, followers, failover and restart, so instances and
   clients can deduplicate and replay safely.
@@ -555,7 +556,7 @@ tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to
 The global market-data service is built from `docker/k8s-history.Dockerfile`
 (`matchengine-marketdata:history-arm64-v25`) and receives `--history` plus the
 DSN from `MarketDataService.spec.history`; the terminal image
-(`matchengine-trading-terminal:arm64-v12`) seeds its chart through the same-origin
+(`matchengine-trading-terminal:arm64-v13`) seeds its chart through the same-origin
 `/md/klines` proxy. That is a lab profile, not the three-dnode `REPLICA 3`
 production topology in §4.7.2 of the design.
 

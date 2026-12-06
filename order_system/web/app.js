@@ -14,6 +14,9 @@ function emptyView() {
     selectedOrder: null,
     freeze: null,
     symbolFormReady: false,
+    wallet: null,
+    walletTransfers: [],
+    walletPositions: [],
   };
 }
 
@@ -40,7 +43,7 @@ const state = {
 for (const key of [
   "node", "symbol", "book", "orders", "stops", "events", "cursor",
   "stateOrdersTotal", "fullBook", "fullPage", "selectedEvent", "selectedOrder",
-  "freeze", "symbolFormReady",
+  "freeze", "symbolFormReady", "wallet", "walletTransfers", "walletPositions",
 ]) {
   Object.defineProperty(state, key, {
     get() { return (state.views[state.product] ||= emptyView())[key]; },
@@ -978,10 +981,174 @@ function flags(order) {
   return out.length ? out.join(" · ") : "—";
 }
 
+async function refreshWallet() {
+  const product = state.product;
+  const backend = backendFor(product);
+  if (!backend || backend.product !== "perpetual") {
+    state.wallet = null;
+    state.walletTransfers = [];
+    state.walletPositions = [];
+    renderWallet();
+    return;
+  }
+  const user = ticketUserId();
+  if (!Number.isInteger(user) || user < 0) {
+    setText("wallet-hint", "Enter a non-negative integer user ID.");
+    return;
+  }
+  const target = encodeURIComponent(product);
+  try {
+    const [wallet, transfers, positions] = await Promise.all([
+      fetchJSON(`/demo/api/assets?target=${target}&user_id=${user}`),
+      fetchJSON(`/demo/api/wallet/transfers?target=${target}&user_id=${user}&limit=16`),
+      fetchJSON(`/demo/api/perp/positions?target=${target}&user_id=${user}`),
+    ]);
+    if (product !== state.product) return;
+    state.wallet = wallet;
+    state.walletTransfers = Array.isArray(transfers) ? transfers : [];
+    state.walletPositions = Array.isArray(positions) ? positions : [];
+  } catch (error) {
+    if (product !== state.product) return;
+    state.wallet = null;
+    state.walletTransfers = [];
+    state.walletPositions = [];
+    renderWallet();
+    setText("wallet-hint", `Wallet unavailable: ${error.message}`);
+    return;
+  }
+  renderWallet();
+}
+
+function renderWallet() {
+  const box = $("wallet-box");
+  if (!box) return;
+  const backend = backendFor(state.product);
+  const isPerp = backend?.product === "perpetual";
+  box.hidden = !isPerp;
+  if (!isPerp) return;
+  const wallet = state.wallet;
+  const balance = wallet?.balances?.[0] || null;
+  setText("wallet-asset", balance?.asset || "—");
+  setText("wallet-available", balance?.free ?? "—");
+  setText("wallet-locked", balance?.locked ?? "—");
+  const badge = $("wallet-badge");
+  const ledger = Boolean(wallet?.ledger);
+  badge.textContent = ledger ? (wallet.enforced ? "ledger" : "wallet") : "loading";
+  badge.className = `badge ${ledger ? (wallet.enforced ? "good" : "neutral") : "neutral"}`;
+  const disabled = !ledger;
+  $("wallet-deposit").disabled = disabled;
+  $("wallet-withdraw").disabled = disabled;
+  if (!wallet) {
+    setText("wallet-hint", "Reading the perp collateral account…");
+  } else {
+    setText(
+      "wallet-hint",
+      "Deposit moves spot USDT into the perp escrow; withdraw moves it back. The bridge completes asynchronously.",
+    );
+  }
+  const body = $("wallet-transfers-body");
+  clear(body);
+  if (!state.walletTransfers.length) {
+    const row = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "empty";
+    td.textContent = "No transfers yet";
+    row.appendChild(td);
+    body.appendChild(row);
+    return;
+  }
+  for (const transfer of state.walletTransfers) {
+    const row = document.createElement("tr");
+    cell(row, String(transfer.transfer_id).slice(-8), "mono");
+    cell(row, transfer.direction);
+    cell(row, `${transfer.amount} ${balance?.asset || ""}`, "num mono");
+    const stateCell = cell(row, transfer.state);
+    stateCell.className = transfer.state === "complete"
+      ? "good"
+      : transfer.state === "failed"
+        ? "bad"
+        : "warn";
+    body.appendChild(row);
+  }
+
+  const positionsBody = $("wallet-positions-body");
+  clear(positionsBody);
+  if (!state.walletPositions.length) {
+    const row = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.className = "empty";
+    td.textContent = "No open positions";
+    row.appendChild(td);
+    positionsBody.appendChild(row);
+    return;
+  }
+  for (const entry of state.walletPositions) {
+    const position = entry.position;
+    const size = Number(position?.size || 0);
+    if (!position || !Number.isFinite(size) || size === 0) continue;
+    const mark = Number(entry.mark?.mark || 0);
+    const entryPrice = Number(position.entry_price);
+    const pnl = mark > 0 && entryPrice > 0
+      ? (mark - entryPrice) * size
+      : 0;
+    const row = document.createElement("tr");
+    cell(row, position.instrument, "mono");
+    const sizeCell = cell(row, position.size, "num mono");
+    sizeCell.className = `num mono ${size >= 0 ? "good" : "bad"}`;
+    cell(row, position.entry_price, "num mono");
+    cell(row, position.margin, "num mono");
+    const pnlCell = cell(row, pnl.toFixed(4), "num mono");
+    pnlCell.className = `num mono ${pnl >= 0 ? "good" : "bad"}`;
+    cell(row, position.liquidation_price, "num mono");
+    positionsBody.appendChild(row);
+  }
+}
+
+async function submitWallet(direction) {
+  const amount = $("wallet-amount").value.trim();
+  if (!amount) {
+    setText("wallet-hint", "Enter an amount first.");
+    return;
+  }
+  const user = ticketUserId();
+  if (!Number.isInteger(user) || user < 0) {
+    setText("wallet-hint", "Enter a non-negative integer user ID.");
+    return;
+  }
+  const buttons = [$("wallet-deposit"), $("wallet-withdraw")];
+  for (const button of buttons) button.disabled = true;
+  const clientTransferId = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const result = await postJSON("/demo/api/wallet/transfer", {
+      user_id: user,
+      target: state.product,
+      direction,
+      amount,
+      client_transfer_id: clientTransferId,
+    });
+    $("wallet-amount").value = "";
+    setText(
+      "wallet-hint",
+      `${direction} ${result.transfer_id} created (${result.state}); waiting for the bridge worker…`,
+    );
+    await refreshWallet();
+    setTimeout(refreshWallet, 700);
+    setTimeout(refreshWallet, 1800);
+  } catch (error) {
+    setText("wallet-hint", error.message);
+    showWarning("Wallet transfer failed", error.message);
+  } finally {
+    renderWallet();
+  }
+}
+
 function renderAll() {
   renderNode();
   renderSymbol();
   renderBook();
+  renderWallet();
   renderOrders();
   renderStops();
   renderFreezeSummary();
@@ -1022,6 +1189,7 @@ async function refreshState() {
     }
     renderBackends();
     renderAll();
+    void refreshWallet();
   } catch (error) {
     if (product === state.product) {
       showWarning(`${productName(product)} backend unavailable`, error.message);
@@ -1242,6 +1410,18 @@ function ticketLeverage() {
 function renderTicketLabels() {
   const perpetual = activeBackend()?.product === "perpetual";
   $("leverage-row").hidden = !perpetual;
+  $("reduce-only-label").hidden = !perpetual;
+  if (!perpetual) $("ticket-reduce-only").checked = false;
+  $("iceberg-label").hidden = perpetual;
+  $("perp-unsupported-row").hidden = perpetual;
+  if (perpetual) {
+    $("ticket-iceberg").checked = false;
+    $("ticket-stop").value = "";
+    $("ticket-display").value = "";
+  }
+  const unit = $("ticket-unit");
+  unit.disabled = perpetual;
+  if (perpetual) unit.value = "base";
   const type = $("ticket-type").value;
   const tif = $("ticket-tif").value;
   setText("ticket-subtitle", `${perpetual ? "Perpetual" : "Spot"} · ${type} · ${tif}`);
@@ -1663,6 +1843,9 @@ function bind() {
     scheduleTicketPreview(0);
   });
   $("ticket-form").addEventListener("submit", submitTicket);
+  $("wallet-deposit").addEventListener("click", () => submitWallet("deposit"));
+  $("wallet-withdraw").addEventListener("click", () => submitWallet("withdraw"));
+  $("ticket-user").addEventListener("change", () => refreshWallet());
   for (const id of [
     "ticket-price", "ticket-volume", "ticket-unit", "ticket-maker", "ticket-taker",
     "ticket-stop", "ticket-display", "ticket-post-only", "ticket-iceberg", "ticket-expiry",

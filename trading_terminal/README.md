@@ -1,8 +1,9 @@
 # Trading terminal
 
-A Binance-style spot trading terminal for the matchengine fleet: order book,
-trade tape, candlestick chart and an order ticket, deployed to the OrbStack
-cluster as a static React SPA behind nginx.
+A Binance-style spot **and perpetual** trading terminal for the matchengine
+fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,
+collateral bridge and a positions panel, deployed to the OrbStack cluster as a
+static React SPA behind nginx.
 
 ![Trading terminal with 500 historical 1m bars seeded from TDengine](../docs/trading-terminal-history.png)
 
@@ -23,7 +24,7 @@ the wire contracts:
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
-| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
+| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
 
 The browser never talks to the matching engine directly; the order path is
 terminal → nginx → order-system BFF → engine. The BFF's same-origin
@@ -84,6 +85,45 @@ shows the selected pair plus the enforced pair while the ticket shows
 
 ![Trading terminal on GBP/USD showing GBP, USD, BTC and USDT balances](../docs/trading-terminal-wallet.png)
 
+### Perpetual mode
+
+The market selector lists every market-data symbol and matches it to the order
+desk target with the same id. When that target's `product` is `perpetual`, the
+terminal switches to the isolated perp layout:
+
+- a `PERP` badge and `isolated` pair metadata in the header;
+- leverage (1–20x), long/short ticket sides, base-volume-only amount and a
+  **Reduce-only** toggle that closes/reduces a position without reserving new
+  initial margin;
+- limit and IOC/FOK/GTD limit orders plus market orders; stop, iceberg and
+  quote-volume tickets are rejected before the dispatcher;
+- the ledger-backed **Collateral bridge** in the wallet (deposit/withdraw plus
+  recent transfer state) and a **Positions** tab with size, entry, mark,
+  unrealized PnL, margin and liquidation price;
+- durable pending intents are polled through `/demo/api/orders/{id}` so the
+  ticket reports `Open`/`Filled`/`Rejected` after the dispatcher writes and the
+  ingestor applies the engine event.
+
+Perp `Avbl`/`Max` use quote collateral and leverage; a reduce-only `Max` uses
+the opposite position size. Unrealized PnL needs a mark checkpoint from the
+#46c mark service; until then the table shows `—` and the position's realized
+PnL/margin/liquidation price remain authoritative.
+
+The feed book is still market-data-fed; the BFF state poll is only for orders,
+positions and wallet.
+
+The local V1 MVP starts a BTC/USDT perp engine, market-data WebSocket service,
+both ledgers, dispatcher, ingestor, bridge and BFF with
+[`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh). Run the terminal
+against it with:
+
+```sh
+cd trading_terminal
+TERMINAL_MD_UPSTREAM=http://127.0.0.1:24800 \
+TERMINAL_DESK_UPSTREAM=http://127.0.0.1:24500 \
+npm run dev -- --port 24600
+```
+
 ### Chart data path
 
 The engine's feed only publishes a kline bar when a later fill lands in the same
@@ -127,11 +167,11 @@ npm run build        # dist/
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v12 .
+docker build -t matchengine-trading-terminal:arm64-v13 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v12","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v13","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 
@@ -149,8 +189,10 @@ terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active,
 
 ## Notes
 
-- The freeze/estimate panel is a demo estimate from the order-system BFF;
-  the engine holds no balances.
+- The spot freeze/estimate panel is a demo estimate from the order-system BFF;
+  the engine holds no balances. For a perp target the margin estimate is the
+  isolated collateral held by the perp ledger, and reduce-only shows only the
+  estimated fee.
 - Symbols/targets: the terminal lists markets from `/md/info` and pairs each
   with the order-desk target of the same id (7 targets on the reference
   fleet). A target whose engine is stopped shows the desk's transport error

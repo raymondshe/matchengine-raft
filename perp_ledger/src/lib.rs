@@ -3,14 +3,15 @@
 //! The perp ledger owns perp collateral (USDT), positions, positions margin,
 //! perp order intents/outbox, funding/insurance state and mark checkpoints.
 //! Liquidation/ADL execution remains a later slice. It is a separate Raft
-//! group from the spot ledger (wire/snapshot v3) and the spot ledger is
+//! group from the spot ledger (wire/snapshot v6) and the spot ledger is
 //! untouched.
 //!
 //! Implemented: instruments, collateral accounts/holds, idempotent bridge
-//! credit/debit, perp intents + submit/cancel outbox, ordered engine-event
+//! credit/debit, perp intents + submit/cancel/amend outbox, ordered engine-event
 //! apply with the isolated margin/PnL lifecycle, a long/short liquidation
 //! index, price-weighted funding sweeps, insurance-pool registration, mark
-//! checkpoints, snapshots and the gRPC/Raft harness.
+//! checkpoints, the durable collateral-bridge transfer table, snapshots and the
+//! gRPC/Raft harness.
 //!
 //! Mark rules: a live mark is an off-ledger risk observation. Normal
 //! placements/fills carry no mark; only a future risk/trigger decision carries
@@ -18,6 +19,7 @@
 //! not a tick stream.
 
 pub mod api;
+pub mod bridge;
 pub mod client;
 pub mod dispatch;
 pub mod ingest;

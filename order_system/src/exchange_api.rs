@@ -59,6 +59,8 @@ pub struct PlaceParams {
     #[serde(default)]
     pub stop_price: Option<String>,
     #[serde(default)]
+    pub reduce_only: Option<bool>,
+    #[serde(default)]
     pub iceberg_qty: Option<String>,
     #[serde(default)]
     pub new_client_order_id: Option<String>,
@@ -564,6 +566,7 @@ pub(crate) async fn place_inner(
         volume,
         volume_unit,
         post_only,
+        reduce_only: params.reduce_only.unwrap_or(false),
         stop_price: (stop_price > Fixed::ZERO).then_some(stop_price),
         display_volume,
         expiry_ms,

@@ -1,7 +1,7 @@
 # Native Linux image for the Raft-replicated perpetual ledger.
 #
-# Build from the repository root so the path dependency on match_engine is
-# available:
+# Build from the repository root so the path dependencies on match_engine and
+# the spot ledger are available:
 #   docker build --platform linux/arm64 \
 #     -f perp_ledger/docker/k8s.Dockerfile \
 #     -t matchengine-perp-ledger:arm64 .
@@ -20,11 +20,12 @@ RUN apt-get update \
 
 WORKDIR /src
 COPY match_engine ./match_engine
+COPY ledger ./ledger
 COPY perp_ledger ./perp_ledger
 
 RUN cargo build --release --locked \
     --manifest-path perp_ledger/Cargo.toml \
-    --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor
+    --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge --bin perp-cli
 
 FROM debian:bookworm-slim AS runtime
 
@@ -41,6 +42,8 @@ RUN apt-get update \
 COPY --from=builder /src/perp_ledger/target/release/perp-ledger /usr/local/bin/perp-ledger
 COPY --from=builder /src/perp_ledger/target/release/perp-dispatcher /usr/local/bin/perp-dispatcher
 COPY --from=builder /src/perp_ledger/target/release/perp-ingestor /usr/local/bin/perp-ingestor
+COPY --from=builder /src/perp_ledger/target/release/perp-bridge /usr/local/bin/perp-bridge
+COPY --from=builder /src/perp_ledger/target/release/perp-cli /usr/local/bin/perp-cli
 
 ENV HOME=/tmp
 USER 10001:10001

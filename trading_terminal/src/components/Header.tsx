@@ -5,7 +5,7 @@ function trim(value: number): string {
   return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export function Header() {
+export function Header({ isPerp }: { isPerp: boolean }) {
   const { symbols, symbol, setSymbol, status, connDetail, bbo, ready, frameCount, statusFrame, trades } =
     useMarketFeed();
 
@@ -28,7 +28,7 @@ export function Header() {
       <div className="brand">
         <span className="brand-mark">match</span>
         <span className="brand-rest">terminal</span>
-        <span className="badge">SPOT</span>
+        <span className={`badge ${isPerp ? "perp" : ""}`}>{isPerp ? "PERP" : "SPOT"}</span>
       </div>
       <div className="pair-block">
         <select
@@ -39,11 +39,11 @@ export function Header() {
         >
           {symbols.map((entry) => (
             <option key={entry.symbol} value={entry.symbol}>
-              {entry.symbol.toUpperCase()}/{entry.quote_asset}
+              {entry.base_asset}/{entry.quote_asset}
             </option>
           ))}
         </select>
-        <div className="pair-meta muted">{info ? `id ${info.symbol_id}` : ""}</div>
+        <div className="pair-meta muted">{info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}</div>
       </div>
       <div className="price-block">
         <span className={`last-price ${lastTrade ? priceTone : ""}`}>{lastTrade ?? (mid ? trim(mid) : "—")}</span>

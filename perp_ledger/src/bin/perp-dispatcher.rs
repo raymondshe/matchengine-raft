@@ -29,6 +29,9 @@ struct Opt {
     /// Replicated lease length in milliseconds (1,000..=300,000).
     #[arg(long, default_value_t = 30_000)]
     lease_ms: u64,
+    /// Owner cell recorded on every bind (default 0, the one-cell mode).
+    #[arg(long, default_value_t = 0)]
+    cell: u32,
 }
 
 fn parse_engine(value: &str) -> Result<(u64, EngineTarget), String> {
@@ -88,14 +91,16 @@ async fn main() -> anyhow::Result<()> {
     if let Some(worker) = opt.worker_id {
         dispatcher = dispatcher.with_lease(worker, opt.lease_ms);
     }
+    dispatcher = dispatcher.with_cell(opt.cell);
     println!(
-        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms worker={} lease={}ms",
+        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms worker={} lease={}ms cell={}",
         opt.ledger_addr,
         opt.engines.len(),
         opt.page_limit,
         opt.poll_ms,
         dispatcher.worker(),
-        opt.lease_ms
+        opt.lease_ms,
+        opt.cell
     );
     dispatcher
         .run_until(async {
@@ -104,10 +109,11 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "perp dispatcher stopped: scanned={} submitted={} cancelled={} rejected={} failures={} batches={}",
+        "perp dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
+        stats.amended,
         stats.rejected,
         stats.failures,
         stats.batches

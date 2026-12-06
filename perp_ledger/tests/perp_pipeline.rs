@@ -318,6 +318,190 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
     let short = perp.position(8, INSTRUMENT).await.unwrap().unwrap();
     assert_eq!(short.position.entry_price, Fixed::from_units(100));
 
+    // Amend path: the dispatcher writes the engine amend but deliberately
+    // leaves confirmation to the ingestor, so a fill ordered before the
+    // Amended event still applies the old terms.
+    assert!(
+        perp.submit(&place(30, 7, OrderSide::Buy, 102, 99, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let order = perp.order(30).await.unwrap().unwrap();
+        if order.order.state == matchengine_perp_ledger::types::OrderState::Open {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "per-30 order did not bind before amend"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before_amend = dispatcher.stats();
+    assert!(
+        perp.amend_intent(
+            30,
+            Fixed::from_units(98),
+            Fixed::from_units(1),
+            Fixed::from_units(10)
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        perp.order(30)
+            .await
+            .unwrap()
+            .unwrap()
+            .order
+            .pending_amend
+            .is_some()
+    );
+    dispatcher.tick().await;
+    assert_eq!(dispatcher.stats().amended, before_amend.amended + 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = perp.order(30).await.unwrap().unwrap();
+        if view.order.price == Fixed::from_units(98)
+            && view.order.pending_amend.is_none()
+            && view.amend == Some(matchengine_perp_ledger::types::OutboxState::Done)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "amend did not confirm through the ingestor"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders
+            .iter()
+            .any(|order| order.price == Fixed::from_units(98)),
+        "engine book did not reflect the amended price: {orders:?}"
+    );
+
+    // TP/SL path: a mark-triggered reduce-only conditional is a logged
+    // decision, then an ordinary outbox submit. The trigger service never
+    // writes an untracked engine order.
+    let position_seq = perp
+        .position(7, INSTRUMENT)
+        .await
+        .unwrap()
+        .unwrap()
+        .position
+        .updated_seq;
+    assert!(
+        perp.submit(&PerpCommand::PlacePerpConditional {
+            order_id: 40,
+            client_key: 40,
+            user: 7,
+            instrument: INSTRUMENT,
+            side: OrderSide::Sell,
+            price: Fixed::from_units(120),
+            volume: Fixed::from_units(1),
+            leverage: 10,
+            reduce_only: true,
+            trigger_kind: matchengine_perp_ledger::types::TriggerKind::TakeProfit,
+            trigger_price: Fixed::from_units(110),
+            trigger_source: matchengine_perp_ledger::types::TriggerSource::Mark,
+            engine_order: order(OrderSide::Sell, 7, 120, 1),
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    assert_eq!(
+        perp.conditional(40).await.unwrap().unwrap().state,
+        matchengine_perp_ledger::types::ConditionalState::Pending
+    );
+    assert_eq!(
+        perp.triggerable(INSTRUMENT, Fixed::from_units(109), 10)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        perp.trigger_conditional(
+            900,
+            40,
+            matchengine_perp_ledger::types::TriggerKind::TakeProfit,
+            position_seq,
+            1,
+            Fixed::from_units(111),
+            "mark crossed take-profit",
+            "test-oracle",
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    assert_eq!(
+        perp.conditional(40).await.unwrap().unwrap().state,
+        matchengine_perp_ledger::types::ConditionalState::Triggered
+    );
+    assert_eq!(
+        perp.decision(900).await.unwrap().unwrap().mark,
+        Fixed::from_units(111)
+    );
+    dispatcher.tick().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let view = perp.order(40).await.unwrap();
+        if view.as_ref().is_some_and(|view| {
+            view.order.state == matchengine_perp_ledger::types::OrderState::Open
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "triggered conditional did not bind: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let raw = engine_client
+        .read(&"orderbook_orders".to_string())
+        .await
+        .unwrap();
+    let orders: Vec<Order> = serde_json::from_str(&raw).unwrap();
+    assert!(
+        orders
+            .iter()
+            .any(|order| order.price == Fixed::from_units(120)),
+        "engine book did not contain the triggered take-profit: {orders:?}"
+    );
+
+    // Close-only gate: a new place is rejected while cancels continue.
+    assert!(
+        perp.set_target_status(TARGET, true, "test close-only")
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let rejected = perp
+        .submit(&place(50, 7, OrderSide::Buy, 52, 90, 1))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            rejected.outcome,
+            matchengine_perp_ledger::types::PerpOutcome::Rejected {
+                code: matchengine_perp_ledger::types::PerpErrorCode::TargetClosed
+            }
+        ),
+        "close-only target should reject a new place: {rejected:?}"
+    );
+
     let _ = ingest_tx.send(());
     let _ = ingest_task.await;
     perp_api.shutdown().await;

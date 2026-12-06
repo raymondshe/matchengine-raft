@@ -31,7 +31,7 @@ export function App() {
 
   return (
     <div className="terminal">
-      <Header />
+      <Header isPerp={desk.isPerp} />
       {desk.warning ? <div className="warning-banner">{desk.warning}</div> : null}
       <main className="terminal-grid">
         <section className="col market-column">

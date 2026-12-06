@@ -45,7 +45,7 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  min-width: 1040px;
+  min-width: 980px;
 }
 
 /* ---------- header ---------- */
@@ -117,7 +117,7 @@ body {
 
 .terminal-grid {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 300px;
+  grid-template-columns: 250px minmax(0, 1fr) 290px;
   gap: 6px;
   padding: 6px;
   flex: 1;
@@ -585,3 +585,69 @@ body {
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--panel-3); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- perpetual account ---------- */
+
+.badge.perp { color: var(--warn); background: rgba(240, 185, 11, 0.14); }
+
+.perp-terms {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 7px 10px;
+}
+.perp-terms > div { display: flex; justify-content: space-between; gap: 8px; min-width: 0; }
+.perp-terms span { color: var(--muted); font-size: 10px; white-space: nowrap; }
+.perp-terms strong { color: var(--text); font: 600 11px/1.2 var(--mono); text-align: right; overflow: hidden; text-overflow: ellipsis; }
+
+.wallet-bridge {
+  border-top: 1px solid var(--border);
+  margin-top: 6px;
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.wallet-bridge-head { display: flex; justify-content: space-between; align-items: center; }
+.wallet-bridge-controls { display: flex; gap: 5px; align-items: center; }
+.wallet-bridge-controls input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font: 600 11px/1.2 var(--mono);
+  outline: none;
+}
+.wallet-bridge-controls input:focus { border-color: var(--accent); }
+.wallet-bridge-controls button {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font: 600 10px/1.2 var(--mono);
+  cursor: pointer;
+}
+.wallet-bridge-controls button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.wallet-bridge-controls button:disabled { opacity: 0.4; cursor: default; }
+.wallet-hint { min-height: 14px; }
+.transfer-table { margin-top: 1px; }
+.transfer-table td, .transfer-table th { padding: 3px 6px; height: 18px; }
+.transfer-table .badge { font-size: 9px; padding: 1px 5px; }
+
+.orders-panel .positions-table { table-layout: auto; }
+.positions-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.positions-summary .mono { font-weight: 600; }

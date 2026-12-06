@@ -167,15 +167,19 @@ fn place(order_id: u128, user: u64, side: OrderSide, hold_id: u128) -> PerpComma
         reduce_only: false,
         hold_id,
         hold_amount: Fixed::from_units(10),
-        engine_order: matchengine_raft::order_book::Order::new(
-            match side {
-                OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
-                OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
-            },
-            Fixed::from_units(100),
-            Fixed::from_units(1),
-            0,
-        ),
+        engine_order: {
+            let mut order = matchengine_raft::order_book::Order::new(
+                match side {
+                    OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+                    OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+                },
+                Fixed::from_units(100),
+                Fixed::from_units(1),
+                0,
+            );
+            order.symbol_id = 1;
+            order
+        },
     }
 }
 
@@ -270,6 +274,7 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
                 order_id: 10,
                 engine_id: 1,
                 engine_sequence: 1,
+                cell: 0,
             },
         )
         .await
@@ -282,6 +287,7 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
                 order_id: 20,
                 engine_id: 1,
                 engine_sequence: 2,
+                cell: 0,
             },
         )
         .await
@@ -296,6 +302,7 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
         kind: PerpEventKind::Fill,
         order_sequence: 1,
         counterparty_sequence: Some(2),
+        previous_sequence: None,
         side: OrderSide::Buy,
         price: Fixed::from_units(100),
         volume: Fixed::from_units(1),
@@ -410,7 +417,7 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
     assert_eq!(stats["outbox_leases"], serde_json::json!(0));
 
     // Persist a snapshot and prove a fresh state machine opens it with the
-    // same collateral, positions, mark and funding state. Snapshot v2.
+    // same collateral, positions, mark and funding state. Snapshot v5.
     let mut builder = harness.state_machine.clone();
     builder.build_snapshot().await.unwrap();
     let reopened = PerpStateMachine::open(harness.dir.join("snapshot")).unwrap();

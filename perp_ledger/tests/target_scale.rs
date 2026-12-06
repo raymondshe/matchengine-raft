@@ -127,6 +127,7 @@ fn thousand_targets_claim_bind_and_advance_their_own_cursors() {
                 order_id: record.order_id,
                 engine_id: 1,
                 engine_sequence: 1,
+                cell: 0,
             })
             .collect();
         apply_ok(&mut state, PerpCommand::Batch { commands });
@@ -151,6 +152,7 @@ fn thousand_targets_claim_bind_and_advance_their_own_cursors() {
                 kind: PerpEventKind::Rested,
                 order_sequence: 1,
                 counterparty_sequence: None,
+                previous_sequence: None,
                 side: PerpOrderSide::Buy,
                 price: Fixed::from_units(100),
                 volume: Fixed::from_units(1),

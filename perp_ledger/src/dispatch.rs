@@ -1,6 +1,6 @@
 //! Perp outbox dispatcher: the sole engine writer for perp intents.
 //!
-//! It claims a bounded pending `Submit`/`Cancel` page through the ledger's
+//! It claims a bounded pending `Submit`/`Cancel`/`Amend` page through the ledger's
 //! replicated `ClaimOutbox` lease, rebuilds each engine request from the stored
 //! `OrderIntent::engine_order`, coalesces records by target into an engine
 //! `Batch`, and commits the resulting bind/reject/cancel commands in one ledger
@@ -77,6 +77,7 @@ pub struct DispatchStats {
     pub submitted: u64,
     pub cancelled: u64,
     pub rejected: u64,
+    pub amended: u64,
     pub failures: u64,
     pub batches: u64,
 }
@@ -215,6 +216,8 @@ pub struct PerpDispatcher {
     idle: Duration,
     worker: u64,
     lease_ms: u64,
+    /// Owner cell recorded on every bind. One-cell deployments use zero.
+    cell: u32,
     stats: DispatchStats,
 }
 
@@ -236,6 +239,7 @@ impl PerpDispatcher {
             idle,
             worker: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
+            cell: 0,
             stats: DispatchStats::default(),
         })
     }
@@ -250,6 +254,12 @@ impl PerpDispatcher {
 
     pub fn worker(&self) -> u64 {
         self.worker
+    }
+
+    /// Sets the replicated owner cell this dispatcher records on every bind.
+    pub fn with_cell(mut self, cell: u32) -> Self {
+        self.cell = cell;
+        self
     }
 
     pub fn stats(&self) -> DispatchStats {
@@ -348,6 +358,14 @@ impl PerpDispatcher {
                     return Ok(None);
                 }
             }
+            OutboxKind::Amend => {
+                if intent.state.is_terminal()
+                    || intent.cancel_pending
+                    || intent.pending_amend.is_none()
+                {
+                    return Ok(None);
+                }
+            }
         }
         let Some(spec) = self.ledger.instrument(intent.instrument).await? else {
             return Err(DispatchError::Config(format!(
@@ -422,10 +440,11 @@ impl PerpDispatcher {
                         continue;
                     }
                 };
-                let applied = apply_response(item, &response, engine_id, &mut commands);
+                let applied = apply_response(item, &response, engine_id, self.cell, &mut commands);
                 self.stats.submitted += applied.submitted;
                 self.stats.rejected += applied.rejected;
                 self.stats.cancelled += applied.cancelled;
+                self.stats.amended += applied.amended;
             }
             self.submit_commands(commands).await;
             return;
@@ -433,10 +452,11 @@ impl PerpDispatcher {
 
         let mut commands = Vec::new();
         for (item, response) in prepared.iter().zip(responses) {
-            let applied = apply_response(item, &response, engine_id, &mut commands);
+            let applied = apply_response(item, &response, engine_id, self.cell, &mut commands);
             self.stats.submitted += applied.submitted;
             self.stats.rejected += applied.rejected;
             self.stats.cancelled += applied.cancelled;
+            self.stats.amended += applied.amended;
         }
         self.submit_commands(commands).await;
     }
@@ -494,12 +514,14 @@ struct Applied {
     submitted: u64,
     rejected: u64,
     cancelled: u64,
+    amended: u64,
 }
 
 fn apply_response(
     item: &Prepared,
     response: &MatchEngineResponse,
     engine_id: u64,
+    cell: u32,
     commands: &mut Vec<crate::types::PerpCommand>,
 ) -> Applied {
     let mut applied = Applied::default();
@@ -515,6 +537,7 @@ fn apply_response(
                     order_id: item.intent.id,
                     engine_id,
                     engine_sequence: sequence,
+                    cell,
                 });
                 if let Some(terminal) = terminal_without_fill(response, sequence) {
                     match terminal {
@@ -547,18 +570,56 @@ fn apply_response(
                 applied.cancelled = 1;
             }
         }
+        OutboxKind::Amend => {
+            if response.error.is_some() || has_rejected(response) {
+                commands.push(crate::types::PerpCommand::RejectAmend {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
+            } else {
+                // Do not confirm from the dispatcher: the ingestor confirms
+                // the pending terms when the replicated Amended event arrives,
+                // so a fill that precedes that event still applies old terms.
+                // Close the engine-write outbox record now; otherwise the next
+                // tick re-sends the amend with the newly bound sequence and a
+                // different dedupe key, which the engine rejects as stale.
+                commands.push(crate::types::PerpCommand::AckAmendDispatch {
+                    order_id: item.intent.id,
+                });
+                if let Some(sequence) =
+                    amended_sequence(response, item.intent.engine_sequence.unwrap_or(0))
+                    && item.intent.engine_sequence != Some(sequence)
+                {
+                    commands.push(crate::types::PerpCommand::BindPerpOrder {
+                        order_id: item.intent.id,
+                        engine_id,
+                        engine_sequence: sequence,
+                        cell,
+                    });
+                }
+                applied.amended = 1;
+            }
+        }
     }
     applied
 }
 
 fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRequest> {
     match kind {
-        OutboxKind::Submit => Some(MatchEngineRequest::Place {
-            order: intent.engine_order,
-            client_order_id: Some(format!("perp-intent:{}", intent.id)),
-        }),
+        OutboxKind::Submit => {
+            let mut order = intent.engine_order;
+            // The engine uses owner identity for self-trade prevention. The
+            // ledger user is authoritative; never trust an omitted/foreign
+            // owner id from the submitted engine order.
+            order.owner_id = Some(intent.user);
+            Some(MatchEngineRequest::Place {
+                order,
+                client_order_id: Some(format!("perp-intent:{}", intent.id)),
+            })
+        }
         OutboxKind::Cancel => {
             let mut order = intent.engine_order;
+            order.owner_id = Some(intent.user);
             order.sequence = intent.engine_sequence.unwrap_or(0);
             order.price = intent.price;
             Some(MatchEngineRequest::Cancel {
@@ -570,7 +631,44 @@ fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRe
                 )),
             })
         }
+        OutboxKind::Amend => {
+            let pending = intent.pending_amend?;
+            let mut order = intent.engine_order;
+            order.owner_id = Some(intent.user);
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Amend {
+                order,
+                price: Some(pending.new_price),
+                volume: Some(pending.new_volume),
+                client_request_id: Some(format!(
+                    "perp-amend:{}:{}:{}:{}",
+                    intent.id,
+                    intent.engine_sequence.unwrap_or(0),
+                    pending.new_price,
+                    pending.new_volume
+                )),
+            })
+        }
     }
+}
+
+/// The identity the engine gave the order after an amendment. The amend
+/// request consumes its own sequence; a same-price reduction keeps the resting
+/// order's sequence, while a reprice re-inserts it under a new one.
+fn amended_sequence(response: &MatchEngineResponse, old_sequence: u64) -> Option<u64> {
+    let mut current = old_sequence;
+    let mut found = false;
+    for event in &response.events {
+        if event.kind != MatchEventKind::Amended {
+            continue;
+        }
+        if event.previous_sequence == Some(current) || event.order_sequence == current {
+            current = event.order_sequence;
+            found = true;
+        }
+    }
+    found.then_some(current)
 }
 
 fn has_rejected(response: &MatchEngineResponse) -> bool {

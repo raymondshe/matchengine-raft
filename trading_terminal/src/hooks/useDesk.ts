@@ -10,7 +10,10 @@ import type {
   DeskBackends,
   DeskEvent,
   DeskOrderEntry,
+  DeskPerpPosition,
   DeskState,
+  DeskWalletTransfer,
+  DeskWalletTransferResult,
   DeskWriteResult,
   PlaceBody,
 } from "../lib/types";
@@ -19,6 +22,9 @@ export interface DeskSnapshot {
   backends: DeskBackends | null;
   state: DeskState | null;
   assets: DeskAssets | null;
+  positions: DeskPerpPosition[] | null;
+  transfers: DeskWalletTransfer[];
+  isPerp: boolean;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
   paused: boolean;
@@ -32,6 +38,10 @@ export interface DeskSnapshot {
     newPrice: string | null,
     newVolume: string | null,
   ) => Promise<DeskWriteResult>;
+  walletTransfer: (
+    direction: "deposit" | "withdraw",
+    amount: string,
+  ) => Promise<DeskWalletTransferResult>;
 }
 
 const EVENTS_SOFT_CAP = 5000;
@@ -54,6 +64,8 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const [backends, setBackends] = useState<DeskBackends | null>(null);
   const [state, setState] = useState<DeskState | null>(null);
   const [assets, setAssets] = useState<DeskAssets | null>(null);
+  const [positions, setPositions] = useState<DeskPerpPosition[] | null>(null);
+  const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
   const [events, setEvents] = useState<DeskEvent[]>([]);
   const [cursor, setCursor] = useState<{ log_index: number; ordinal: number } | null>(null);
   const [paused, setPaused] = useState(false);
@@ -72,6 +84,11 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     const match = targets.find((entry) => entry.id === symbol);
     return match ? match.id : symbol;
   }, [symbol, backends]);
+
+  const isPerp = useMemo(
+    () => (backends?.targets ?? []).some((entry) => entry.id === target && entry.product === "perpetual"),
+    [backends, target],
+  );
 
   const applyState = useCallback((next: DeskState) => {
     setState(next);
@@ -101,13 +118,17 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       if (document.hidden || loadingRef.current.state) return;
       loadingRef.current.state = true;
       try {
-        const [next, nextAssets] = await Promise.all([
+        const [next, nextAssets, nextPositions, nextTransfers] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
+          isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
+          isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         if (!cancelled) {
           applyState(next);
           if (nextAssets) setAssets(nextAssets);
+          setPositions(nextPositions);
+          setTransfers(nextTransfers);
         }
       } catch (error) {
         if (!cancelled) setWarning(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
@@ -121,7 +142,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [symbol, target, userId, applyState]);
+  }, [symbol, target, userId, isPerp, applyState]);
 
   // ---- event cursor-follow ----
   const pullEvents = useCallback(
@@ -198,18 +219,22 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const afterWrite = useCallback(() => {
     void (async () => {
       try {
-        const [next, nextAssets] = await Promise.all([
+        const [next, nextAssets, nextPositions, nextTransfers] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
+          isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
+          isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         applyState(next);
         if (nextAssets) setAssets(nextAssets);
+        setPositions(nextPositions);
+        setTransfers(nextTransfers);
       } catch {
         // the next poll surfaces the failure
       }
       void pullEvents(false);
     })();
-  }, [target, userId, applyState, pullEvents]);
+  }, [target, userId, isPerp, applyState, pullEvents]);
 
   const place = useCallback(
     async (body: PlaceBody) => {
@@ -279,6 +304,21 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     [userId, target, afterWrite],
   );
 
+  const walletTransfer = useCallback(
+    async (direction: "deposit" | "withdraw", amount: string) => {
+      const result = await desk.walletTransfer({
+        user_id: userId,
+        target,
+        direction,
+        amount,
+        client_transfer_id: desk.newClientId(),
+      });
+      afterWrite();
+      return result;
+    },
+    [userId, target, afterWrite],
+  );
+
   const togglePause = useCallback(() => {
     // Compute outside the updater: StrictMode invokes updaters twice, which
     // would flip the ref twice and desync it from the committed state.
@@ -291,6 +331,9 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     backends,
     state,
     assets,
+    positions,
+    transfers,
+    isPerp,
     events,
     cursor,
     paused,
@@ -300,5 +343,6 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     place,
     cancelOrder,
     amendOrder,
+    walletTransfer,
   };
 }

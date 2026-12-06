@@ -20,10 +20,29 @@ fn test_addr(base: u16) -> String {
     format!("127.0.0.1:{}", shifted(base))
 }
 
+fn free_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve supervisor port");
+    let addr = listener.local_addr().expect("supervisor port address");
+    drop(listener);
+    addr.to_string()
+}
+
+fn supervisor_logs(dir: &std::path::Path) -> String {
+    let stdout = std::fs::read_to_string(dir.join("supervisor.stdout.log")).unwrap_or_default();
+    let stderr = std::fs::read_to_string(dir.join("supervisor.stderr.log")).unwrap_or_default();
+    format!("stdout:\n{stdout}\nstderr:\n{stderr}")
+}
+
 fn temp_dir() -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    // Integration tests get a target-owned temp dir from Cargo. Prefer it over
+    // the system temp dir because some CI sandboxes mount /tmp noexec and the
+    // dummy child is a shell script.
+    let base = option_env!("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!(
         "match-supervisor-it-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -149,6 +168,10 @@ async fn start_supervisor(
     extra: &[&str],
 ) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_match_supervisor"));
+    let stdout =
+        std::fs::File::create(dir.join("supervisor.stdout.log")).expect("supervisor stdout");
+    let stderr =
+        std::fs::File::create(dir.join("supervisor.stderr.log")).expect("supervisor stderr");
     command
         .arg("--config")
         .arg(config)
@@ -166,8 +189,8 @@ async fn start_supervisor(
         .arg("100")
         .args(extra)
         .kill_on_drop(true)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
     command.spawn().expect("start supervisor")
 }
 
@@ -271,7 +294,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
     let config = dir.join("processes.json");
     let engine = script(&dir);
     write_processes(&config, &[("alpha", 39101)]);
-    let supervisor_addr = test_addr(39090);
+    let supervisor_addr = free_addr();
 
     let mut supervisor = start_supervisor(&dir, &config, &engine, &supervisor_addr, &[]).await;
     let client = Client::builder()
@@ -287,7 +310,8 @@ async fn adding_a_process_does_not_restart_existing_children() {
             crate::common::wait_secs(10)
         )
         .await,
-        "alpha did not start"
+        "alpha did not start\n{}",
+        supervisor_logs(&dir)
     );
     assert!(
         wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
@@ -422,7 +446,8 @@ async fn max_processes_rejects_excess_children() {
 
     assert!(
         wait_for(&client, &addr, &["alpha"], crate::common::wait_secs(10)).await,
-        "alpha did not start"
+        "alpha did not start\n{}",
+        supervisor_logs(&dir)
     );
     sleep(Duration::from_millis(300)).await;
     let body = status(&client, &addr).await.expect("status");
@@ -480,7 +505,8 @@ async fn crashed_child_restarts_with_a_backoff_count() {
 
     assert!(
         wait_for(&client, &addr, &["alpha"], crate::common::wait_secs(10)).await,
-        "alpha did not start"
+        "alpha did not start\n{}",
+        supervisor_logs(&dir)
     );
     assert!(
         wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
@@ -533,7 +559,8 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
             crate::common::wait_secs(10)
         )
         .await,
-        "alpha did not start"
+        "alpha did not start\n{}",
+        supervisor_logs(&dir)
     );
     assert!(
         wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,

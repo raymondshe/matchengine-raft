@@ -177,7 +177,8 @@
 
             <div class="checks">
               <label class="check"><input id="ticket-post-only" type="checkbox"> Post-only</label>
-              <label class="check"><input id="ticket-iceberg" type="checkbox"> Iceberg</label>
+              <label class="check" id="iceberg-label"><input id="ticket-iceberg" type="checkbox"> Iceberg</label>
+              <label class="check" id="reduce-only-label" hidden><input id="ticket-reduce-only" type="checkbox"> Reduce-only</label>
             </div>
 
             <details class="advanced">
@@ -187,7 +188,7 @@
                 <label class="field"><span>Taker fee rate</span><input id="ticket-taker" type="text" value="0" placeholder="0.002 = 20 bps"></label>
               </div>
               <div class="ticket-hint">Fee rates are fractions of notional, not bps: 0.001 = 10 bps = 0.1%.</div>
-              <div class="ticket-row">
+              <div class="ticket-row" id="perp-unsupported-row">
                 <label class="field"><span>Stop price</span><div class="input-unit"><input id="ticket-stop" type="text" placeholder="0.00"><span class="unit">—</span></div></label>
                 <label class="field"><span>Display volume</span><div class="input-unit"><input id="ticket-display" type="text" placeholder="iceberg tranche"><span class="unit">base</span></div></label>
               </div>
@@ -220,6 +221,34 @@
               <tbody id="result-events-body"></tbody>
             </table>
           </div>
+
+          <details class="wallet-box" id="wallet-box" open>
+            <summary>Collateral wallet <span class="badge neutral" id="wallet-badge">ledger off</span></summary>
+            <div class="wallet-balances">
+              <div><span>Available</span><strong id="wallet-available">—</strong></div>
+              <div><span>Locked</span><strong id="wallet-locked">—</strong></div>
+              <div><span>Asset</span><strong id="wallet-asset">—</strong></div>
+            </div>
+            <div class="wallet-actions">
+              <input id="wallet-amount" type="text" inputmode="decimal" placeholder="100.00" aria-label="Transfer amount">
+              <button class="btn" id="wallet-deposit" type="button">Deposit</button>
+              <button class="btn ghost" id="wallet-withdraw" type="button">Withdraw</button>
+            </div>
+            <div class="ticket-hint" id="wallet-hint">Move USDT between the spot escrow and perp collateral. The bridge completes asynchronously.</div>
+            <div class="table-wrap">
+              <table class="tape compact">
+                <thead><tr><th>Transfer</th><th>Dir</th><th class="num">Amount</th><th>State</th></tr></thead>
+                <tbody id="wallet-transfers-body"></tbody>
+              </table>
+            </div>
+            <div class="subhead">Perp positions</div>
+            <div class="table-wrap">
+              <table class="tape compact">
+                <thead><tr><th>Inst</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Margin</th><th class="num">uPnL</th><th class="num">Liq</th></tr></thead>
+                <tbody id="wallet-positions-body"></tbody>
+              </table>
+            </div>
+          </details>
         </section>
       </div>
 

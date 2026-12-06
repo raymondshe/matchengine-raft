@@ -1634,6 +1634,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
+name = "matchengine-ledger"
+version = "0.0.16"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "blake3",
+ "clap",
+ "crc32fast",
+ "futures",
+ "matchengine-raft",
+ "openraft",
+ "openraft-legacy",
+ "openraft-rt",
+ "openraft-rt-tokio",
+ "postcard",
+ "prost",
+ "protoc-bin-vendored",
+ "reqwest",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "matchengine-perp-ledger"
 version = "0.0.16"
 dependencies = [
@@ -1645,6 +1678,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "futures",
+ "matchengine-ledger",
  "matchengine-raft",
  "openraft",
  "openraft-legacy",

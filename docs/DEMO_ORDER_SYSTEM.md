@@ -561,6 +561,9 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/api/backends` | Both product backends, with `perpetual: null` for Spot-only |
 | `GET` | `/demo/api/state?product=` | Active product's symbol, book, orders, stops, event window, node/leader |
 | `GET` | `/demo/api/assets?target=&user_id=` | Ledger-backed `{asset, free, locked}` balances; falls back to the first ledger-enabled target (`source_target`) while `enforced` reports the selected symbol |
+| `POST` | `/demo/api/wallet/transfer` | Create a durable spot↔perp collateral transfer (`deposit`/`withdraw`, perp target); requires `X-Demo-Action` |
+| `GET` | `/demo/api/wallet/transfers?target=&user_id=&limit=` | Recent bridge transfers for one user, newest first |
+| `GET` | `/demo/api/perp/positions?target=&user_id=` | Current perp positions for one user |
 | `GET` | `/demo/api/book?product=` | Active product's complete resting book and full depth (debug, manual) |
 | `GET` | `/demo/api/events?product=` | Active product's leader-aware event page (`after_log_index`, `after_ordinal`, `limit`) |
 | `POST` | `/demo/api/orders` | Place one order; body `product` selects the backend; `202` with `intent_id` when the engine outcome is unknown |
@@ -576,6 +579,12 @@ demo listener independently of the engine HTTP API.
 `POST /demo/api/write` is deliberately not part of the first UI. If added, it must accept the same
 validated/typed requests and remain behind the write header; it is useful for demos of
 `ConfigureSymbol`, `Batch` and `PurgeExpired`.
+
+The Trade tab's **Collateral wallet** panel uses the three wallet/position routes above. A
+transfer returns immediately as `pending`; the `perp-bridge` worker completes it asynchronously and
+the panel polls until `complete` or `failed`. The V1 stack is launched by
+[`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
+[`docs/PERPETUAL_MVP.md`](PERPETUAL_MVP.md).
 
 ### 7.2 State endpoint
 

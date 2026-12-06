@@ -89,11 +89,12 @@ Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLE
 Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 Bare-metal 3-node ledger-vs-engine Raft comparison: `docs/RAFT_3NODE_COMPARISON.md`.
 Perpetual/position-management design: `docs/PERPETUAL_DESIGN.md` (#46); D1 is decided
-(separate perp ledger + bridge) and D11 is decided (user-range sharding); D2–D10 and D12–D21 are
-the policy gate. #46e/#46d foundation work proceeds while D2/D4/D6/D8 are signed off; #46f waits.
+(separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range sharding and D18 is
+the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. #46f waits for
+D4/D6/D8.
 
 **Perpetual baseline (2026-12-06).** The perpetual layer is now the **top build priority**. The
-foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v3):
+foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v6):
 instruments, USDT collateral accounts/holds, idempotent bridge credit/debit, perp intents/outbox,
 ordered `ApplyPerpEvents`, mark checkpoints, snapshots and gRPC. The #46d position/margin core is
 landed: isolated position margin moved from order holds, entry/realized/unrealized PnL, partial
@@ -104,11 +105,13 @@ reserves perp margin, binds/cancels the engine sequence, and exposes the perp ac
 mark/risk in `/demo/api/state`. The control plane renders the perp target fields and validates
 `requireLedger` per product. The perp dispatcher and ingestor vertical slice is also landed:
 `perp-dispatcher` is the sole engine writer, `perp-ingestor` applies ordered fills, and the BFF
-returns durable pending intents by default. The #46e dispatcher/ingestor hardening is partly landed:
-replicated outbox leases, per-target engine-batch coalescing, a multi-target ingestor process and a
-1,000-target claim/bind/cursor test. Remaining #46e work is perp amend, mark-based TP/SL decisions and
-the D21 sequence→cell router. Funding/liquidation remains decision-gated by D2/D4/D6/D8; D20/D21 are
-recorded recommendations.
+returns durable pending intents by default. The #46e dispatcher/ingestor hardening is landed:
+replicated outbox leases, per-target engine-batch coalescing, a multi-target ingestor process, perp
+amend, mark-based TP/SL decisions, the D21 sequence→cell router/cross-cell postings, the collateral
+bridge worker and 1,000-target claim/bind/cursor evidence. The live mark-trigger worker lands with
+the #46c mark service.
+Funding/liquidation remains decision-gated by D4/D6/D8; D2 is isolated v1, D20 remains a recorded recommendation and
+D21 is implemented.
 
 **Working order.** The platform is the base; **perpetual markets lead the queue**. The ranked
 queue starts with the perpetual critical path, then the existing lab/production queue. Perpetual
@@ -135,26 +138,24 @@ gates: they stay in the queue but do not count as progress in this lab.
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
-| 1 | #46e | #46 | P1 | Perp/Data | Perp dispatcher + ingestor hardening | in progress (leases/coalescing/multi-target landed) | yes | `perp-dispatcher` is the sole engine writer and claims replicated leases; it coalesces a page per target into one engine `Batch` and one ledger `Batch`. `PerpIngestorSet` runs many targets in one process. 1,000-target claim/bind/cursor evidence is in `target_scale.rs`. Remaining: amend/TP-SL and the D21 router. |
-| 2 | #46b | #46 | P1 | Perp/Data | Spot escrow + collateral bridge worker | in progress (perp half) | yes | Idempotent `transfer_id`, escrow-vs-liability reconciliation, stuck-transfer alert. Done when spot→perp→spot is exactly-once across restart and the spot ledger version is untouched. |
-| 3 | #46c | #46 | P1 | Perp/Risk | Instrument/target registry + index/mark service | open | partial | Three-reference live mark at 1–3 s, deviation/price band, optional `SetMarkCheckpoint`; normal placements/fills carry no mark. External oracle sources are lab-limited. |
-| 4 | #46f | #46 | P1 | Perp/Risk | Funding + liquidation/insurance/ADL | blocked on D2/D4/D6/D8 | partial | Incremental partial-first liquidation, bankruptcy price, grouped insurance pools, ADL ranked by leveraged PnL, `decision_id` replay; mass-liquidation drill. |
-| 5 | #46g | #46 | P1 | Perp/Product | Perp UI, wallet transfer, control plane, evidence | in progress (BFF) | partial | BFF dual-ledger landed. Remaining: perp ticket/positions/PnL/funding/risk/ADL UI, spot↔perp transfer, `PerpLedgerService`/oracle/bridge CRDs, scale/chaos/compliance. |
-| 6 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
-| 7 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
-| 8 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
-| 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
-| 10 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
-| 11 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
-| 12 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 13 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 14 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
+| 1 | #46c | #46 | P1 | Perp/Risk | Instrument/target registry + index/mark service | open | partial | Three-reference live mark at 1–3 s, deviation/price band, optional `SetMarkCheckpoint`; normal placements/fills carry no mark. External oracle sources are lab-limited. |
+| 2 | #46f | #46 | P1 | Perp/Risk | Funding + liquidation/insurance/ADL | blocked on D4/D6/D8 | partial | Incremental partial-first liquidation, bankruptcy price, grouped insurance pools, ADL ranked by leveraged PnL, `decision_id` replay; mass-liquidation drill. |
+| 3 | #46g | #46 | P1 | Perp/Product | Perp UI, wallet transfer, control plane, evidence | in progress (BFF) | partial | V1 MVP landed: one-command spot-ledger + perp-ledger + engine + dispatcher + ingestor + bridge + demo desk (`scripts/demo-perp-mvp.sh`), plus the React trading terminal's PERP ticket (leverage, market/limit, reduce-only), collateral wallet and positions tab. Remaining: mark-based PnL, funding/risk/ADL panels, `PerpLedgerService`/oracle/bridge CRDs, scale/chaos/compliance. |
+| 4 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
+| 5 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
+| 6 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
+| 7 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
+| 8 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
+| 9 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
+| 10 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 11 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
+| 12 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
 
 After the perpetual lane, the next lab-verifiable pieces are **#14c, #20b, #13b, #37b, #39b,
 #39d, #43b, #18b**, then the measured ledger follow-ups **#41a, #41e**; #41a/#41e still gate
 large-state runs, and #39e is the small same-host redirect fix from the same comparison.
-#46d is done and its row has left the ranked queue. Perpetual execution order: **#46e hardening →
-#46b → #46c → #46f → #46g**. #46f is blocked until D2/D4/D6/D8 are signed off, and #46c's
+#46d and #46e are done and their rows have left the ranked queue. Perpetual execution order:
+**#46b → #46c → #46f → #46g**. #46f is blocked until D4/D6/D8 are signed off, and #46c's
 external-oracle evidence is lab-limited. Re-rank after each round; the full backlog is below.
 
 **Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45c/#43a/#45d/#38a/#40a (P1),
@@ -213,15 +214,18 @@ optional umbrellas.
 - **#45g (done 2026-12-06)** — Amend confirm/ingest ordering: `ConfirmAmend` is now idempotent (the ingestor and dispatcher may both confirm one amend) and an `Amended` event only confirms a *matching* pending amend. If the dispatcher/BFF already confirmed that amend or a later one, the event is treated as already applied; an engine identity change is still bound. A rapid amend burst therefore advances the cursor without `amend_mismatch` or a close-only gate. Tests cover rapid same-sequence reductions, a newer confirmed reprice with a delayed bind, and duplicate confirm; target close-only is asserted false and the cursor advances.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46e's vertical slice is
-landed; #46f waits for D2/D4/D6/D8; #46c's external-oracle evidence is lab-limited.
-- **#46a (in progress, design; D1 and D11 decided)** — D1 is settled: separate perp ledger + bridge. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D2–D10 and D12–D21: isolated vs cross margin, one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), event routing/cross-cell fills (D21), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, bridge, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
-- **#46b (in progress, perp half)** — Perp ledger service foundation and collateral bridge: the foundation is implemented in [`perp_ledger/`](./perp_ledger/README.md) as `matchengine-perp-ledger` (own Raft type config, wire/snapshot v3, gRPC `perp-ledger` binary, instruments, USDT collateral accounts/holds, idempotent `CreditCollateral`/`DebitCollateral`, perp intents/outbox, ordered `ApplyPerpEvents`, the #46d position/margin core, mark checkpoints, snapshot/restart and e2e tests). The BFF perp target path is also wired. Remaining: spot perp-escrow account/transfer primitive and bridge worker/reconciliation. Done when spot→perp→spot round trips are exactly-once across restart and the spot ledger version is untouched.
+Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46b, #46d and #46e are
+landed; #46f waits for D4/D6/D8; #46c's external-oracle evidence is lab-limited.
+- **#46a (in progress, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
+- **#46b (done 2026-12-06)** — Perp ledger foundation and collateral bridge: `perp_ledger/` (wire/snapshot v6) implements instruments, USDT collateral accounts/holds, idempotent `CreditCollateral`/`DebitCollateral`, perp intents/outbox, ordered `ApplyPerpEvents`, the #46d position/margin core, mark checkpoints, snapshots/restart and e2e tests. The bridge half is landed: a durable replicated `BridgeTransfer` table (direction, stage, reason, timestamps), `perp-bridge` worker/CLI, reserved spot escrow user, spot `Withdraw`/`Deposit` two-step legs using a namespaced external ref (high bit), idempotent crash recovery, spot-escrow vs perp-liability reconciliation, pending/failed/stuck reporting, and a replicated backing gate that rejects new non-reduce-only risk with `bridge_not_backed`. Evidence: `perp_bridge.rs` proves spot→perp→spot exactly-once, crash after each spot leg, duplicate-safe completion, failed over-sized withdrawal, snapshot/restart and the under-backed risk gate. The spot ledger image/wire/snapshot is untouched.
 - **#46c (open)** — Instrument/target registry plus index/mark-price service: replicated `InstrumentSpec`, perp target mapping, multi-source index aggregation, a three-reference mark median (basis EMA, funding-time basis, contract reference) with a deviation/staleness guard, 1–3 s live cadence, price bands on orders, sharded symbol loops. The live mark stays **off-ledger**: normal placements/fills carry no mark, only `StartLiquidation` carries the mark/`position_seq` it used, with an optional coarse `SetMarkCheckpoint`. Done when a bad target/mark/price band is rejected before Raft, the published Binance/OKX/Bybit mark and funding examples reproduce to the documented precision, and normal trading writes zero mark bytes.
 - **#46d (done 2026-12-06)** — Position/margin core: isolated margin moves from the order hold into the position and is released proportionally on partial close; entry/realized/unrealized PnL, full-close/flip, liquidation price from the maintenance tier, a separate long/short per-instrument liquidation index with nearest-first candidates, price-weighted cumulative funding (`BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, deterministic user cursor, `chunk_id` idempotence, stale-epoch rejection, delta-only accrual, funding account), grouped insurance-pool registration and incremental open interest/position counts. Evidence: deterministic replay reproduces the state hash; `cargo bench --bench positions` on 1M positions measured 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk and a 128-byte position record (~122 MiB raw per 1M). Remaining follow-ups belong to #46f (bankruptcy price, ADL execution, insurance depletion).
-- **#46e (in progress; leases/coalescing/multi-target landed)** — Perp order path and fill ingestion: `PlacePerpIntent`/cancel, pre-trade margin, bind/reject, `perp-dispatcher` as sole engine writer, `perp-ingestor` applying ordered fills, the BFF ledger-only default, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing (one engine `Batch` + one ledger `Batch` per target page), rejected-cancel lifecycle handling, and `PerpIngestorSet` (one process for many targets) are landed. The pipeline test runs place→fill→position and a two-target/two-engine dispatcher+ingestor test runs one process for both. `target_scale.rs` claims/binds 1,000 targets and advances 1,000 cursors. Remaining: perp amend, the `TriggerPerpConditional`/decision log (mark-based TP/SL), the D21 sequence→cell router/cross-cell protocol, and stale-decision rejection via `position_seq`/`order_seq`.
-- **#46f (open, blocked on D2/D4/D6/D8)** — Funding and liquidation: funding interval/premium/cap with `8/N` normalization and bounded/resumable settlement; per-instrument mark-price liquidation, `decision_id` idempotency/replay, a per-cell liquidation budget, **incremental partial-first** IOC orders, bankruptcy-price accounting, grouped insurance pools, ADL ranked by leveraged PnL and a socialized-loss/backstop fallback. Done when a mass-mark-crash drill (10k–100k liquidatable positions) and an insurance-depletion drill have a deterministic, balanced outcome.
-- **#46g (in progress, BFF dual-ledger)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel, perp account/positions/mark in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. Remaining: perp dispatcher/ingestor, TP/SL decisions, spot↔perp wallet transfer, user-range shard routing, perp ticket/positions/PnL/funding/liquidation/ADL UI, public risk streams, portfolio-margin gap/D19, PerpLedgerService/oracle/bridge CRDs, rollout/runbooks, load/chaos and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
+- **Later margin phases (TODO)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
+  are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
+  are proven. Do not add cross-margin fields to the v1 wire/snapshot.
+- **#46e (done)** — Perp order path and fill ingestion: `PlacePerpIntent`/cancel/amend, pre-trade margin, bind/reject, `perp-dispatcher` as sole engine writer, `perp-ingestor` applying ordered fills, the BFF ledger-only default, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing (one engine `Batch` + one ledger `Batch` per target page), rejected-cancel lifecycle handling, `PerpIngestorSet` (one process for many targets), `PlacePerpConditional`/`CancelPerpConditional` with the `TriggerPerpConditional` decision log (snapshot/wire v5), and the D21 sequence→cell router with cross-cell postings. An accepted amend is confirmed by the ingestor's replicated `Amended` event, so a fill ordered before that event still applies old terms. The pipeline test runs place→fill→position, amend→engine→ingestor→confirm and a mark-triggered TP/SL through the dispatcher; a two-target/two-engine test runs one process for both; `perp_router.rs` splits a cross-cell fill, skips duplicate postings and moves unbound targets close-only. `target_scale.rs` claims/binds 1,000 targets and advances 1,000 cursors. The live mark-trigger worker runs with the #46c mark service.
+- **#46f (open, blocked on D4/D6/D8)** — Funding and liquidation: funding interval/premium/cap with `8/N` normalization and bounded/resumable settlement; per-instrument mark-price liquidation, `decision_id` idempotency/replay, a per-cell liquidation budget, **incremental partial-first** IOC orders, bankruptcy-price accounting, grouped insurance pools, ADL ranked by leveraged PnL and a socialized-loss/backstop fallback. Done when a mass-mark-crash drill (10k–100k liquidatable positions) and an insurance-depletion drill have a deterministic, balanced outcome.
+- **#46g (in progress, BFF dual-ledger)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, perp account/positions/mark in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. Remaining: user-range shard routing, perp ticket/PnL/funding/liquidation/ADL UI with conditional-order entry, public risk streams, portfolio-margin gap/D19, PerpLedgerService/oracle/bridge CRDs, rollout/runbooks, load/chaos and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
 
 **#43 — ledger scale and storage (P1)**
 - **#43a (open, immediate)** — Terminal-order retention cap with a snapshot-version migration. Done when open/terminal counts are bounded and restart preserves state.
@@ -361,7 +365,63 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   perpetual critical path: #46e dispatcher/ingestor, #46d position/margin core, #46b spot
   escrow/bridge, #46c index/mark, #46f funding/liquidation, #46g perp product/control plane. The
   spot/ledger platform queue follows. Foundation and BFF dual-ledger work are landed; #46f stays
-  gated by D2/D4/D6/D8.
+  gated by D4/D6/D8.
+- **2026-12-06 — perpetual trading terminal.** The React terminal now selects a
+  `product: "perpetual"` target as a real perp UI: `PERP`/isolated header, 1–20x
+  leverage, base-volume limit/market orders, reduce-only, a collateral wallet
+  with deposit/withdraw and transfer states, a positions tab (size/entry/
+  mark/margin/liq/uPnL), and pending-intent polling through
+  `/demo/api/orders/{id}`. `vite.config.ts` accepts local upstream overrides; the
+  MVP script starts a market-data WebSocket service so the terminal can run
+  against the local stack. A pre-configuration symbol-0 reset snapshot is now
+  ignored by the market-data feed instead of quarantining the symbol.
+- **2026-12-06 — V1 order placing path.** Completed the demo order path: perp
+  market orders now carry a reference price for the hold while the engine order
+  has no price; the ticket has a Reduce-only toggle that closes/reduces without
+  reserving new initial margin and refuses a flip; quote-volume perp tickets are
+  rejected with a clear error (base volume only); stop/iceberg shapes are
+  rejected before the dispatcher. The MVP smoke now covers limit buy/sell,
+  market fill and a reduce-only flat close end to end.
+- **2026-12-06 — perpetual V1 MVP.** Added `scripts/demo-perp-mvp.sh` and
+  `docs/PERPETUAL_MVP.md`: one command starts the spot ledger, perp ledger, BTC/USDT
+  engine, perp dispatcher, ingestor, bridge worker and demo BFF. `MVP_SMOKE=1` drives
+  the real APIs through spot funding → bridge deposit → resting/crossing perp orders →
+  positions → bridge withdrawal. The BFF now exposes `/demo/api/wallet/transfer`,
+  `/demo/api/wallet/transfers` and `/demo/api/perp/positions`; the order desk has a
+  collateral wallet and perp positions panel. Added `perp-cli` for idempotent demo
+  instrument configuration and account/position reads. Also fixed bridge transfer JSON
+  reads to carry the u128 transfer id as a string (browser-safe).
+- **2026-12-06 — spot escrow + collateral bridge worker (#46b).** Added a replicated
+  `BridgeTransfer` table to the perp ledger (snapshot/wire v6): direction, staged progress,
+  failure reason, timestamps and a pending index. `perp-bridge` runs the worker and an admin CLI
+  (`deposit`/`withdraw`/`status`/`list`/`reconcile`); the spot side uses the existing
+  `Withdraw`/`Deposit` commands against a reserved escrow user, with bridge external refs
+  namespaced under the high bit so the spot ledger image/version is untouched. Every leg is
+  idempotent (`DuplicateExternalRef` and repeated perp credit/debit are success), so a crash
+  between the two spot commands or before the perp credit resumes without double-moving funds.
+  Reconciliation records `spot_escrow`/`liability`/`backed`, logs stuck/failed transfers, and
+  gates new non-reduce-only placements/amends/conditional triggers with `bridge_not_backed`
+  until the escrow covers perp user collateral. `perp_bridge.rs` covers a full deposit/withdraw
+  round trip, crash recovery after each spot leg, duplicate completion, a failed over-sized
+  withdrawal and the under-backed risk gate.
+- **2026-12-06 — perp TP/SL decisions and D21 router (#46e).** Added mark-triggered
+  `PlacePerpConditional`/`CancelPerpConditional` with a per-instrument ordered trigger index,
+  bounded `TriggerPerpConditional` decisions carrying `mark_epoch`/`mark`/`position_seq`, stale
+  mark/position/not-crossed rejection, idempotent `decision_id` and a decision-driven outbox
+  submit. Added target close-only gates, an append-only sequence→cell binding log and
+  `ApplyPerpPostings` with a page-aligned cursor. `PerpRouter` consumes an engine stream once,
+  keeps same-cell fills atomic and splits cross-cell fills into one idempotent posting per cell;
+  its CLI is `perp-ingestor --cell id=ledger_addr`. Snapshot/wire bumped to v5. Tests cover
+  place/trigger/cancel, duplicate decisions, stale inputs, snapshot round-trip, a dispatcher TP/SL
+  e2e, a two-cell split with duplicate-posting skip, amend routing through the re-priced binding,
+  expired-cursor close-only and unbound close-only. The live mark-trigger worker waits for #46c.
+- **2026-12-06 — perp amend (#46e).** Added `AmendPerpIntent`/`ConfirmAmend`/`RejectAmend`, pending
+  amend state, hold delta reserve/release, snapshot/wire v4 and the BFF ledger-only amend route.
+  The dispatcher writes the engine amend and binds a re-priced sequence but deliberately leaves
+  confirmation to the ingestor's replicated `Amended` event; that preserves old terms for a fill
+  ordered before the event. Tests cover reserve/confirm/reject, event confirmation/sequence rebind,
+  a dispatcher→engine→ingestor amend pipeline and the BFF pending amend. The next #46e remainder is
+  TP/SL decisions and the D21 router.
 - **2026-12-06 — perp dispatcher/ingestor hardening (#46e).** Added replicated perp outbox leases
   (`ClaimOutbox`, snapshot/wire v3, lease owner/expiry/attempts, target-filtered claim pages,
   renewal and expiry tests). The dispatcher now claims a page, groups records by engine target,
@@ -397,13 +457,13 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `PlacePerpIntent`, binds/rejects the engine sequence, and exposes the perp account, positions,
   mark and USDT collateral in the existing state/assets APIs. The spot path is unchanged. An e2e
   test runs a real perp ledger and engine through the BFF. The perp dispatcher/ingestor, TP/SL
-  decisions, wallet transfer and control-plane renderer remain.
+  decisions, wallet transfer and control-plane renderer landed in later entries.
 - **2026-12-05 — perp ledger foundation.** `perp_ledger/` now boots a separate OpenRaft
   `matchengine-perp-ledger` with wire/snapshot v1 (superseded by v2 on 2026-12-06), instruments,
   USDT collateral accounts/holds,
   idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark
-  checkpoints, gRPC write/read, snapshots/restart and CI coverage. Funding, liquidation/ADL, the
-  dispatcher/ingestor, the spot escrow/bridge worker and the control-plane CRD remain.
+  checkpoints, gRPC write/read, snapshots/restart and CI coverage. Funding, liquidation/ADL and the control-plane CRD
+  remain; the dispatcher/ingestor and bridge landed in later entries.
 - **2026-12-05 — perpetual competitive review.** Binance, OKX, Bybit, Hyperliquid, dYdX and
   Deribit practices are recorded in [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md):
   three-reference mark with price bands, `8/N` funding intervals, incremental liquidation with a

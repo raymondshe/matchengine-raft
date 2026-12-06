@@ -16,6 +16,7 @@ blake3 = "1"
 crc32fast = "1.5.3"
 futures = "0.3.34"
 matchengine-raft = { path = "../match_engine" }
+matchengine-ledger = { path = "../ledger" }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 # Keep the runtime crates and the serde append response on the same release;
 # the 0.10.x sub-crates are not mix-and-match.

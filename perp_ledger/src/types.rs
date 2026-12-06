@@ -1,6 +1,6 @@
 //! Replicated perpetual-ledger commands, state views and wire types.
 //!
-//! This is the perp ledger's own schema (wire/snapshot v3). It deliberately
+//! This is the perp ledger's own schema (wire/snapshot v4). It deliberately
 //! shares the compact fixed-width style of the spot ledger: ids are integers,
 //! prices/quantities are 18-scale `Fixed`, and the Raft/gRPC envelope uses
 //! postcard.
@@ -9,7 +9,7 @@
 //! - instruments, margin tiers and funding notional;
 //! - perp collateral accounts/holds (USDT, perp ledger only);
 //! - idempotent bridge credit/debit by `transfer_id`;
-//! - perp order intents and a submit/cancel outbox;
+//! - perp order intents and a submit/cancel/amend outbox;
 //! - ordered engine events and the isolated margin/PnL lifecycle;
 //! - a long/short per-instrument liquidation index and risk views;
 //! - price-weighted funding state plus bounded funding sweeps;
@@ -53,6 +53,13 @@ impl OrderSide {
             Self::Sell => -1,
         }
     }
+
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Buy => Self::Sell,
+            Self::Sell => Self::Buy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +100,7 @@ impl OrderState {
 pub enum OutboxKind {
     Submit,
     Cancel,
+    Amend,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +315,168 @@ impl Position {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAmend {
+    pub new_price: Fixed,
+    pub new_volume: Fixed,
+    pub target_hold: Fixed,
+    pub previous_price: Fixed,
+    pub previous_volume: Fixed,
+    pub previous_hold: Fixed,
+    pub delta_hold: Fixed,
+    pub release_pending: Fixed,
+}
+
+/// A mark-price take-profit or stop-loss condition. Last-trade triggers stay in
+/// the engine as ordinary stop orders; this type is only the perp-layer
+/// decision path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TriggerKind {
+    TakeProfit,
+    StopLoss,
+}
+
+impl TriggerKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TakeProfit => "take_profit",
+            Self::StopLoss => "stop_loss",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TriggerSource {
+    /// The perp trigger service watches the live mark and submits a
+    /// `TriggerPerpConditional` decision.
+    Mark,
+    /// Last-trade triggering is an engine stop order and must use
+    /// `PlacePerpIntent` with a stop payload, not this ledger path.
+    Last,
+}
+
+impl TriggerSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mark => "mark",
+            Self::Last => "last",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConditionalState {
+    Pending,
+    Triggered,
+    Cancelled,
+}
+
+impl ConditionalState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Triggered => "triggered",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A durable mark-price TP/SL condition. The margin/fee hold is reserved at
+/// placement, so an accepted trigger cannot fail on collateral. The engine
+/// payload is supplied by the caller because only the gateway knows the full
+/// symbol/ticket shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConditionalOrder {
+    pub id: OrderId,
+    pub client_key: ClientKey,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub leverage: u32,
+    pub reduce_only: bool,
+    pub trigger_kind: TriggerKind,
+    pub trigger_price: Fixed,
+    pub trigger_source: TriggerSource,
+    pub hold_id: HoldId,
+    pub hold_asset: AssetId,
+    pub hold_amount: Fixed,
+    /// Set once the condition fires; the decision and the submitted order share
+    /// the conditional's order id.
+    pub decision_id: Option<DecisionId>,
+    pub engine_order: Order,
+    pub state: ConditionalState,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+/// The durable audit record of a mark-based trigger decision. `apply` stores
+/// the decision and never re-evaluates it against a later mark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub decision_id: DecisionId,
+    pub order_id: OrderId,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub trigger_kind: TriggerKind,
+    pub trigger_price: Fixed,
+    pub position_seq: u64,
+    pub mark_epoch: u64,
+    pub mark: Fixed,
+    pub reason: String,
+    pub evidence: String,
+    pub created_seq: u64,
+}
+
+/// Per-target close-only gate. A lost cross-cell posting or a stale routing
+/// table moves the target close-only until an operator reconciles it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetStatus {
+    pub target: TargetId,
+    pub close_only: bool,
+    pub reason: String,
+    pub updated_seq: u64,
+}
+
+/// A replicated sequence→cell binding recorded when the dispatcher binds an
+/// engine order. The D21 router reads this log to route each symbol stream
+/// once instead of fanning every page out to every cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterBinding {
+    pub target: TargetId,
+    pub engine_sequence: u64,
+    pub order_id: OrderId,
+    pub user: UserId,
+    pub cell: u32,
+    pub seq: u64,
+}
+
+/// One side of an engine event applied to a single cell. A same-cell fill uses
+/// `ApplyPerpEvents` atomically; a cross-cell fill is projected into one
+/// posting per cell with the local user's role, fee and open volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerpPosting {
+    pub event_id: EventId,
+    pub kind: PerpEventKind,
+    pub order_sequence: u64,
+    pub counterparty_sequence: Option<u64>,
+    pub previous_sequence: Option<u64>,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub notional: Fixed,
+    /// The fee charged to this cell's user (taker or maker side).
+    pub fee: Fixed,
+    pub role: PostingRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PostingRole {
+    Taker,
+    Maker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderIntent {
     pub id: OrderId,
     pub client_key: ClientKey,
@@ -323,8 +493,14 @@ pub struct OrderIntent {
     pub hold_amount: Fixed,
     pub state: OrderState,
     pub cancel_pending: bool,
+    pub pending_amend: Option<PendingAmend>,
     pub engine_id: Option<u64>,
     pub engine_sequence: Option<u64>,
+    /// Engine user cell that owns this order (D21 routing). One-cell
+    /// deployments use zero.
+    pub cell: u32,
+    /// Set when a mark-price conditional decision created this order.
+    pub decision_id: Option<DecisionId>,
     /// Complete engine payload for the idempotent outbox dispatcher.
     pub engine_order: Order,
     pub created_seq: u64,
@@ -363,6 +539,197 @@ pub struct TransferRecord {
     pub credit: bool,
 }
 
+/// Reserved high bit for spot `external_ref` values created by the bridge.
+/// Regular spot deposits/withdrawals use refs below this bit, so a bridge
+/// transfer cannot collide with an operator's external reference. Bridge
+/// transfer ids are limited to 127 bits.
+pub const BRIDGE_REF_NAMESPACE: u128 = 1 << 127;
+
+/// Map a bridge transfer id into the reserved spot external-ref namespace.
+pub const fn bridge_external_ref(transfer_id: u128) -> u128 {
+    BRIDGE_REF_NAMESPACE | transfer_id
+}
+
+/// Direction of one collateral-bridge transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeDirection {
+    /// Spot user -> spot escrow -> perp collateral.
+    Deposit,
+    /// Perp collateral -> spot escrow -> spot user.
+    Withdraw,
+}
+
+impl BridgeDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deposit => "deposit",
+            Self::Withdraw => "withdraw",
+        }
+    }
+}
+
+/// Durable progress of one bridge transfer. The spot leg is deliberately two
+/// commands (`Withdraw` then `Deposit`) so the existing spot ledger primitives
+/// keep their wire/snapshot version; the escrow account is a reserved user id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeState {
+    Pending,
+    /// Deposit: the spot user was debited into the external boundary.
+    /// Withdraw: the spot escrow was debited into the external boundary.
+    SpotSourceApplied,
+    /// Deposit: the external boundary was credited to the spot escrow.
+    /// Withdraw: the external boundary was credited to the spot user.
+    SpotDestinationApplied,
+    /// Withdraw only: the perp collateral debit was applied.
+    PerpApplied,
+    Complete,
+    Failed,
+}
+
+impl BridgeState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::SpotSourceApplied => "spot_source_applied",
+            Self::SpotDestinationApplied => "spot_destination_applied",
+            Self::PerpApplied => "perp_applied",
+            Self::Complete => "complete",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Failed)
+    }
+}
+
+/// The next legal state for a transfer. The order is direction-specific:
+/// deposits move spot first and credit perp last; withdrawals debit perp first
+/// and move spot last.
+pub const fn bridge_next(direction: BridgeDirection, state: BridgeState) -> Option<BridgeState> {
+    match (direction, state) {
+        (BridgeDirection::Deposit, BridgeState::Pending) => Some(BridgeState::SpotSourceApplied),
+        (BridgeDirection::Deposit, BridgeState::SpotSourceApplied) => {
+            Some(BridgeState::SpotDestinationApplied)
+        }
+        (BridgeDirection::Deposit, BridgeState::SpotDestinationApplied) => {
+            Some(BridgeState::Complete)
+        }
+        (BridgeDirection::Withdraw, BridgeState::Pending) => Some(BridgeState::PerpApplied),
+        (BridgeDirection::Withdraw, BridgeState::PerpApplied) => {
+            Some(BridgeState::SpotSourceApplied)
+        }
+        (BridgeDirection::Withdraw, BridgeState::SpotSourceApplied) => {
+            Some(BridgeState::SpotDestinationApplied)
+        }
+        (BridgeDirection::Withdraw, BridgeState::SpotDestinationApplied) => {
+            Some(BridgeState::Complete)
+        }
+        _ => None,
+    }
+}
+
+/// A replicated bridge transfer. `reason` is set only on failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeTransfer {
+    pub transfer_id: TransferId,
+    pub user: UserId,
+    pub asset: AssetId,
+    pub amount: Fixed,
+    pub direction: BridgeDirection,
+    pub state: BridgeState,
+    pub reason: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub updated_seq: u64,
+}
+
+impl BridgeTransfer {
+    pub const fn is_pending(&self) -> bool {
+        !self.state.is_terminal()
+    }
+}
+
+/// JSON read view for a bridge transfer. `TransferId` is a u128; JSON numbers
+/// above 2^53 lose precision in browsers and `serde_json::Value` cannot hold
+/// every u128, so reads carry the id as a decimal string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeTransferView {
+    pub transfer_id: String,
+    pub user: UserId,
+    pub asset: AssetId,
+    pub amount: Fixed,
+    pub direction: BridgeDirection,
+    pub state: BridgeState,
+    pub reason: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub updated_seq: u64,
+}
+
+impl From<&BridgeTransfer> for BridgeTransferView {
+    fn from(transfer: &BridgeTransfer) -> Self {
+        Self {
+            transfer_id: transfer.transfer_id.to_string(),
+            user: transfer.user,
+            asset: transfer.asset,
+            amount: transfer.amount,
+            direction: transfer.direction,
+            state: transfer.state,
+            reason: transfer.reason.clone(),
+            created_ms: transfer.created_ms,
+            updated_ms: transfer.updated_ms,
+            updated_seq: transfer.updated_seq,
+        }
+    }
+}
+
+impl BridgeTransferView {
+    pub fn into_transfer(self) -> Result<BridgeTransfer, String> {
+        Ok(BridgeTransfer {
+            transfer_id: self
+                .transfer_id
+                .parse()
+                .map_err(|error| format!("invalid bridge transfer id: {error}"))?,
+            user: self.user,
+            asset: self.asset,
+            amount: self.amount,
+            direction: self.direction,
+            state: self.state,
+            reason: self.reason,
+            created_ms: self.created_ms,
+            updated_ms: self.updated_ms,
+            updated_seq: self.updated_seq,
+        })
+    }
+}
+
+/// The bridge's last reconciliation observation for one collateral asset.
+/// `backed` is `spot_escrow >= liability`; equality is the quiescent target,
+/// but over-backing is safe while a deposit is in flight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeBacking {
+    pub asset: AssetId,
+    pub spot_escrow: Fixed,
+    pub liability: Fixed,
+    pub backed: bool,
+    pub reason: String,
+    pub updated_ms: u64,
+    pub updated_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeStats {
+    pub total: u64,
+    pub pending: u64,
+    pub complete: u64,
+    pub failed: u64,
+    pub pending_amount: Fixed,
+    pub oldest_pending_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PerpEventKind {
     Fill,
@@ -382,6 +749,8 @@ pub struct PerpEvent {
     pub kind: PerpEventKind,
     pub order_sequence: u64,
     pub counterparty_sequence: Option<u64>,
+    /// The identity before an `Amended` event; `None` for other kinds.
+    pub previous_sequence: Option<u64>,
     pub side: OrderSide,
     pub price: Fixed,
     pub volume: Fixed,
@@ -429,12 +798,87 @@ pub enum PerpCommand {
     CancelPerpIntent {
         order_id: OrderId,
     },
+    /// Replace price/open volume and adjust the isolated-margin hold. The
+    /// engine write is performed by the dispatcher; the ingestor confirms the
+    /// pending terms when the replicated `Amended` event arrives.
+    AmendPerpIntent {
+        order_id: OrderId,
+        new_price: Fixed,
+        new_volume: Fixed,
+        new_hold_amount: Fixed,
+    },
+    /// Create a durable mark-price TP/SL conditional. The initial-margin/fee
+    /// hold is reserved now. `trigger_source = Last` is rejected because a
+    /// last-trade stop belongs in the engine log as a normal perp intent.
+    PlacePerpConditional {
+        order_id: OrderId,
+        client_key: ClientKey,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        leverage: u32,
+        reduce_only: bool,
+        trigger_kind: TriggerKind,
+        trigger_price: Fixed,
+        trigger_source: TriggerSource,
+        engine_order: Order,
+    },
+    CancelPerpConditional {
+        order_id: OrderId,
+    },
+    /// Log a mark-price TP/SL decision and create the order/submit-outbox
+    /// record in the same apply. The carried mark/sequence make a stale
+    /// decision rejectable without reading a live mark.
+    TriggerPerpConditional {
+        decision_id: DecisionId,
+        order_id: OrderId,
+        trigger_kind: TriggerKind,
+        position_seq: u64,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: String,
+        evidence: String,
+    },
+    /// Move a target close-only (a lost cross-cell posting) or clear the gate
+    /// after reconciliation.
+    SetTargetStatus {
+        target: TargetId,
+        close_only: bool,
+        reason: String,
+    },
+    /// Apply one cell's side of routed engine events. Each posting carries its
+    /// own fee and idempotency key; a cross-cell fill appears once in each cell.
+    ApplyPerpPostings {
+        target: TargetId,
+        engine_id: u64,
+        /// Highest engine event routed in this page. Every owning cell advances
+        /// here even when it has no local posting, so the router has one
+        /// page-aligned cursor per target.
+        cursor: EventId,
+        postings: Vec<PerpPosting>,
+    },
     BindPerpOrder {
         order_id: OrderId,
         engine_id: u64,
         engine_sequence: u64,
+        /// Engine user cell that owns the bound order; zero in one-cell mode.
+        cell: u32,
     },
     RejectPerpOrder {
+        order_id: OrderId,
+    },
+    ConfirmAmend {
+        order_id: OrderId,
+    },
+    RejectAmend {
+        order_id: OrderId,
+    },
+    /// The dispatcher accepted the engine amend response. This only closes the
+    /// engine-write outbox record; the pending amend terms stay unconfirmed
+    /// until the ingestor applies the replicated `Amended` event.
+    AckAmendDispatch {
         order_id: OrderId,
     },
     CancelPerpOrder {
@@ -488,6 +932,39 @@ pub enum PerpCommand {
         limit: u32,
         targets: Vec<TargetId>,
     },
+    /// Create the replicated bridge transfer record. Idempotent by
+    /// `transfer_id`; a different payload under the same id conflicts.
+    BeginBridgeTransfer {
+        transfer_id: TransferId,
+        user: UserId,
+        asset: AssetId,
+        amount: Fixed,
+        direction: BridgeDirection,
+        now_ms: u64,
+    },
+    /// Advance a bridge transfer to its next legal state. Repeating the current
+    /// state is idempotent.
+    AdvanceBridgeTransfer {
+        transfer_id: TransferId,
+        to: BridgeState,
+        now_ms: u64,
+    },
+    /// Mark a transfer failed (fatal spot/perp rejection). Complete transfers
+    /// cannot be failed.
+    FailBridgeTransfer {
+        transfer_id: TransferId,
+        reason: String,
+        now_ms: u64,
+    },
+    /// Record the bridge reconciliation observation and gate new risk when the
+    /// spot escrow does not cover perp user collateral.
+    SetBridgeBacking {
+        asset: AssetId,
+        spot_escrow: Fixed,
+        liability: Fixed,
+        reason: String,
+        now_ms: u64,
+    },
     /// One Raft entry can carry several commands, preserving per-command
     /// sequences/responses.
     Batch {
@@ -507,10 +984,21 @@ pub enum PerpErrorCode {
     InvalidOrder,
     DuplicateClientKey,
     TransferConflict,
+    AmendPending,
+    NoPendingAmend,
     StaleMark,
     StaleFunding,
+    UnknownConditional,
+    TriggerNotCrossed,
+    StalePosition,
+    TriggerSourceUnsupported,
+    TargetClosed,
+    DecisionConflict,
     PositionLimit,
     InvalidBatch,
+    UnknownBridgeTransfer,
+    InvalidBridgeTransition,
+    BridgeNotBacked,
 }
 
 impl PerpErrorCode {
@@ -526,10 +1014,21 @@ impl PerpErrorCode {
             Self::InvalidOrder => "invalid_order",
             Self::DuplicateClientKey => "duplicate_client_key",
             Self::TransferConflict => "transfer_conflict",
+            Self::AmendPending => "amend_pending",
+            Self::NoPendingAmend => "no_pending_amend",
             Self::StaleMark => "stale_mark",
             Self::StaleFunding => "stale_funding",
+            Self::UnknownConditional => "unknown_conditional",
+            Self::TriggerNotCrossed => "trigger_not_crossed",
+            Self::StalePosition => "stale_position",
+            Self::TriggerSourceUnsupported => "trigger_source_unsupported",
+            Self::TargetClosed => "target_closed",
+            Self::DecisionConflict => "decision_conflict",
             Self::PositionLimit => "position_limit",
             Self::InvalidBatch => "invalid_batch",
+            Self::UnknownBridgeTransfer => "unknown_bridge_transfer",
+            Self::InvalidBridgeTransition => "invalid_bridge_transition",
+            Self::BridgeNotBacked => "bridge_not_backed",
         }
     }
 }
@@ -571,6 +1070,38 @@ pub enum PerpOutcome {
         done: bool,
     },
     OutboxClaimed,
+    Conditional {
+        order_id: OrderId,
+        hold_id: HoldId,
+        state: ConditionalState,
+        available: Fixed,
+        held: Fixed,
+    },
+    Triggered {
+        decision_id: DecisionId,
+        order_id: OrderId,
+        state: OrderState,
+        available: Fixed,
+        held: Fixed,
+    },
+    PostingsIngested {
+        applied: u32,
+        skipped: u32,
+        cursor: EventId,
+    },
+    TargetStatus {
+        target: TargetId,
+        close_only: bool,
+    },
+    BridgeTransfer {
+        transfer_id: TransferId,
+        direction: BridgeDirection,
+        state: BridgeState,
+    },
+    BridgeBacking {
+        asset: AssetId,
+        backed: bool,
+    },
     Rejected {
         code: PerpErrorCode,
     },
@@ -609,6 +1140,12 @@ impl PerpResponse {
                 | PerpOutcome::MarkCheckpoint { .. }
                 | PerpOutcome::Funding { .. }
                 | PerpOutcome::OutboxClaimed
+                | PerpOutcome::Conditional { .. }
+                | PerpOutcome::Triggered { .. }
+                | PerpOutcome::PostingsIngested { .. }
+                | PerpOutcome::TargetStatus { .. }
+                | PerpOutcome::BridgeTransfer { .. }
+                | PerpOutcome::BridgeBacking { .. }
                 | PerpOutcome::Batch { .. }
         )
     }
@@ -628,6 +1165,7 @@ pub struct OrderView {
     pub order: OrderIntent,
     pub submit: OutboxState,
     pub cancel: Option<OutboxState>,
+    pub amend: Option<OutboxState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,10 +1181,16 @@ pub struct PerpStats {
     pub instruments: u64,
     pub positions: u64,
     pub orders: u64,
+    pub conditional_orders: u64,
+    pub decisions: u64,
+    pub bindings: u64,
     pub pending_outbox: u64,
     pub outbox_leases: u64,
     pub funding_sweeps: u64,
     pub insurance_pools: u64,
+    pub bridge_pending: u64,
+    pub bridge_complete: u64,
+    pub bridge_failed: u64,
     pub seq: u64,
 }
 
@@ -683,12 +1227,50 @@ impl std::fmt::Display for PerpCommand {
                 ..
             } => write!(f, "place_perp({order_id},{user},{instrument})"),
             Self::CancelPerpIntent { order_id } => write!(f, "cancel_perp({order_id})"),
+            Self::AmendPerpIntent {
+                order_id,
+                new_price,
+                new_volume,
+                ..
+            } => write!(f, "amend_perp({order_id},{new_price},{new_volume})"),
+            Self::PlacePerpConditional {
+                order_id,
+                trigger_kind,
+                trigger_price,
+                ..
+            } => write!(
+                f,
+                "place_perp_conditional({order_id},{},{trigger_price})",
+                trigger_kind.as_str()
+            ),
+            Self::CancelPerpConditional { order_id } => {
+                write!(f, "cancel_perp_conditional({order_id})")
+            }
+            Self::TriggerPerpConditional {
+                decision_id,
+                order_id,
+                mark,
+                ..
+            } => write!(
+                f,
+                "trigger_perp_conditional({decision_id},{order_id},{mark})"
+            ),
+            Self::SetTargetStatus {
+                target, close_only, ..
+            } => write!(f, "set_target_status({target},{close_only})"),
+            Self::ApplyPerpPostings {
+                target, postings, ..
+            } => write!(f, "apply_perp_postings({target},{})", postings.len()),
             Self::BindPerpOrder {
                 order_id,
                 engine_sequence,
+                cell,
                 ..
-            } => write!(f, "bind_perp({order_id},{engine_sequence})"),
+            } => write!(f, "bind_perp({order_id},{engine_sequence},{cell})"),
             Self::RejectPerpOrder { order_id } => write!(f, "reject_perp({order_id})"),
+            Self::ConfirmAmend { order_id } => write!(f, "confirm_amend({order_id})"),
+            Self::RejectAmend { order_id } => write!(f, "reject_amend({order_id})"),
+            Self::AckAmendDispatch { order_id } => write!(f, "ack_amend_dispatch({order_id})"),
             Self::CancelPerpOrder { order_id } => write!(f, "cancel_perp_order({order_id})"),
             Self::ExpirePerpOrder { order_id } => write!(f, "expire_perp({order_id})"),
             Self::ApplyPerpEvents { target, events, .. } => {
@@ -733,7 +1315,51 @@ impl std::fmt::Display for PerpCommand {
                     targets.len()
                 )
             }
+            Self::BeginBridgeTransfer {
+                transfer_id,
+                direction,
+                ..
+            } => write!(
+                f,
+                "begin_bridge_transfer({transfer_id},{})",
+                direction.as_str()
+            ),
+            Self::AdvanceBridgeTransfer {
+                transfer_id, to, ..
+            } => write!(f, "advance_bridge_transfer({transfer_id},{})", to.as_str()),
+            Self::FailBridgeTransfer { transfer_id, .. } => {
+                write!(f, "fail_bridge_transfer({transfer_id})")
+            }
+            Self::SetBridgeBacking { asset, .. } => {
+                write!(f, "set_bridge_backing(asset={asset})")
+            }
             Self::Batch { commands } => write!(f, "batch({})", commands.len()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_transfer_view_keeps_large_ids_as_strings() {
+        let transfer = BridgeTransfer {
+            transfer_id: u128::MAX >> 1,
+            user: 7,
+            asset: 2,
+            amount: Fixed::from_units(10),
+            direction: BridgeDirection::Deposit,
+            state: BridgeState::SpotSourceApplied,
+            reason: String::new(),
+            created_ms: 1,
+            updated_ms: 2,
+            updated_seq: 3,
+        };
+        let view = BridgeTransferView::from(&transfer);
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json["transfer_id"].is_string());
+        let decoded: BridgeTransferView = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.into_transfer().unwrap(), transfer);
     }
 }

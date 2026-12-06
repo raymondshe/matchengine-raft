@@ -41,12 +41,14 @@ use matchengine_raft::order_book::VolumeUnit;
 use openraft::async_runtime::WatchReceiver;
 
 use crate::freeze::Product;
+use crate::state::AmendTicket;
 use crate::state::CancelTicket;
 use crate::state::DemoApp;
 use crate::state::OrderEntryMode;
 use crate::state::PlaceOutcome;
 use crate::state::PlaceTicket;
 use crate::state::TargetSpec;
+use crate::state::WalletTransferTicket;
 
 const ENGINE_ADDR: &str = "127.0.0.1:24996";
 const ENGINE_ID: u64 = 1;
@@ -133,6 +135,7 @@ fn ticket(client_order_id: &str) -> PlaceTicket {
         volume: Fixed::from_units(1),
         volume_unit: VolumeUnit::Base,
         post_only: false,
+        reduce_only: false,
         stop_price: None,
         display_volume: None,
         expiry_ms: None,
@@ -324,6 +327,56 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert!(assets.enforced);
     assert_eq!(assets.balances[0].locked, Fixed::from_units(10));
 
+    // The BFF creates a durable bridge transfer; the worker applies it later.
+    let transfer = app
+        .wallet_transfer(WalletTransferTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            direction: "deposit".to_string(),
+            amount: Fixed::from_units(25),
+            client_transfer_id: Some("bff-wallet-test".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(transfer.state, "pending");
+    let transfer_id: u128 = transfer.transfer_id.parse().unwrap();
+    let stored = perp.bridge_transfer(transfer_id).await.unwrap().unwrap();
+    assert_eq!(stored.user, 7);
+    assert_eq!(stored.amount, Fixed::from_units(25));
+    let transfers = app.wallet_transfers("btcusdt", 7, 16).await.unwrap();
+    assert!(
+        transfers
+            .iter()
+            .any(|item| item.transfer_id == transfer_id.to_string())
+    );
+
+    // Perp volume is base quantity; quote-volume tickets are rejected before
+    // the ledger or engine sees them.
+    let mut quote_ticket = ticket("perp-quote-volume");
+    quote_ticket.volume_unit = VolumeUnit::Quote;
+    let error = match app.place(quote_ticket).await {
+        Ok(_) => panic!("quote-volume perp order should be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, "bad_request");
+    assert!(error.message.contains("base volume"), "{}", error.message);
+
+    let mut stop_ticket = ticket("perp-stop");
+    stop_ticket.stop_price = Some(Fixed::from_units(90));
+    let error = match app.place(stop_ticket).await {
+        Ok(_) => panic!("perp stop order should be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.message.contains("stop orders"), "{}", error.message);
+
+    let mut iceberg_ticket = ticket("perp-iceberg");
+    iceberg_ticket.display_volume = Some(Fixed::from_units(1));
+    let error = match app.place(iceberg_ticket).await {
+        Ok(_) => panic!("perp iceberg order should be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.message.contains("iceberg"), "{}", error.message);
+
     let cancel = app
         .cancel(CancelTicket {
             user_id: 7,
@@ -340,6 +393,62 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert!(view.order.state.is_terminal());
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+
+    // Amend path: the BFF reserves the delta and returns a durable pending
+    // amend; the dispatcher writes the engine amend. Confirmation waits for
+    // the replicated Amended event, which is covered by the perp pipeline
+    // test with a live ingestor.
+    let second = app.place(ticket("perp-2")).await.unwrap();
+    let pending = match second {
+        PlaceOutcome::Pending(pending) => pending,
+        PlaceOutcome::Accepted(_) => panic!("ledger mode must return a durable pending result"),
+    };
+    let second_id: u128 = pending.intent_id.parse().unwrap();
+    let second_sequence = wait_for_open(&app, second_id).await;
+    let amend = app
+        .amend(AmendTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            sequence: second_sequence,
+            new_price: Some(Fixed::from_units(98)),
+            new_volume: Some(Fixed::from_units(1)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(amend.state.as_deref(), Some("pending_amend"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let orders = engine_orders(&engine_client).await;
+        if orders
+            .iter()
+            .any(|order| order.price == Fixed::from_units(98))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dispatcher did not write the amended price"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let amended_intent = loop {
+        let view = perp.order(second_id).await.unwrap().unwrap();
+        if view.amend == Some(matchengine_perp_ledger::types::OutboxState::Done) {
+            break view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dispatcher did not acknowledge the amend: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        amended_intent.order.pending_amend.is_some(),
+        "the dispatcher must not confirm the amend terms; the ingestor owns that"
+    );
 
     let _ = dispatch_tx.send(());
     let _ = dispatch_task.await;

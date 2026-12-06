@@ -82,8 +82,11 @@ fn order(id: u128, user: u64, side: OrderSide, hold_id: u128, sequence: u64) -> 
         hold_amount: Fixed::from_units(10_000_000),
         state: OrderState::Open,
         cancel_pending: false,
+        pending_amend: None,
         engine_id: Some(1),
         engine_sequence: Some(sequence),
+        cell: 0,
+        decision_id: None,
         engine_order: matchengine_raft::order_book::Order::new(
             match side {
                 OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
@@ -190,6 +193,14 @@ fn canonical(count: usize) -> CanonicalState {
         outbox_seq: 0,
         seq: 0,
         outbox_leases: Vec::new(),
+        conditionals: Vec::new(),
+        conditional_client_keys: Vec::new(),
+        decisions: Vec::new(),
+        target_status: Vec::new(),
+        bindings: Vec::new(),
+        router_seq: 0,
+        bridge_transfers: Vec::new(),
+        bridge_backing: Vec::new(),
     }
 }
 
@@ -293,6 +304,7 @@ fn main() {
             kind: PerpEventKind::Fill,
             order_sequence: 1,
             counterparty_sequence: Some(2),
+            previous_sequence: None,
             side: OrderSide::Buy,
             price: Fixed::from_units(100),
             volume: Fixed::from_units(1),

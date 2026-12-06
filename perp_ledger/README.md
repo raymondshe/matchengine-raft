@@ -1,20 +1,24 @@
 # Perpetual ledger
 
 The perp ledger is a separate OpenRaft group from the spot ledger. It owns
-perp collateral, positions, perp order intents/outbox, mark checkpoints and —
-in later slices — funding, liquidation and insurance. The spot ledger remains
-untouched; USDT moves only through the idempotent collateral bridge.
+perp collateral, positions, perp order intents/outbox, mark checkpoints,
+funding sweeps, insurance-pool registration and the TP/SL decision log;
+liquidation execution remains a later slice. The spot ledger remains untouched;
+USDT moves only through the idempotent collateral bridge.
 
 **Status:** foundation + BFF integration + the dispatcher/ingestor vertical
 slice + the position/margin core (#46d) + the #46e dispatcher/ingestor hardening
-(leases, per-target coalescing, multi-target ingestor) are landed. The BFF
-reserves perp margin through the ledger and returns a durable pending result;
-`perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered
-engine events, so fills update positions. The core tracks isolated position
-margin, realized and unrealized PnL, liquidation prices, a per-instrument risk
-index, bounded funding sweeps and grouped insurance pools. Next is perp amend /
-TP-SL, then the spot↔perp bridge, the index/mark service and
-liquidation/ADL. **Perpetual is the next build priority.**
+(leases, per-target coalescing, multi-target ingestor, amend, mark-based TP/SL
+decision log and the D21 sequence→cell router) + the #46b collateral bridge are
+landed. The BFF reserves perp margin through the ledger and returns a durable
+pending result; `perp-dispatcher` is the sole engine writer and `perp-ingestor`
+applies ordered engine events, so fills update positions. The core tracks
+isolated position margin, realized and unrealized PnL, liquidation prices, a
+per-instrument risk index, bounded funding sweeps and grouped insurance pools.
+`perp-bridge` moves USDT between the spot escrow and perp collateral with a
+replicated transfer table and reconciliation gate. Next is the index/mark
+service and liquidation/ADL; the BFF wallet transfer and positions panel are in
+the V1 MVP, while conditional entry lands with #46g. **Perpetual is the next build priority.**
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 
@@ -23,27 +27,46 @@ liquidation/ADL. **Perpetual is the next build priority.**
 ## What is implemented
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
-  perp state machine with its own snapshot schema (`MRPPSNAP`, v3), CRC,
+  perp state machine with its own snapshot schema (`MRPPSNAP`, v6), CRC,
   atomic temp-file rename and directory fsync.
-- **Wire schema v3:** versioned postcard commands/responses. It is not the spot
-  ledger's v6 and the two services roll independently. Snapshot/wire v3 adds
-  replicated outbox leases; v2 added funding state/sweeps, grouped insurance
-  pools and the position/risk core. Older snapshots are rejected (pre-release,
-  wipe the perp data directory).
+- **Wire schema v6:** versioned postcard commands/responses. It is not the spot
+  ledger's v6 and the two services roll independently. Snapshot/wire v6 adds
+  the collateral-bridge transfer table and backing observations; v5 added
+  conditional TP/SL orders, bounded decisions, target status, router bindings
+  and cross-cell postings; v4 added amend intents/confirmations and pending
+  amend state; v3 added replicated outbox leases; v2 added funding
+  state/sweeps, grouped insurance pools and the position/risk core. Older
+  snapshots are rejected (pre-release, wipe the perp data directory).
 - **Instruments:** `InstrumentSpec` with price/qty ticks, leverage/margin tiers,
   funding parameters, fees, position/order caps, price band and insurance pool.
 - **Collateral:** perp available/held USDT buckets and holds.
-- **Bridge half:** `CreditCollateral` / `DebitCollateral` are idempotent by
-  `transfer_id`. The spot escrow/transfer worker is a later slice.
+- **Collateral bridge:** `CreditCollateral` / `DebitCollateral` are idempotent
+  by `transfer_id`, and the durable `BridgeTransfer` table tracks each stage.
+  `perp-bridge` moves a spot user's USDT to a reserved spot escrow user and
+  then credits perp collateral (deposit), or debits perp collateral and pays
+  the spot user from escrow (withdraw). The spot leg uses the existing
+  `Withdraw`/`Deposit` commands, whose external refs are namespaced under the
+  high bit (`BRIDGE_REF_NAMESPACE`) so the spot ledger image/version is
+  untouched. Every leg is idempotent, so a worker crash/restart resumes
+  without double-moving funds. The worker records `spot_escrow` vs perp user
+  liability every reconciliation; an under-backed asset rejects new
+  non-reduce-only risk with `bridge_not_backed`, while cancels and reductions
+  continue. Pending/failed/stuck transfers are exposed for alerting.
 - **Perp intents/outbox:** `PlacePerpIntent` reserves isolated margin and
   creates the order + submit outbox; `BindPerpOrder`,
   `RejectPerpOrder`/`CancelPerpOrder`/`ExpirePerpOrder`, and
-  `CancelPerpIntent` are supported.
+  `CancelPerpIntent` are supported. The embedded `engine_order` must be a
+  matching base-quantity limit or market order; a market intent carries the
+  reference price used to size the hold while the engine order has no price.
+  Base volume, reduce-only close/reduce and limit/market orders are supported;
+  stopped, trailing, pegged, quote-volume, market-to-limit and iceberg shapes
+  are rejected because the ingestor binds exactly one engine sequence per
+  order.
 - **Engine events:** ordered `ApplyPerpEvents` with the margin lifecycle:
   increase/reduce/flip, price-weighted entry, realized PnL, fees, hold→position
   margin movement, proportional margin release on partial close, per-target
   cursor and fill dedupe.
-- **Position/risk core (schema v2):** per-position isolated margin, entry and
+- **Position/risk core (introduced in schema v2):** per-position isolated margin, entry and
   realized PnL, liquidation price from the maintenance-margin tier, a separate
   long/short per-instrument liquidation index ordered by price, liquidation
   candidates nearest the mark, incremental open-interest/position counts, and
@@ -56,28 +79,61 @@ liquidation/ADL. **Perpetual is the next build priority.**
   counterparty). A fill also settles the position's accrued funding before it
   changes size, so a close cannot escape the epoch.
 - **Marks:** `SetMarkCheckpoint` is an optional coarse read/backstop record.
-  Normal placements/fills carry **no mark**; a future risk decision carries the
+  Normal placements/fills carry **no mark**; a risk/trigger decision carries the
   mark it used. Mark ticks are never a WAL stream.
+- **Conditional TP/SL (v5):** `PlacePerpConditional` stores a mark-triggered
+  take-profit/stop-loss with its own hold and a per-instrument ordered trigger
+  index. `TriggerPerpConditional` logs a bounded, idempotent decision carrying
+  `mark_epoch`/`mark`/`position_seq`, then reuses the conditional's hold and
+  pushes an ordinary submit through the outbox. A stale mark epoch, stale
+  position sequence or a mark that has not crossed is rejected before mutation;
+  a duplicate `decision_id` is idempotent and a second decision for an already
+  triggered conditional conflicts. `CancelPerpConditional` releases the hold.
+  `TriggerSource::Last` is refused: last-price stops stay in the engine. The
+  v1 perp intent path rejects stop-shaped engine orders until the ingestor can
+  bind stop-child sequences.
+- **D21 router (v5):** every bind records `(target, engine_sequence, cell)` in
+  an append-only binding log. `PerpRouter` consumes each engine stream once,
+  resolves sequences through every cell's binding log, applies same-cell pages
+  atomically through `ApplyPerpEvents` and splits cross-cell fills into two
+  idempotent `ApplyPerpPostings` (taker/maker role, own fee). Each page advances
+  a page-aligned cursor on every owning cell; a sequence unbound past the grace
+  window, a rejected page or an expired cursor moves the target close-only on
+  every cell. A restart resumes from the minimum cell cursor and skips cells
+  that already applied the page; a restarted worker that sees the replicated
+  close-only gate stays halted until an operator clears it after
+  reconciliation.
 - **Read surface:** account, order, position(s), positions for a user,
   instrument, mark, risk (with optional mark), instrument risk (mark/funding/
-  insurance/open interest/position count), liquidation candidates, funding,
-  funding sweep, insurance, pending outbox and stats through `LedgerApi.Read`.
+  insurance/open interest/position count), liquidation candidates, conditional
+  order, decision, triggerable page, target status, router bindings, posting
+  idempotency, bridge transfer, pending transfers, bridge stats, bridge
+  liability/backing, funding, funding sweep, insurance, pending outbox and
+  stats through `LedgerApi.Read`.
 - **Client:** `perp_ledger::client::PerpLedgerClient` (submit/batch, account,
-  order, order-by-sequence, instrument, positions, mark and event apply) is
-  used by the order-system BFF for `perpLedgerAddr` targets.
-- **Dispatcher:** `perp-dispatcher` claims a bounded pending submit/cancel page
-  through the replicated `ClaimOutbox` lease, groups records by engine target,
-  coalesces each target group into one engine `Batch` (up to 128 requests), and
-  commits the resulting binds/rejects/cancels in one ledger `Batch`. The lease
+  order, order-by-sequence, instrument, positions, mark, conditional/decision
+  reads, trigger/cancel conditional, bindings, cross-cell postings and bridge
+  transfer/backing helpers) is used by the order-system BFF for
+  `perpLedgerAddr` targets.
+- **Dispatcher:** `perp-dispatcher` claims a bounded pending submit/cancel/amend
+  page through the replicated `ClaimOutbox` lease, groups records by engine
+  target, coalesces each target group into one engine `Batch` (up to 128
+  requests), and commits the resulting binds/rejects/cancels in one ledger
+  `Batch`. An accepted amend leaves confirmation to the ingestor so a fill that
+  precedes the `Amended` event still applies the old terms. The lease
   is renewed by its owner and reclaimable after expiry, so dispatcher replicas
   cannot both own a record before a leader change/restart. The deterministic
   `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make a retry safe.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
-  and persists the cursor. `PerpIngestorSet` runs many per-target ingestors in
-  one process with a bounded poll fan-out; the binary takes repeated
+  and persists the cursor. It confirms a pending amend when the replicated
+  `Amended` event matches, and binds a re-priced order under its new sequence.
+  `PerpIngestorSet` runs many per-target ingestors in one process with a
+  bounded poll fan-out; the binary takes repeated
   `--ingest target=engine_addr=engine_id=instrument` mappings. It retries an
-  unbound sequence within a bind grace.
+  unbound sequence within a bind grace. With repeated
+  `--cell cell=ledger_addr` mappings the same binary runs the D21
+  `PerpRouter`/`RouterSet` instead of a single-cell ingestor.
 
 ## Commands
 
@@ -88,10 +144,26 @@ CreditCollateral { transfer_id, user, asset, amount }
 DebitCollateral { transfer_id, user, asset, amount }
 PlacePerpIntent { order_id, client_key, user, instrument, side, price,
                   volume, leverage, reduce_only, hold_id, hold_amount, engine_order }
+PlacePerpConditional { order_id, client_key, user, instrument, side, price,
+                       volume, leverage, reduce_only, trigger_kind,
+                       trigger_price, trigger_source, engine_order }
+CancelPerpConditional { order_id }
+TriggerPerpConditional { decision_id, order_id, trigger_kind, position_seq,
+                         mark_epoch, mark, reason, evidence }
 CancelPerpIntent { order_id }
-BindPerpOrder { order_id, engine_id, engine_sequence }
+AmendPerpIntent { order_id, new_price, new_volume, new_hold_amount }
+BindPerpOrder { order_id, engine_id, engine_sequence, cell }
+ConfirmAmend { order_id }
+RejectAmend { order_id }
+AckAmendDispatch { order_id }
 RejectPerpOrder / CancelPerpOrder / ExpirePerpOrder { order_id }
 ApplyPerpEvents { target, engine_id, events }
+ApplyPerpPostings { target, engine_id, cursor, postings }
+SetTargetStatus { target, close_only, reason }
+BeginBridgeTransfer { transfer_id, user, asset, amount, direction, now_ms }
+AdvanceBridgeTransfer { transfer_id, to, now_ms }
+FailBridgeTransfer { transfer_id, reason, now_ms }
+SetBridgeBacking { asset, spot_escrow, liability, reason, now_ms }
 SetMarkCheckpoint { epoch, marks }
 BeginFundingSweep { instrument, funding_epoch, funding_index, timestamp_ms }
 SettleFundingChunk { instrument, funding_epoch, chunk_id, funding_index, max_positions }
@@ -100,10 +172,13 @@ ClaimOutbox { worker, now_ms, lease_ms, limit, targets }
 Batch { commands }
 ```
 
-`ApplyPerpEvents` resolves order sequences to perp orders. A fill updates both
-the taker and the maker order/position; a terminal event releases the remaining
-order hold. The page is validated before mutation so a bad sequence does not
-leave a partial cursor.
+`ApplyPerpEvents` resolves order sequences to perp orders in one cell. A fill
+updates both the taker and the maker order/position; a terminal event releases
+the remaining order hold. The page is validated before mutation so a bad
+sequence does not leave a partial cursor. `ApplyPerpPostings` carries one cell's
+side of a routed page: each posting has its own event id/role/fee, the cursor is
+page-aligned, and at most one posting per cell per engine event is applied
+(duplicates are skipped).
 
 ## Run
 
@@ -123,7 +198,8 @@ Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
 ```sh
 cargo run --bin perp-dispatcher -- \
   --ledger-addr 127.0.0.1:7200 \
-  --engine 1=127.0.0.1:21003=1
+  --engine 1=127.0.0.1:21003=1 \
+  --cell 0
 
 cargo run --bin perp-ingestor -- \
   --ledger-addr 127.0.0.1:7200 \
@@ -144,7 +220,71 @@ cargo run --bin perp-ingestor -- \
 
 Start the ingestor before placing the first perp order, or pass
 `--start-at-oldest`; without a persisted cursor the default starts at the
-engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim.
+engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim and
+`--cell` sets the owner cell recorded on every bind.
+
+Sharded D21 router: one process consumes each engine stream once and posts into
+every configured cell.
+
+```sh
+cargo run --bin perp-ingestor -- \
+  --cell 10=127.0.0.1:7200 \
+  --cell 20=127.0.0.1:7210 \
+  --ingest 1=127.0.0.1:21003=1=1
+```
+
+A one-cell deployment keeps `--ledger-addr` (or a single `--cell`) and is
+routed through the same code path; same-cell fills stay one atomic page.
+
+Collateral bridge: create a transfer, then run the worker. The escrow user is a
+reserved spot user id (`u64::MAX` by default) and the asset id is the USDT
+collateral asset.
+
+```sh
+cargo run --bin perp-bridge -- \
+  --perp-addr 127.0.0.1:7200 \
+  --spot-addr 127.0.0.1:7000 \
+  --asset 2 \
+  deposit --transfer-id 1 --user 7 --amount 100
+
+cargo run --bin perp-bridge -- \
+  --perp-addr 127.0.0.1:7200 \
+  --spot-addr 127.0.0.1:7000 \
+  --asset 2 \
+  run
+
+# or one reconciliation / a transfer status
+cargo run --bin perp-bridge -- --asset 2 reconcile
+cargo run --bin perp-bridge -- --asset 2 status --transfer-id 1
+```
+
+A deposit moves spot user -> external boundary -> spot escrow -> perp
+collateral; a withdrawal reverses it. Spot duplicate external refs are treated
+as already applied, and the durable perp-side stage makes a crash between any
+two commands resumable. Reconciliation writes `bridge_backing:<asset>` and
+logs stuck/failed transfers; an under-backed asset rejects new risk.
+
+Demo instrument configuration and reads use `perp-cli`:
+
+```sh
+cargo run --bin perp-cli -- \
+  --perp-addr 127.0.0.1:7200 \
+  configure-instrument --instrument 1 --target 1 --symbol-id 1 \
+  --base BTC --quote USDT --price-tick 0.01 --qty-step 0.0001
+
+cargo run --bin perp-cli -- --perp-addr 127.0.0.1:7200 positions --user 1
+cargo run --bin perp-cli -- --perp-addr 127.0.0.1:7200 account --user 1 --asset USDT
+```
+
+The full V1 MVP stack (spot ledger + perp ledger + engine + dispatcher +
+ingestor + bridge + demo BFF) is one command from the repository root:
+
+```sh
+./scripts/demo-perp-mvp.sh
+MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh
+```
+
+See [`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md).
 
 The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads). The
 optional `Read` key surface is JSON for operator/UI reads:
@@ -162,6 +302,19 @@ insurance:<pool>
 instrument_risk:<instrument>
 risk:<user>:<instrument>[:<mark>]
 liquidations:<instrument>:<mark>:<limit>
+conditional:<order_id>
+decision:<decision_id>
+triggerable:<instrument>:<mark>:<limit>
+triggerable:<instrument>:<mark>:<cursor>:<limit>
+target:<target>
+bindings:<after_seq>:<limit>
+posting:<target>:<log_index>:<ordinal>
+bridge:<transfer_id>
+bridges:pending:<limit>
+bridges:<complete|failed|all>:<limit>
+bridge_stats
+bridge_liability:<asset>
+bridge_backing:<asset>
 outbox:<limit>
 ```
 
@@ -178,12 +331,18 @@ The end-to-end tests cover two paths: the gRPC state-machine path (configure,
 credit, place/bind, apply a fill, read both positions and the risk/funding
 surface, chunked funding, snapshot/restart) and the full
 dispatcher→engine→ingestor→position pipeline (`perp_pipeline.rs`), including
-two targets on two engines dispatched and ingested by one process with one
-engine batch per target. `target_scale.rs` claims/binds 1,000 targets and
-advances 1,000 per-target cursors. Unit tests cover the margin lifecycle (open,
-partial close, flip, liquidation price), funding chunk idempotence/conservation,
-liquidation-index ordering, deterministic replay hashing and lease
-renew/expiry/target-filter behavior.
+place→fill→position, amend→engine→ingestor→confirm, mark-triggered TP/SL
+through the dispatcher and the close-only gate, and two targets on two
+engines dispatched and ingested by one process with one engine batch per target.
+`perp_router.rs` boots two perp cells, splits a cross-cell fill into one
+posting per cell, checks duplicate-posting idempotency and proves an unbound
+sequence moves every router cell close-only. `target_scale.rs` claims/binds
+1,000 targets and advances 1,000 per-target cursors. Unit tests cover the
+margin lifecycle (open, partial close, flip, liquidation price), amend
+reserve/confirm/reject and event binding, conditional trigger/cancel/stale-mark/
+stale-position/duplicate-decision behavior, funding chunk
+idempotence/conservation, liquidation-index ordering, deterministic replay
+hashing and lease renew/expiry/target-filter behavior.
 
 `cargo bench --bench positions` builds 1,000,000 canonical positions and reports
 the derived-index restore, canonical state hash, bounded/wide liquidation
@@ -197,12 +356,11 @@ per-target cursor fan-out and 32 ms state-hash+reload on the development host.
 
 ## Next slices (priority order)
 
-1. **#46e remainder** — perp amend, the mark-based TP/SL decision log and the
-   D21 sequence→cell router/cross-cell protocol; leases, per-target coalescing,
-   the multi-target ingestor and 1,000-target evidence are landed.
-2. **Spot escrow + collateral bridge worker** — idempotent spot↔perp transfers
-   and escrow-vs-liability reconciliation.
-3. **Index/mark service + funding/liquidation/ADL** — live marks, incremental
-   liquidation, bankruptcy price, grouped insurance and `decision_id` replay
-   (decision-gated by D2/D4/D6/D8).
-4. **`PerpLedgerService` control-plane CRD** and the perp terminal flow.
+1. **Index/mark service + live TP/SL trigger worker** — the live mark source
+   that pages `triggerable` and submits `TriggerPerpConditional`; the ledger
+   decision path and D21 router are landed.
+2. **Funding/liquidation/ADL execution** — incremental liquidation, bankruptcy
+   price, grouped insurance and `decision_id` replay (decision-gated by
+   D4/D6/D8).
+3. **Conditional entry, the `PerpLedgerService` control-plane CRD and the perp
+   terminal flow** (#46g).
