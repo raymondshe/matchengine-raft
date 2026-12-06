@@ -1488,6 +1488,11 @@ pub struct OrderSystemTarget {
     /// enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perp_target: Option<u64>,
+    /// Index/mark service address for a perpetual target. When set, the BFF
+    /// rejects risk-increasing placements on a stale/unhealthy mark or an
+    /// out-of-band limit price before the ledger or engine write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perp_mark_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1809,7 +1814,7 @@ pub struct PerpLedgerRelease {
 impl Default for PerpLedgerRelease {
     fn default() -> Self {
         Self {
-            wire_version: 6,
+            wire_version: 7,
             snapshot_version: 6,
         }
     }

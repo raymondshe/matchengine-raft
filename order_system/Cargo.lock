@@ -1747,6 +1747,7 @@ dependencies = [
  "matchengine-raft",
  "openraft",
  "postcard",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

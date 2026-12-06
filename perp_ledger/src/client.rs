@@ -703,6 +703,49 @@ impl PerpLedgerClient {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_liquidation(
+        &self,
+        decision_id: crate::types::DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::StartLiquidation {
+            decision_id,
+            user,
+            instrument,
+            position_seq,
+            volume,
+            mark_epoch,
+            mark,
+            reason: reason.to_string(),
+            evidence: evidence.to_string(),
+        })
+        .await
+    }
+
+    pub async fn fund_insurance(
+        &self,
+        transfer_id: crate::types::TransferId,
+        pool: u32,
+        asset: crate::types::AssetId,
+        amount: Fixed,
+    ) -> Result<PerpResponse, ClientError> {
+        self.submit(&PerpCommand::FundInsurance {
+            transfer_id,
+            pool,
+            asset,
+            amount,
+        })
+        .await
+    }
+
     pub async fn cancel_conditional(&self, order_id: OrderId) -> Result<PerpResponse, ClientError> {
         self.submit(&PerpCommand::CancelPerpConditional { order_id })
             .await

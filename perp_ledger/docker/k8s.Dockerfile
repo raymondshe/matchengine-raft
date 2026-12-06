@@ -25,7 +25,7 @@ COPY perp_ledger ./perp_ledger
 
 RUN cargo build --release --locked \
     --manifest-path perp_ledger/Cargo.toml \
-    --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge --bin perp-cli
+    --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator
 
 FROM debian:bookworm-slim AS runtime
 
@@ -44,6 +44,9 @@ COPY --from=builder /src/perp_ledger/target/release/perp-dispatcher /usr/local/b
 COPY --from=builder /src/perp_ledger/target/release/perp-ingestor /usr/local/bin/perp-ingestor
 COPY --from=builder /src/perp_ledger/target/release/perp-bridge /usr/local/bin/perp-bridge
 COPY --from=builder /src/perp_ledger/target/release/perp-cli /usr/local/bin/perp-cli
+COPY --from=builder /src/perp_ledger/target/release/perp-mark /usr/local/bin/perp-mark
+COPY --from=builder /src/perp_ledger/target/release/perp-funding /usr/local/bin/perp-funding
+COPY --from=builder /src/perp_ledger/target/release/perp-liquidator /usr/local/bin/perp-liquidator
 
 ENV HOME=/tmp
 USER 10001:10001

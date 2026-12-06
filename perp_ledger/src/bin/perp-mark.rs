@@ -1,0 +1,600 @@
+//! Perpetual index/mark service and live mark-trigger worker (#46c).
+//!
+//! The service aggregates normalized venue observations (mock/lab mode or a
+//! source JSON file), publishes a `MarkView` over HTTP, writes the optional
+//! coarse `SetMarkCheckpoint`, and can run the live `TriggerPerpConditional`
+//! loop. Mark ticks are never written to the perp ledger; only checkpoints and
+//! trigger decisions are replicated.
+//!
+//! ```text
+//! perp-mark --ledger-addr 127.0.0.1:7200 --instrument 1 \
+//!   --mock-index 60000 --mock-bid 59990 --mock-ask 60010 --mock-last 60000 \
+//!   --mock-funding 0.0001 --trigger
+//! ```
+//!
+//! Endpoints: `GET /health`, `GET /ready`, `GET /v1/marks`,
+//! `GET /v1/mark/{instrument}`.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use anyhow::Context;
+use axum::Json;
+use axum::extract::Path;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use clap::Parser;
+use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::mark::MarkConfig;
+use matchengine_perp_ledger::mark::MarkEngine;
+use matchengine_perp_ledger::mark::MarkView;
+use matchengine_perp_ledger::mark::MockQuoteSpec;
+use matchengine_perp_ledger::mark::VenueQuote;
+use matchengine_perp_ledger::mark::binance_quote;
+use matchengine_perp_ledger::mark::bybit_quote;
+use matchengine_perp_ledger::mark::mock_quotes;
+use matchengine_perp_ledger::mark::okx_quote;
+use matchengine_perp_ledger::mark::parse_quotes;
+use matchengine_perp_ledger::mark::trigger_once;
+use matchengine_raft::order_book::Fixed;
+use serde_json::Value;
+use serde_json::json;
+use tokio::net::TcpListener;
+use tracing::info;
+use tracing::warn;
+
+#[derive(Parser, Debug)]
+#[command(about = "Perpetual index/mark publisher and mark-trigger worker")]
+struct Opt {
+    /// Perp ledger API address (`host:port` or an `http://` URI).
+    #[arg(long, default_value = "127.0.0.1:7200")]
+    ledger_addr: String,
+    /// Replicated instrument id.
+    #[arg(long, default_value_t = 1)]
+    instrument: u32,
+    /// HTTP listen address for the mark API.
+    #[arg(long, default_value = "0.0.0.0:7300")]
+    listen: SocketAddr,
+    /// Observation cadence.
+    #[arg(long, default_value_t = 1000)]
+    interval_ms: u64,
+    /// Coarse checkpoint cadence; 0 disables checkpoints.
+    #[arg(long, default_value_t = 60_000)]
+    checkpoint_ms: u64,
+    /// Run the live mark-based conditional trigger worker.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    trigger: bool,
+    /// Maximum conditionals inspected per mark tick.
+    #[arg(long, default_value_t = 256)]
+    trigger_limit: usize,
+    /// Optional normalized source file (`{"quotes":[...]}` or an array).
+    /// Omit it to use the deterministic lab mock.
+    #[arg(long, conflicts_with = "live")]
+    source_file: Option<PathBuf>,
+    /// Fetch live Binance/OKX/Bybit USD-M/linear perpetual quotes. This is
+    /// the multi-source production path; the mock and the source file are
+    /// lab/replay paths.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    live: bool,
+    /// MVP mark decision (D6): publish the Binance USD-M index price as the
+    /// mark. In live mode only the Binance source is used and the computed
+    /// three-reference values remain in the payload for audit. The default
+    /// mode is the production three-reference median.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    binance_index: bool,
+    /// Binance USD-M futures REST base.
+    #[arg(long, default_value = "https://fapi.binance.com")]
+    binance_url: String,
+    /// Binance symbol, e.g. `BTCUSDT`.
+    #[arg(long, default_value = "BTCUSDT")]
+    binance_symbol: String,
+    /// OKX REST base.
+    #[arg(long, default_value = "https://www.okx.com")]
+    okx_url: String,
+    /// OKX swap instrument id, e.g. `BTC-USDT-SWAP`.
+    #[arg(long, default_value = "BTC-USDT-SWAP")]
+    okx_inst: String,
+    /// OKX index instrument id (the underlying spot pair), e.g. `BTC-USDT`.
+    #[arg(long, default_value = "BTC-USDT")]
+    okx_index: String,
+    /// Bybit REST base.
+    #[arg(long, default_value = "https://api.bybit.com")]
+    bybit_url: String,
+    /// Bybit linear symbol, e.g. `BTCUSDT`.
+    #[arg(long, default_value = "BTCUSDT")]
+    bybit_symbol: String,
+    /// Minimum independent sources for a healthy index.
+    #[arg(long, default_value_t = 1)]
+    min_sources: usize,
+    /// Mock index price.
+    #[arg(long, default_value = "60000")]
+    mock_index: String,
+    /// Mock best bid.
+    #[arg(long, default_value = "59990")]
+    mock_bid: String,
+    /// Mock best ask.
+    #[arg(long, default_value = "60010")]
+    mock_ask: String,
+    /// Mock last trade.
+    #[arg(long, default_value = "60000")]
+    mock_last: String,
+    /// Mock funding rate (signed fraction).
+    #[arg(long, default_value = "0.0001")]
+    mock_funding: String,
+    /// Number of mock venues (capped at three names: binance, okx, bybit).
+    #[arg(long, default_value_t = 3)]
+    mock_venues: usize,
+    /// Fetch one sample (live, file or mock), print the normalized quotes and
+    /// the computed mark as JSON, and exit. Does not contact the ledger.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    probe: bool,
+}
+
+struct AppState {
+    views: RwLock<BTreeMap<u32, MarkView>>,
+    max_age_ms: u64,
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    anyhow::ensure!(opt.interval_ms > 0, "--interval-ms must be positive");
+    anyhow::ensure!(
+        opt.trigger_limit > 0 && opt.trigger_limit <= 4096,
+        "--trigger-limit must be 1..=4096"
+    );
+
+    if opt.probe {
+        return probe(&opt).await;
+    }
+
+    let client = PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr)
+        .with_context(|| format!("connect perp ledger {}", opt.ledger_addr))?;
+    let spec = wait_for_instrument(&client, opt.instrument).await?;
+    let config = MarkConfig::from_instrument(&spec, opt.min_sources);
+    info!(
+        instrument = opt.instrument,
+        target = spec.target,
+        min_sources = config.min_sources,
+        max_age_ms = config.max_age_ms,
+        price_band_bps = spec.price_band_bps,
+        "perp mark service starting"
+    );
+
+    let mock = MockConfig::parse(&opt)?;
+    let live = opt.live.then(|| LiveSources::new(&opt));
+    info!(
+        live = live.is_some(),
+        source_file = opt
+            .source_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        "perp mark source mode"
+    );
+    let state = Arc::new(AppState {
+        views: RwLock::new(BTreeMap::new()),
+        max_age_ms: config.max_age_ms,
+    });
+    let app = axum::Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/v1/marks", get(marks))
+        .route("/v1/mark/{instrument}", get(mark))
+        .with_state(state.clone());
+    let listener = TcpListener::bind(opt.listen)
+        .await
+        .with_context(|| format!("bind mark API {}", opt.listen))?;
+    let server = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            warn!(%error, "mark API stopped");
+        }
+    });
+
+    let mut engine = MarkEngine::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_checkpoint_ms = 0u64;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                info!("perp mark service shutting down");
+                server.abort();
+                return Ok(());
+            }
+        }
+        let now_ms = now_ms();
+        let mut quotes = if let Some(live) = &live {
+            live.quotes(now_ms).await
+        } else {
+            match &opt.source_file {
+                Some(path) => match load_quotes(path) {
+                    Ok(quotes) => quotes,
+                    Err(error) => {
+                        warn!(path = %path.display(), %error, "cannot load mark source file");
+                        continue;
+                    }
+                },
+                None => mock.quotes(&spec, now_ms),
+            }
+        };
+        if opt.binance_index {
+            quotes.retain(|quote| quote.venue == "binance");
+        }
+        let mut view = engine.observe(opt.instrument, &quotes, &config, now_ms);
+        if opt.binance_index && view.index > Fixed::ZERO {
+            // D6 MVP: the published mark is the Binance index price itself.
+            view.mark = view.index;
+        }
+        if view.healthy {
+            info!(
+                instrument = view.instrument,
+                epoch = view.epoch,
+                mark = %view.mark,
+                index = %view.index,
+                sources = ?view.sources,
+                "mark published"
+            );
+        } else {
+            warn!(
+                instrument = view.instrument,
+                epoch = view.epoch,
+                reason = %view.reason,
+                "mark unhealthy"
+            );
+        }
+        {
+            let mut views = state.views.write().expect("mark state lock");
+            views.insert(view.instrument, view.clone());
+        }
+
+        if opt.trigger && view.healthy && view.fresh_at(now_ms, config.max_age_ms) {
+            match trigger_once(&client, opt.instrument, &view, opt.trigger_limit).await {
+                Ok(0) => {}
+                Ok(triggered) => {
+                    info!(triggered, epoch = view.epoch, "mark conditionals triggered")
+                }
+                Err(error) => warn!(%error, "mark trigger pass failed"),
+            }
+        }
+
+        if opt.checkpoint_ms > 0
+            && view.healthy
+            && now_ms.saturating_sub(last_checkpoint_ms) >= opt.checkpoint_ms
+        {
+            match client
+                .set_mark_checkpoint(view.epoch, vec![(opt.instrument, view.checkpoint())])
+                .await
+            {
+                Ok(response) if response.is_ok() => {
+                    last_checkpoint_ms = now_ms;
+                    info!(epoch = view.epoch, "mark checkpoint written");
+                }
+                Ok(response) => warn!(
+                    ?response.outcome,
+                    "mark checkpoint rejected; will retry"
+                ),
+                Err(error) => warn!(%error, "mark checkpoint failed; will retry"),
+            }
+        }
+    }
+}
+
+/// One-shot source/mark sample for operators and live-source tests.
+async fn probe(opt: &Opt) -> anyhow::Result<()> {
+    let now = now_ms();
+    let quotes = if opt.live {
+        LiveSources::new(opt).quotes(now).await
+    } else if let Some(path) = &opt.source_file {
+        load_quotes(path).map_err(anyhow::Error::msg)?
+    } else {
+        MockConfig::parse(opt)?.quotes_at(8 * 60 * 60 * 1000, now)
+    };
+    let config = MarkConfig {
+        min_sources: opt.min_sources.max(1),
+        max_source_deviation_bps: 500,
+        max_mark_deviation_bps: 500,
+        funding_interval_ms: 8 * 60 * 60 * 1000,
+        basis_alpha: Fixed::from_raw(matchengine_raft::order_book::fixed::SCALE / 5),
+        max_age_ms: 5_000,
+    };
+    let mut engine = MarkEngine::new();
+    let view = engine.observe(opt.instrument, &quotes, &config, now);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({ "quotes": quotes, "mark": view }))?
+    );
+    Ok(())
+}
+
+async fn wait_for_instrument(
+    client: &PerpLedgerClient,
+    instrument: u32,
+) -> anyhow::Result<matchengine_perp_ledger::types::InstrumentSpec> {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        match client.instrument(instrument).await {
+            Ok(Some(spec)) => return Ok(spec),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "waiting for perp instrument"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+}
+
+/// Live multi-venue source adapters. One failed venue is omitted rather than
+/// failing the whole tick; the instrument's `min_sources` quorum then decides
+/// whether the mark is healthy.
+struct LiveSources {
+    http: reqwest::Client,
+    binance_url: String,
+    binance_symbol: String,
+    okx_url: String,
+    okx_inst: String,
+    okx_index: String,
+    bybit_url: String,
+    bybit_symbol: String,
+}
+
+impl LiveSources {
+    fn new(opt: &Opt) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(2_500))
+                .user_agent("matchengine-perp-mark/0.1")
+                .build()
+                .expect("mark HTTP client"),
+            binance_url: opt.binance_url.trim_end_matches('/').to_string(),
+            binance_symbol: opt.binance_symbol.clone(),
+            okx_url: opt.okx_url.trim_end_matches('/').to_string(),
+            okx_inst: opt.okx_inst.clone(),
+            okx_index: opt.okx_index.clone(),
+            bybit_url: opt.bybit_url.trim_end_matches('/').to_string(),
+            bybit_symbol: opt.bybit_symbol.clone(),
+        }
+    }
+
+    async fn quotes(&self, now_ms: u64) -> Vec<VenueQuote> {
+        let (binance, okx, bybit) =
+            tokio::join!(self.binance(now_ms), self.okx(now_ms), self.bybit(now_ms),);
+        [binance, okx, bybit].into_iter().flatten().collect()
+    }
+
+    async fn get_json(&self, venue: &str, url: String) -> Option<Value> {
+        match self.http.get(&url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        warn!(venue, %url, %error, "mark source decode failed");
+                        None
+                    }
+                }
+            }
+            Ok(response) => {
+                warn!(venue, %url, status = %response.status(), "mark source rejected");
+                None
+            }
+            Err(error) => {
+                warn!(venue, %url, %error, "mark source unreachable");
+                None
+            }
+        }
+    }
+
+    async fn binance(&self, now_ms: u64) -> Option<VenueQuote> {
+        let premium = self
+            .get_json(
+                "binance",
+                format!(
+                    "{}/fapi/v1/premiumIndex?symbol={}",
+                    self.binance_url, self.binance_symbol
+                ),
+            )
+            .await?;
+        let book = self
+            .get_json(
+                "binance",
+                format!(
+                    "{}/fapi/v1/ticker/bookTicker?symbol={}",
+                    self.binance_url, self.binance_symbol
+                ),
+            )
+            .await?;
+        let ticker = self
+            .get_json(
+                "binance",
+                format!(
+                    "{}/fapi/v1/ticker/price?symbol={}",
+                    self.binance_url, self.binance_symbol
+                ),
+            )
+            .await?;
+        binance_quote(&premium, &book, &ticker, now_ms)
+    }
+
+    async fn okx(&self, now_ms: u64) -> Option<VenueQuote> {
+        let (mark, index, ticker, funding) = tokio::join!(
+            self.get_json(
+                "okx",
+                format!(
+                    "{}/api/v5/public/mark-price?instId={}",
+                    self.okx_url, self.okx_inst
+                ),
+            ),
+            self.get_json(
+                "okx",
+                format!(
+                    "{}/api/v5/market/index-tickers?instId={}",
+                    self.okx_url, self.okx_index
+                ),
+            ),
+            self.get_json(
+                "okx",
+                format!(
+                    "{}/api/v5/market/ticker?instId={}",
+                    self.okx_url, self.okx_inst
+                ),
+            ),
+            self.get_json(
+                "okx",
+                format!(
+                    "{}/api/v5/public/funding-rate?instId={}",
+                    self.okx_url, self.okx_inst
+                ),
+            ),
+        );
+        okx_quote(&mark?, &index?, &ticker?, &funding?, now_ms)
+    }
+
+    async fn bybit(&self, now_ms: u64) -> Option<VenueQuote> {
+        let tickers = self
+            .get_json(
+                "bybit",
+                format!(
+                    "{}/v5/market/tickers?category=linear&symbol={}",
+                    self.bybit_url, self.bybit_symbol
+                ),
+            )
+            .await?;
+        bybit_quote(&tickers, now_ms)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MockConfig {
+    index: Fixed,
+    bid: Fixed,
+    ask: Fixed,
+    last: Fixed,
+    funding: Fixed,
+    venues: usize,
+}
+
+impl MockConfig {
+    fn parse(opt: &Opt) -> anyhow::Result<Self> {
+        Ok(Self {
+            index: parse_fixed("mock-index", &opt.mock_index)?,
+            bid: parse_fixed("mock-bid", &opt.mock_bid)?,
+            ask: parse_fixed("mock-ask", &opt.mock_ask)?,
+            last: parse_fixed("mock-last", &opt.mock_last)?,
+            funding: parse_fixed("mock-funding", &opt.mock_funding)?,
+            venues: opt.mock_venues.clamp(1, 3),
+        })
+    }
+
+    fn quotes(
+        &self,
+        spec: &matchengine_perp_ledger::types::InstrumentSpec,
+        now_ms: u64,
+    ) -> Vec<VenueQuote> {
+        self.quotes_at(spec.funding_interval_ms, now_ms)
+    }
+
+    fn quotes_at(&self, funding_interval_ms: u64, now_ms: u64) -> Vec<VenueQuote> {
+        let next_funding_ms = now_ms.saturating_add(funding_interval_ms / 2);
+        mock_quotes(
+            &MockQuoteSpec {
+                index: self.index,
+                bid: self.bid,
+                ask: self.ask,
+                last: self.last,
+                funding_rate: self.funding,
+                next_funding_ms,
+                venues: self.venues,
+            },
+            now_ms,
+        )
+    }
+}
+
+fn parse_fixed(field: &str, value: &str) -> anyhow::Result<Fixed> {
+    value
+        .parse::<Fixed>()
+        .with_context(|| format!("invalid {field} {value:?}"))
+}
+
+fn load_quotes(path: &PathBuf) -> Result<Vec<VenueQuote>, String> {
+    let raw = std::fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    parse_quotes(&raw)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let has_view = !state.views.read().expect("mark state lock").is_empty();
+    if has_view {
+        (StatusCode::OK, Json(json!({"status": "ok"})))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "starting"})),
+        )
+    }
+}
+
+async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let now = now_ms();
+    let healthy = state
+        .views
+        .read()
+        .expect("mark state lock")
+        .values()
+        .any(|view| view.fresh_at(now, state.max_age_ms));
+    if healthy {
+        (StatusCode::OK, Json(json!({"ready": true})))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ready": false})),
+        )
+    }
+}
+
+async fn marks(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let views: Vec<MarkView> = state
+        .views
+        .read()
+        .expect("mark state lock")
+        .values()
+        .cloned()
+        .collect();
+    Json(json!({ "marks": views }))
+}
+
+async fn mark(
+    State(state): State<Arc<AppState>>,
+    Path(instrument): Path<u32>,
+) -> impl IntoResponse {
+    let view = state
+        .views
+        .read()
+        .expect("mark state lock")
+        .get(&instrument)
+        .cloned();
+    match view {
+        Some(view) => (StatusCode::OK, Json(view)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "mark not published"})),
+        )
+            .into_response(),
+    }
+}

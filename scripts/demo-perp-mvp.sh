@@ -21,6 +21,7 @@ SPOT_LEDGER_API=${MVP_SPOT_LEDGER_API:-127.0.0.1:27500}
 SPOT_LEDGER_RAFT=${MVP_SPOT_LEDGER_RAFT:-127.0.0.1:27501}
 PERP_LEDGER_API=${MVP_PERP_LEDGER_API:-127.0.0.1:27600}
 PERP_LEDGER_RAFT=${MVP_PERP_LEDGER_RAFT:-127.0.0.1:27601}
+PERP_MARK_API=${MVP_PERP_MARK_API:-127.0.0.1:27700}
 MARKET_DATA_ADDR=${MVP_MARKET_DATA_ADDR:-127.0.0.1:24800}
 TERMINAL_ADDR=${MVP_TERMINAL_ADDR:-127.0.0.1:24600}
 DATA_DIR=${MVP_DATA_DIR:-/tmp/matchengine-perp-mvp}
@@ -36,12 +37,15 @@ PERP_ENGINE_PID=
 DISPATCH_PID=
 INGEST_PID=
 BRIDGE_PID=
+MARK_PID=
+FUNDING_PID=
+LIQUIDATOR_PID=
 MARKET_DATA_PID=
 DEMO_PID=
 
 cleanup() {
     trap - EXIT INT TERM
-    for pid in "$DEMO_PID" "$MARKET_DATA_PID" "$BRIDGE_PID" "$INGEST_PID" "$DISPATCH_PID" "$PERP_ENGINE_PID" "$PERP_LEDGER_PID" "$SPOT_LEDGER_PID"; do
+    for pid in "$DEMO_PID" "$MARKET_DATA_PID" "$LIQUIDATOR_PID" "$FUNDING_PID" "$MARK_PID" "$BRIDGE_PID" "$INGEST_PID" "$DISPATCH_PID" "$PERP_ENGINE_PID" "$PERP_LEDGER_PID" "$SPOT_LEDGER_PID"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
@@ -214,7 +218,7 @@ for user in "$USER_A" "$USER_B"; do
         seed --users "$user" --fund "USDT=$FUND"
 done
 
-echo "Starting perp dispatcher, ingestor and collateral bridge"
+echo "Starting perp dispatcher, ingestor, collateral bridge and index/mark service"
 ./perp_ledger/target/debug/perp-dispatcher \
     --ledger-addr "$PERP_LEDGER_API" \
     --engine "1=$PERP_ENGINE=1" \
@@ -243,6 +247,47 @@ INGEST_PID=$!
     >"$DATA_DIR/logs/perp-bridge.log" 2>&1 &
 BRIDGE_PID=$!
 
+# The lab mark source is the deterministic mock at 60000 so the demo orders
+# stay in-band. A production deployment uses `--live` (Binance/OKX/Bybit).
+./perp_ledger/target/debug/perp-mark \
+    --ledger-addr "$PERP_LEDGER_API" \
+    --instrument 1 \
+    --listen "$PERP_MARK_API" \
+    --interval-ms 1000 \
+    --checkpoint-ms 60000 \
+    --trigger \
+    --mock-index 60000 \
+    --mock-bid 59990 \
+    --mock-ask 60010 \
+    --mock-last 60000 \
+    --mock-funding 0.0001 \
+    >"$DATA_DIR/logs/perp-mark.log" 2>&1 &
+MARK_PID=$!
+wait_http "$PERP_MARK_API" "perp mark service"
+
+# Funding and liquidation risk workers. The lab mark is the 60000 mock, so the
+# demo positions stay above liquidation; the smoke drives one funding epoch
+# explicitly and the risk drill can lower the mark to exercise liquidation.
+./perp_ledger/target/debug/perp-funding \
+    --ledger-addr "$PERP_LEDGER_API" \
+    --mark-addr "$PERP_MARK_API" \
+    --instrument 1 \
+    --interval-ms 60000 \
+    --settle-on-start \
+    --rate 0.01 \
+    >"$DATA_DIR/logs/perp-funding.log" 2>&1 &
+FUNDING_PID=$!
+
+./perp_ledger/target/debug/perp-liquidator \
+    --ledger-addr "$PERP_LEDGER_API" \
+    --mark-addr "$PERP_MARK_API" \
+    --instrument 1 \
+    --interval-ms 1000 \
+    --target-health 1.25 \
+    --budget 16 \
+    >"$DATA_DIR/logs/perp-liquidator.log" 2>&1 &
+LIQUIDATOR_PID=$!
+
 cat >"$DATA_DIR/targets.json" <<EOF
 {"targets":[{
   "id": "btcusdt",
@@ -252,7 +297,8 @@ cat >"$DATA_DIR/targets.json" <<EOF
   "product": "perpetual",
   "perpLedgerAddr": "$PERP_LEDGER_API",
   "perpInstrument": 1,
-  "perpTarget": 1
+  "perpTarget": 1,
+  "perpMarkAddr": "$PERP_MARK_API"
 }]}
 EOF
 
@@ -410,6 +456,15 @@ if [ -n "${MVP_SMOKE:-}" ]; then
         exit 1
     }
 
+    # Funding: settle one explicit epoch after the positions exist. The long
+    # pays 0.15 * 6 = 0.9 USDT, the short receives it.
+    funding=$(./perp_ledger/target/debug/perp-cli --perp-addr "$PERP_LEDGER_API" funding --instrument 1)
+    index=$(echo "$funding" | python3 -c 'import json,sys; print(json.load(sys.stdin)["index"])')
+    next_index=$(python3 -c 'import sys; from decimal import Decimal; print(Decimal(sys.argv[1]) + Decimal("6"))' "$index")
+    ./perp_ledger/target/debug/perp-cli --perp-addr "$PERP_LEDGER_API" \
+        funding-settle --instrument 1 --epoch 1001 --index "$next_index" >/dev/null
+    echo "funding epoch settled at index $next_index"
+
     # Reduce-only close: B rests a reduce-only buy to close the short; A sends a
     # reduce-only market sell to close the long without reserving new margin.
     close_maker=$(place_order "$USER_B" Buy smoke-close-maker 0.15 true)
@@ -441,7 +496,7 @@ if [ -n "${MVP_SMOKE:-}" ]; then
     [ -n "$tid_c" ] || { echo "user A withdrawal failed: $withdraw" >&2; exit 1; }
     wait_transfer "$tid_c" "$USER_A"
 
-    echo "MVP smoke OK: limit+market+reduce-only close; deposit/withdraw complete (flat)"
+    echo "MVP smoke OK: limit+market+funding+reduce-only close; deposit/withdraw complete (flat)"
     exit 0
 fi
 

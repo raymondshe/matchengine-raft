@@ -82,6 +82,65 @@ enum Command {
         #[arg(long)]
         user: u64,
     },
+    /// Print one instrument's funding state as JSON.
+    Funding {
+        #[arg(long, default_value_t = 1)]
+        instrument: u32,
+    },
+    /// Drive one funding epoch through the bounded sweep (admin/demo).
+    FundingSettle {
+        #[arg(long, default_value_t = 1)]
+        instrument: u32,
+        #[arg(long)]
+        epoch: u64,
+        /// Price-weighted cumulative index (quote per base).
+        #[arg(long)]
+        index: String,
+        #[arg(long, default_value_t = 500)]
+        chunk: u32,
+    },
+    /// Print crossed liquidation candidates at one mark as JSON.
+    Liquidations {
+        #[arg(long, default_value_t = 1)]
+        instrument: u32,
+        #[arg(long)]
+        mark: String,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Submit one mark-price liquidation decision (admin/demo).
+    Liquidate {
+        #[arg(long)]
+        decision_id: u128,
+        #[arg(long)]
+        user: u64,
+        #[arg(long, default_value_t = 1)]
+        instrument: u32,
+        #[arg(long)]
+        position_seq: u64,
+        #[arg(long)]
+        volume: String,
+        #[arg(long)]
+        mark_epoch: u64,
+        #[arg(long)]
+        mark: String,
+    },
+    /// Print one grouped insurance pool as JSON.
+    Insurance {
+        #[arg(long, default_value_t = 1)]
+        pool: u32,
+    },
+    /// Fund a grouped insurance pool from the external boundary (admin/demo).
+    FundInsurance {
+        #[arg(long)]
+        transfer_id: u128,
+        #[arg(long, default_value_t = 1)]
+        pool: u32,
+        #[arg(long)]
+        asset: String,
+        #[arg(long)]
+        amount: String,
+    },
     /// Print ledger stats as JSON.
     Stats,
     /// Print the deterministic asset id for a code.
@@ -167,6 +226,95 @@ async fn main() -> Result<()> {
         Command::Positions { user } => {
             let positions = client.positions(user).await?;
             println!("{}", serde_json::to_string_pretty(&positions)?);
+        }
+        Command::Funding { instrument } => {
+            let funding = client.funding(instrument).await?;
+            println!("{}", serde_json::to_string_pretty(&funding)?);
+        }
+        Command::FundingSettle {
+            instrument,
+            epoch,
+            index,
+            chunk,
+        } => {
+            let index = parse_fixed(&index)?;
+            let begin = client
+                .begin_funding_sweep(instrument, epoch, index, 0)
+                .await?;
+            if !begin.is_ok() {
+                anyhow::bail!("begin funding rejected: {:?}", begin.outcome);
+            }
+            let mut chunk_id = 1u64;
+            loop {
+                let response = client
+                    .settle_funding_chunk(instrument, epoch, chunk_id, index, chunk)
+                    .await?;
+                match &response.outcome {
+                    matchengine_perp_ledger::types::PerpOutcome::Funding { done: true, .. } => {
+                        break;
+                    }
+                    matchengine_perp_ledger::types::PerpOutcome::Funding { .. } => {
+                        chunk_id += 1;
+                    }
+                    other => anyhow::bail!("funding chunk rejected: {other:?}"),
+                }
+            }
+            let end = client.end_funding_sweep(instrument, epoch).await?;
+            println!("{}", serde_json::to_string_pretty(&end.outcome)?);
+        }
+        Command::Liquidations {
+            instrument,
+            mark,
+            limit,
+        } => {
+            let risk = client
+                .liquidations(instrument, parse_fixed(&mark)?, limit)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&risk)?);
+        }
+        Command::Liquidate {
+            decision_id,
+            user,
+            instrument,
+            position_seq,
+            volume,
+            mark_epoch,
+            mark,
+        } => {
+            let response = client
+                .start_liquidation(
+                    decision_id,
+                    user,
+                    instrument,
+                    position_seq,
+                    parse_fixed(&volume)?,
+                    mark_epoch,
+                    parse_fixed(&mark)?,
+                    "perp-cli",
+                    "admin",
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::Insurance { pool } => {
+            let insurance = client.insurance(pool).await?;
+            println!("{}", serde_json::to_string_pretty(&insurance)?);
+        }
+        Command::FundInsurance {
+            transfer_id,
+            pool,
+            asset,
+            amount,
+        } => {
+            let response = client
+                .fund_insurance(
+                    transfer_id,
+                    pool,
+                    parse_asset(&asset),
+                    parse_fixed(&amount)?,
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
         Command::Stats => {
             let stats = client.read_json("stats").await?;

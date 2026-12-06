@@ -16,6 +16,9 @@ use std::collections::VecDeque;
 
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderType;
+use matchengine_raft::order_book::TimeInForce;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use serde::Deserialize;
@@ -38,6 +41,7 @@ use crate::types::FillKey;
 use crate::types::FundingState;
 use crate::types::FundingSweep;
 use crate::types::HoldId;
+use crate::types::INSURANCE_REF_NAMESPACE;
 use crate::types::InstrumentId;
 use crate::types::InstrumentSpec;
 use crate::types::InsuranceFund;
@@ -137,6 +141,14 @@ impl AccountKey {
             bucket: Bucket::Available,
         }
     }
+
+    pub const fn insurance(pool: u32, asset: AssetId) -> Self {
+        Self {
+            owner: AccountOwner::Insurance(pool),
+            asset,
+            bucket: Bucket::Available,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +194,38 @@ pub const MAX_DECISIONS: usize = 65_536;
 pub const MAX_BINDINGS: usize = 1_000_000;
 /// Maximum bytes for a decision reason or evidence string.
 pub const MAX_DECISION_TEXT: usize = 512;
+/// Liquidation orders live above the BFF's small client order-id range.
+const LIQUIDATION_ORDER_BASE: u128 = 1 << 64;
+
+/// Deterministic funding-shortfall decision id.
+fn funding_shortfall_decision_id(instrument: InstrumentId, epoch: u64) -> DecisionId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"perp-funding-shortfall");
+    hasher.update(&instrument.to_le_bytes());
+    hasher.update(&epoch.to_le_bytes());
+    let hash = hasher.finalize();
+    u128::from(u64::from_le_bytes(
+        hash.as_bytes()[..8]
+            .try_into()
+            .expect("8-byte funding shortfall hash"),
+    ))
+    .max(1)
+}
+
+/// Deterministic ADL/socialized-loss decision id for one payer.
+fn adl_decision_id(base: DecisionId, user: UserId) -> DecisionId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"perp-adl");
+    hasher.update(&base.to_le_bytes());
+    hasher.update(&user.to_le_bytes());
+    let hash = hasher.finalize();
+    u128::from(u64::from_le_bytes(
+        hash.as_bytes()[..8]
+            .try_into()
+            .expect("8-byte ADL decision hash"),
+    ))
+    .max(1)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct TriggerKey {
@@ -213,6 +257,7 @@ fn trigger_crossed(kind: TriggerKind, side: OrderSide, trigger_price: Fixed, mar
         (TriggerKind::TakeProfit, OrderSide::Buy) | (TriggerKind::StopLoss, OrderSide::Sell) => {
             mark <= trigger_price
         }
+        (TriggerKind::Liquidate | TriggerKind::Adl, _) => false,
     }
 }
 
@@ -332,6 +377,11 @@ impl PerpState {
             outbox_leases: self.outbox_leases.len() as u64,
             funding_sweeps: self.funding_sweeps.len() as u64,
             insurance_pools: self.insurance_pools.len() as u64,
+            liquidations: self
+                .decisions
+                .values()
+                .filter(|record| record.trigger_kind == TriggerKind::Liquidate)
+                .count() as u64,
             bridge_pending: self
                 .bridge_transfers
                 .values()
@@ -1000,6 +1050,34 @@ impl PerpState {
                 instrument,
                 funding_epoch,
             } => self.end_funding_sweep(*instrument, *funding_epoch),
+            PerpCommand::StartLiquidation {
+                decision_id,
+                user,
+                instrument,
+                position_seq,
+                volume,
+                mark_epoch,
+                mark,
+                reason,
+                evidence,
+            } => self.start_liquidation(
+                *decision_id,
+                *user,
+                *instrument,
+                *position_seq,
+                *volume,
+                *mark_epoch,
+                *mark,
+                reason,
+                evidence,
+                seq,
+            ),
+            PerpCommand::FundInsurance {
+                transfer_id,
+                pool,
+                asset,
+                amount,
+            } => self.fund_insurance(*transfer_id, *pool, *asset, *amount),
             PerpCommand::Batch { .. } => unreachable!("batch is handled by apply"),
             PerpCommand::ClaimOutbox { .. } => unreachable!("claim is handled by apply"),
         }
@@ -2558,7 +2636,7 @@ impl PerpState {
         fee: Fixed,
         seq: u64,
     ) -> Result<(), PerpErrorCode> {
-        let (user, instrument, side, quote_asset, leverage, hold_id, order_full) = {
+        let (user, instrument, side, quote_asset, leverage, hold_id, order_full, decision_id) = {
             let order = self
                 .orders
                 .get_mut(&order_id)
@@ -2585,6 +2663,7 @@ impl PerpState {
                 order.leverage,
                 order.hold_id,
                 order.state == OrderState::Filled,
+                order.decision_id,
             )
         };
 
@@ -2620,14 +2699,29 @@ impl PerpState {
         } else {
             Fixed::ZERO
         };
-        let realized = if close_qty > Fixed::ZERO {
-            if old.size.raw() > 0 {
-                (price - old.entry_price) * close_qty
+        let liquidation = decision_id
+            .and_then(|decision_id| self.decisions.get(&decision_id))
+            .filter(|decision| decision.trigger_kind == TriggerKind::Liquidate)
+            .cloned();
+        let settlement_price = liquidation
+            .as_ref()
+            .map_or(price, |decision| decision.trigger_price);
+        let pnl_at = |close_price: Fixed| {
+            if close_qty > Fixed::ZERO {
+                if old.size.raw() > 0 {
+                    (close_price - old.entry_price) * close_qty
+                } else {
+                    (old.entry_price - close_price) * close_qty
+                }
             } else {
-                (old.entry_price - price) * close_qty
+                Fixed::ZERO
             }
+        };
+        let actual_realized = pnl_at(price);
+        let realized = if settlement_price > Fixed::ZERO {
+            pnl_at(settlement_price)
         } else {
-            Fixed::ZERO
+            actual_realized
         };
         let entry_price = if new_size == Fixed::ZERO {
             Fixed::ZERO
@@ -2683,6 +2777,21 @@ impl PerpState {
         }
         if realized != Fixed::ZERO {
             self.settle_pnl(user, quote_asset, realized);
+        }
+        if liquidation.is_some()
+            && let Some(decision_id) = decision_id
+        {
+            self.settle_liquidation_delta(
+                instrument,
+                quote_asset,
+                actual_realized,
+                realized,
+                price,
+                close_qty,
+                decision_id,
+                order_id,
+                seq,
+            );
         }
         if fee != Fixed::ZERO {
             self.charge_fee_from_hold(user, quote_asset, hold_id, fee);
@@ -3160,12 +3269,552 @@ impl PerpState {
             return Err(PerpErrorCode::StaleFunding);
         };
         sweep.done = true;
+        let settled = sweep.settled;
+        // Funding payers are capped at their isolated margin, so a sweep can
+        // leave the zero-sum funding account short. Cover that shortfall from
+        // the insurance pool/ADL/socialized loss at the sweep boundary.
+        if let Some(spec) = self.instruments.get(&instrument).cloned() {
+            let quote = spec.quote_asset;
+            let shortfall = self
+                .accounts
+                .get(&AccountKey::funding(quote))
+                .map_or(Fixed::ZERO, |buckets| buckets.available);
+            if shortfall < Fixed::ZERO {
+                let mark = self
+                    .mark_checkpoint
+                    .get(&instrument)
+                    .map_or(Fixed::ZERO, |point| point.mark);
+                let decision_id = funding_shortfall_decision_id(instrument, epoch);
+                let _ = self.absorb_shortfall(
+                    instrument,
+                    quote,
+                    -shortfall,
+                    mark,
+                    AccountKey::funding(quote),
+                    decision_id,
+                    0,
+                    self.seq,
+                );
+            }
+        }
         Ok(PerpOutcome::Funding {
             instrument,
             epoch,
-            settled: sweep.settled,
+            settled,
             done: true,
         })
+    }
+
+    /// Start a mark-price liquidation. Validation uses the supplied mark and
+    /// position sequence; the ledger never re-evaluates the decision against a
+    /// later mark. The reduce-only market order and its outbox record are
+    /// created in the same apply.
+    #[allow(clippy::too_many_arguments)]
+    fn start_liquidation(
+        &mut self,
+        decision_id: DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if decision_id == 0
+            || mark <= Fixed::ZERO
+            || mark_epoch == 0
+            || volume <= Fixed::ZERO
+            || reason.len() > MAX_DECISION_TEXT
+            || evidence.len() > MAX_DECISION_TEXT
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        if let Some(existing) = self.decisions.get(&decision_id).cloned() {
+            if existing.trigger_kind != TriggerKind::Liquidate
+                || existing.user != user
+                || existing.instrument != instrument
+            {
+                return Err(PerpErrorCode::DecisionConflict);
+            }
+            let state = self
+                .orders
+                .get(&existing.order_id)
+                .map_or(OrderState::PendingSubmit, |order| order.state);
+            let quote = self
+                .instruments
+                .get(&instrument)
+                .map_or(0, |spec| spec.quote_asset);
+            let view = self.account_view(user, quote);
+            return Ok(PerpOutcome::Liquidation {
+                decision_id,
+                order_id: existing.order_id,
+                volume: self
+                    .orders
+                    .get(&existing.order_id)
+                    .map_or(volume, |order| order.volume),
+                bankruptcy_price: existing.trigger_price,
+                state,
+                available: view.available,
+                held: view.held,
+            });
+        }
+        if mark_epoch < self.mark_epoch {
+            return Err(PerpErrorCode::StaleMark);
+        }
+        let spec = self
+            .instruments
+            .get(&instrument)
+            .cloned()
+            .ok_or(PerpErrorCode::UnknownInstrument)?;
+        let position = self
+            .positions
+            .get(&(user, instrument))
+            .copied()
+            .filter(Position::is_open)
+            .ok_or(PerpErrorCode::StalePosition)?;
+        if position.updated_seq != position_seq {
+            return Err(PerpErrorCode::StalePosition);
+        }
+        // One active liquidation order per position. A partial fill keeps the
+        // order active until the engine terminal event; the next scan then
+        // uses the new position sequence.
+        if self.orders.values().any(|order| {
+            order.user == user
+                && order.instrument == instrument
+                && !order.state.is_terminal()
+                && order.decision_id.is_some_and(|decision_id| {
+                    self.decisions
+                        .get(&decision_id)
+                        .is_some_and(|record| record.trigger_kind == TriggerKind::Liquidate)
+                })
+        }) {
+            return Err(PerpErrorCode::DecisionConflict);
+        }
+        let risk = self
+            .position_risk(user, instrument, mark)
+            .ok_or(PerpErrorCode::StalePosition)?;
+        let crossed = position.liquidation_price > Fixed::ZERO
+            && if position.size.raw() > 0 {
+                mark <= position.liquidation_price
+            } else {
+                mark >= position.liquidation_price
+            };
+        if risk.health > Fixed::from_units(1) && !crossed {
+            return Err(PerpErrorCode::NoLiquidationNeeded);
+        }
+        if volume > position.size.abs() || volume > spec.max_order {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let bankruptcy_price = self.bankruptcy_price(&position, &spec);
+        let order_id = LIQUIDATION_ORDER_BASE | decision_id;
+        if self.orders.contains_key(&order_id) {
+            return Err(PerpErrorCode::DecisionConflict);
+        }
+        let side = if position.size.raw() > 0 {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let engine_side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        // IOC limit at the instrument's mark-relative band edge. It crosses
+        // the book like a market order but bounds the worst accepted price and
+        // keeps the liquidation inside the same band as ordinary orders.
+        let band = Fixed::from_units(10_000);
+        let bps = Fixed::from_units(i128::from(spec.price_band_bps.max(1)));
+        let price = if side == OrderSide::Sell {
+            mark * (band - bps) / band
+        } else {
+            mark * (band + bps) / band
+        };
+        let mut engine_order = Order::new(engine_side, price, volume, 0);
+        engine_order.live = OrderType::Limit;
+        engine_order.tif = TimeInForce::Ioc;
+        engine_order.symbol_id = spec.symbol_id;
+        engine_order.owner_id = Some(user);
+        engine_order.id = order_id as u64;
+        engine_order.maker_fee_rate = Fixed::ZERO;
+        engine_order.taker_fee_rate = Fixed::ZERO;
+        let intent = OrderIntent {
+            id: order_id,
+            client_key: order_id,
+            user,
+            instrument,
+            side,
+            price,
+            volume,
+            filled_volume: Fixed::ZERO,
+            reduce_only: true,
+            leverage: 1,
+            hold_id: order_id,
+            hold_asset: spec.quote_asset,
+            hold_amount: Fixed::ZERO,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: None,
+            engine_sequence: None,
+            cell: 0,
+            decision_id: Some(decision_id),
+            engine_order,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.orders.insert(order_id, intent);
+        self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
+        self.push_decision(DecisionRecord {
+            decision_id,
+            order_id,
+            user,
+            instrument,
+            trigger_kind: TriggerKind::Liquidate,
+            trigger_price: bankruptcy_price,
+            position_seq,
+            mark_epoch,
+            mark,
+            reason: reason.to_string(),
+            evidence: evidence.to_string(),
+            created_seq: seq,
+        });
+        self.mark_epoch = self.mark_epoch.max(mark_epoch);
+        let view = self.account_view(user, spec.quote_asset);
+        Ok(PerpOutcome::Liquidation {
+            decision_id,
+            order_id,
+            volume,
+            bankruptcy_price,
+            state: OrderState::PendingSubmit,
+            available: view.available,
+            held: view.held,
+        })
+    }
+
+    /// Fund a grouped insurance pool from the external boundary. Idempotent by
+    /// `transfer_id`; the reserved namespace keeps it from colliding with a
+    /// user collateral transfer.
+    fn fund_insurance(
+        &mut self,
+        transfer_id: TransferId,
+        pool: u32,
+        asset: AssetId,
+        amount: Fixed,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        if amount <= Fixed::ZERO || transfer_id & INSURANCE_REF_NAMESPACE != 0 {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let key = INSURANCE_REF_NAMESPACE | transfer_id;
+        let record = crate::types::TransferRecord {
+            user: u64::MAX - u64::from(pool),
+            asset,
+            amount,
+            credit: true,
+        };
+        if let Some(existing) = self.seen_transfers.get(&key) {
+            if *existing != record {
+                return Err(PerpErrorCode::TransferConflict);
+            }
+            let balance = self
+                .insurance_pools
+                .get(&pool)
+                .map_or(Fixed::ZERO, |fund| fund.balance);
+            return Ok(PerpOutcome::InsuranceFunded { pool, balance });
+        }
+        if !self.insurance_pools.contains_key(&pool) {
+            return Err(PerpErrorCode::UnknownInsurancePool);
+        }
+        self.external(asset).available -= amount;
+        self.accounts
+            .entry(AccountKey::insurance(pool, asset))
+            .or_default()
+            .available += amount;
+        let balance = if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+            fund.balance += amount;
+            fund.balance
+        } else {
+            Fixed::ZERO
+        };
+        self.seen_transfers.insert(key, record);
+        Ok(PerpOutcome::InsuranceFunded { pool, balance })
+    }
+
+    /// Bankruptcy price: the price where isolated equity reaches zero,
+    /// including accrued funding. A long is `entry - (margin - accrued)/q`;
+    /// a short is `entry + (margin - accrued)/q`.
+    fn bankruptcy_price(&self, position: &Position, _spec: &InstrumentSpec) -> Fixed {
+        let size = position.size.abs();
+        if size <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        let funding_index = self
+            .funding
+            .get(&position.instrument)
+            .map_or(Fixed::ZERO, |funding| funding.index);
+        let accrued = position.size * (funding_index - position.funding_index);
+        let equity = position.margin - accrued;
+        let offset = equity / size;
+        let price = if position.size.raw() > 0 {
+            position.entry_price - offset
+        } else {
+            position.entry_price + offset
+        };
+        price.max(Fixed::ZERO)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Absorb a liquidation/funding shortfall from the insurance pool, then
+    /// profitable positions ranked by leveraged PnL (ADL), then a pro-rata
+    /// socialized loss across open margins. Every debit credits
+    /// `target_account`; the returned remainder is unallocated bad debt.
+    fn absorb_shortfall(
+        &mut self,
+        instrument: InstrumentId,
+        quote: AssetId,
+        mut remaining: Fixed,
+        mark: Fixed,
+        target_account: AccountKey,
+        decision_id: DecisionId,
+        order_id: OrderId,
+        seq: u64,
+    ) -> Fixed {
+        if remaining <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        let Some(spec) = self.instruments.get(&instrument).cloned() else {
+            return remaining;
+        };
+        // 1. Insurance pool.
+        let pool = spec.insurance_pool;
+        let balance = self
+            .insurance_pools
+            .get(&pool)
+            .map_or(Fixed::ZERO, |fund| fund.balance);
+        let covered = remaining.min(balance.max(Fixed::ZERO));
+        if covered > Fixed::ZERO {
+            if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+                fund.balance -= covered;
+            }
+            self.accounts
+                .entry(AccountKey::insurance(pool, quote))
+                .or_default()
+                .available -= covered;
+            self.accounts.entry(target_account).or_default().available += covered;
+            remaining -= covered;
+        }
+        if remaining <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        // 2. ADL: profitable positions ranked by leveraged PnL. The MVP books
+        // the clawback against isolated margin; order-based ADL stays a TODO.
+        let mark = if mark > Fixed::ZERO {
+            mark
+        } else {
+            self.mark_checkpoint
+                .get(&instrument)
+                .map_or(Fixed::ZERO, |point| point.mark)
+        };
+        let mut candidates: Vec<(UserId, Fixed)> = self
+            .positions
+            .iter()
+            .filter(|((_, position_instrument), position)| {
+                *position_instrument == instrument && position.is_open()
+            })
+            .filter_map(|((user, _), _)| {
+                let risk = self.position_risk(*user, instrument, mark)?;
+                (risk.unrealized_pnl > Fixed::ZERO && risk.margin > Fixed::ZERO)
+                    .then_some((*user, risk.adl_rank))
+            })
+            .collect();
+        candidates.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        for (user, _) in candidates {
+            if remaining <= Fixed::ZERO {
+                break;
+            }
+            let take = remaining.min(self.position_margin(user, instrument));
+            if take <= Fixed::ZERO {
+                continue;
+            }
+            self.debit_margin(user, instrument, quote, take, seq, &spec);
+            self.accounts.entry(target_account).or_default().available += take;
+            self.push_decision(DecisionRecord {
+                decision_id: adl_decision_id(decision_id, user),
+                order_id,
+                user,
+                instrument,
+                trigger_kind: TriggerKind::Adl,
+                trigger_price: take,
+                position_seq: self
+                    .positions
+                    .get(&(user, instrument))
+                    .map_or(0, |position| position.updated_seq),
+                mark_epoch: self.mark_epoch,
+                mark,
+                reason: "adl".to_string(),
+                evidence: "insurance_pool_shortfall".to_string(),
+                created_seq: seq,
+            });
+            remaining -= take;
+        }
+        if remaining <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        // 3. Socialize the residual pro-rata to notional. One deterministic
+        // pass; a position pays at most its isolated margin.
+        let mut users: Vec<UserId> = self
+            .positions
+            .iter()
+            .filter(|((_, position_instrument), position)| {
+                *position_instrument == instrument && position.is_open()
+            })
+            .map(|((user, _), _)| *user)
+            .collect();
+        users.sort_unstable();
+        let total_notional: Fixed = users.iter().fold(Fixed::ZERO, |sum, user| {
+            let size = self
+                .positions
+                .get(&(*user, instrument))
+                .map_or(Fixed::ZERO, |position| position.size.abs());
+            sum + size * mark
+        });
+        if total_notional <= Fixed::ZERO {
+            return remaining;
+        }
+        let pool_remaining = remaining;
+        for user in users {
+            if remaining <= Fixed::ZERO {
+                break;
+            }
+            let size = self
+                .positions
+                .get(&(user, instrument))
+                .map_or(Fixed::ZERO, |position| position.size.abs());
+            let share = pool_remaining * size * mark / total_notional;
+            let take = share
+                .min(self.position_margin(user, instrument))
+                .min(remaining);
+            if take <= Fixed::ZERO {
+                continue;
+            }
+            self.debit_margin(user, instrument, quote, take, seq, &spec);
+            self.accounts.entry(target_account).or_default().available += take;
+            self.push_decision(DecisionRecord {
+                decision_id: adl_decision_id(decision_id, user),
+                order_id,
+                user,
+                instrument,
+                trigger_kind: TriggerKind::Adl,
+                trigger_price: take,
+                position_seq: self
+                    .positions
+                    .get(&(user, instrument))
+                    .map_or(0, |position| position.updated_seq),
+                mark_epoch: self.mark_epoch,
+                mark,
+                reason: "socialized_loss".to_string(),
+                evidence: "pro_rata_notional".to_string(),
+                created_seq: seq,
+            });
+            remaining -= take;
+        }
+        remaining
+    }
+
+    fn position_margin(&self, user: UserId, instrument: InstrumentId) -> Fixed {
+        self.positions
+            .get(&(user, instrument))
+            .map_or(Fixed::ZERO, |position| position.margin)
+    }
+
+    /// Debit isolated margin for ADL/socialized loss, keeping the held claim
+    /// and the risk index consistent.
+    fn debit_margin(
+        &mut self,
+        user: UserId,
+        instrument: InstrumentId,
+        quote: AssetId,
+        take: Fixed,
+        seq: u64,
+        spec: &InstrumentSpec,
+    ) {
+        if take <= Fixed::ZERO {
+            return;
+        }
+        let Some(position) = self.positions.get(&(user, instrument)).copied() else {
+            return;
+        };
+        let old_liq = position.liquidation_price;
+        if old_liq > Fixed::ZERO
+            && let Some(index) = self.risk_index.get_mut(&instrument)
+        {
+            index.remove(old_liq, position.size, user);
+        }
+        let new_margin = (position.margin - take).max(Fixed::ZERO);
+        let margin = position.margin.min(take);
+        self.user_held(user, quote).held -= margin;
+        let liq = liquidation_price(position.entry_price, position.size, new_margin, spec);
+        if let Some(updated) = self.positions.get_mut(&(user, instrument)) {
+            updated.margin = new_margin;
+            updated.liquidation_price = liq;
+            updated.updated_seq = seq;
+        }
+        if liq > Fixed::ZERO {
+            self.risk_index
+                .entry(instrument)
+                .or_default()
+                .insert(liq, position.size, user);
+        }
+    }
+
+    /// Apply the difference between the liquidation's actual fill PnL and the
+    /// bankruptcy-price settlement. A surplus goes to the insurance pool; a
+    /// shortfall is absorbed by the pool/ADL/socialized loss.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_liquidation_delta(
+        &mut self,
+        instrument: InstrumentId,
+        quote: AssetId,
+        actual_pnl: Fixed,
+        settlement_pnl: Fixed,
+        price: Fixed,
+        close_volume: Fixed,
+        decision_id: DecisionId,
+        order_id: OrderId,
+        seq: u64,
+    ) {
+        let Some(spec) = self.instruments.get(&instrument).cloned() else {
+            return;
+        };
+        let fee = price * close_volume * spec.liquidation_fee_rate;
+        let delta = actual_pnl - settlement_pnl - fee;
+        let pool = spec.insurance_pool;
+        if delta > Fixed::ZERO {
+            if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+                fund.balance += delta;
+            }
+            self.accounts
+                .entry(AccountKey::insurance(pool, quote))
+                .or_default()
+                .available += delta;
+            self.accounts
+                .entry(AccountKey::clearing(quote))
+                .or_default()
+                .available -= delta;
+        } else if delta < Fixed::ZERO {
+            let _ = self.absorb_shortfall(
+                instrument,
+                quote,
+                -delta,
+                price,
+                AccountKey::clearing(quote),
+                decision_id,
+                order_id,
+                seq,
+            );
+        }
     }
 
     fn set_mark_checkpoint(
@@ -6086,5 +6735,340 @@ mod tests {
         // new position stays within the cap.
         let flip = state.apply(&place(15, 7, OrderSide::Sell, 100, 10, 10, false, 16, 100));
         assert!(flip.is_ok(), "{flip:?}");
+    }
+
+    fn liquidation(
+        decision_id: DecisionId,
+        user: UserId,
+        position_seq: u64,
+        volume: u64,
+        mark_epoch: u64,
+        mark: u64,
+    ) -> PerpCommand {
+        PerpCommand::StartLiquidation {
+            decision_id,
+            user,
+            instrument: 1,
+            position_seq,
+            volume: Fixed::from_units(i128::from(volume)),
+            mark_epoch,
+            mark: Fixed::from_units(i128::from(mark)),
+            reason: "test liquidation".to_string(),
+            evidence: "unit".to_string(),
+        }
+    }
+
+    #[test]
+    fn liquidation_decision_is_idempotent_and_creates_one_market_reduce() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![position(7, 10, 100, 10, 90)],
+            credit_accounts(&[7], 1_000),
+        ));
+        let response = state.apply(&liquidation(41, 7, 1, 10, 2, 89));
+        let (order_id, bankruptcy) = match response.outcome {
+            PerpOutcome::Liquidation {
+                order_id,
+                bankruptcy_price,
+                volume,
+                state: OrderState::PendingSubmit,
+                ..
+            } => {
+                assert_eq!(volume, Fixed::from_units(10));
+                (order_id, bankruptcy_price)
+            }
+            other => panic!("unexpected liquidation outcome: {other:?}"),
+        };
+        assert_eq!(bankruptcy, Fixed::from_units(99));
+        let order = state.order(order_id).unwrap();
+        assert!(order.reduce_only);
+        assert_eq!(order.side, OrderSide::Sell);
+        assert_eq!(
+            order.engine_order.live,
+            matchengine_raft::order_book::OrderType::Limit
+        );
+        assert_eq!(order.engine_order.tif, TimeInForce::Ioc);
+        assert!(order.engine_order.price < Fixed::from_units(89));
+        assert_eq!(order.hold_amount, Fixed::ZERO);
+        assert_eq!(
+            state.order_view(order_id).unwrap().submit,
+            OutboxState::Pending
+        );
+
+        // The same decision is idempotent; a second decision for the same open
+        // position conflicts.
+        let retry = state.apply(&liquidation(41, 7, 1, 10, 2, 89));
+        assert!(matches!(
+            retry.outcome,
+            PerpOutcome::Liquidation { order_id: retried, .. } if retried == order_id
+        ));
+        let conflict = state.apply(&liquidation(42, 7, 1, 10, 2, 89));
+        assert!(matches!(
+            conflict.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::DecisionConflict
+            }
+        ));
+        // A stale mark epoch, stale position sequence and a healthy position
+        // are all rejected before a second order can be created.
+        let stale_mark = state.apply(&liquidation(43, 7, 1, 10, 1, 89));
+        assert!(matches!(
+            stale_mark.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::StaleMark
+            }
+        ));
+        let stale_seq = state.apply(&liquidation(44, 7, 2, 10, 3, 89));
+        assert!(matches!(
+            stale_seq.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::StalePosition
+            }
+        ));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_liquidation_keeps_the_remainder_and_a_new_sequence_re_decides() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![position(7, 10, 100, 10, 90)],
+            credit_accounts(&[7], 1_000),
+        ));
+        let order_id = match state.apply(&liquidation(70, 7, 1, 5, 1, 89)).outcome {
+            PerpOutcome::Liquidation { order_id, .. } => order_id,
+            other => panic!("unexpected liquidation outcome: {other:?}"),
+        };
+        assert!(
+            state
+                .apply_fill_to_order(
+                    order_id,
+                    Fixed::from_units(100),
+                    Fixed::from_units(5),
+                    Fixed::ZERO,
+                    2,
+                )
+                .is_ok()
+        );
+        let partial = state.position_view(7, 1).unwrap().position;
+        assert_eq!(partial.size, Fixed::from_units(5));
+        assert_eq!(partial.margin, Fixed::from_units(5));
+        let order = state.order_view(order_id).unwrap();
+        assert_eq!(order.order.state, OrderState::Filled);
+        assert_eq!(order.order.filled_volume, Fixed::from_units(5));
+
+        // The first decision fully filled its 5-unit target, so the next scan
+        // uses the new position sequence for the remainder.
+        let next = state.apply(&liquidation(72, 7, 2, 5, 1, 89));
+        assert!(
+            matches!(next.outcome, PerpOutcome::Liquidation { volume, .. } if volume == Fixed::from_units(5)),
+            "{next:?}"
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn liquidation_fill_settles_at_bankruptcy_and_moves_the_delta_to_insurance() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![position(7, 10, 100, 10, 90)],
+            credit_accounts(&[7], 1_000),
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::FundInsurance {
+                    transfer_id: 1,
+                    pool: 1,
+                    asset: 2,
+                    amount: Fixed::from_units(100),
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state.insurance_view(1).unwrap().balance,
+            Fixed::from_units(100)
+        );
+        let order_id = match state.apply(&liquidation(50, 7, 1, 10, 1, 89)).outcome {
+            PerpOutcome::Liquidation { order_id, .. } => order_id,
+            other => panic!("unexpected liquidation outcome: {other:?}"),
+        };
+        assert!(
+            state
+                .apply_fill_to_order(
+                    order_id,
+                    Fixed::from_units(89),
+                    Fixed::from_units(10),
+                    Fixed::ZERO,
+                    2
+                )
+                .is_ok()
+        );
+        let closed = state.position_view(7, 1).unwrap().position;
+        assert_eq!(closed.size, Fixed::ZERO);
+        assert_eq!(closed.margin, Fixed::ZERO);
+        assert_eq!(closed.realized_pnl, Fixed::from_units(-10));
+        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+        // Actual 89 vs bankruptcy 99 loses 100 more; the pool absorbs it.
+        assert_eq!(state.insurance_view(1).unwrap().balance, Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn a_better_than_bankruptcy_fill_surplus_goes_to_the_pool() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![position(7, 10, 100, 10, 90)],
+            credit_accounts(&[7], 1_000),
+        ));
+        let order_id = match state.apply(&liquidation(51, 7, 1, 10, 1, 89)).outcome {
+            PerpOutcome::Liquidation { order_id, .. } => order_id,
+            other => panic!("unexpected liquidation outcome: {other:?}"),
+        };
+        assert!(
+            state
+                .apply_fill_to_order(
+                    order_id,
+                    Fixed::from_units(101),
+                    Fixed::from_units(10),
+                    Fixed::ZERO,
+                    2
+                )
+                .is_ok()
+        );
+        // User is settled at 99 (net 0); the 20 actual-vs-bankruptcy surplus
+        // is credited to the insurance pool.
+        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+        assert_eq!(
+            state.insurance_view(1).unwrap().balance,
+            Fixed::from_units(20)
+        );
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn insurance_depletion_falls_back_to_adl_margin_clawback() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![
+                position(7, 10, 100, 10, 90),
+                position(8, -10, 100, 100, 111),
+            ],
+            credit_accounts(&[7, 8], 1_000),
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::FundInsurance {
+                    transfer_id: 1,
+                    pool: 1,
+                    asset: 2,
+                    amount: Fixed::from_units(40),
+                })
+                .is_ok()
+        );
+        let order_id = match state.apply(&liquidation(52, 7, 1, 10, 1, 89)).outcome {
+            PerpOutcome::Liquidation { order_id, .. } => order_id,
+            other => panic!("unexpected liquidation outcome: {other:?}"),
+        };
+        assert!(
+            state
+                .apply_fill_to_order(
+                    order_id,
+                    Fixed::from_units(89),
+                    Fixed::from_units(10),
+                    Fixed::ZERO,
+                    2
+                )
+                .is_ok()
+        );
+        // The 100 deficit consumes the 40 pool and 60 of the profitable
+        // short's 100 margin.
+        assert_eq!(state.insurance_view(1).unwrap().balance, Fixed::ZERO);
+        assert_eq!(
+            state.position_view(8, 1).unwrap().position.margin,
+            Fixed::from_units(40)
+        );
+        assert_eq!(state.held(8, 2), Fixed::from_units(40));
+        let adl = state
+            .decisions
+            .values()
+            .find(|record| record.trigger_kind == TriggerKind::Adl)
+            .cloned()
+            .expect("ADL decision");
+        assert_eq!(adl.user, 8);
+        assert_eq!(adl.trigger_price, Fixed::from_units(60));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn funding_shortfall_is_covered_by_adl_at_the_sweep_boundary() {
+        let mut state = PerpState::from_canonical(canonical(
+            vec![
+                position(7, 10, 100, 1, 90),
+                position(8, -10, 100, 1_000, 111),
+            ],
+            credit_accounts(&[7, 8], 1_000),
+        ));
+        assert!(
+            state
+                .apply(&PerpCommand::SetMarkCheckpoint {
+                    epoch: 1,
+                    marks: vec![(
+                        1,
+                        MarkPoint {
+                            index: Fixed::from_units(90),
+                            mark: Fixed::from_units(90),
+                            timestamp_ms: 1,
+                        },
+                    )],
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::BeginFundingSweep {
+                    instrument: 1,
+                    funding_epoch: 1,
+                    funding_index: Fixed::from_units(2),
+                    timestamp_ms: 1,
+                })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::SettleFundingChunk {
+                    instrument: 1,
+                    funding_epoch: 1,
+                    chunk_id: 1,
+                    funding_index: Fixed::from_units(2),
+                    max_positions: 10,
+                })
+                .is_ok()
+        );
+        // The long can only pay 1 of its 20 owed; the funding account is short
+        // 19 until End covers it from the profitable short's margin.
+        assert_eq!(
+            state
+                .accounts
+                .get(&AccountKey::funding(2))
+                .map_or(Fixed::ZERO, |buckets| buckets.available),
+            Fixed::from_units(-19)
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::EndFundingSweep {
+                    instrument: 1,
+                    funding_epoch: 1,
+                })
+                .is_ok()
+        );
+        assert_eq!(
+            state
+                .accounts
+                .get(&AccountKey::funding(2))
+                .map_or(Fixed::ZERO, |buckets| buckets.available),
+            Fixed::ZERO
+        );
+        // Short margin: 1000 + 20 received - 19 ADL = 1001.
+        assert_eq!(
+            state.position_view(8, 1).unwrap().position.margin,
+            Fixed::from_units(1_001)
+        );
+        assert_eq!(state.held(8, 2), Fixed::from_units(1_001));
+        state.validate().unwrap();
     }
 }

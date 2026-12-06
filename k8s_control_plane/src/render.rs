@@ -2313,6 +2313,7 @@ struct OrderSystemTargetResolved {
     perp_ledger_addr: Option<String>,
     perp_instrument: Option<u32>,
     perp_target: Option<u64>,
+    perp_mark_addr: Option<String>,
 }
 
 struct OrderSystemCtx<'a> {
@@ -2390,6 +2391,9 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
             }
             if let Some(id) = target.perp_target {
                 entry["perpTarget"] = json!(id);
+            }
+            if let Some(addr) = &target.perp_mark_addr {
+                entry["perpMarkAddr"] = json!(addr);
             }
             entry
         })
@@ -2779,6 +2783,29 @@ pub fn render_order_system(
             .perp_instrument
             .or(perp_ledger_addr.as_ref().map(|_| 1));
         let perp_target = target.perp_target.or(perp_ledger_addr.as_ref().map(|_| 1));
+        if target.perp_mark_addr.is_some() && target.product != OrderSystemProduct::Perpetual {
+            return Err(market_data_error(
+                "order_system_mark",
+                name,
+                format!(
+                    "target {} uses perpMarkAddr with a non-perpetual product",
+                    target.symbol
+                ),
+            ));
+        }
+        let perp_mark_addr = target
+            .perp_mark_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_string);
+        if target.perp_mark_addr.is_some() && perp_mark_addr.is_none() {
+            return Err(market_data_error(
+                "order_system_mark",
+                name,
+                format!("target {} has an empty perpMarkAddr", target.symbol),
+            ));
+        }
         let symbol = catalog.symbols.get(&target.symbol).ok_or_else(|| {
             market_data_error(
                 "order_system_symbol",
@@ -2860,6 +2887,7 @@ pub fn render_order_system(
             perp_ledger_addr,
             perp_instrument,
             perp_target,
+            perp_mark_addr,
         });
     }
     if targets.is_empty() {
@@ -3871,6 +3899,17 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                 },
                 {
                     "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                    "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    // The mark service and the funding/liquidation workers
+                    // read/write only replicated risk records: checkpoints,
+                    // funding sweeps and liquidation decisions.
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-mark" } } }],
+                    "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-risk" } } }],
                     "ports": [{ "port": api, "protocol": "TCP" }],
                 },
             ],
@@ -6321,6 +6360,7 @@ mod tests {
                     perp_ledger_addr: None,
                     perp_instrument: None,
                     perp_target: None,
+                    perp_mark_addr: None,
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -6373,6 +6413,9 @@ mod tests {
                     ),
                     perp_instrument: Some(7),
                     perp_target: Some(3),
+                    perp_mark_addr: Some(
+                        "perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300".to_string(),
+                    ),
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),
@@ -6409,6 +6452,10 @@ mod tests {
         );
         assert_eq!(target["perpInstrument"], 7);
         assert_eq!(target["perpTarget"], 3);
+        assert_eq!(
+            target["perpMarkAddr"],
+            "perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300"
+        );
         assert!(target.get("ledgerAddr").is_none());
     }
 
@@ -6441,6 +6488,7 @@ mod tests {
                     perp_ledger_addr: None,
                     perp_instrument: None,
                     perp_target: None,
+                    perp_mark_addr: None,
                 }],
                 shards: vec![crate::model::OrderSystemShard {
                     name: "users-0".to_string(),
@@ -6462,6 +6510,55 @@ mod tests {
                     .issues
                     .iter()
                     .any(|issue| issue.code == "order_system_deployment_disabled"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn order_system_rejects_a_mark_address_on_a_spot_target() {
+        use crate::model::{OrderSystem, OrderSystemSpec, OrderSystemTarget};
+        let mut catalog = demo_catalog();
+        let system = OrderSystem {
+            name: "orders".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: OrderSystemSpec {
+                cell: "eu-1".to_string(),
+                image: "matchengine-order-system:test".to_string(),
+                replicas: 1,
+                autoscaling: Default::default(),
+                port: 24300,
+                require_ledger: false,
+                targets: vec![OrderSystemTarget {
+                    symbol: "eurusd".to_string(),
+                    label: "EUR/USD".to_string(),
+                    product: Default::default(),
+                    ledger_addr: None,
+                    ledger_target: None,
+                    perp_ledger_addr: None,
+                    perp_instrument: None,
+                    perp_target: None,
+                    perp_mark_addr: Some("mark:7300".to_string()),
+                }],
+                shards: vec![crate::model::OrderSystemShard {
+                    name: "users-0".to_string(),
+                    user_id_min: 0,
+                    user_id_max: 9,
+                }],
+                ingress: String::new(),
+                tls_secret: String::new(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog.order_systems.insert(system.name.clone(), system);
+        let error = render_order_system(&catalog, "orders", None).unwrap_err();
+        assert!(
+            error.code == "order_system_mark"
+                || error
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "order_system_mark"),
             "{error:?}"
         );
     }
@@ -6497,6 +6594,7 @@ mod tests {
                         perp_ledger_addr: None,
                         perp_instrument: None,
                         perp_target: None,
+                        perp_mark_addr: None,
                     },
                     OrderSystemTarget {
                         symbol: "btcusdt".to_string(),
@@ -6507,6 +6605,7 @@ mod tests {
                         perp_ledger_addr: None,
                         perp_instrument: None,
                         perp_target: None,
+                        perp_mark_addr: None,
                     },
                 ],
                 shards: vec![

@@ -620,10 +620,10 @@ risk decisions are.** The WAL cost is proportional to decisions/executions, not 
 
 #### 6.4.3 Liquidation worker: lifecycle, ownership and failure handling
 
-**Status.** This subsection is the target design for the risk worker. The perp ledger already
-maintains the per-instrument liquidation index and position risk data (#46d); the worker, the
-`StartLiquidation` decision log and the insurance/ADL execution path remain #46f and depend on
-D6 (stale-mark policy) and D8 (partial/full, bankruptcy and shortfall policy).
+**Status.** The full-workflow MVP is implemented (#46f): `perp-liquidator`/`StartLiquidation`,
+bankruptcy-price settlement, the grouped insurance pool, ADL margin clawback and a pro-rata
+socialized loss. D6 is the Binance-index MVP mark and D8 is the MVP waterfall recorded in §10.
+Deferred hardening is listed in `docs/LIQUIDATION_AND_FUNDING.md` and `TODO.md`.
 
 **Responsibility boundary.** The liquidation worker is a **proposer**, not the position owner. It
 reads the live mark and a bounded page of ledger risk state, decides whether a position should be
@@ -1244,7 +1244,7 @@ The perp ledger is in-memory and deterministic:
 | **5. Position/margin core** | Positions, perp margin holds, PnL, cumulative funding index, **per-instrument** liquidation index, chunked funding sweeps, clearing/funding/insurance accounts, incremental aggregates, model tests. **Landed (#46d at snapshot/wire v2; now v6)**: hold→position margin, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate long/short price index, nearest-first liquidation candidates, OI/counts, grouped insurance registration and funding sweeps. | Deterministic replay reproduces the state hash; 1M-position memory/snapshot/restart passes within the published per-cell budget. **Measured**: 1M positions, 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk, 128 B/position. |
 | **6. Perp order path** | `PlacePerpIntent`/cancel/amend, pre-trade margin, perp outbox/dispatcher, bind/reject, 202/status, mark-based `PlacePerpConditional`/`TriggerPerpConditional`. **Landed**: place/cancel/amend, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing, one ledger batch per page, rejected-cancel handling, ingestor-confirmed amend and the conditional decision log with target close-only (snapshot/wire v5). The live mark-trigger worker lands with #46c. | Place→rest/cancel and reject paths are idempotent across restart; perp margin is reserved/released exactly once; a triggered conditional is a logged decision, never an untracked engine order. |
 | **7. Fill ingestion and position lifecycle** | Multi-target coalescing perp ingestor and dispatcher lanes, `ApplyPerpEvents` without marks, `TriggerPerpConditional` decision log, open/increase/reduce/close, fees, realized PnL, reduce-only reservation; D21 router/cross-cell protocol for the sharded step. **Landed**: `PerpIngestorSet`, repeated `--ingest` mappings, two-target/two-engine e2e, 1,000-target claim/bind/cursor evidence, same-cell `ApplyPerpEvents`, cross-cell `ApplyPerpPostings`, binding log and `--cell` router. | Partial fills, flips, reduce-only races and duplicate pages settle correctly; 1,000 targets ingest without one process per symbol; cross-cell postings reconcile when sharding is enabled. |
-| **8. Funding** | Funding schedule, premium index, cumulative index, bounded/resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, API/UI. The sweep engine and funding-index accrual are landed in #46d; the schedule/premium producer remains #46f. | Longs/shorts pay correctly at the boundary; a 1M-position sweep completes in bounded chunks and resumes after a leader kill; funding is idempotent and zero-sum. |
+| **8. Funding** | Funding schedule, premium index, cumulative index, bounded/resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, API/UI. The sweep engine, funding-index accrual (#46d) and the `perp-funding` schedule/venue-rate producer (#46f) are landed; a 1M-position sweep drill and dynamic premium/interest curves remain. | Longs/shorts pay correctly at the boundary; a 1M-position sweep completes in bounded chunks and resumes after a leader kill; funding is idempotent and zero-sum. |
 | **9. Liquidation and insurance** | Per-instrument risk index (landed in #46d), lease-guarded decision producer, prioritized/batched liquidation orders under a per-cell budget, **incremental partial-first** liquidation, `decision_id`/`position_seq` staleness and replay, bankruptcy-price accounting, grouped `InsurancePoolId` funds with new-listing seeding, ADL ranked by leveraged PnL, socialized-loss/backstop fallback. **See §6.4.3 for the worker lifecycle, freshness contract, idempotency and failover.** | A mass-mark-crash drill (10k–100k liquidatable positions) stays within the liquidation budget; queue age is bounded; the grouped insurance pool balances; a depletion drill has a defined outcome. |
 | **10. BFF/API/UI and market data** | Perp ticket, positions, margin, PnL, liquidation price, funding, risk, ADL rank, insurance-pool balance, TP/SL with explicit mark-vs-last trigger source, spot↔perp transfer; keyed/paged reads and incremental aggregates; mark/funding/liquidation/ADL streams; low-latency gateway path. | A user can transfer collateral, trade, monitor and close a perp position; private data is isolated; no read path clones the full position cell; public risk feeds match the industry contract. |
 | **11. Control plane and ops** | PerpLedgerService CRD/renderer/operator, oracle/bridge workloads, shard map/event router, images, rollout, metrics/alerts/runbooks, kill switch. | The lab cell deploys, rolls and recovers a perp market independently of the spot ledger; the supported symbol/cell ceiling is tested or documented. |
@@ -1276,11 +1276,11 @@ silent choices.
 | **D1** | Position/collateral authority | Unified ledger; separate perp ledger + bridge; position-only over spot collateral | **DECIDED 2026-12-05: separate perp ledger owning perp collateral + bridge**; unified only if D19 requires a unified margin account | Fill atomicity, release model, state/service layout |
 | **D2** | Margin mode | Isolated; cross/portfolio | **DECIDED 2026-12-06: isolated margin v1**; cross and portfolio margin are a later phase tracked with D19 (portfolio margin), not v1 | Risk math, liquidation, sharding |
 | **D3** | Position mode | One-way net; hedge (long/short) | **One-way v1**; hedge later | Order semantics, position state |
-| **D4** | Collateral/asset | USDT only; USDC/multi; bridge/escrow model | **USDT only, perp ledger accounts, spot escrow bridge**; leaders accept multi-asset collateral, so document the extension path | Bridge, accounts, margin |
+| **D4** | Collateral/asset | USDT only; USDC/multi; bridge/escrow model | **DECIDED 2026-12-06 (MVP): USDT-only collateral, perp-ledger accounts, reserved spot escrow user and the idempotent `perp-bridge`**. Fundamental scenarios: user deposit, perp trade, partial close, withdrawal, and under-backed bridge gate. Deferred: USDC/multi-asset collateral, cross-collateral, chain/bank deposit rails and multi-escrow. | Bridge, accounts, margin |
 | **D5** | Contract shape | Linear base-quantity; linear contracts; inverse | **Linear base-quantity v1**; multiplier/inverse later | Engine notional, margin, fees |
-| **D6** | Index/mark price | Source set, aggregation, mark formula, stale/deviation fallback | **Independent sources; three-reference median (basis EMA, funding-time basis, contract reference); halt new risk on stale/divergence; price bands apply to orders, not to the mark; mark-based TP/SL is a logged `TriggerPerpConditional` decision, while last-price triggers stay in the engine**; live cadence is 1–3 s, ledger transport is D20 | Margin, PnL, liquidation, funding |
+| **D6** | Index/mark price | Source set, aggregation, mark formula, stale/deviation fallback | **DECIDED 2026-12-06 (MVP): copy the Binance USD-M `indexPrice` as the mark for the instrument, with a freshness/health guard.** Halt new risk and liquidation decisions on a stale/unavailable mark; price bands apply to orders, not to the mark; mark-based TP/SL stays a logged `TriggerPerpConditional`. The three-reference median (basis EMA, funding-time basis, contract reference) remains implemented as the production path and is the source for independent-oracle evidence. Deferred: licensed/multi-site index sources, source-failover drills and a median-vs-Binance comparison at scale. | Margin, PnL, liquidation, funding |
 | **D7** | Funding | Interval, premium formula, cap/interest, settlement timing | **8h default, 1/2/4h optional with `8/N` normalization; premium clamped; cumulative index + periodic cash settlement; mark-price notional default, index available and explicit, never mixed** | PnL, funding account, UI |
-| **D8** | Liquidation and shortfall | Mark vs last; partial vs full; insurance fund; ADL/clawback | **Mark-price, incremental partial first then full, bankruptcy-price take-over, liquidation fee/surplus to a grouped insurance pool, ADL ranked by leveraged PnL; socialized loss or a backstop vault as the defined fallback** | Risk engine, launch approval |
+| **D8** | Liquidation and shortfall | Mark vs last; partial vs full; insurance fund; ADL/clawback | **DECIDED 2026-12-06 (MVP): mark-price liquidation, incremental partial-first then full, bankruptcy-price settlement, fee/surplus/shortfall through a grouped insurance pool, ADL as a margin clawback from profitable positions ranked by leveraged PnL, and a pro-rata socialized-loss fallback across open margins.** Fundamental scenarios: single partial then full close, worse-than-bankruptcy fill absorbed by the pool, insurance depletion followed by ADL, and a balanced post-liquidation book. Deferred: engine-order ADL, backstop vault, cross-margin shortfall, 10k–100k mass drill, auctioned liquidation and insurance governance. | Risk engine, launch approval |
 | **D9** | Leverage/risk limits | Max leverage, margin tiers, OI/position caps, price bands | **Notional-tiered 1–50x initial (business decision), 0.5–5% MMR, OI/position caps, mark-relative price bands, fill-time re-check** | Contract spec, pre-trade risk |
 | **D10** | Reduce-only enforcement | Risk-layer reservation; engine order flag/matcher enforcement | **Risk-layer reservation v1**; revisit if races are material | Order semantics, engine changes |
 | **D11** | Perp-ledger ordering/sharding | One perp cell; user-range cells; per-symbol cells | **DECIDED 2026-12-05: user-range cells aligned with the spot/order-system shards; engine per symbol; cross-cell fills use clearing accounts** | Scaling, cross margin |
@@ -1295,6 +1295,19 @@ silent choices.
 | **D20** | Mark transport/WAL budget | Per-tick `SetMarkPrice`; 1 s batched `SetMarkPrices`; off-ledger mark + decision-only command mark + optional checkpoint | **Mark is an off-ledger risk input; live mark 1–3 s; normal placements/fills carry zero mark bytes; risk/trigger decisions (`StartLiquidation`, `TriggerPerpConditional`, `AdlDecision`) carry the mark/sequence they used, plus an optional 60 s `SetMarkCheckpoint` for read/restart; no mark tick stream and no mark-tick ordering**; attestation open | Mark service, WAL sizing, liquidation latency |
 | **D21** | Event routing and cross-cell fills | One cell + multi-target ingestor; sequence→cell router + two-posting/clearing; engine user/cell tag | **DECIDED 2026-12-06: one cell v1 with a multi-target coalescing ingestor; when sharded, a dispatcher sequence→cell map routes each stream once and cross-cell fills use two idempotent postings + clearing with a completeness/close-only contract** (implemented in v5: binding log, `ApplyPerpPostings`, target close-only); engine tag rejected for v1 | Sharding, ingest fan-out, fill atomicity |
 
+### MVP decision scope (2026-12-06)
+
+The user-facing MVP verifies the architecture end to end, not the full production risk policy:
+
+- **D4:** one collateral asset (USDT), perp-ledger accounts, spot escrow bridge. Fundamental
+  flows only; multi-asset/cross-collateral and chain rails are deferred.
+- **D6:** the published mark is the Binance USD-M index price. The mark service keeps the
+  three-reference median implementation and live multi-venue adapters for the production path;
+  the MVP records the single-source choice and its lab limitation explicitly.
+- **D8:** mark-price partial-first liquidation with bankruptcy-price settlement, grouped insurance
+  pool absorption, profitable-position ADL clawback ranked by leveraged PnL, then a pro-rata
+  socialized loss. Order-based ADL, the backstop vault and the 10k–100k drill stay in `TODO.md`.
+
 ### The next decisions to schedule
 
 D1, D2, D11, D18 and D21 are settled. The remaining implementation gate:
@@ -1307,9 +1320,9 @@ D1, D2, D11, D18 and D21 are settled. The remaining implementation gate:
    order/fill field. Only risk/trigger decisions carry the mark they used; an optional 60 s
    checkpoint covers read/restart. Normal trading writes zero mark bytes.
 
-The foundation, margin core, TP/SL decision log, D21 router and collateral bridge are implemented.
-The remaining slices (live mark worker, funding/liquidation/ADL, perp UI/CRD) wait for D4, D6, D8
-and D20.
+The foundation, margin core, TP/SL decision log, D21 router, collateral bridge, live mark service
+and the funding/liquidation/ADL MVP are implemented. D4/D6/D8 are recorded at the MVP scope above;
+the deferred scenarios are tracked in `TODO.md` under #46f/#46g.
 
 ---
 

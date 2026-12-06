@@ -13,6 +13,7 @@
 
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -20,6 +21,7 @@ use actix_web::http::StatusCode;
 
 use matchengine_perp_ledger::client::ClientError as PerpClientError;
 use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::mark::MarkView;
 use matchengine_perp_ledger::types::AccountView;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransfer;
@@ -39,8 +41,68 @@ use matchengine_raft::order_book::OrderSide;
 use crate::freeze::OrderEconomics;
 use crate::state::ApiError;
 
+/// One independent price source used to cross-check the engine's book.
+///
+/// The live mark is an off-ledger observation. The BFF reads it before a
+/// risk-increasing placement so an unhealthy or stale index halts new risk and
+/// a limit price outside the instrument's band is rejected with `400` before
+/// any ledger or engine write.
+pub struct MarkClient {
+    base: String,
+    http: reqwest::Client,
+}
+
+impl MarkClient {
+    pub fn new(addr: &str) -> Result<Self, ApiError> {
+        let base = if addr.starts_with("http://") || addr.starts_with("https://") {
+            addr.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{}", addr.trim_end_matches('/'))
+        };
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1_500))
+            .build()
+            .map_err(|error| ApiError::decode(format!("mark client: {error}")))?;
+        Ok(Self { base, http })
+    }
+
+    /// Latest published mark for `instrument`, or `None` before the first
+    /// observation. A transport failure is a hard error: a BFF must not guess
+    /// a mark when the index service is unreachable.
+    pub async fn view(&self, instrument: u32) -> Result<Option<MarkView>, ApiError> {
+        let response = self
+            .http
+            .get(format!("{}/v1/mark/{instrument}", self.base))
+            .send()
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "perp_mark_unavailable",
+                    format!("mark service: {error}"),
+                )
+            })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "perp_mark_unavailable",
+                format!("mark service returned {}", response.status()),
+            ));
+        }
+        let view = response
+            .json::<MarkView>()
+            .await
+            .map_err(|error| ApiError::decode(format!("decode mark service response: {error}")))?;
+        Ok(Some(view))
+    }
+}
+
 pub struct PerpEnforcement {
     client: PerpLedgerClient,
+    mark: Option<MarkClient>,
     target: u64,
     instrument: u32,
     engine_id: u64,
@@ -54,16 +116,92 @@ pub struct PerpIntent {
 }
 
 impl PerpEnforcement {
-    pub fn new(addr: &str, target: u64, instrument: u32, engine_id: u64) -> Result<Self, ApiError> {
+    pub fn new(
+        addr: &str,
+        mark_addr: Option<&str>,
+        target: u64,
+        instrument: u32,
+        engine_id: u64,
+    ) -> Result<Self, ApiError> {
         let client = PerpLedgerClient::connect_lazy_uri(addr)
             .map_err(|error| ApiError::decode(format!("perp ledger client: {error}")))?;
+        let mark = mark_addr.map(MarkClient::new).transpose()?;
         Ok(Self {
             client,
+            mark,
             target,
             instrument,
             engine_id,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    /// Pre-trade risk gate for a risk-increasing order.
+    ///
+    /// Reduce-only orders skip the gate: de-risking must remain possible while
+    /// the index is stale. Market orders carry no limit price, so only the
+    /// fill-path engine checks apply; the band is a limit-order guard.
+    pub async fn guard_order(
+        &self,
+        spec: &InstrumentSpec,
+        order: &Order,
+        reduce_only: bool,
+    ) -> Result<(), ApiError> {
+        if reduce_only {
+            return Ok(());
+        }
+        let Some(mark) = self.mark.as_ref() else {
+            return Ok(());
+        };
+        let Some(view) = mark.view(self.instrument).await? else {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "perp_mark_unavailable",
+                "the index/mark service has not published a mark yet",
+            ));
+        };
+        if !view.healthy {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "perp_mark_unhealthy",
+                format!(
+                    "perp mark is unhealthy, new risk is halted: {}",
+                    view.reason
+                ),
+            ));
+        }
+        if !view.fresh_at(now_ms(), spec.max_mark_age_ms) {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "perp_mark_stale",
+                format!(
+                    "perp mark is older than {} ms, new risk is halted",
+                    spec.max_mark_age_ms
+                ),
+            ));
+        }
+        if view.mark <= Fixed::ZERO {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "perp_mark_unhealthy",
+                "perp mark is not positive",
+            ));
+        }
+        if order.price > Fixed::ZERO {
+            let deviation_bps =
+                (order.price - view.mark).abs().raw().saturating_mul(10_000) / view.mark.raw();
+            if deviation_bps > i128::from(spec.price_band_bps) {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "perp_price_band",
+                    format!(
+                        "perp limit price {} is {} bps from mark {}, outside the {} bps band",
+                        order.price, deviation_bps, view.mark, spec.price_band_bps
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn instrument_id(&self) -> u32 {
@@ -394,5 +532,186 @@ fn perp_side(side: OrderSide) -> matchengine_perp_ledger::types::OrderSide {
     match side {
         OrderSide::Buy => matchengine_perp_ledger::types::OrderSide::Buy,
         OrderSide::Sell => matchengine_perp_ledger::types::OrderSide::Sell,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+
+    use matchengine_perp_ledger::types::FundingNotional;
+    use matchengine_perp_ledger::types::InstrumentSpec;
+    use matchengine_perp_ledger::types::MarginTier;
+
+    use super::*;
+
+    fn spec() -> InstrumentSpec {
+        InstrumentSpec {
+            instrument_id: 1,
+            target: 1,
+            symbol_id: 1,
+            base_asset: 2,
+            quote_asset: 4,
+            settlement_asset: 4,
+            price_tick: Fixed::from_units(1),
+            qty_step: Fixed::from_units(1),
+            max_leverage: 20,
+            margin_tiers: vec![MarginTier {
+                max_notional: Fixed::from_units(1_000_000),
+                max_leverage: 20,
+                maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
+            }],
+            funding_interval_ms: 8 * 60 * 60 * 1000,
+            funding_notional: FundingNotional::Mark,
+            funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
+            interest_rate: Fixed::ZERO,
+            liquidation_fee_rate: Fixed::ZERO,
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            max_position: Fixed::from_units(1_000),
+            max_order: Fixed::from_units(1_000),
+            price_band_bps: 500,
+            insurance_pool: 1,
+            max_mark_age_ms: 5_000,
+            max_mark_deviation_bps: 500,
+        }
+    }
+
+    fn order(price: Fixed) -> Order {
+        let mut order = Order::new(OrderSide::Buy, price, Fixed::from_units(1), 0);
+        order.symbol_id = 1;
+        order
+    }
+
+    fn mark_body(healthy: bool, mark: &str, timestamp_ms: u64, reason: &str) -> String {
+        serde_json::json!({
+            "instrument": 1,
+            "epoch": 1,
+            "mark": mark,
+            "index": mark,
+            "price1": mark,
+            "price2": mark,
+            "price3": mark,
+            "basisEma": "0",
+            "fundingRate": "0",
+            "timestampMs": timestamp_ms,
+            "healthy": healthy,
+            "reason": reason,
+            "sources": ["binance", "okx", "bybit"],
+        })
+        .to_string()
+    }
+
+    /// Minimal HTTP/1.1 mark service. `connection: close` makes every guard
+    /// read a fresh request, so a test can change the body between calls by
+    /// using separate servers.
+    fn spawn_mark_service(status: &'static str, body: String) -> (String, StdArc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = StdArc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                hits_task.fetch_add(1, AtomicOrdering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn enforcement(mark_addr: Option<&str>) -> PerpEnforcement {
+        // The lazy perp client is never used by `guard_order`.
+        PerpEnforcement::new("127.0.0.1:1", mark_addr, 1, 1, 1).unwrap()
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    #[tokio::test]
+    async fn healthy_in_band_order_passes_and_reads_the_mark() {
+        let (addr, hits) = spawn_mark_service("200 OK", mark_body(true, "100", now(), ""));
+        let perp = enforcement(Some(&addr));
+        perp.guard_order(&spec(), &order(Fixed::from_units(104)), false)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn out_of_band_limit_price_is_rejected_before_the_ledger() {
+        let (addr, _) = spawn_mark_service("200 OK", mark_body(true, "100", now(), ""));
+        let perp = enforcement(Some(&addr));
+        let error = perp
+            .guard_order(&spec(), &order(Fixed::from_units(106)), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.kind, "perp_price_band");
+        assert!(error.message.contains("600 bps"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn stale_mark_halts_new_risk_but_not_a_reduce() {
+        let (addr, _) = spawn_mark_service("200 OK", mark_body(true, "100", now() - 60_000, ""));
+        let perp = enforcement(Some(&addr));
+        let error = perp
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.kind, "perp_mark_stale");
+        perp.guard_order(&spec(), &order(Fixed::ZERO), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unhealthy_mark_halts_new_risk_with_the_reason() {
+        let (addr, _) = spawn_mark_service(
+            "200 OK",
+            mark_body(false, "100", now(), "mark/index deviation"),
+        );
+        let perp = enforcement(Some(&addr));
+        let error = perp
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "perp_mark_unhealthy");
+        assert!(error.message.contains("mark/index deviation"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn mark_service_errors_and_missing_marks_fail_closed() {
+        let (addr, _) = spawn_mark_service("503 Service Unavailable", "{}".to_string());
+        let perp = enforcement(Some(&addr));
+        let error = perp
+            .guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "perp_mark_unavailable");
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_mark_service_keeps_the_demo_path() {
+        let perp = enforcement(None);
+        perp.guard_order(&spec(), &order(Fixed::from_units(100)), false)
+            .await
+            .unwrap();
     }
 }

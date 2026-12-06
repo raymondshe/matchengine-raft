@@ -19,6 +19,8 @@ use matchengine_perp_ledger::dispatch::PerpDispatcher;
 use matchengine_perp_ledger::ingest::EngineEvents;
 use matchengine_perp_ledger::ingest::PerpIngestor;
 use matchengine_perp_ledger::ingest::PerpIngestorSet;
+use matchengine_perp_ledger::mark::MarkView;
+use matchengine_perp_ledger::mark::trigger_once;
 use matchengine_perp_ledger::network::NoopNetworkFactory;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::MarginTier;
@@ -40,6 +42,13 @@ const TARGET: u64 = 1;
 const INSTRUMENT: u32 = 1;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
 
 fn unique_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -393,13 +402,6 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
     // TP/SL path: a mark-triggered reduce-only conditional is a logged
     // decision, then an ordinary outbox submit. The trigger service never
     // writes an untracked engine order.
-    let position_seq = perp
-        .position(7, INSTRUMENT)
-        .await
-        .unwrap()
-        .unwrap()
-        .position
-        .updated_seq;
     assert!(
         perp.submit(&PerpCommand::PlacePerpConditional {
             order_id: 40,
@@ -431,27 +433,25 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
             .len(),
         0
     );
-    assert!(
-        perp.trigger_conditional(
-            900,
-            40,
-            matchengine_perp_ledger::types::TriggerKind::TakeProfit,
-            position_seq,
-            1,
-            Fixed::from_units(111),
-            "mark crossed take-profit",
-            "test-oracle",
-        )
-        .await
-        .unwrap()
-        .is_ok()
+    let view = MarkView::from_mark(
+        INSTRUMENT,
+        1,
+        Fixed::from_units(111),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
     );
+    let triggered = trigger_once(&perp, INSTRUMENT, &view, 10).await.unwrap();
+    assert_eq!(triggered, 1);
+    let conditional = perp.conditional(40).await.unwrap().unwrap();
     assert_eq!(
-        perp.conditional(40).await.unwrap().unwrap().state,
+        conditional.state,
         matchengine_perp_ledger::types::ConditionalState::Triggered
     );
+    let decision_id = conditional.decision_id.expect("mark trigger decision");
     assert_eq!(
-        perp.decision(900).await.unwrap().unwrap().mark,
+        perp.decision(decision_id).await.unwrap().unwrap().mark,
         Fixed::from_units(111)
     );
     dispatcher.tick().await;
@@ -500,6 +500,296 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
             }
         ),
         "close-only target should reject a new place: {rejected:?}"
+    );
+
+    let _ = ingest_tx.send(());
+    let _ = ingest_task.await;
+    perp_api.shutdown().await;
+    let _ = engine.shutdown().await;
+    raft.shutdown().await.unwrap();
+}
+
+const ENGINE_RISK: &str = "127.0.0.1:25013";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn liquidation_pipeline_closes_at_the_bankruptcy_waterfall() {
+    let perp_dir = unique_dir("ledger-risk");
+    let engine_dir = unique_dir("engine-risk");
+    std::fs::create_dir_all(&perp_dir).unwrap();
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let log =
+        PerpLogStore::open_with_segment_size_and_sync(perp_dir.join("log"), 1 << 20, true).unwrap();
+    let state_machine = PerpStateMachine::open(perp_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "perp-risk".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("perp-1"))]))
+        .await
+        .unwrap();
+    wait_perp_leader(&raft).await;
+    let perp_api = matchengine_perp_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let perp = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+
+    let symbol = SymbolConfig::new(1, 2, 4)
+        .unwrap()
+        .with_fee_asset_policy(FeeAssetPolicy::Quote);
+    let base = matchengine_perp_ledger::types::asset_id(&symbol.base_asset.code);
+    let quote = matchengine_perp_ledger::types::asset_id(&symbol.quote_asset.code);
+    assert!(
+        perp.submit(&PerpCommand::ConfigureInstrument {
+            spec: instrument(INSTRUMENT, TARGET, base, quote)
+        })
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    for (index, user) in [7u64, 8, 9].into_iter().enumerate() {
+        assert!(
+            perp.submit(&PerpCommand::CreditCollateral {
+                transfer_id: index as u128 + 1,
+                user,
+                asset: quote,
+                amount: Fixed::from_units(1_000),
+            })
+            .await
+            .unwrap()
+            .is_ok()
+        );
+    }
+
+    let engine = build_match_engine_node(
+        ENGINE_ID,
+        ENGINE_RISK.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("perp-risk"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(ENGINE_ID, ENGINE_RISK.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(symbol.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let events = EngineEvents::connect(ENGINE_RISK).unwrap();
+    let mut ingestor = PerpIngestor::new(
+        PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap(),
+        events,
+        TARGET,
+        ENGINE_ID,
+        500,
+        Duration::from_millis(25),
+    );
+    ingestor.start(true).await.unwrap();
+    let (ingest_tx, ingest_rx) = tokio::sync::oneshot::channel::<()>();
+    let ingest_task = tokio::spawn(async move {
+        ingestor
+            .run_until(async {
+                let _ = ingest_rx.await;
+            })
+            .await;
+    });
+
+    let dispatcher_ledger = PerpLedgerClient::connect_lazy_uri(&perp_api.addr.to_string()).unwrap();
+    let mut dispatcher = PerpDispatcher::new(
+        dispatcher_ledger,
+        BTreeMap::from([(
+            TARGET,
+            EngineTarget {
+                http_addr: ENGINE_RISK.to_string(),
+                engine_id: ENGINE_ID,
+            },
+        )])
+        .into_iter()
+        .collect(),
+        128,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+
+    // Open a 10x long for user 7 against user 8's short.
+    assert!(
+        perp.submit(&place(10, 7, OrderSide::Buy, 12, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        perp.submit(&place(20, 8, OrderSide::Sell, 22, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let long = perp.position(7, INSTRUMENT).await.unwrap();
+        let short = perp.position(8, INSTRUMENT).await.unwrap();
+        if long.is_some_and(|view| view.position.size == Fixed::from_units(1))
+            && short.is_some_and(|view| view.position.size == Fixed::from_units(-1))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "initial perp fill did not reach the positions"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Funding: a 1-unit cumulative index makes the long pay the short one
+    // unit of margin. The bounded sweep is driven through the public client.
+    assert!(
+        perp.begin_funding_sweep(INSTRUMENT, 1, Fixed::from_units(1), now_ms())
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        perp.settle_funding_chunk(INSTRUMENT, 1, 1, Fixed::from_units(1), 10)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(perp.end_funding_sweep(INSTRUMENT, 1).await.unwrap().is_ok());
+    assert_eq!(
+        perp.position(7, INSTRUMENT)
+            .await
+            .unwrap()
+            .unwrap()
+            .position
+            .margin,
+        Fixed::from_units(9)
+    );
+    assert_eq!(
+        perp.position(8, INSTRUMENT)
+            .await
+            .unwrap()
+            .unwrap()
+            .position
+            .margin,
+        Fixed::from_units(11)
+    );
+
+    // The only bid is a fresh user 9 at 89. The liquidation IOC sell at the
+    // 500 bps band edge (84.55) fills at 89, one unit worse than the
+    // position's 90 bankruptcy price.
+    assert!(
+        perp.submit(&place(30, 9, OrderSide::Buy, 32, 89, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        dispatcher.tick().await;
+        let view = perp.order(30).await.unwrap().unwrap();
+        if view.order.state == matchengine_perp_ledger::types::OrderState::Open {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "liquidation bid did not bind: {view:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        perp.set_mark_checkpoint(
+            2,
+            vec![(
+                INSTRUMENT,
+                matchengine_perp_ledger::types::MarkPoint {
+                    index: Fixed::from_units(89),
+                    mark: Fixed::from_units(89),
+                    timestamp_ms: now_ms(),
+                },
+            )],
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    let position_seq = perp
+        .position(7, INSTRUMENT)
+        .await
+        .unwrap()
+        .unwrap()
+        .position
+        .updated_seq;
+    let decision_id =
+        matchengine_perp_ledger::liquidation::liquidation_decision_id(INSTRUMENT, position_seq, 2);
+    let liquidation = perp
+        .start_liquidation(
+            decision_id,
+            7,
+            INSTRUMENT,
+            position_seq,
+            Fixed::from_units(1),
+            2,
+            Fixed::from_units(89),
+            "risk pipeline",
+            "test",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            liquidation.outcome,
+            matchengine_perp_ledger::types::PerpOutcome::Liquidation { .. }
+        ),
+        "liquidation decision: {liquidation:?}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        dispatcher.tick().await;
+        let long = perp.position(7, INSTRUMENT).await.unwrap();
+        let maker = perp.position(9, INSTRUMENT).await.unwrap();
+        let long_closed = long.as_ref().is_none_or(|view| !view.position.is_open());
+        if long_closed && maker.is_some_and(|view| view.position.size == Fixed::from_units(1)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "liquidation fill did not reach the positions: long={long:?} maker={maker:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let closed = perp.position(7, INSTRUMENT).await.unwrap();
+    assert!(closed.is_none_or(|view| !view.position.is_open()));
+    let maker = perp.position(9, INSTRUMENT).await.unwrap().unwrap();
+    assert_eq!(maker.position.entry_price, Fixed::from_units(89));
+    assert_eq!(
+        perp.insurance(1).await.unwrap().unwrap().balance,
+        Fixed::ZERO
+    );
+    // User 8's profitable short absorbs the one-unit deficit in margin.
+    let short = perp.position(8, INSTRUMENT).await.unwrap().unwrap();
+    assert_eq!(short.position.margin, Fixed::from_units(9));
+    let status = perp.target_status(TARGET).await.unwrap();
+    assert!(
+        status.as_ref().is_none_or(|status| !status.close_only),
+        "liquidation closed the target: {status:?}"
     );
 
     let _ = ingest_tx.send(());

@@ -290,6 +290,7 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         perp_ledger_addr: Some(perp_api.addr.to_string()),
         perp_instrument: Some(PERP_INSTRUMENT),
         perp_target: Some(PERP_TARGET),
+        perp_mark_addr: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
@@ -312,6 +313,38 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let orders = engine_orders(&engine_client).await;
     assert_eq!(1, orders.len());
     assert_eq!(sequence, orders[0].sequence);
+    // Normal placements never write a mark: only a coarse checkpoint or a
+    // risk decision is allowed to carry one.
+    assert_eq!(
+        perp.mark(PERP_INSTRUMENT).await.unwrap(),
+        None,
+        "a normal perp placement must not write a mark checkpoint"
+    );
+
+    // A mismatched target is rejected before the ledger reservation and the
+    // engine write.
+    let mismatched = vec![TargetSpec {
+        id: "btcusdt".to_string(),
+        label: "BTC/USDT".to_string(),
+        engine: ENGINE_ADDR.to_string(),
+        engine_id: ENGINE_ID,
+        product: Product::Perpetual,
+        engine_members: Vec::new(),
+        ledger_addr: None,
+        ledger_target: None,
+        perp_ledger_addr: Some(perp_api.addr.to_string()),
+        perp_instrument: Some(PERP_INSTRUMENT),
+        perp_target: Some(PERP_TARGET + 99),
+        perp_mark_addr: None,
+        order_entry: Some(OrderEntryMode::Ledger),
+    }];
+    let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);
+    let error = match bad_app.place(ticket("perp-bad-target")).await {
+        Ok(_) => panic!("a mismatched perp target must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, "perp_target_mismatch");
+    assert_eq!(1, engine_orders(&engine_client).await.len());
 
     // A retry with the same client key returns the existing perp intent and
     // must not write the engine a second time.

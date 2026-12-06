@@ -16,6 +16,11 @@ Browser order desk
                             └──── engine ─────┘
 
 perp-bridge: spot escrow ⇄ perp collateral
+perp-mark:   Binance/OKX/Bybit ⇄ index/mark ⇄ trigger worker ⇄ perp ledger
+             (mark ticks stay off-ledger; only checkpoints/decisions write)
+perp-funding: live mark ──cumulative index──► bounded funding sweep
+perp-liquidator: mark crash ──StartLiquidation──► outbox ──► engine
+                 └─ bankruptcy / insurance / ADL waterfall on fill
 ```
 
 The spot ledger is used as custody/escrow only. Perp fills never touch the spot
@@ -35,10 +40,16 @@ Open <http://127.0.0.1:24500/demo/>. The script builds and starts:
 | Perp engine (HTTP/gRPC) | `127.0.0.1:24501` / `:25501` |
 | Spot ledger API/Raft | `127.0.0.1:27500` / `:27501` |
 | Perp ledger API/Raft | `127.0.0.1:27600` / `:27601` |
-| Dispatcher / ingestor / bridge | child processes, logs under the data dir |
+| Index/mark service | `127.0.0.1:27700` (`/v1/mark/1`) |
+| Funding / liquidator | child processes, logs under the data dir |
+| Dispatcher / ingestor / bridge / mark | child processes, logs under the data dir |
 
 It configures the BTC/USDT symbol and perp instrument, funds users `1` and `2`
-with spot USDT, and starts the dispatcher, ingestor and bridge worker.
+with spot USDT, and starts the dispatcher, ingestor, bridge, index/mark,
+funding and liquidation workers. The BFF target carries `perpMarkAddr`, so a stale/unhealthy mark or an
+out-of-band limit price is rejected before the ledger reservation and engine
+write. The lab mark uses the deterministic 60000 mock so the demo orders stay
+in band; `perp-mark --probe --live` exercises the real venues.
 
 Data and logs default to `/tmp/matchengine-perp-mvp`. Override with
 `MVP_DATA_DIR` or the individual `MVP_*` variables in the script.
@@ -56,7 +67,8 @@ The smoke mode drives the real HTTP/UI-facing APIs:
 3. place a resting user-1 buy and a crossing user-2 sell,
 4. place a market buy against a resting user-2 sell,
 5. reduce-only close both positions (resting reduce-only buy + market sell),
-6. withdraw part of user-1 collateral and wait for completion.
+6. settle one funding epoch after the positions exist (the long pays the short),
+7. withdraw part of user-1 collateral and wait for completion.
 
 It prints
 `MVP smoke OK: limit+market+reduce-only close; deposit/withdraw complete (flat)`
@@ -68,7 +80,7 @@ The control plane now owns the perp market through the `PerpLedgerService`
 CRD. Apply [`k8s_control_plane/deploy/perp-btcusdt.yaml`](../k8s_control_plane/deploy/perp-btcusdt.yaml)
 to create a dedicated BTC/USDT perp engine shard (`me-perp-btcusdt`), the
 perp-ledger StatefulSet, the instrument bootstrap ConfigMap, the
-dispatcher/ingestor/bridge workers, a NATS-fed market-data service, a dedicated
+dispatcher/ingestor/bridge workers, the `perp-btcusdt-mark` service, a NATS-fed market-data service, a dedicated
 the shared `orders` BFF and shared terminal carry the perp target. The manager API is:
 
 ```text
@@ -109,6 +121,7 @@ The namespace-scoped lab endpoints are:
 | Perp market data (HTTP) | `http://ws-perp-btcusdt.match-eu-1.example/` |
 | Perp market data (WebSocket) | `ws://ws-perp-btcusdt.match-eu-1.example/ws` |
 | Perp ledger API (in-cluster) | `perp-btcusdt.match-eu-1.svc.cluster.local:7200` |
+| Index/mark API (in-cluster) | `perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300` |
 
 The shared terminal serves both products: use the **Spot / Perpetual**
 switch or the grouped market menu to move between the spot and perp books.
@@ -123,8 +136,9 @@ TDengine-backed `/klines`/`/bars`. Its streams are `bookTicker`, `trade`,
 `btcusdt-perp` (symbol id 9). The terminal proxies the same service at
 `http://terminal.match-eu-1.example/md/*`. The OrbStack example enables TDengine history for the
 perp feed (`spec.history` in the manifest), so the chart loads bars from the
-existing `market_bars` database; uPnL stays `—` until the #46c mark service
-supplies a checkpoint.
+existing `market_bars` database. The mark service writes a coarse checkpoint
+every 60 s, so `/demo/api/state` now carries a `mark`; mark-based uPnL panels
+remain #46g.
 
 ## Trading terminal
 
@@ -183,12 +197,28 @@ Without the browser:
   table, crash-resumable idempotent legs, and reconciliation.
 - `bridge_not_backed` pauses new risk if the spot escrow does not cover perp
   user collateral; cancels/reductions still work.
+- Funding: `perp-funding` drives the bounded cumulative-index sweep with 8/N
+  normalization; `perp-mark` and the workers keep marks off-ledger.
+- Liquidation: `perp-liquidator` proposes mark-price partial-first decisions;
+  the ledger settles at the bankruptcy price and runs the grouped insurance,
+  ADL (profitable margin clawback) and socialized-loss waterfall. The risk
+  pipeline test opens a 10x long, settles funding, drops the mark and verifies
+  the full dispatcher/ingestor path. In the OrbStack cell, funding settled epochs 1–5 and a
+  mark drop from 60000 to 54000 liquidated users 101/107, with the deficit clawed back from user
+  102's profitable short and the insurance pool balanced. See
+  [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
 - Wallet and position views in the order desk; `/demo/api/assets`,
   `/demo/api/wallet/transfers` and `/demo/api/perp/positions` for clients.
 - One engine voter and one perp-ledger voter in the lab; the Kubernetes
-  `PerpLedgerService` CRD is implemented. No external oracle/mark, no
-  funding/liquidation/ADL and no TLS/auth. Multi-voter perp cells wait for a
-  leader-aware client; those are V1 follow-up slices.
+  `PerpLedgerService` CRD is implemented. The index/mark service supports live
+  Binance/OKX/Bybit fetching, a normalized file and a deterministic mock; the
+  lab deployment uses the mock so demo orders stay in band. External-oracle
+  evidence is lab-limited (single network vantage point). Funding and the
+  mark-price liquidation/insurance/ADL MVP are wired and tested; deferred
+  hardening (engine-order ADL, auction/backstop, 10k–100k drill, cross-margin)
+  is in [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md). No
+  TLS/auth. Multi-voter perp cells wait for a leader-aware client; those are V1
+  follow-up slices.
 - The launcher uses `--wal-sync false` for the two demo ledgers so the local
   stack starts quickly; use the normal fsync configuration for durability or
   crash-recovery evidence. The bridge/recovery tests run with fsync enabled.
@@ -196,11 +226,23 @@ Without the browser:
 ## Relevant code
 
 - `perp_ledger/src/bridge.rs` — bridge worker and reconciliation.
+- `perp_ledger/src/mark.rs` — index aggregation, three-reference mark, exchange
+  adapters and the deterministic trigger pass.
+- `perp_ledger/src/bin/perp-mark.rs` — mark publisher, checkpoint writer and
+  live trigger worker.
+- `perp_ledger/src/funding.rs` and `src/bin/perp-funding.rs` — funding math and
+  the bounded sweep producer.
+- `perp_ledger/src/liquidation.rs` and `src/bin/perp-liquidator.rs` —
+  partial-first sizing and the mark-price liquidation proposer.
+- `perp_ledger/src/state.rs` — `StartLiquidation`, bankruptcy settlement,
+  insurance/ADL/socialized-loss waterfall and `FundInsurance`.
 - `perp_ledger/src/bin/perp-cli.rs` — instrument/account/position admin.
 - `order_system/src/state.rs` — `wallet_transfer`, `wallet_transfers` and
   `perp_positions`.
 - `order_system/web/index.html` — collateral wallet and perp positions panel.
 - `scripts/demo-perp-mvp.sh` — full-stack launcher and smoke harness.
 
-See also [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md) and
+See also [`MARK_PRICE.md`](./MARK_PRICE.md),
+[`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md),
+[`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md) and
 [`perp_ledger/README.md`](../perp_ledger/README.md).

@@ -2025,6 +2025,7 @@ mod tests {
                     perp_ledger_addr: None,
                     perp_instrument: None,
                     perp_target: None,
+                    perp_mark_addr: None,
                 }],
                 shards: Vec::new(),
                 ingress: String::new(),
@@ -2076,6 +2077,7 @@ mod tests {
                     perp_ledger_addr: None,
                     perp_instrument: None,
                     perp_target: None,
+                    perp_mark_addr: None,
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),

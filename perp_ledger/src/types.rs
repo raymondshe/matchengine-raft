@@ -333,6 +333,13 @@ pub struct PendingAmend {
 pub enum TriggerKind {
     TakeProfit,
     StopLoss,
+    /// A mark-price liquidation decision (#46f). The decision's
+    /// `trigger_price` is the bankruptcy price and its order is a reduce-only
+    /// market close.
+    Liquidate,
+    /// An ADL/socialized-loss clawback booked when the insurance pool cannot
+    /// absorb a liquidation shortfall. `trigger_price` is the amount charged.
+    Adl,
 }
 
 impl TriggerKind {
@@ -340,6 +347,8 @@ impl TriggerKind {
         match self {
             Self::TakeProfit => "take_profit",
             Self::StopLoss => "stop_loss",
+            Self::Liquidate => "liquidate",
+            Self::Adl => "adl",
         }
     }
 }
@@ -544,6 +553,8 @@ pub struct TransferRecord {
 /// transfer cannot collide with an operator's external reference. Bridge
 /// transfer ids are limited to 127 bits.
 pub const BRIDGE_REF_NAMESPACE: u128 = 1 << 127;
+/// Reserved namespace for insurance-pool funding ids in the transfer log.
+pub const INSURANCE_REF_NAMESPACE: u128 = 1 << 126;
 
 /// Map a bridge transfer id into the reserved spot external-ref namespace.
 pub const fn bridge_external_ref(transfer_id: u128) -> u128 {
@@ -970,6 +981,34 @@ pub enum PerpCommand {
     Batch {
         commands: Vec<PerpCommand>,
     },
+    /// Start a mark-price liquidation decision for one isolated position.
+    /// The decision record and the reduce-only market order/outbox record are
+    /// created in the same apply, so a crash after the log append resumes
+    /// through the normal dispatcher. A stale mark epoch or position sequence
+    /// is rejected; a duplicate `decision_id` is idempotent.
+    StartLiquidation {
+        decision_id: DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        /// Target close volume, at most the open position size and the
+        /// instrument's maximum order size.
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: String,
+        evidence: String,
+    },
+    /// Fund a grouped insurance pool from the perp ledger's external boundary.
+    /// This is the operator/seed path used by the lab and the fee-accrual path
+    /// in production. Idempotent by `transfer_id` in the reserved insurance
+    /// namespace.
+    FundInsurance {
+        transfer_id: TransferId,
+        pool: u32,
+        asset: AssetId,
+        amount: Fixed,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -999,6 +1038,8 @@ pub enum PerpErrorCode {
     UnknownBridgeTransfer,
     InvalidBridgeTransition,
     BridgeNotBacked,
+    NoLiquidationNeeded,
+    UnknownInsurancePool,
 }
 
 impl PerpErrorCode {
@@ -1029,6 +1070,8 @@ impl PerpErrorCode {
             Self::UnknownBridgeTransfer => "unknown_bridge_transfer",
             Self::InvalidBridgeTransition => "invalid_bridge_transition",
             Self::BridgeNotBacked => "bridge_not_backed",
+            Self::NoLiquidationNeeded => "no_liquidation_needed",
+            Self::UnknownInsurancePool => "unknown_insurance_pool",
         }
     }
 }
@@ -1108,6 +1151,19 @@ pub enum PerpOutcome {
     Batch {
         applied: u32,
     },
+    Liquidation {
+        decision_id: DecisionId,
+        order_id: OrderId,
+        volume: Fixed,
+        bankruptcy_price: Fixed,
+        state: OrderState,
+        available: Fixed,
+        held: Fixed,
+    },
+    InsuranceFunded {
+        pool: u32,
+        balance: Fixed,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1139,6 +1195,8 @@ impl PerpResponse {
                 | PerpOutcome::Ingested { .. }
                 | PerpOutcome::MarkCheckpoint { .. }
                 | PerpOutcome::Funding { .. }
+                | PerpOutcome::Liquidation { .. }
+                | PerpOutcome::InsuranceFunded { .. }
                 | PerpOutcome::OutboxClaimed
                 | PerpOutcome::Conditional { .. }
                 | PerpOutcome::Triggered { .. }
@@ -1188,6 +1246,7 @@ pub struct PerpStats {
     pub outbox_leases: u64,
     pub funding_sweeps: u64,
     pub insurance_pools: u64,
+    pub liquidations: u64,
     pub bridge_pending: u64,
     pub bridge_complete: u64,
     pub bridge_failed: u64,
@@ -1303,6 +1362,22 @@ impl std::fmt::Display for PerpCommand {
             } => {
                 write!(f, "end_funding_sweep({instrument},{funding_epoch})")
             }
+            Self::StartLiquidation {
+                decision_id,
+                user,
+                instrument,
+                volume,
+                ..
+            } => write!(
+                f,
+                "start_liquidation({decision_id},{user},{instrument},{volume})"
+            ),
+            Self::FundInsurance {
+                transfer_id,
+                pool,
+                amount,
+                ..
+            } => write!(f, "fund_insurance({transfer_id},{pool},{amount})"),
             Self::ClaimOutbox {
                 worker,
                 limit,

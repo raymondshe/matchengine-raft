@@ -9,16 +9,20 @@ USDT moves only through the idempotent collateral bridge.
 **Status:** foundation + BFF integration + the dispatcher/ingestor vertical
 slice + the position/margin core (#46d) + the #46e dispatcher/ingestor hardening
 (leases, per-target coalescing, multi-target ingestor, amend, mark-based TP/SL
-decision log and the D21 sequence→cell router) + the #46b collateral bridge are
-landed. The BFF reserves perp margin through the ledger and returns a durable
-pending result; `perp-dispatcher` is the sole engine writer and `perp-ingestor`
-applies ordered engine events, so fills update positions. The core tracks
-isolated position margin, realized and unrealized PnL, liquidation prices, a
-per-instrument risk index, bounded funding sweeps and grouped insurance pools.
-`perp-bridge` moves USDT between the spot escrow and perp collateral with a
-replicated transfer table and reconciliation gate. Next is the index/mark
-service and liquidation/ADL; the BFF wallet transfer and positions panel are in
-the V1 MVP, while conditional entry lands with #46g. **Perpetual is the next build priority.**
+decision log and the D21 sequence→cell router) + the #46b collateral bridge +
+the #46c index/mark service and live trigger worker + the #46f funding producer
+and liquidation/insurance/ADL workflow are landed. The BFF reserves
+perp margin through the ledger and returns a durable pending result;
+`perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered
+engine events, so fills update positions. The core tracks isolated position
+margin, realized and unrealized PnL, liquidation prices, a per-instrument risk
+index, bounded funding sweeps and grouped insurance pools. `perp-bridge` moves
+USDT between the spot escrow and perp collateral with a replicated transfer
+table and reconciliation gate. `perp-mark` aggregates Binance/OKX/Bybit (or a
+normalized file/mock), publishes the three-reference mark, writes the optional
+coarse checkpoint and runs the mark-trigger loop. Next is liquidation/ADL; the
+BFF wallet transfer and positions panel are in the V1 MVP, while conditional
+entry lands with #46g. **Perpetual is the next build priority.**
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 
@@ -29,9 +33,12 @@ the V1 MVP, while conditional entry lands with #46g. **Perpetual is the next bui
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
   perp state machine with its own snapshot schema (`MRPPSNAP`, v6), CRC,
   atomic temp-file rename and directory fsync.
-- **Wire schema v6:** versioned postcard commands/responses. It is not the spot
-  ledger's v6 and the two services roll independently. Snapshot/wire v6 adds
-  the collateral-bridge transfer table and backing observations; v5 added
+- **Wire schema v7 / snapshot v6:** versioned postcard commands/responses. It is
+  not the spot ledger's v6 and the two services roll independently. Wire v7
+  appends `StartLiquidation`/`FundInsurance` and the liquidation/insurance
+  outcomes after the existing variants (old log entries keep their indices);
+  snapshot v6 adds the collateral-bridge transfer table and backing
+  observations; v5 added
   conditional TP/SL orders, bounded decisions, target status, router bindings
   and cross-cell postings; v4 added amend intents/confirmations and pending
   amend state; v3 added replicated outbox leases; v2 added funding
@@ -80,7 +87,28 @@ the V1 MVP, while conditional entry lands with #46g. **Perpetual is the next bui
   changes size, so a close cannot escape the epoch.
 - **Marks:** `SetMarkCheckpoint` is an optional coarse read/backstop record.
   Normal placements/fills carry **no mark**; a risk/trigger decision carries the
-  mark it used. Mark ticks are never a WAL stream.
+  mark it used. Mark ticks are never a WAL stream. `perp-mark`
+  (`src/mark.rs`, `src/bin/perp-mark.rs`) aggregates independent venue quotes,
+  filters outliers/quorum, computes `median(P1, P2, P3)` (basis EMA,
+  funding-time basis, contract reference), publishes `GET /v1/mark/{id}` and
+  can write checkpoints and trigger conditionals. The BFF rejects a stale,
+  unhealthy or out-of-band risk-increasing perp placement before the ledger or
+  engine write; reduce-only orders skip the gate. See
+  [`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md).
+- **Funding producer (#46f):** `perp-funding` computes
+  `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative
+  price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/
+  `EndFundingSweep`. A restart resumes from `last_chunk + 1`; a payer is capped
+  at margin and the funding-account shortfall is covered by the insurance/ADL
+  waterfall at `EndFundingSweep`.
+- **Liquidation/insurance/ADL (#46f):** `StartLiquidation` validates the mark
+  epoch, position sequence, health and volume, computes the bankruptcy price
+  and creates one reduce-only IOC order at the mark price band edge plus its
+  submit outbox record. The fill settles the position at the bankruptcy price;
+  the actual-vs-bankruptcy delta goes to the grouped insurance pool, then
+  profitable positions ranked by leveraged PnL (ADL margin clawback), then a
+  pro-rata socialized loss. `FundInsurance` seeds a pool from the external
+  boundary. See [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
 - **Conditional TP/SL (v5):** `PlacePerpConditional` stores a mark-triggered
   take-profit/stop-loss with its own hold and a per-instrument ordered trigger
   index. `TriggerPerpConditional` logs a bounded, idempotent decision carrying
@@ -193,6 +221,21 @@ cargo run --bin perp-ledger -- \
   --init
 ```
 
+Funding producer and liquidation proposer:
+
+```sh
+cargo run --bin perp-funding -- \
+  --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
+  --instrument 1 --interval-ms 60000 --settle-on-start --rate 0.01
+
+cargo run --bin perp-liquidator -- \
+  --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
+  --instrument 1 --target-health 1.25 --budget 16
+```
+
+`perp-cli` now exposes `funding`, `funding-settle`, `liquidations`, `liquidate`,
+`insurance` and `fund-insurance` for admin/read/demo use.
+
 Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
 
 ```sh
@@ -222,6 +265,24 @@ Start the ingestor before placing the first perp order, or pass
 `--start-at-oldest`; without a persisted cursor the default starts at the
 engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim and
 `--cell` sets the owner cell recorded on every bind.
+
+Index/mark service and live trigger worker:
+
+```sh
+# Live multi-venue source; publish on :7300, checkpoint every minute, trigger
+# mark-based TP/SL conditionals once per second.
+cargo run --bin perp-mark -- \
+  --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
+  --live --min-sources 2 --interval-ms 1000 --checkpoint-ms 60000 --trigger
+
+# Lab mock at 60000; one-shot source probe without a ledger.
+cargo run --bin perp-mark -- --probe --live
+```
+
+A perp `OrderSystem` target sets
+`"perpMarkAddr": "<host>:7300"` to enable the pre-trade gate. See
+[`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md) for the formula, source policy,
+error codes and the worked example.
 
 Sharded D21 router: one process consumes each engine stream once and posts into
 every configured cell.
@@ -356,11 +417,10 @@ per-target cursor fan-out and 32 ms state-hash+reload on the development host.
 
 ## Next slices (priority order)
 
-1. **Index/mark service + live TP/SL trigger worker** — the live mark source
-   that pages `triggerable` and submits `TriggerPerpConditional`; the ledger
-   decision path and D21 router are landed.
-2. **Funding/liquidation/ADL execution** — incremental liquidation, bankruptcy
-   price, grouped insurance and `decision_id` replay (decision-gated by
-   D4/D6/D8).
-3. **Conditional entry, the `PerpLedgerService` control-plane CRD and the perp
-   terminal flow** (#46g).
+1. **Risk hardening** — engine-order ADL, auctioned liquidation/backstop vault,
+   the 10k–100k mass-crash drill, position reservations against concurrent
+   reduce-only orders, band-move cancellation sweeps and liquidation latency
+   SLOs. The MVP waterfall and evidence are in
+   [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
+2. **Conditional entry and the perp risk UI** — TP/SL entry, mark-based uPnL,
+   funding/risk/ADL panels and public risk streams (#46g).

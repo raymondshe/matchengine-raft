@@ -1,0 +1,290 @@
+//! Perpetual mark-price liquidation worker (#46f).
+//!
+//! The worker is a proposer, not a position owner. It reads the live mark and a
+//! bounded page of the ledger's per-instrument risk index, sizes an incremental
+//! reduce-only close, and submits a replicated `StartLiquidation` decision. The
+//! ledger validates the mark epoch, position sequence and health, computes the
+//! bankruptcy price and creates the order/outbox record; the dispatcher remains
+//! the sole engine writer.
+//!
+//! ```text
+//! perp-liquidator --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
+//!   --instrument 1 --target-health 1.25 --budget 32
+//! ```
+
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use anyhow::Context;
+use clap::Parser;
+use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::liquidation::liquidation_decision_id;
+use matchengine_perp_ledger::liquidation::target_volume;
+use matchengine_perp_ledger::mark::MarkHttpClient;
+use matchengine_perp_ledger::types::InstrumentSpec;
+use matchengine_perp_ledger::types::PerpOutcome;
+use matchengine_raft::order_book::Fixed;
+use tokio::time::MissedTickBehavior;
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
+
+#[derive(Parser, Debug)]
+#[command(about = "Perpetual mark-price liquidation proposer")]
+struct Opt {
+    /// Perp ledger API address.
+    #[arg(long, default_value = "127.0.0.1:7200")]
+    ledger_addr: String,
+    /// Index/mark service address.
+    #[arg(long, default_value = "127.0.0.1:7300")]
+    mark_addr: String,
+    /// Replicated instrument ids; repeat for a multi-instrument cell.
+    #[arg(long, default_value = "1", num_args = 1..)]
+    instrument: Vec<u32>,
+    /// Scan cadence.
+    #[arg(long, default_value_t = 1000)]
+    interval_ms: u64,
+    /// Candidates read per instrument per scan.
+    #[arg(long, default_value_t = 128)]
+    limit: usize,
+    /// New decisions submitted per scan (risk budget).
+    #[arg(long, default_value_t = 32)]
+    budget: usize,
+    /// Target health after a partial close (1.05–2.0).
+    #[arg(long, default_value = "1.25")]
+    target_health: String,
+    /// Maximum fraction of the position in one proposal (0.05–1.0).
+    #[arg(long, default_value = "1.0")]
+    max_fraction: String,
+    /// Log proposals without submitting them.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    dry_run: bool,
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
+    anyhow::ensure!(opt.interval_ms > 0, "--interval-ms must be positive");
+    anyhow::ensure!(
+        opt.limit > 0 && opt.limit <= 4096,
+        "--limit must be 1..=4096"
+    );
+    anyhow::ensure!(opt.budget > 0, "--budget must be positive");
+    let target_health = opt
+        .target_health
+        .parse::<Fixed>()
+        .context("--target-health")?;
+    anyhow::ensure!(
+        target_health > Fixed::from_units(1) && target_health <= Fixed::from_units(2),
+        "--target-health must be in (1, 2]"
+    );
+    let max_fraction = opt
+        .max_fraction
+        .parse::<Fixed>()
+        .context("--max-fraction")?;
+    anyhow::ensure!(
+        max_fraction > Fixed::ZERO && max_fraction <= Fixed::from_units(1),
+        "--max-fraction must be in (0, 1]"
+    );
+
+    let client = PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr)
+        .with_context(|| format!("connect perp ledger {}", opt.ledger_addr))?;
+    let mark = MarkHttpClient::new(&opt.mark_addr).map_err(anyhow::Error::msg)?;
+    let mut instruments = Vec::new();
+    for id in &opt.instrument {
+        let spec = wait_for_instrument(&client, *id).await?;
+        info!(
+            instrument = id,
+            max_order = %spec.max_order,
+            price_band_bps = spec.price_band_bps,
+            "liquidation worker tracking instrument"
+        );
+        instruments.push(spec);
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = tokio::signal::ctrl_c() => {
+                info!("liquidation worker shutting down");
+                return Ok(());
+            }
+        }
+        let now = now_ms();
+        for spec in &instruments {
+            let view = match mark.view(spec.instrument_id).await {
+                Ok(Some(view)) => view,
+                Ok(None) => {
+                    warn!(
+                        instrument = spec.instrument_id,
+                        "mark not published; scan skipped"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    warn!(instrument = spec.instrument_id, %error, "mark unavailable; scan skipped");
+                    continue;
+                }
+            };
+            if !view.healthy {
+                warn!(
+                    instrument = spec.instrument_id,
+                    reason = %view.reason,
+                    "mark unhealthy; new liquidation decisions halted"
+                );
+                continue;
+            }
+            if !view.fresh_at(now, spec.max_mark_age_ms) {
+                warn!(
+                    instrument = spec.instrument_id,
+                    max_mark_age_ms = spec.max_mark_age_ms,
+                    "mark stale; new liquidation decisions halted"
+                );
+                continue;
+            }
+            let candidates = match client
+                .liquidations(spec.instrument_id, view.mark, opt.limit)
+                .await
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    warn!(instrument = spec.instrument_id, %error, "liquidation scan failed");
+                    continue;
+                }
+            };
+            let mut submitted = 0usize;
+            let mut skipped = 0usize;
+            for risk in candidates {
+                if submitted >= opt.budget {
+                    break;
+                }
+                if risk.health > Fixed::from_units(1) {
+                    skipped += 1;
+                    continue;
+                }
+                let Some(position) = client.position(risk.user, spec.instrument_id).await? else {
+                    skipped += 1;
+                    continue;
+                };
+                let volume = target_volume(&risk, spec, target_health, max_fraction);
+                if volume <= Fixed::ZERO {
+                    skipped += 1;
+                    continue;
+                }
+                let decision_id = liquidation_decision_id(
+                    spec.instrument_id,
+                    position.position.updated_seq,
+                    view.epoch,
+                );
+                if opt.dry_run {
+                    info!(
+                        instrument = spec.instrument_id,
+                        user = risk.user,
+                        health = %risk.health,
+                        volume = %volume,
+                        decision_id,
+                        mark = %view.mark,
+                        "liquidation proposal (dry run)"
+                    );
+                    submitted += 1;
+                    continue;
+                }
+                match client
+                    .start_liquidation(
+                        decision_id,
+                        risk.user,
+                        spec.instrument_id,
+                        position.position.updated_seq,
+                        volume,
+                        view.epoch,
+                        view.mark,
+                        "mark_price_liquidation",
+                        "perp-liquidator",
+                    )
+                    .await
+                {
+                    Ok(response) => match response.outcome {
+                        PerpOutcome::Liquidation { volume, .. } => {
+                            submitted += 1;
+                            info!(
+                                instrument = spec.instrument_id,
+                                user = risk.user,
+                                volume = %volume,
+                                health = %risk.health,
+                                mark = %view.mark,
+                                decision_id,
+                                "liquidation started"
+                            );
+                        }
+                        PerpOutcome::Rejected { code } => {
+                            skipped += 1;
+                            debug!(
+                                instrument = spec.instrument_id,
+                                user = risk.user,
+                                code = code.as_str(),
+                                "liquidation deferred"
+                            );
+                        }
+                        other => {
+                            skipped += 1;
+                            warn!(
+                                instrument = spec.instrument_id,
+                                user = risk.user,
+                                ?other,
+                                "unexpected liquidation response"
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        skipped += 1;
+                        warn!(
+                            instrument = spec.instrument_id,
+                            user = risk.user,
+                            %error,
+                            "liquidation submission failed"
+                        );
+                    }
+                }
+            }
+            if submitted > 0 || skipped > 0 {
+                info!(
+                    instrument = spec.instrument_id,
+                    submitted,
+                    skipped,
+                    mark = %view.mark,
+                    epoch = view.epoch,
+                    "liquidation scan complete"
+                );
+            }
+        }
+    }
+}
+
+async fn wait_for_instrument(
+    client: &PerpLedgerClient,
+    instrument: u32,
+) -> anyhow::Result<InstrumentSpec> {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        match client.instrument(instrument).await {
+            Ok(Some(spec)) => return Ok(spec),
+            Ok(None) => {}
+            Err(error) => warn!(%error, "waiting for perp instrument"),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}

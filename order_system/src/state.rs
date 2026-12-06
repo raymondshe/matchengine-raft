@@ -131,6 +131,12 @@ pub struct TargetSpec {
     /// Perp-ledger engine target id. Defaults to the target's ledger id.
     #[serde(default)]
     pub perp_target: Option<u64>,
+    /// Index/mark service address (`host:port` or an `http://` URI). When set,
+    /// risk-increasing perp placements read the live mark and enforce the
+    /// instrument's staleness/health/price-band policy before any ledger or
+    /// engine write. The mark itself is never stored on the ledger here.
+    #[serde(default)]
+    pub perp_mark_addr: Option<String>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -312,8 +318,14 @@ impl EngineBackend {
             target.perp_ledger_addr.as_deref().map(|addr| {
                 let perp_target = target.perp_target.unwrap_or(ledger_target);
                 let instrument = target.perp_instrument.unwrap_or(1);
-                PerpEnforcement::new(addr, perp_target, instrument, target.engine_id)
-                    .expect("perp ledger endpoint address is valid")
+                PerpEnforcement::new(
+                    addr,
+                    target.perp_mark_addr.as_deref(),
+                    perp_target,
+                    instrument,
+                    target.engine_id,
+                )
+                .expect("perp ledger endpoint address is valid")
             })
         } else {
             None
@@ -1153,6 +1165,10 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, Product::Perpetual, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
+        // Risk gate: the live mark is fetched before any ledger reservation or
+        // engine write, so a stale index or out-of-band price never consumes a
+        // sequence or writes a mark record.
+        perp.guard_order(&spec, &order, ticket.reduce_only).await?;
         let fallback_price = if Self::needs_market_reference(&order) {
             self.market_reference_price(&order, &symbol).await?
         } else {
@@ -1934,6 +1950,19 @@ impl EngineBackend {
             return Err(ApiError::bad_request(
                 "perp amend needs a positive price and open volume",
             ));
+        }
+        // Only a notional increase is new risk; a reduction stays possible
+        // while the mark is stale or the market is halted.
+        let current_notional = view.order.price * view.order.open_volume();
+        let new_notional = new_price * new_open;
+        if new_notional > current_notional {
+            let Some(spec) = perp.instrument().await? else {
+                return Err(ApiError::bad_request("perp instrument is not configured"));
+            };
+            let mut probe = view.order.engine_order;
+            probe.price = new_price;
+            perp.guard_order(&spec, &probe, view.order.reduce_only)
+                .await?;
         }
         let new_hold = perp.amended_hold(&view.order, new_price, new_open).await?;
         perp.amend_intent(view.order.id, new_price, new_open, new_hold)
@@ -3351,6 +3380,7 @@ mod tests {
             perp_ledger_addr: None,
             perp_instrument: None,
             perp_target: None,
+            perp_mark_addr: None,
             order_entry: None,
         }
     }

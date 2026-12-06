@@ -5,8 +5,9 @@
 #   kubectl apply -f k8s_control_plane/deploy/perp-btcusdt.yaml
 #
 # It creates a dedicated BTC/USDT perp engine shard, a NATS-fed market-data
-# service, a perp ledger cell with dispatcher/ingestor/bridge workers, a
-# dedicated order-system BFF and a terminal.
+# service, a perp ledger cell with dispatcher/ingestor/bridge workers, an
+# index/mark service with its trigger worker, a dedicated order-system BFF and
+# a terminal.
 apiVersion: matching.io/v1
 kind: TradingSymbol
 metadata:
@@ -155,9 +156,9 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v1
+  image: matchengine-perp-ledger:arm64-v3
   release:
-    wireVersion: 6
+    wireVersion: 7
     snapshotVersion: 6
   replicas: 1
   storage:
@@ -210,7 +211,292 @@ spec:
       memory: 512Mi
   paused: false
 
+---
+# Index/mark service and live mark-trigger worker (#46c). The lab uses the
+# deterministic mock at 60000 so the demo orders stay in-band; a production
+# deployment uses `--live` (Binance/OKX/Bybit) or a normalized source file.
+# Mark observations stay off-ledger: the worker writes only the optional coarse
+# `SetMarkCheckpoint` and mark-trigger decisions.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perp-btcusdt-mark
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-perp-mark
+    app.kubernetes.io/instance: perp-btcusdt
+    matching.io/cell: eu-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-mark
+      app.kubernetes.io/instance: perp-btcusdt
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-mark
+        app.kubernetes.io/instance: perp-btcusdt
+        matching.io/cell: eu-1
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: perp-mark
+          image: matchengine-perp-ledger:arm64-v3
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-mark"]
+          args:
+            - --ledger-addr
+            - perp-btcusdt.match-eu-1.svc.cluster.local:7200
+            - --instrument
+            - "1"
+            - --listen
+            - 0.0.0.0:7300
+            - --interval-ms
+            - "1000"
+            - --checkpoint-ms
+            - "60000"
+            - --trigger
+            - --mock-index
+            - "60000"
+            - --mock-bid
+            - "59990"
+            - --mock-ask
+            - "60010"
+            - --mock-last
+            - "60000"
+            - --mock-funding
+            - "0.0001"
+          ports:
+            - name: http
+              containerPort: 7300
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: perp-btcusdt-mark
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-perp-mark
+    app.kubernetes.io/instance: perp-btcusdt
+spec:
+  selector:
+    app.kubernetes.io/name: match-perp-mark
+    app.kubernetes.io/instance: perp-btcusdt
+  ports:
+    - name: http
+      port: 7300
+      targetPort: http
+---
+# Funding scheduler and mark-price liquidation proposer. Both read the live
+# mark and write only bounded replicated decisions/sweeps to the perp ledger.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perp-btcusdt-funding
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-perp-risk
+    app.kubernetes.io/instance: perp-btcusdt-funding
+    matching.io/cell: eu-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-risk
+      app.kubernetes.io/instance: perp-btcusdt-funding
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-risk
+        app.kubernetes.io/instance: perp-btcusdt-funding
+        matching.io/cell: eu-1
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: perp-funding
+          image: matchengine-perp-ledger:arm64-v3
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-funding"]
+          args:
+            - --ledger-addr
+            - perp-btcusdt.match-eu-1.svc.cluster.local:7200
+            - --mark-addr
+            - perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+            - --instrument
+            - "1"
+            - --interval-ms
+            - "60000"
+            - --chunk
+            - "500"
+            - --settle-on-start
+            - --rate
+            - "0.01"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perp-btcusdt-liquidator
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-perp-risk
+    app.kubernetes.io/instance: perp-btcusdt-liquidator
+    matching.io/cell: eu-1
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-risk
+      app.kubernetes.io/instance: perp-btcusdt-liquidator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-risk
+        app.kubernetes.io/instance: perp-btcusdt-liquidator
+        matching.io/cell: eu-1
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: perp-liquidator
+          image: matchengine-perp-ledger:arm64-v3
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-liquidator"]
+          args:
+            - --ledger-addr
+            - perp-btcusdt.match-eu-1.svc.cluster.local:7200
+            - --mark-addr
+            - perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+            - --instrument
+            - "1"
+            - --interval-ms
+            - "1000"
+            - --target-health
+            - "1.25"
+            - --budget
+            - "16"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+# The mark service is the only non-order-system reader of the perp ledger API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: perp-btcusdt-mark
+  namespace: match-eu-1
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-mark
+      app.kubernetes.io/instance: perp-btcusdt
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - port: 7300
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-perp-ledger
+              app.kubernetes.io/instance: perp-btcusdt
+      ports:
+        - port: 7200
+          protocol: TCP
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
 # The shared orders OrderSystem (spot + this perp target) and the shared
 # terminal at terminal.match-eu-1.example are configured outside this market
 # manifest. The perp target is added to that OrderSystem so one terminal can
-# switch between Spot and Perpetual.
+# switch between Spot and Perpetual. Add
+# `"perpMarkAddr": "perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300"` to
+# that perp target to enable the stale-mark/price-band gate.

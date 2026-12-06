@@ -81,6 +81,13 @@ struct Opt {
     #[arg(long)]
     perp_target: Option<u64>,
 
+    /// Index/mark service address for the legacy perpetual target
+    /// (`host:port` or an `http://` URI). When set, risk-increasing perp
+    /// placements read the live mark and enforce freshness and the instrument
+    /// price band before any ledger or engine write.
+    #[arg(long, env = "PERP_MARK_ADDR")]
+    perp_mark_addr: Option<String>,
+
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
     ledger_target: Option<u64>,
@@ -149,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
             perp_ledger_addr: None,
             perp_instrument: None,
             perp_target: None,
+            perp_mark_addr: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -164,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
                 perp_ledger_addr: opt.perp_ledger_addr.clone(),
                 perp_instrument: Some(opt.perp_instrument),
                 perp_target: opt.perp_target.or(opt.ledger_target),
+                perp_mark_addr: opt.perp_mark_addr.clone(),
             });
         }
         targets
@@ -194,6 +203,16 @@ async fn main() -> anyhow::Result<()> {
             .is_some_and(|addr| addr.trim().is_empty())
         {
             anyhow::bail!("target {} has an empty perpLedgerAddr", target.id);
+        }
+        if target
+            .perp_mark_addr
+            .as_deref()
+            .is_some_and(|addr| addr.trim().is_empty())
+        {
+            anyhow::bail!("target {} has an empty perpMarkAddr", target.id);
+        }
+        if target.perp_mark_addr.is_some() && target.product != crate::freeze::Product::Perpetual {
+            anyhow::bail!("target {} sets perpMarkAddr on a spot target", target.id);
         }
     }
     let app = state::DemoApp::new_with_config(

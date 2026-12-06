@@ -136,8 +136,33 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `mark_epoch`/`mark`/`position_seq`, target close-only gates), the #46b collateral bridge
   (durable `BridgeTransfer` table, `perp-bridge` worker/CLI, reserved spot escrow user, namespaced
   spot external refs, reconciliation and the `bridge_not_backed` risk gate), snapshots/restart, a
-  gRPC API/binary (`perp-ledger`), the `perp-dispatcher` sole engine writer and the `perp-ingestor`
-  ordered fill ingestor. The dispatcher claims replicated per-outbox leases (`ClaimOutbox`), groups
+  gRPC API/binary (`perp-ledger`), the `perp-dispatcher` sole engine writer, the `perp-ingestor`
+  ordered fill ingestor, and `perp-mark` (the #46c index/mark publisher and live mark-trigger
+  worker). `perp-mark` aggregates live Binance/OKX/Bybit quotes (or a normalized file/mock),
+  computes the three-reference mark (`median(P1, P2, P3)` with basis EMA, funding-time basis and
+  the contract reference), applies source quorum/outlier/staleness/deviation guards, publishes
+  `GET /v1/mark/{instrument}` and can write the optional coarse `SetMarkCheckpoint` plus
+  mark-trigger decisions (`--trigger`); `--probe` prints one normalized sample without a ledger.
+  The mark stays off-ledger: normal placements/fills carry no mark. A perp `OrderSystem` target
+  with `perpMarkAddr` rejects risk-increasing placements on a stale/unhealthy mark (503
+  `perp_mark_stale`/`perp_mark_unhealthy`/`perp_mark_unavailable`) or an out-of-band limit price
+  (400 `perp_price_band`) before the ledger reservation or engine write; reduce-only orders skip
+  the gate. `docs/MARK_PRICE.md` has the formula, worked example, live-probe evidence and
+  acceptance mapping. The #46f workflow is also landed: `perp-funding` computes
+  `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index
+  and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep` (resume from
+  `last_chunk+1`; a margin-capped payer shortfall is covered at End); `perp-liquidator` pages
+  `GetLiquidatable`, sizes a partial-first close and submits `StartLiquidation` with a
+  deterministic `decision_id`/`mark_epoch`/`position_seq`. The ledger validates the decision,
+  computes the bankruptcy price and creates one reduce-only IOC order at the mark band edge plus
+  its outbox record; a fill settles at bankruptcy and runs the grouped insurance pool → ADL
+  (profitable-position margin clawback ranked by leveraged PnL) → pro-rata socialized-loss
+  waterfall. `FundInsurance` seeds a pool. Wire is **v7** (snapshot stays v6); the BFF and
+  dispatcher/ingestor are unchanged as the sole write path. The demo starts both workers and the
+  smoke settles a funding epoch; `liquidation_pipeline_closes_at_the_bankruptcy_waterfall` covers
+  open → funding → mark drop → liquidation → ADL on the real dispatcher/ingestor. Deferred
+  hardening is in `docs/LIQUIDATION_AND_FUNDING.md` and `TODO.md` #46f. The dispatcher claims
+  replicated per-outbox leases (`ClaimOutbox`), groups
   a page by engine target, coalesces each target into one engine `Batch` and one ledger `Batch`,
   records its owner `cell` on every bind, and renews/reclaims leases; an accepted amend is confirmed
   by the ingestor's replicated `Amended` event, so a preceding fill keeps old terms.
@@ -147,7 +172,9 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   fills into one idempotent `ApplyPerpPostings` per cell with a page-aligned cursor.
   The perp-ledger binary can bootstrap instruments from the mounted `--bootstrap-instruments` JSON on the elected leader, and the Kubernetes `PerpLedgerService` CRD renders that ConfigMap plus the perp workers. The V1 MVP launcher is `scripts/demo-perp-mvp.sh`: it starts the spot ledger, perp
   ledger, BTC/USDT engine, dispatcher, ingestor, bridge and demo BFF, seeds users 1/2,
-  and exposes wallet deposit/withdraw + perp positions in the order desk; `MVP_SMOKE=1`
+  and exposes wallet deposit/withdraw + perp positions in the order desk; the mark worker runs
+  on `127.0.0.1:27700`, the funding/liquidator workers run alongside it and the target carries
+  `perpMarkAddr`; `MVP_SMOKE=1`
   runs the full spot→bridge→order→position→withdraw flow and exits. `perp-cli` configures
   the demo instrument and reads accounts/positions. See `docs/PERPETUAL_MVP.md`.
   `target_scale.rs` covers 1,000 targets and `tests/perp_router.rs` covers a two-cell split,

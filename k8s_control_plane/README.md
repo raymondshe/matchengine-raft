@@ -164,6 +164,10 @@ renders:
 - a `bootstrap` ConfigMap mounted at `/etc/perp/instruments.json`, which the
   elected leader applies idempotently;
 - optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments.
+- the standalone perp market manifest also runs `perp-mark`, `perp-funding` and
+  `perp-liquidator` Deployments; the mark service and the risk workers are
+  admitted to the ledger API by the rendered `match-perp-mark`/`match-perp-risk`
+  NetworkPolicy rules.
 
 The V1 perp client does not follow `ForwardToLeader`, so the lab uses
 `replicas: 1`; the CRD warns when a multi-voter cell is requested and that
@@ -434,9 +438,9 @@ The operator also drives the engine lifecycle once the workload exists:
   Targets can be **spot** (`ledgerAddr`/`ledgerTarget`) or **perpetual**
   (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), so one order-system deployment carries both
   products. `requireLedger` validates the matching pair per product. **Perpetual is the next build
-  priority**: the perp ledger foundation, BFF dual-ledger path and dispatcher/ingestor vertical
-  slice are landed; the position/margin core, funding/liquidation/ADL, the bridge and perp UI are
-  next.
+  priority**: the perp ledger foundation, BFF dual-ledger path, dispatcher/ingestor slice, position/
+  margin core, bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP are
+  landed; risk hardening and the perp risk UI are next.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally

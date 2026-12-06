@@ -1204,6 +1204,7 @@ mod tests {
             perp_ledger_addr: None,
             perp_instrument: None,
             perp_target: None,
+            perp_mark_addr: None,
             order_entry: Some(OrderEntryMode::Inline),
         }];
         let app = web::Data::new(DemoApp::new_with_config(

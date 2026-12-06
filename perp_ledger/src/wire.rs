@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use crate::types::PerpCommand;
 use crate::types::PerpResponse;
 
-pub const WIRE_VERSION: u8 = 6;
+pub const WIRE_VERSION: u8 = 7;
 
 #[derive(Debug)]
 pub enum WireError {
