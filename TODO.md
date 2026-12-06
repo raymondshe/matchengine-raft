@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-05. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-07. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -114,12 +114,12 @@ Funding, liquidation, insurance and ADL now have a full-workflow MVP (#46f); the
 hardening scenarios are listed below. D4/D6/D8 are recorded at MVP scope, D2 is isolated v1, D20
 remains a recorded recommendation and D21 is implemented.
 
-**Working order.** The platform is the base; **perpetual markets lead the queue**. The ranked
-queue starts with the perpetual critical path, then the existing lab/production queue. Perpetual
-pieces are allowed into the top ranks even when their final evidence is `partial` because they are
-the strategic product path; a decision gate is called out in Notes. The full piece backlog is below
-the table; after each round, promote the next pieces and re-rank. Parent IDs stay stable (`#1`,
-`#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece closes.
+**Working order.** The platform is the base. Perpetual markets remain the strategic product path,
+but the V1 perp slice is now landed: this round closes the near-done platform work first, then the
+integrity/storage follow-ups, then the remaining perp HA/ADL. Perpetual pieces still outrank
+not-started platform work when they are on the next vertical slice. The full piece backlog is
+below the table; after each round, promote the next pieces and re-rank. Parent IDs stay stable
+(`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece closes.
 
 Priority key: **P0** = known correctness/security defect, do first once its gate infrastructure
 exists; **P1** = production safety, correctness and operability; **P2** = evidence/verification,
@@ -137,33 +137,42 @@ gates: they stay in the queue but do not count as progress in this lab.
 
 ## Ranked queue (authoritative)
 
+**Implementation-status audit (2026-12-07).** #46c is code-complete for V1; only the external
+multi-vantage oracle evidence is lab-limited. #14b, #14c and #39d are done and leave the queue.
+#14a's CSP half is done under #14c, leaving correlation IDs. #46f and #46g are no longer MVP
+gaps: their remaining work is HA/backstop/scale. #43a is done (100k terminal cap + snapshot v7
+watermark). The queue below therefore closes near-done work first, then the integrity/storage
+follow-ups, then the remaining perp HA/ADL and security work.
+P0 auth/TLS (#1a-e) remains the top production gate but is not lab-ranked because it is the
+largest item and only partly reproducible on one host.
+
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
-| 1 | #46c | #46 | P1 | Perp/Risk | Instrument/target registry + index/mark service | open | partial | Three-reference live mark at 1–3 s, deviation/price band, optional `SetMarkCheckpoint`; normal placements/fills carry no mark. External oracle sources are lab-limited. |
-| 2 | #46f | #46 | P1 | Perp/Risk | Funding + liquidation/insurance/ADL | in progress (MVP landed) | partial | Funding producer + bounded sweep, mark-price partial-first liquidation, bankruptcy settlement, grouped insurance, ADL margin clawback and socialized loss, `decision_id` replay; remaining hardening: engine-order ADL, backstop/auction, 10k–100k mass drill, position reservations. |
-| 3 | #46g | #46 | P1 | Perp/Product | Perp UI, wallet transfer, control plane, evidence | in progress (BFF) | partial | V1 MVP landed: one-command spot-ledger + perp-ledger + engine + dispatcher + ingestor + bridge + demo desk (`scripts/demo-perp-mvp.sh`), the React trading terminal's PERP ticket (leverage, market/limit, reduce-only), collateral wallet and positions tab, and the Kubernetes `PerpLedgerService` CRD with manager API/GUI, operator renderer, instrument bootstrap and OrbStack smoke (`scripts/perp-mvp-k8s-smoke.sh`). Remaining: mark-based PnL, funding/risk/ADL panels, oracle/`PerpLedgerService` scale/rollout drills, scale/chaos/compliance. |
-| 4 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Pure rollout-candidate decision, terminating-pod/replacement-ready/no-skip tests and a nightly acceptance run. |
-| 5 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | Done when CI enforces the pins and publishes an SBOM. |
-| 6 | #14a | #14 | P1 | Security | Manager CSP and correlation IDs | open | yes | Done when the CSP is enforced and requests are traceable end to end. |
-| 7 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill: backup/drain/stop/apply/restart/verify/re-enable | open | yes | Done when one command runs the sequence. |
-| 8 | #13a | #13 | P1 | Func/Perf | Aeron image-registration race | open | yes | Done when concurrent registration is deterministic in the lab. |
-| 9 | #18a | #18 | P2 | Perf/Test | Load generator plus local soak source/read-deadline fix | open | yes | Done when a local soak runs without source lifetime errors. |
-| 10 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 11 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Done when an unlisted namespace cannot reach the services. |
-| 12 | #14b | #14 | P1 | Security | `/events` long-poll admission | open | yes | Done when excess long-polls are rejected without stalling normal pages. |
+| 1 | #14a | #14 | P1 | Security | Correlation IDs (CSP already landed) | open (CSP done) | yes | Add a request/correlation id at the manager edge, propagate it into logs/audit/responses and cover it with a probe. The CSP/nonce and cross-origin guard are done under #14c. |
+| 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the matrix nightly. |
+| 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and has no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
+| 4 | #45c | #45 | P1 | Integrity | Engine/ledger reconciliation report | open | yes | Compare engine open orders/stops with ledger non-terminal intents and holds; seeded mismatch must produce a deterministic diff and a clean book none. This is the next integrity gate. |
+| 5 | #41e | #41 | P2 | Perf | Terminal/quarantined record pruning or tombstones | open | yes | Continues #43a; closed/quarantined records still cannot be pruned without a manual cell wipe. |
+| 6 | #39e | #39 | P1 | Correctness | Same-host follower→leader redirect | open (measured) | yes | `api_addr_from_raft` reuses the serving node's API port, so a bare-metal follower redirect points at itself. Small measured fix in both ledgers. |
+| 7 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
+| 8 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (V1 product done) | partial | V1 ticket/wallet/positions/conditionals/risk UI and the PerpLedgerService roll are landed. Remaining: leader-aware client, 3-voter leader-kill drill, user-range routing, deeper scale/chaos. |
+| 9 | #46f | #46 | P1 | Perp/Risk | Engine-order ADL, backstop/auction, 100k drill, latency SLO | in progress (MVP + hardening) | partial | Funding/liquidation/insurance/ADL MVP, reservations, band sweeps, 10k drill and O(1) liquidation index are landed. Remaining: engine-order ADL, auctioned/backstop liquidation, 100k drill, cross-margin shortfall, dynamic curves, SLO. |
+| 10 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; do it after #43a/#41e bound the retained state. |
+| 11 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
+| 12 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
 
-After the perpetual lane, the next lab-verifiable pieces are **#14c, #20b, #13b, #37b, #39b,
-#39d, #43b, #18b**, then the measured ledger follow-ups **#41a, #41e**; #41a/#41e still gate
-large-state runs, and #39e is the small same-host redirect fix from the same comparison.
-#46d and #46e are done and their rows have left the ranked queue. Perpetual execution order:
-**#46b → #46c → #46f → #46g**. #46f's full-workflow MVP is landed; its hardening scenarios remain
-in the queue, and #46c's external-oracle evidence is lab-limited. Re-rank after each round; the
-full backlog is below.
+After this closure batch, the next lab-verifiable pieces are **#7c, #20b, #20c, #13a,
+#18a, #45d, #43b, #18b**, then the measured ledger follow-ups **#37b, #37c, #43c-#43e**. #41a/#41e
+still gate large-state runs. #46d and #46e are done; #46c is V1-done, #46f is MVP+hardening, and
+#46g is V1-done with the HA/leader-kill slice remaining. The external-oracle multi-vantage
+evidence for #46c stays a lab-limited production gate. Re-rank after each round; the full backlog
+is below.
 
-**Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45c/#43a/#45d/#38a/#40a (P1),
-#8 (P1 multi-node NATS), #9/#10 (blocked on external storage and a second host) and #2 (P2
-TDengine acceptance) keep their severity but cannot be fully verified on the single-host lab. The
-other `partial`/`no` rows stay in the backlog with their Lab flag.
+**Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45d/#38a/#40a (P1), #8 (P1
+multi-node NATS), #9/#10 (blocked on external storage and a second host) and #2 (P2 TDengine
+acceptance) keep their severity but cannot be fully verified on the single-host lab. The other
+`partial`/`no` rows stay in the backlog with their Lab flag. #45c and #43a moved into the ranked
+queue because they are lab-verifiable and now precede the large perp hardening slices.
 
 ### Unsplit backlog (already round-sized)
 
@@ -237,6 +246,41 @@ control-plane `OrderSystemTarget` carries the new field, the OrbStack perp manif
 `perp-btcusdt-mark` Deployment/Service, and `docs/MARK_PRICE.md` records the formula, worked
 example and evidence.
 
+**2026-12-07 — perp hardening and conditional product path.** The mark trigger worker now
+reads JSON-safe `triggerable`/`decision` views, so a BFF-generated 128-bit conditional id no
+longer makes the read handler panic and the live TP/SL pass runs every tick. Position reservations
+block concurrent reduce-only over-close, a fill-side guard rejects a flip, a mark checkpoint
+sweeps out-of-band risk-increasing resting orders (never reduce-only), and an O(1) active
+liquidation index makes the 10k mass-crash drill practical. The BFF exposes conditional
+placement/list/cancel and `account_risk`; the terminal adds a conditional ticket, TP/SL editor,
+conditional tab and wallet funding/insurance/OI/margin-ratio/ADL panels; the public mark stream
+carries `openInterest`/`insuranceBalance`/`fundingEpoch`.
+
+**2026-12-07 — manager CSP and cross-origin mutation guard (#14c).** The embedded GUI now
+renders a fresh `script-src` nonce and a strict CSP plus `nosniff`/`DENY`/`no-referrer`/
+`Permissions-Policy` headers. Manager mutations require an `Origin` matching `Host` (or no
+browser fetch metadata for CLI/probe clients); cross-site requests get `403`. The last inline
+`onclick` was replaced with a delegated listener. Tests cover the nonce/CSP body, the absence of
+inline handlers, and same-origin/cross-origin/CLI mutations.
+
+**2026-12-07 — `/events` long-poll admission (#14b).** Added a separate per-node
+`AdmissionControl` for `/events` long-polls (`--max-inflight-event-waits`, env
+`MATCHENGINE_MAX_INFLIGHT_EVENT_WAITS`, default 1024, 0 disables). Excess waiters get `429`;
+non-waiting pages never take a slot. `GET /events/admission` reports limit/in-flight/peak/
+admitted/rejected. The cluster test uses a one-slot node, proves the second waiter is rejected,
+a normal page still succeeds, and the admitted wait finishes.
+
+**2026-12-07 — terminal-order retention cap (#43a).** The spot ledger now retains at most
+100,000 terminal orders. Terminal transitions feed a runtime `(updated_seq, order_id)` index;
+when it exceeds the cap by a 1,000-order slack batch, the oldest terminal orders are removed and
+their client-key, sequence and outbox bindings are dropped. The persisted `terminal_watermark`
+records the highest pruned sequence. Snapshot **v7** adds that field (v6/v5/v4 still load; a v6
+load prunes), `/metrics` exposes terminal count/watermark, and `state::tests` plus the v6 decoder
+test cover pruning, restart and migration. A retry after the retention window is a new intent;
+in-window retries still return the retained terminal order. Rolled `matchengine-ledger:arm64-v41`
+across the three-voter OrbStack cell; all voters are Ready and the leader's `current.snap` reports
+version 7 (`ledger_terminal_orders=48,847`, watermark 0 at that point).
+
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46b, #46c, #46d and #46e are
 landed; #46f's full-workflow MVP is landed with a hardening backlog; #46c's external-oracle
@@ -249,11 +293,11 @@ evidence is lab-limited.
   are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
 - **#46e (done)** — Perp order path and fill ingestion: `PlacePerpIntent`/cancel/amend, pre-trade margin, bind/reject, `perp-dispatcher` as sole engine writer, `perp-ingestor` applying ordered fills, the BFF ledger-only default, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing (one engine `Batch` + one ledger `Batch` per target page), rejected-cancel lifecycle handling, `PerpIngestorSet` (one process for many targets), `PlacePerpConditional`/`CancelPerpConditional` with the `TriggerPerpConditional` decision log (snapshot/wire v5), and the D21 sequence→cell router with cross-cell postings. An accepted amend is confirmed by the ingestor's replicated `Amended` event, so a fill ordered before that event still applies old terms. The pipeline test runs place→fill→position, amend→engine→ingestor→confirm and a mark-triggered TP/SL through the dispatcher; a two-target/two-engine test runs one process for both; `perp_router.rs` splits a cross-cell fill, skips duplicate postings and moves unbound targets close-only. `target_scale.rs` claims/binds 1,000 targets and advances 1,000 cursors. The live mark-trigger worker runs with the #46c mark service.
-- **#46f (MVP done 2026-12-06; hardening open)** — Funding and liquidation MVP. Funding: `perp-funding` computes `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`; a restart resumes from `last_chunk + 1`, a payer is capped at margin and the funding-account shortfall is covered by the insurance/ADL waterfall at End. Liquidation: `perp-liquidator` reads the live mark, pages `GetLiquidatable`, sizes a partial-first close (`q * (1 - equity/(target*MM))`) and submits `StartLiquidation` with a deterministic `decision_id` and exact `mark_epoch`/`position_seq`. The ledger validates the decision, computes the bankruptcy price and creates one reduce-only IOC order at the mark band edge plus its outbox record; the dispatcher remains the sole engine writer. The fill settles at bankruptcy; the actual-vs-bankruptcy delta goes to the grouped insurance pool, then profitable positions ranked by leveraged PnL (ADL margin clawback), then a pro-rata socialized loss. `FundInsurance` seeds a pool. Evidence: funding/liquidation math tests, state tests (idempotency/conflicts, stale mark/sequence, bankruptcy surplus/deficit, insurance depletion → ADL, funding shortfall), the live `perp_pipeline::liquidation_pipeline_closes_at_the_bankruptcy_waterfall` (open → funding → mark drop → liquidation → ADL → not close-only), `MVP_SMOKE=1` (limit+market+funding+reduce-only close) and the OrbStack drill (funding epochs 1–5; mark 60000→54000; users 101/107 liquidated at a 52000 bid; user 102 ADL; insurance balanced; BFF price-band rejection at 60000 and acceptance at 54000). Deferred hardening: engine-order ADL, auctioned liquidation/backstop vault, the 10k–100k mass-crash drill, position reservations against concurrent reduce-only orders, band-move cancellation sweeps, cross-margin shortfall, dynamic premium/interest curves and liquidation latency SLOs. See [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
-- **#46g (in progress, BFF dual-ledger)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, perp account/positions/mark in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. Remaining: user-range shard routing, perp ticket/PnL/funding/liquidation/ADL UI with conditional-order entry, public risk streams, portfolio-margin gap/D19, oracle/mark worker, deeper PerpLedgerService rollout/scale drills and runbooks, load/chaos and compliance. The PerpLedgerService CRD, manager API/GUI, operator renderer, instrument bootstrap and OrbStack smoke are landed. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
+- **#46f (MVP done 2026-12-06; hardening open)** — Funding and liquidation MVP. Funding: `perp-funding` computes `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`; a restart resumes from `last_chunk + 1`, a payer is capped at margin and the funding-account shortfall is covered by the insurance/ADL waterfall at End. Liquidation: `perp-liquidator` reads the live mark, pages `GetLiquidatable`, sizes a partial-first close (`q * (1 - equity/(target*MM))`) and submits `StartLiquidation` with a deterministic `decision_id` and exact `mark_epoch`/`position_seq`. The ledger validates the decision, computes the bankruptcy price and creates one reduce-only IOC order at the mark band edge plus its outbox record; the dispatcher remains the sole engine writer. The fill settles at bankruptcy; the actual-vs-bankruptcy delta goes to the grouped insurance pool, then profitable positions ranked by leveraged PnL (ADL margin clawback), then a pro-rata socialized loss. `FundInsurance` seeds a pool. Evidence: funding/liquidation math tests, state tests (idempotency/conflicts, stale mark/sequence, bankruptcy surplus/deficit, insurance depletion → ADL, funding shortfall), the live `perp_pipeline::liquidation_pipeline_closes_at_the_bankruptcy_waterfall` (open → funding → mark drop → liquidation → ADL → not close-only), `MVP_SMOKE=1` (limit+market+funding+reduce-only close) and the OrbStack drill (funding epochs 1–5; mark 60000→54000; users 101/107 liquidated at a 52000 bid; user 102 ADL; insurance balanced; BFF price-band rejection at 60000 and acceptance at 54000). Hardening landed: position reservations against concurrent reduce-only orders (plus a fill-side flip guard), mark-checkpoint band sweeps that cancel resting risk-increasing orders but never reduce-only orders, an O(1) active-liquidation index, and a 10k-position mass-crash drill in `cargo bench --bench positions` (4,096 candidates scanned in ~0.42 ms; decisions p50 0.33 µs / p99 0.71 µs). Deferred hardening: engine-order ADL, auctioned liquidation/backstop vault, the 100k drill, cross-margin shortfall, dynamic premium/interest curves and a published liquidation latency SLO. See [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
+- **#46g (in progress, BFF + UI)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, conditional placement/list/cancel (`PlacePerpConditional`), perp account/positions/mark/risk in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. The React terminal adds a conditional ticket (limit + mark trigger), a TP/SL position editor, a conditional-orders tab with cancel, and wallet funding/insurance/OI/margin-ratio/ADL-rank panels; the public mark stream now carries `openInterest`, `insuranceBalance` and `fundingEpoch`. The `PerpLedgerService` CRD rolled a live perp ledger and its dispatcher/ingestor/bridge from v5 to v9 through the operator, and the OrbStack smoke passes. Remaining: leader-aware multi-voter client and a perp leader-kill drill, user-range shard routing, portfolio-margin gap/D19, deeper scale/chaos drills and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
 
 **#43 — ledger scale and storage (P1)**
-- **#43a (open, immediate)** — Terminal-order retention cap with a snapshot-version migration. Done when open/terminal counts are bounded and restart preserves state.
+- **#43a (done 2026-12-07)** — Terminal-order retention cap: the spot ledger retains at most 100,000 terminal orders, prunes the oldest in batches of up to 1,000, and drops the pruned client-key/sequence/outbox bindings. Snapshot **v7** adds the persisted `terminal_watermark`; v6/v5/v4 snapshots still load and a v6 load prunes an oversized terminal set. Metrics expose `ledger_terminal_orders`/`ledger_terminal_watermark`. Restart preserves the pruned state and watermark; a retry after the retention window can create a new intent.
 - **#43b (open)** — Allocation-bounded console and read paths for large books. Done when a large-book console read has a fixed allocation cap.
 - **#43c (open)** — Storage-engine decision spike: RocksDB state machine versus TiKV/TiDB system of record. Done when a design/benchmark note records a go/no-go.
 - **#43d (open)** — 1M-account/hold restart and soak benchmark. Done when p50/p99, memory and recovery time are recorded.
@@ -275,7 +319,7 @@ evidence is lab-limited.
 - **#37a (done)** — Durable/replicated outbox claim lease. `ClaimOutbox` is now a Raft write; leases are in snapshot v6 and survive leader change/restart until expiry.
 - **#37b (open)** — Per-target clearing lease and HPA. Done when two replicas share a target safely and scale without duplicate engine calls.
 - **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
-- **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on ledger v31/BFF v31.
+- **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on the current ledger/BFF images (the v31 reference is stale).
 - **#37e (done)** — Engine-write ownership decision: `docs/ENGINE_WRITE_OWNERSHIP.md` chooses the ledger-outbox single writer with a BFF enqueue-and-wait/202 handoff; the inline BFF mutation path is migration-only.
 - **#37f (done)** — Ledger-only order entry: the BFF defaults to `PlaceIntent`/`CancelIntent`/`AmendIntent` for targets with `ledgerAddr`, waits for the dispatcher bind/terminal state or returns `202`, and the dispatcher is the sole engine writer. `--order-entry inline` is the migration fallback. It also exposes a borrowed Binance-style unsigned `/api/v3/*` subset mapped onto the same path. Acceptance: `order_system/src/ledger_order_entry_test.rs`.
 - **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
@@ -284,7 +328,7 @@ evidence is lab-limited.
 - **#39a (done)** — Per-target ingestor lease/HPA: Kubernetes `coordination.k8s.io/v1` Lease per target (`<cell>-ingestor-<target>`), operator-rendered ServiceAccount/Role/RoleBinding, and one HPA per target (min 1, max 3, CPU 70) that owns the Deployment scale. Live: six Leases/HPAs; a 2-replica gbpusd target had one holder and one paused standby, and deleting the holder moved the Lease to the standby.
 - **#39b (open)** — Clearing-tier HPA. Done when the stateless clearing tier scales on CPU without changing settlement semantics.
 - **#39c (blocked on #38)** — Database-failover drill. Done when a projector DB failover preserves the checkpoint.
-- **#39d (open)** — Raft `read_index`/lease read-policy decision and benchmark. Done when the policy is chosen from measured data.
+- **#39d (done 2026-12-07)** — Raft `read_index`/lease read-policy decision: `read_e2e` measured `read_index` at 6,419 reads/s (152/259 µs p50/p99) versus `local_lease` at 12,564 reads/s (78/97 µs) for leader reads, and follower reads at 5,856 vs 22,365 reads/s; the binary defaults to `local_lease` with `read_index` as the documented clock-drift fallback. See `docs/PERFORMANCE.md`.
 - **#39e (open, measured)** — Same-host follower→leader redirect. `api_addr_from_raft` derives the leader's API port from the serving node, which is correct only when every voter shares one API port (Kubernetes). On a bare-metal 3-node cluster with per-node API ports (7100/7101/7102), a follower redirect points back at itself and the client sees `not leader`. Fix by carrying an explicit per-member API address (or a declared port rule) and add a 3-node same-host redirect test. Found during the 2026-12-05 comparison; the benchmark connected to the leader directly.
 
 **#13 — Profile A feed hardening (P1)**
@@ -314,9 +358,9 @@ evidence is lab-limited.
 - **#7c (open)** — Namespace-scoped bridge/backup RBAC. Done when bridge/backup tokens cannot read unrelated namespaces.
 
 **#14 — defence in depth (P1)**
-- **#14a (open)** — Manager CSP and correlation IDs. Done when the CSP is enforced and requests are traceable end to end.
-- **#14b (open)** — `/events` long-poll admission. Done when excess long-polls are rejected without stalling normal pages.
-- **#14c (open)** — URL/redirect policy and nonce CSRF. Done when open redirects and cross-origin actions are refused.
+- **#14a (open; CSP done under #14c)** — Correlation IDs at the manager edge (request id in logs, audit and response headers) and end-to-end traceability. The CSP/nonce and cross-origin mutation guard are landed.
+- **#14b (done 2026-12-07)** — `/events` long-poll admission: a separate `AdmissionControl` limit (`--max-inflight-event-waits`, default 1024) returns `429` for excess waiters, normal pages are never gated, and `GET /events/admission` reports the counters. Tested on a one-slot node.
+- **#14c (done 2026-12-07)** — manager browser hardening: the GUI response carries a per-request script nonce and a strict CSP (`default-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), and the manager rejects cross-origin browser mutations (`Origin`/`Sec-Fetch-Site`) with `403` while leaving non-browser clients alone. There are no manager redirects; console-proxy auth remains part of #1/#14a.
 
 **#20 — incompatible-upgrade drill (P1)**
 - **#20a (open)** — Automation for backup/drain/stop/apply/restart/verify/re-enable. Done when one command runs the sequence.
@@ -331,7 +375,7 @@ and mixed-evidence sequence, not a replacement for it. Completed #3/#6/#16/#5/#4
 ledger foundation are recorded in History.
 
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
-2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions, CSP/CSRF/redirect/long-poll probes, and namespace/RBAC/default-deny.
+2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny. CSP/nonce, the cross-origin mutation guard and `/events` long-poll admission are done (#14b/#14c); correlation IDs remain #14a.
 3. **#45 integrity boundaries + #37 hardening** — finish #45c/#45d (engine/ledger reconciliation and
    the ledger backup/restore drill), then #45e/#45f; set `MATCHENGINE_HTTP_WRITES=0`; add the live
    202-timeout and `Σ user + clearing = 0` probes; and back off the ingestor's initial
@@ -656,7 +700,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   contain only fully lab-verifiable (`Lab=yes`) pieces: `#37a`, `#45e`, `#45f`, `#39a`, `#11`,
   `#7a`, `#14a`, `#20a`, `#13a` and `#18a`. Demoted `#1a`–`#1e`, `#45c`, `#43a`, `#45d`, `#38a`
   and `#40a` to the production-gate tier with their P0/P1 severity unchanged; `#2`, `#8` and the
-  blocked `#9`/`#10` are also gates. Next lab pieces: `#7b`, `#7c`, `#14b`, `#14c`, `#20b`,
+  blocked `#9`/`#10` are also gates. Next lab pieces: `#7b`, `#7c`, `#14c`, `#20b`,
   `#13b`, `#37b`, `#39b`, `#39d` and `#43b`.
 
 - **2026-12-04 — OrbStack rollout of the trade-tape replay.**

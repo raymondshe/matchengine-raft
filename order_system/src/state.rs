@@ -26,6 +26,8 @@ use matchengine_ledger::types::engine_cancel_key;
 use matchengine_perp_ledger::types::BRIDGE_REF_NAMESPACE;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransferView;
+use matchengine_perp_ledger::types::ConditionalOrderView;
+use matchengine_perp_ledger::types::TriggerKind;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -591,11 +593,15 @@ impl EngineBackend {
         let account = perp.account(user_id, asset).await?;
         let positions = perp.positions(user_id).await?;
         let mark = perp.mark().await?;
+        let risk = perp.instrument_risk().await?;
+        let account_risk = perp.position_risk(user_id).await?;
         Ok(Some(PerpStateView {
             instrument: perp.instrument_id(),
             account,
             positions,
             mark,
+            risk,
+            account_risk,
         }))
     }
 
@@ -1113,6 +1119,87 @@ impl EngineBackend {
             product,
             results,
             bind_error,
+        })
+    }
+
+    /// Create a durable mark-price TP/SL conditional. This is a ledger-only
+    /// write: the BFF reserves the hold and returns immediately; `perp-mark
+    /// --trigger` submits the engine order when the trigger crosses.
+    async fn place_perp_conditional(
+        &self,
+        ticket: ConditionalTicket,
+    ) -> Result<PerpConditionalOutcome, ApiError> {
+        let perp = self.perp.as_ref().expect("perp checked");
+        let Some(spec) = perp.instrument().await? else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_instrument_missing",
+                format!(
+                    "perp instrument {} is not configured on the ledger",
+                    perp.instrument_id()
+                ),
+            ));
+        };
+        if spec.target != perp.target() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "perp_target_mismatch",
+                format!(
+                    "perp instrument {} targets {} but the BFF is configured for {}",
+                    perp.instrument_id(),
+                    spec.target,
+                    perp.target()
+                ),
+            ));
+        }
+        let leverage = ticket.leverage.unwrap_or(1);
+        let trigger_kind = parse_trigger_kind(&ticket.trigger_kind)?;
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        validate_product(&symbol, Product::Perpetual, leverage)?;
+        let order_ticket = PlaceTicket {
+            side: ticket.side,
+            user_id: ticket.user_id,
+            target: ticket.target.clone(),
+            leverage: Some(leverage),
+            order_type: ticket.order_type,
+            tif: ticket.tif,
+            price: Some(ticket.price),
+            volume: ticket.volume,
+            volume_unit: VolumeUnit::Base,
+            post_only: false,
+            reduce_only: ticket.reduce_only,
+            stop_price: None,
+            display_volume: None,
+            expiry_ms: None,
+            maker_fee_rate: ticket.maker_fee_rate,
+            taker_fee_rate: ticket.taker_fee_rate,
+            client_order_id: ticket.client_order_id.clone(),
+        };
+        let order = order_ticket.build_order(symbol.symbol_id)?;
+        perp.guard_order(&spec, &order, ticket.reduce_only).await?;
+        let intent = perp
+            .place_conditional(
+                ticket.user_id,
+                ticket.client_order_id.as_deref(),
+                &order,
+                trigger_kind,
+                ticket.trigger_price,
+                leverage,
+                ticket.reduce_only,
+            )
+            .await?;
+        Ok(PerpConditionalOutcome {
+            schema_version: SCHEMA_VERSION,
+            target: self.id.clone(),
+            product: self.product,
+            order_id: intent.order_id.to_string(),
+            state: intent.state.as_str().to_string(),
+            status_url: format!(
+                "/demo/api/perp/conditionals/{}?target={}",
+                intent.order_id, self.id
+            ),
+            message: "the conditional is durable; the mark trigger worker submits it when crossed"
+                .to_string(),
         })
     }
 
@@ -2465,6 +2552,72 @@ impl DemoApp {
         })
     }
 
+    pub async fn place_conditional(
+        &self,
+        ticket: ConditionalTicket,
+    ) -> Result<PerpConditionalOutcome, ApiError> {
+        self.backend(&ticket.target)?
+            .place_perp_conditional(ticket)
+            .await
+    }
+
+    pub async fn perp_conditional(
+        &self,
+        target: &str,
+        order_id: u128,
+    ) -> Result<Option<ConditionalOrderView>, ApiError> {
+        let backend = self.backend(target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
+        perp.conditional(order_id).await
+    }
+
+    pub async fn perp_conditionals(
+        &self,
+        target: &str,
+        user_id: u64,
+        limit: usize,
+    ) -> Result<Vec<ConditionalOrderView>, ApiError> {
+        let backend = self.backend(target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
+        perp.conditionals(user_id, limit).await
+    }
+
+    pub async fn cancel_perp_conditional(
+        &self,
+        target: &str,
+        user_id: u64,
+        order_id: u128,
+    ) -> Result<ConditionalOrderView, ApiError> {
+        let backend = self.backend(target)?;
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perpetual target required"))?;
+        let conditional = perp.conditional(order_id).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "conditional_not_found",
+                "perp conditional is not known to the ledger",
+            )
+        })?;
+        if conditional.user != user_id {
+            return Err(ApiError::conflict(
+                "not_conditional_owner",
+                "the conditional belongs to another user",
+            ));
+        }
+        perp.cancel_conditional(order_id).await?;
+        perp.conditional(order_id)
+            .await?
+            .ok_or_else(|| ApiError::decode("perp conditional disappeared after cancellation"))
+    }
+
     /// Current positions for one user on the selected perpetual target.
     pub async fn perp_positions(
         &self,
@@ -2985,6 +3138,12 @@ pub struct PerpStateView {
     pub account: matchengine_perp_ledger::types::AccountView,
     pub positions: Vec<matchengine_perp_ledger::types::PositionView>,
     pub mark: Option<matchengine_perp_ledger::types::MarkPoint>,
+    /// Replicated open interest / funding / insurance view. `None` before the
+    /// instrument is configured.
+    pub risk: Option<matchengine_perp_ledger::types::InstrumentRiskView>,
+    /// The user's position risk at the replicated mark checkpoint (margin,
+    /// equity, maintenance margin, liquidation price).
+    pub account_risk: Option<matchengine_perp_ledger::types::PositionRisk>,
 }
 
 /// The terminal's ledger-backed balance view for one user and target. A
@@ -3320,6 +3479,55 @@ impl PlaceTicket {
         order.maker_fee_rate = maker_fee_rate;
         order.taker_fee_rate = taker_fee_rate;
         Ok(order)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ConditionalTicket {
+    pub user_id: u64,
+    #[serde(default)]
+    pub target: String,
+    pub side: OrderSide,
+    #[serde(default)]
+    pub leverage: Option<u32>,
+    #[serde(rename = "type")]
+    pub order_type: OrderType,
+    #[serde(default)]
+    pub tif: String,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub trigger_price: Fixed,
+    /// `take_profit`/`stop_loss` (the ledger's `TriggerKind` spellings are
+    /// also accepted).
+    pub trigger_kind: String,
+    #[serde(default)]
+    pub reduce_only: bool,
+    #[serde(default)]
+    pub maker_fee_rate: Fixed,
+    #[serde(default)]
+    pub taker_fee_rate: Fixed,
+    #[serde(default)]
+    pub client_order_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PerpConditionalOutcome {
+    pub schema_version: u8,
+    pub target: String,
+    pub product: Product,
+    pub order_id: String,
+    pub state: String,
+    pub status_url: String,
+    pub message: String,
+}
+
+fn parse_trigger_kind(value: &str) -> Result<TriggerKind, ApiError> {
+    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "take_profit" | "takeprofit" | "tp" => Ok(TriggerKind::TakeProfit),
+        "stop_loss" | "stoploss" | "sl" => Ok(TriggerKind::StopLoss),
+        other => Err(ApiError::bad_request(format!(
+            "invalid trigger kind {other:?}; expected take_profit or stop_loss"
+        ))),
     }
 }
 

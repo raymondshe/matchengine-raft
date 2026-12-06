@@ -18,6 +18,7 @@ use matchengine_perp_ledger::types::FundingState;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::InsuranceFund;
 use matchengine_perp_ledger::types::MarginTier;
+use matchengine_perp_ledger::types::MarkPoint;
 use matchengine_perp_ledger::types::OrderIntent;
 use matchengine_perp_ledger::types::OrderSide;
 use matchengine_perp_ledger::types::OrderState;
@@ -272,6 +273,67 @@ fn main() {
     println!(
         "wide liquidation query (mark=251, limit=4096): {wide_time:?} returned={}",
         wide.len()
+    );
+
+    // Mass-crash drill at the bounded page size: scan a 10k-position book and
+    // start one liquidation per candidate. This exercises the O(1) active
+    // liquidation index that replaced the per-position order scan.
+    let mass_count = std::env::var("PERP_MASS_POSITIONS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(10_000);
+    let mut mass = PerpState::from_canonical(canonical(mass_count));
+    assert!(
+        mass.apply(&PerpCommand::SetMarkCheckpoint {
+            epoch: 1,
+            marks: vec![(
+                INSTRUMENT,
+                MarkPoint {
+                    index: Fixed::from_units(40),
+                    mark: Fixed::from_units(40),
+                    timestamp_ms: 1,
+                },
+            )],
+        })
+        .is_ok()
+    );
+    let started = Instant::now();
+    let candidates = mass.liquidation_candidates(INSTRUMENT, Fixed::from_units(40), 4096);
+    let scan = started.elapsed();
+    let mut liquidation_samples = Vec::with_capacity(candidates.len());
+    let mut accepted = 0usize;
+    for (index, risk) in candidates.iter().enumerate() {
+        let started = Instant::now();
+        let outcome = mass.apply(&PerpCommand::StartLiquidation {
+            decision_id: index as u128 + 1,
+            user: risk.user,
+            instrument: INSTRUMENT,
+            position_seq: 1,
+            volume: risk.size.abs(),
+            mark_epoch: 1,
+            mark: Fixed::from_units(40),
+            reason: "mass crash drill".to_string(),
+            evidence: "positions bench".to_string(),
+        });
+        liquidation_samples.push(started.elapsed());
+        if outcome.is_ok() {
+            accepted += 1;
+        }
+    }
+    liquidation_samples.sort();
+    let p50 = liquidation_samples
+        .get(liquidation_samples.len() / 2)
+        .copied()
+        .unwrap_or_default();
+    let p99 = liquidation_samples
+        .get(liquidation_samples.len().saturating_mul(99) / 100)
+        .copied()
+        .unwrap_or_default();
+    let max = liquidation_samples.last().copied().unwrap_or_default();
+    println!(
+        "mass crash (positions={mass_count}, page=4096): scan={scan:?} accepted={accepted} \
+         decision p50={p50:?} p99={p99:?} max={max:?}"
     );
 
     let mut funded = state;

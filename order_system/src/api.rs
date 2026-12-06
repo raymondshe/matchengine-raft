@@ -16,6 +16,7 @@ use crate::state::AmendTicket;
 use crate::state::ApiError;
 use crate::state::BatchCancelTicket;
 use crate::state::CancelTicket;
+use crate::state::ConditionalTicket;
 use crate::state::DemoApp;
 use crate::state::MAX_STATE_ORDERS;
 use crate::state::PlaceBatchTicket;
@@ -203,6 +204,99 @@ pub async fn perp_positions(app: Data<DemoApp>, query: Query<PerpPositionsQuery>
         .await
     {
         Ok(positions) => HttpResponse::Ok().json(positions),
+        Err(error) => api_error(error),
+    }
+}
+
+#[post("/demo/api/perp/conditional")]
+pub async fn place_conditional(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    body: Json<ConditionalTicket>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    match app.place_conditional(body.into_inner()).await {
+        Ok(result) => HttpResponse::Accepted()
+            .insert_header(("Retry-After", "1"))
+            .insert_header(("Location", result.status_url.clone()))
+            .json(result),
+        Err(error) => api_error(error),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ConditionalQuery {
+    #[serde(default, alias = "product")]
+    pub target: Option<String>,
+    pub user_id: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+#[get("/demo/api/perp/conditionals")]
+pub async fn perp_conditionals(app: Data<DemoApp>, query: Query<ConditionalQuery>) -> HttpResponse {
+    match app
+        .perp_conditionals(
+            query.target.as_deref().unwrap_or(""),
+            query.user_id.unwrap_or(0),
+            query.limit.unwrap_or(64),
+        )
+        .await
+    {
+        Ok(conditionals) => HttpResponse::Ok().json(conditionals),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/demo/api/perp/conditionals/{order_id}")]
+pub async fn perp_conditional(
+    app: Data<DemoApp>,
+    order_id: Path<String>,
+    query: Query<ConditionalQuery>,
+) -> HttpResponse {
+    let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
+        return api_error(ApiError::bad_request("invalid conditional id"));
+    };
+    match app
+        .perp_conditional(query.target.as_deref().unwrap_or(""), order_id)
+        .await
+    {
+        Ok(Some(conditional)) => HttpResponse::Ok().json(conditional),
+        Ok(None) => api_error(ApiError::new(
+            actix_web::http::StatusCode::NOT_FOUND,
+            "conditional_not_found",
+            "perp conditional is not known to the ledger",
+        )),
+        Err(error) => api_error(error),
+    }
+}
+
+#[post("/demo/api/perp/conditionals/{order_id}/cancel")]
+pub async fn cancel_perp_conditional(
+    app: Data<DemoApp>,
+    request: HttpRequest,
+    order_id: Path<String>,
+    query: Query<ConditionalQuery>,
+) -> HttpResponse {
+    if !action_headers_ok(&request) {
+        return api_error(ApiError::bad_request(
+            "missing X-Demo-Action header or cross-origin request",
+        ));
+    }
+    let Ok(order_id) = order_id.into_inner().parse::<u128>() else {
+        return api_error(ApiError::bad_request("invalid conditional id"));
+    };
+    let Some(user_id) = query.user_id else {
+        return api_error(ApiError::bad_request("user_id is required"));
+    };
+    match app
+        .cancel_perp_conditional(query.target.as_deref().unwrap_or(""), user_id, order_id)
+        .await
+    {
+        Ok(conditional) => HttpResponse::Ok().json(conditional),
         Err(error) => api_error(error),
     }
 }

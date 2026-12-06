@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
+import { ContractStats } from "./components/ContractStats";
 import { Header } from "./components/Header";
 import type { TerminalView } from "./components/Header";
 import { OrderBook } from "./components/OrderBook";
@@ -41,6 +42,9 @@ export function App() {
         onView={setView}
       />
       {desk.warning ? <div className="warning-banner">{desk.warning}</div> : null}
+      {view === "trade" && desk.isPerp ? (
+        <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
+      ) : null}
       {view === "wallet" ? (
         <WalletPage
           backends={desk.backends}
@@ -56,6 +60,7 @@ export function App() {
               note={feed.bookNote}
               quoteAsset={config?.quote_asset.code ?? "quote"}
               baseAsset={config?.base_asset.code ?? "base"}
+              tick={config?.price_tick}
               lastTrade={lastTrade}
               onPrice={onPrice}
             />

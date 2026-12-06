@@ -7,6 +7,7 @@ use matchengine_raft::DEFAULT_SNAPSHOT_INTERVAL;
 use matchengine_raft::StorageConfig;
 use matchengine_raft::build_match_engine_node;
 use matchengine_raft::market_data::MarketDataConfig;
+use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
 use matchengine_raft::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
 use matchengine_raft::network::read_policy::ReadPolicyMode;
 use matchengine_raft::store::state_machine::DEFAULT_MAX_EVENTS;
@@ -61,6 +62,15 @@ pub struct Opt {
         default_value_t = DEFAULT_MAX_INFLIGHT_WRITES
     )]
     pub max_inflight_writes: usize,
+
+    /// Maximum concurrent `/events` long-poll requests on one node. `0`
+    /// disables rejection; normal non-waiting pages are never gated.
+    #[clap(
+        long,
+        env = "MATCHENGINE_MAX_INFLIGHT_EVENT_WAITS",
+        default_value_t = DEFAULT_MAX_INFLIGHT_EVENT_WAITS
+    )]
+    pub max_inflight_event_waits: usize,
 
     /// Prototype asynchronous WAL append (requires the `async-wal` feature and
     /// `RAFT_WAL_FSYNC_MS=0`). Off by default.
@@ -231,6 +241,7 @@ async fn main() -> std::io::Result<()> {
         .with_min_voters(min_voters)
         .with_read_policy(options.read_policy)
         .with_max_inflight_writes(options.max_inflight_writes)
+        .with_max_inflight_event_waits(options.max_inflight_event_waits)
         .with_async_wal(options.async_wal);
     if let Some(path) = options.match_event_log {
         storage = storage.with_match_event_log(path);

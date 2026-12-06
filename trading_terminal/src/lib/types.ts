@@ -107,6 +107,31 @@ export interface KlineFrame {
   };
 }
 
+/** Binance-style perpetual mark/index/funding update. */
+export interface MarkPriceFrame {
+  e: "markPriceUpdate";
+  E: number;
+  s: string;
+  /** Mark price. */
+  p: string;
+  /** Index price. */
+  i: string;
+  /** Estimated settlement price (currently the mark). */
+  P?: string;
+  /** Funding rate as a signed fraction. */
+  r: string;
+  /** Next funding time in ms. */
+  T: number;
+  epoch?: number;
+  /** Additive public risk snapshot from the perp ledger. */
+  openInterest?: string;
+  insuranceBalance?: string;
+  fundingEpoch?: number;
+  healthy?: boolean;
+  reason?: string;
+  sources?: string[];
+}
+
 export interface StatusFrame {
   e: "status";
   E: number;
@@ -265,6 +290,56 @@ export interface DeskOrderEntry {
   economics: Economics | null;
 }
 
+export interface DeskFundingState {
+  epoch: number;
+  index: string;
+  interval_ms: number;
+  rate_cap: string;
+}
+
+export interface DeskInsuranceFund {
+  pool: number;
+  balance: string;
+}
+
+export interface DeskPerpRisk {
+  instrument: number;
+  open_interest: string;
+  positions: number;
+  seq: number;
+  mark?: DeskPerpMark | null;
+  funding?: DeskFundingState | null;
+  insurance?: DeskInsuranceFund | null;
+}
+
+export interface DeskPerpPositionRisk {
+  user: number;
+  instrument: number;
+  size: string;
+  entry_price: string;
+  margin: string;
+  mark: string;
+  equity: string;
+  unrealized_pnl: string;
+  maintenance_margin: string;
+  health: string;
+  liquidation_price: string;
+  adl_rank: string;
+}
+
+export interface DeskPerpState {
+  instrument: number;
+  account?: {
+    available: string;
+    held: string;
+  };
+  positions?: DeskPerpPosition[];
+  mark?: DeskPerpMark | null;
+  risk?: DeskPerpRisk | null;
+  /** The user's position risk at the replicated mark checkpoint. */
+  account_risk?: DeskPerpPositionRisk | null;
+}
+
 export interface DeskState {
   backends?: DeskBackends;
   node: DeskNode;
@@ -273,6 +348,8 @@ export interface DeskState {
   orders: { items: DeskOrderEntry[]; total: number };
   stops: { items: DeskOrderEntry[] };
   freeze: { total: { amount: string; asset: string; orders: number }[]; estimated: number; unestimated: number } | null;
+  /** Present on a perpetual target; carries replicated open interest/risk. */
+  perp?: DeskPerpState | null;
 }
 
 export interface DeskTarget {
@@ -325,6 +402,52 @@ export interface DeskPerpPosition {
     updated_seq: number;
   };
   mark: DeskPerpMark | null;
+}
+
+export interface DeskConditionalOrder {
+  id: string;
+  client_key: string;
+  user: number;
+  instrument: number;
+  side: "buy" | "sell";
+  price: string;
+  volume: string;
+  leverage: number;
+  reduce_only: boolean;
+  trigger_kind: "take_profit" | "stop_loss";
+  trigger_price: string;
+  trigger_source: string;
+  state: "pending" | "triggered" | "cancelled";
+  decision_id: string | null;
+  created_seq: number;
+  updated_seq: number;
+}
+
+export interface DeskConditionalResult {
+  schema_version: number;
+  target: string;
+  product: string;
+  order_id: string;
+  state: string;
+  status_url: string;
+  message: string;
+}
+
+export interface ConditionalBody {
+  user_id: number;
+  target: string;
+  side: Side;
+  leverage: number;
+  type: "Limit";
+  tif?: Tif;
+  price: string;
+  volume: string;
+  trigger_price: string;
+  trigger_kind: "take_profit" | "stop_loss";
+  reduce_only: boolean;
+  maker_fee_rate?: string;
+  taker_fee_rate?: string;
+  client_order_id?: string;
 }
 
 export interface DeskWalletTransfer {
@@ -423,6 +546,9 @@ export interface TicketForm {
   displayVolume: string;
   stopPrice: string;
   expiry: string;
+  conditional: boolean;
+  triggerPrice: string;
+  triggerKind: "take_profit" | "stop_loss";
   makerFeeRate: string;
   takerFeeRate: string;
   leverage: number;

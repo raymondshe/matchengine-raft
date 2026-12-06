@@ -131,6 +131,22 @@ The target is also rejected earlier when `perpTarget` does not match the replica
 `InstrumentSpec.target` (`perp_target_mismatch`) or the instrument is missing
 (`perp_instrument_missing`).
 
+### Public market-data stream
+
+`market_data_system --mark-url <symbol>:<instrument>:<base-url>` polls
+`GET /v1/mark/<instrument>` and serves the Binance `markPriceUpdate` shape on
+`<symbol>@markPrice` and `<symbol>@markPrice@1s`: `p` (mark), `i` (index), `P`
+(estimated settle = mark), `r` (funding), `T` (next funding), plus additive
+`epoch`, `healthy`, `reason`, `sources`, `openInterest`, `insuranceBalance` and
+`fundingEpoch`. The risk fields are refreshed every `--risk-ms` (default
+5000 ms, `0` disables them) from the replicated `instrument_risk` read, so a
+public subscriber can show open interest/insurance/funding state without
+calling the private BFF. The latest view is cached for a subscribe-time
+snapshot. The terminal's contract strip and dashed chart line read this public
+stream; they never call the private mark API. A live OrbStack sample
+(2026-12-07) carried `p=60000`, `i=60000`, `r=0.0001`, `openInterest=0.22`,
+`insuranceBalance=0` and `fundingEpoch=175` with three healthy sources.
+
 ### Trigger worker
 
 `perp-mark --trigger` runs one pass per mark tick:
@@ -166,7 +182,8 @@ Standalone live source:
 
 ```sh
 perp-mark --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
-  --live --min-sources 2 --interval-ms 1000 --checkpoint-ms 60000 --trigger
+  --live --min-sources 2 --interval-ms 1000 --checkpoint-ms 60000 \
+  --risk-ms 5000 --trigger
 ```
 
 One-shot probe (no ledger):

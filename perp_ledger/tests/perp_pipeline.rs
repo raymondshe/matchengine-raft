@@ -424,7 +424,7 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
     );
     assert_eq!(
         perp.conditional(40).await.unwrap().unwrap().state,
-        matchengine_perp_ledger::types::ConditionalState::Pending
+        "pending"
     );
     assert_eq!(
         perp.triggerable(INSTRUMENT, Fixed::from_units(109), 10)
@@ -445,11 +445,12 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
     let triggered = trigger_once(&perp, INSTRUMENT, &view, 10).await.unwrap();
     assert_eq!(triggered, 1);
     let conditional = perp.conditional(40).await.unwrap().unwrap();
-    assert_eq!(
-        conditional.state,
-        matchengine_perp_ledger::types::ConditionalState::Triggered
-    );
-    let decision_id = conditional.decision_id.expect("mark trigger decision");
+    assert_eq!(conditional.state, "triggered");
+    let decision_id = conditional
+        .decision_id
+        .expect("mark trigger decision")
+        .parse::<u128>()
+        .unwrap();
     assert_eq!(
         perp.decision(decision_id).await.unwrap().unwrap().mark,
         Fixed::from_units(111)

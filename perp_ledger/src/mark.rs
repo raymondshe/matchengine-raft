@@ -24,10 +24,8 @@ use matchengine_raft::order_book::fixed::SCALE;
 
 use crate::client::ClientError;
 use crate::client::PerpLedgerClient;
-use crate::types::ConditionalState;
 use crate::types::PerpOutcome;
 use crate::types::TriggerKind;
-use crate::types::TriggerSource;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -148,6 +146,18 @@ pub struct MarkView {
     pub price_3: Fixed,
     pub basis_ema: Fixed,
     pub funding_rate: Fixed,
+    /// Next funding boundary from the venue payload (0 when unknown).
+    #[serde(default)]
+    pub next_funding_ms: u64,
+    /// Replicated open interest observed alongside the mark (base units).
+    #[serde(default)]
+    pub open_interest: Fixed,
+    /// Insurance-pool balance observed alongside the mark.
+    #[serde(default)]
+    pub insurance_balance: Fixed,
+    /// Replicated funding epoch observed alongside the mark.
+    #[serde(default)]
+    pub funding_epoch: u64,
     pub timestamp_ms: u64,
     pub healthy: bool,
     #[serde(default)]
@@ -169,6 +179,10 @@ impl MarkView {
             price_3: mark,
             basis_ema: Fixed::ZERO,
             funding_rate: Fixed::ZERO,
+            next_funding_ms: 0,
+            open_interest: Fixed::ZERO,
+            insurance_balance: Fixed::ZERO,
+            funding_epoch: 0,
             timestamp_ms,
             healthy: true,
             reason: String::new(),
@@ -228,6 +242,10 @@ impl MarkEngine {
             price_3: Fixed::ZERO,
             basis_ema: Fixed::ZERO,
             funding_rate: Fixed::ZERO,
+            next_funding_ms: 0,
+            open_interest: Fixed::ZERO,
+            insurance_balance: Fixed::ZERO,
+            funding_epoch: 0,
             timestamp_ms: now_ms,
             healthy: false,
             reason: String::new(),
@@ -299,6 +317,7 @@ impl MarkEngine {
         view.price_3 = price_3;
         view.basis_ema = basis_ema;
         view.funding_rate = funding_rate;
+        view.next_funding_ms = next_funding_ms;
         view.sources = accepted.iter().map(|quote| quote.venue.clone()).collect();
         view.healthy = !diverged;
         if diverged {
@@ -395,26 +414,38 @@ pub async fn trigger_once(
     let conditionals = client.triggerable(instrument, mark.mark, limit).await?;
     let mut triggered = 0;
     for conditional in conditionals {
-        if conditional.state != ConditionalState::Pending
-            || conditional.trigger_source != TriggerSource::Mark
-        {
+        if conditional.state != "pending" || conditional.trigger_source != "mark" {
             continue;
         }
+        let Ok(order_id) = conditional.id.parse::<u128>() else {
+            tracing::warn!(
+                conditional = %conditional.id,
+                "mark trigger skipped malformed conditional id"
+            );
+            continue;
+        };
+        let trigger_kind = match conditional.trigger_kind.as_str() {
+            "take_profit" => TriggerKind::TakeProfit,
+            "stop_loss" => TriggerKind::StopLoss,
+            other => {
+                tracing::warn!(
+                    conditional = %conditional.id,
+                    trigger_kind = other,
+                    "mark trigger skipped unsupported trigger kind"
+                );
+                continue;
+            }
+        };
         let position_seq = client
             .position(conditional.user, instrument)
             .await?
             .map_or(0, |view| view.position.updated_seq);
-        let decision_id = trigger_decision_id(
-            instrument,
-            conditional.id,
-            conditional.trigger_kind,
-            mark.epoch,
-        );
+        let decision_id = trigger_decision_id(instrument, order_id, trigger_kind, mark.epoch);
         let response = client
             .trigger_conditional(
                 decision_id,
-                conditional.id,
-                conditional.trigger_kind,
+                order_id,
+                trigger_kind,
                 position_seq,
                 mark.epoch,
                 mark.mark,
@@ -426,14 +457,14 @@ pub async fn trigger_once(
             PerpOutcome::Triggered { .. } => triggered += 1,
             PerpOutcome::Rejected { code } => {
                 tracing::debug!(
-                    conditional = conditional.id,
+                    conditional = order_id,
                     code = code.as_str(),
                     "mark trigger deferred"
                 );
             }
             other => {
                 tracing::warn!(
-                    conditional = conditional.id,
+                    conditional = order_id,
                     ?other,
                     "unexpected mark trigger response"
                 );
@@ -619,6 +650,7 @@ mod tests {
         assert_eq!(view.index, "60000".parse::<Fixed>().unwrap());
         assert_eq!(view.mark, "60000".parse::<Fixed>().unwrap());
         assert_eq!(view.sources.len(), 3);
+        assert_eq!(view.next_funding_ms, now + 60 * 60 * 1000);
         assert!(view.epoch >= now);
     }
 
@@ -713,6 +745,7 @@ mod tests {
         // string; both must parse exactly.
         assert_eq!(quotes[0].next_funding_ms, now + 3_600_000);
         assert_eq!(quotes[0].funding_rate, "0.0001".parse::<Fixed>().unwrap());
+        assert_eq!(quotes[0].next_funding_ms, now + 3_600_000);
         assert_eq!(quotes[1].index, "60000.5".parse::<Fixed>().unwrap());
         assert_eq!(quotes[1].funding_rate, "0.0001".parse::<Fixed>().unwrap());
         assert_eq!(quotes[2].index, "60001".parse::<Fixed>().unwrap());

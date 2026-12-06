@@ -25,6 +25,11 @@ use serde::Serialize;
 /// runaway concurrency; 512 is the tighter-tail alternative.
 pub const DEFAULT_MAX_INFLIGHT_WRITES: usize = 1_024;
 
+/// Default concurrent `/events` long-poll limit. An idle long-poll holds a
+/// watch, not a Raft or apply slot; 1,024 bounds runaway clearing consumers
+/// without rejecting a normal fleet of event workers.
+pub const DEFAULT_MAX_INFLIGHT_EVENT_WAITS: usize = 1_024;
+
 /// Tracks and optionally bounds concurrent write requests on one node.
 #[derive(Debug)]
 pub struct AdmissionControl {

@@ -25,6 +25,7 @@ use matchengine_perp_ledger::mark::MarkView;
 use matchengine_perp_ledger::types::AccountView;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransfer;
+use matchengine_perp_ledger::types::ConditionalOrderView;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::OrderIntent;
 use matchengine_perp_ledger::types::OrderState;
@@ -34,6 +35,8 @@ use matchengine_perp_ledger::types::PerpErrorCode;
 use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_perp_ledger::types::PerpResponse;
 use matchengine_perp_ledger::types::PositionView;
+use matchengine_perp_ledger::types::TriggerKind;
+use matchengine_perp_ledger::types::TriggerSource;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use matchengine_raft::order_book::OrderSide;
@@ -113,6 +116,12 @@ pub struct PerpEnforcement {
 pub struct PerpIntent {
     pub order_id: u128,
     pub state: OrderState,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConditionalIntent {
+    pub order_id: u128,
+    pub state: matchengine_perp_ledger::types::ConditionalState,
 }
 
 impl PerpEnforcement {
@@ -281,6 +290,88 @@ impl PerpEnforcement {
         }
     }
 
+    /// Reserve the conditional's hold and create a durable mark-price TP/SL
+    /// record. The mark trigger worker submits the engine order when the mark
+    /// crosses; the BFF performs no engine write now.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_conditional(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        order: &Order,
+        trigger_kind: TriggerKind,
+        trigger_price: Fixed,
+        leverage: u32,
+        reduce_only: bool,
+    ) -> Result<ConditionalIntent, ApiError> {
+        if trigger_price <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "conditional trigger price must be positive",
+            ));
+        }
+        let order_id = self.new_order_id();
+        let client_key = client_order_id.map_or(order_id, |client_order_id| {
+            matchengine_perp_ledger::client::client_key(user, self.target, client_order_id)
+        });
+        let response = self
+            .client
+            .place_conditional(PerpCommand::PlacePerpConditional {
+                order_id,
+                client_key,
+                user,
+                instrument: self.instrument,
+                side: perp_side(order.side),
+                price: order.price,
+                volume: order.volume,
+                leverage,
+                reduce_only,
+                trigger_kind,
+                trigger_price,
+                trigger_source: TriggerSource::Mark,
+                engine_order: *order,
+            })
+            .await
+            .map_err(perp_client_error)?;
+        match response.outcome {
+            PerpOutcome::Conditional {
+                order_id, state, ..
+            } => Ok(ConditionalIntent { order_id, state }),
+            PerpOutcome::Rejected { code } => Err(perp_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected perp PlacePerpConditional response: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn conditional(
+        &self,
+        order_id: u128,
+    ) -> Result<Option<ConditionalOrderView>, ApiError> {
+        self.client
+            .conditional(order_id)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    pub async fn conditionals(
+        &self,
+        user: u64,
+        limit: usize,
+    ) -> Result<Vec<ConditionalOrderView>, ApiError> {
+        self.client
+            .conditionals(user, limit)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    pub async fn cancel_conditional(&self, order_id: u128) -> Result<(), ApiError> {
+        self.expect_ok(
+            self.client.cancel_conditional(order_id).await,
+            "CancelPerpConditional",
+        )
+        .await
+    }
+
     pub async fn bind(&self, order_id: u128, engine_sequence: u64) -> Result<(), ApiError> {
         self.expect_ok(
             self.client
@@ -394,6 +485,32 @@ impl PerpEnforcement {
     ) -> Result<Option<matchengine_perp_ledger::types::MarkPoint>, ApiError> {
         self.client
             .mark(self.instrument)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    /// Per-position risk at the replicated mark checkpoint: equity,
+    /// maintenance margin, health and liquidation price. The terminal shows
+    /// margin ratio/maintenance margin from this; it is replicated state, not
+    /// a live mark tick.
+    pub async fn position_risk(
+        &self,
+        user: matchengine_perp_ledger::types::UserId,
+    ) -> Result<Option<matchengine_perp_ledger::types::PositionRisk>, ApiError> {
+        self.client
+            .risk(user, self.instrument, None)
+            .await
+            .map_err(perp_client_error)
+    }
+
+    /// Aggregate instrument risk (open interest, position count, funding and
+    /// insurance views). The terminal shows open interest in the contract
+    /// strip; it is replicated state, never a live mark tick.
+    pub async fn instrument_risk(
+        &self,
+    ) -> Result<Option<matchengine_perp_ledger::types::InstrumentRiskView>, ApiError> {
+        self.client
+            .instrument_risk(self.instrument)
             .await
             .map_err(perp_client_error)
     }

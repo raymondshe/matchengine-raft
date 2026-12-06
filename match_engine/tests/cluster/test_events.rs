@@ -319,6 +319,116 @@ fn events_long_poll_returns_new_events_or_an_empty_page_after_the_wait() {
 }
 
 #[test]
+fn events_long_poll_admission_rejects_excess_and_keeps_pages_flowing() {
+    use matchengine_raft::network::admission::AdmissionStatus;
+
+    C::run(async {
+        const ADMISSION_ADDR: TestAddr = TestAddr::new(21308);
+        let temp = TempDir::new("events-admission");
+        let storage = StorageConfig::new(temp.path())
+            .with_instance_prefix("events-admission")
+            .with_max_events(64)
+            .with_max_inflight_event_waits(1);
+        let node = build_match_engine_node(
+            1,
+            ADMISSION_ADDR.to_string(),
+            default_raft_config(),
+            storage,
+        )
+        .await
+        .unwrap();
+        let client = MatchEngineClient::<C>::new(1, ADMISSION_ADDR.to_string());
+        client.init().await.unwrap().unwrap();
+        wait_for_leader(&client).await;
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let url = format!("http://{ADMISSION_ADDR}/events");
+        let first_http = http.clone();
+        let first_url = url.clone();
+        let first = tokio::spawn(async move {
+            first_http
+                .post(first_url)
+                .json(&EventsRequest {
+                    after: None,
+                    limit: Some(10),
+                    wait_ms: Some(700),
+                })
+                .send()
+                .await
+                .unwrap()
+        });
+
+        // Wait until the first request actually holds the only long-poll slot.
+        let status_url = format!("http://{ADMISSION_ADDR}/events/admission");
+        let mut waiting = false;
+        for _ in 0..100 {
+            let status: AdmissionStatus = http
+                .get(&status_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status.in_flight == 1 {
+                waiting = true;
+                break;
+            }
+            C::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(waiting, "the first long-poll did not take the slot");
+
+        let rejected = http
+            .post(&url)
+            .json(&EventsRequest {
+                after: None,
+                limit: Some(10),
+                wait_ms: Some(700),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reqwest::StatusCode::TOO_MANY_REQUESTS, rejected.status());
+
+        // A non-waiting page never takes the slot and must keep flowing.
+        let normal = http
+            .post(&url)
+            .json(&EventsRequest {
+                after: None,
+                limit: Some(10),
+                wait_ms: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reqwest::StatusCode::OK, normal.status());
+
+        assert_eq!(
+            reqwest::StatusCode::OK,
+            first.await.unwrap().status(),
+            "the admitted long-poll should finish normally"
+        );
+        let status: AdmissionStatus = http
+            .get(&status_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(1, status.limit);
+        assert!(status.rejected >= 1);
+        assert_eq!(0, status.in_flight);
+
+        node.shutdown().await.unwrap();
+    });
+}
+
+#[test]
 fn event_service_streams_pages_with_an_idle_heartbeat() {
     use matchengine_raft::network::grpc::decode_event_page;
     use matchengine_raft::network::grpc::pb::StreamEventsRequest;

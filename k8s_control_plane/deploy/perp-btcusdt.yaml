@@ -112,13 +112,18 @@ spec:
       symbols:
         - btcusdt-perp
       streamBase: 2001
-  image: matchengine-marketdata:history-arm64-v26
+  image: matchengine-marketdata:history-arm64-v28
   history:
     url: http://tdengine.match-eu-1.svc.cluster.local:6041
     database: market_bars
     leasePrefix: historical-bars
     readOnly: false
     sealLagMs: 1500
+  markSources:
+    - symbol: btcusdt-perp
+      instrument: 1
+      url: http://perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+      pollMs: 1000
   release:
     wireVersion: 7
     snapshotVersion: 11
@@ -156,7 +161,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v3
+  image: matchengine-perp-ledger:arm64-v9
   release:
     wireVersion: 7
     snapshotVersion: 6
@@ -248,7 +253,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-mark
-          image: matchengine-perp-ledger:arm64-v3
+          image: matchengine-perp-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -357,7 +362,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-funding
-          image: matchengine-perp-ledger:arm64-v3
+          image: matchengine-perp-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -424,7 +429,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-liquidator
-          image: matchengine-perp-ledger:arm64-v3
+          image: matchengine-perp-ledger:arm64-v9
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:

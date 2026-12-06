@@ -773,6 +773,7 @@ pub async fn build_match_engine_node(
     // application API and the HTTP API read the same admission, read policy and
     // console state.
     let admission = AdmissionControl::new(storage.max_inflight_writes);
+    let event_wait_admission = AdmissionControl::new(storage.max_inflight_event_waits);
     let app_data = Data::new(MatchEngineApp {
         id: node_id,
         addr: http_addr.clone(),
@@ -784,6 +785,7 @@ pub async fn build_match_engine_node(
         min_voters: storage.min_voters,
         read_policy: read_policy.clone(),
         admission,
+        event_wait_admission,
         transport: transport_metrics.clone(),
         console: console::ConsoleState::new(),
     });
@@ -894,6 +896,7 @@ pub async fn build_match_engine_node(
             .service(api::follower_read)
             .service(api::events)
             .service(api::events_status)
+            .service(api::events_admission)
     })
     .keep_alive(Duration::from_secs(5));
 

@@ -2,10 +2,16 @@
 // and the durable transfer history. All amounts are exact ledger decimal
 // strings; only validation and the position uPnL estimate use Number.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useWallet } from "../hooks/useWallet";
-import type { DeskBackends, DeskBalance, DeskPerpPosition } from "../lib/types";
-import { addAmounts, formatAmount } from "../lib/format";
+import { useMarketFeed } from "../hooks/useMarketFeed";
+import type {
+  DeskBackends,
+  DeskBalance,
+  DeskPerpPosition,
+  DeskState,
+} from "../lib/types";
+import { addAmounts, formatAmount, formatAmountCompact } from "../lib/format";
 
 interface Props {
   backends: DeskBackends | null;
@@ -27,7 +33,7 @@ function directionLabel(direction: string): string {
 }
 
 function directionShort(direction: string): string {
-  return direction === "withdraw" ? "Withdraw" : "Deposit";
+  return direction === "withdraw" ? "To Spot" : "To Perp";
 }
 
 function shortId(id: string): string {
@@ -62,6 +68,132 @@ function positionUpnl(entry: DeskPerpPosition): number | null {
 
 function signClass(value: number): string {
   return value > 0 ? "buy" : value < 0 ? "sell" : "";
+}
+
+function fundingPercent(rate: number): string {
+  if (!Number.isFinite(rate)) return "—";
+  return `${(rate * 100).toFixed(4)}%`;
+}
+
+function countdown(target: number | undefined, now: number): string {
+  if (!target || !Number.isFinite(target)) return "--:--:--";
+  const remaining = Math.max(0, target - now);
+  const total = Math.floor(remaining / 1000);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function RiskPanel({ state, quote }: { state: DeskState | null; quote: string }) {
+  const { markPrice } = useMarketFeed();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const risk = state?.perp?.risk ?? null;
+  const funding = risk?.funding ?? null;
+  const insurance = risk?.insurance ?? null;
+  const positionRisk = state?.perp?.account_risk ?? null;
+  const mark = Number(markPrice?.p ?? risk?.mark?.mark ?? 0);
+  const openInterest = Number(risk?.open_interest ?? 0);
+  const openInterestUsdt = mark > 0 ? openInterest * mark : null;
+  const rate = Number(markPrice?.r ?? 0);
+  const health = Number(positionRisk?.health ?? 0);
+  const marginRatio = health > 0 ? 100 / health : null;
+  return (
+    <section className="risk-grid" aria-label="Perpetual risk and funding">
+      <div className="risk-card">
+        <div className="risk-card-head">
+          <h3>Funding</h3>
+          <span className="muted small">{countdown(markPrice?.T, now)}</span>
+        </div>
+        <div className="risk-value">{fundingPercent(rate)}</div>
+        <div className="risk-rows">
+          <span>Epoch</span>
+          <strong className="mono">{funding?.epoch ?? "—"}</strong>
+          <span>Interval</span>
+          <strong className="mono">
+            {funding ? `${(Number(funding.interval_ms) / 3_600_000).toFixed(0)}h` : "—"}
+          </strong>
+          <span>Cap</span>
+          <strong className="mono">
+            {funding ? `${(Number(funding.rate_cap) * 100).toFixed(4)}%` : "—"}
+          </strong>
+        </div>
+      </div>
+      <div className="risk-card">
+        <div className="risk-card-head">
+          <h3>Insurance pool</h3>
+          <span className="badge neutral">{insurance ? `pool ${insurance.pool}` : "—"}</span>
+        </div>
+        <div className="risk-value">
+          {insurance ? `${formatAmountCompact(insurance.balance, 2)} ${quote}` : "—"}
+        </div>
+        <div className="risk-rows">
+          <span>Open interest</span>
+          <strong className="mono">
+            {Number.isFinite(openInterest) ? formatAmountCompact(String(openInterest), 4) : "—"}
+          </strong>
+          <span>OI value</span>
+          <strong className="mono">
+            {openInterestUsdt !== null ? `${formatAmountCompact(String(openInterestUsdt), 2)} ${quote}` : "—"}
+          </strong>
+          <span>Positions</span>
+          <strong className="mono">{risk?.positions ?? "—"}</strong>
+        </div>
+      </div>
+      <div className="risk-card">
+        <div className="risk-card-head">
+          <h3>Margin ratio</h3>
+          <span className={`badge ${positionRisk ? (health >= 2 ? "good" : health >= 1.2 ? "warn" : "bad") : "neutral"}`}>
+            {positionRisk ? (health >= 2 ? "healthy" : health >= 1.2 ? "watch" : "at risk") : "no position"}
+          </span>
+        </div>
+        <div className="risk-value">
+          {marginRatio !== null ? `${marginRatio.toFixed(2)}%` : "—"}
+        </div>
+        <div className="risk-rows">
+          <span>Equity</span>
+          <strong className="mono">
+            {positionRisk ? `${formatAmountCompact(positionRisk.equity, 2)} ${quote}` : "—"}
+          </strong>
+          <span>Maintenance</span>
+          <strong className="mono">
+            {positionRisk ? `${formatAmountCompact(positionRisk.maintenance_margin, 2)} ${quote}` : "—"}
+          </strong>
+          <span>Liq. price</span>
+          <strong className="mono">
+            {positionRisk ? formatAmountCompact(positionRisk.liquidation_price, 2) : "—"}
+          </strong>
+        </div>
+      </div>
+      <div className="risk-card">
+        <div className="risk-card-head">
+          <h3>ADL rank</h3>
+          <span className="muted small">higher = earlier</span>
+        </div>
+        <div className="risk-value">
+          {positionRisk ? Number(positionRisk.adl_rank).toFixed(4) : "—"}
+        </div>
+        <div className="risk-rows">
+          <span>Funding index</span>
+          <strong className="mono">
+            {funding ? formatAmountCompact(funding.index, 6) : "—"}
+          </strong>
+          <span>Mark source</span>
+          <strong className="mono">
+            {markPrice ? (markPrice.healthy === false ? "unhealthy" : "live") : "waiting"}
+          </strong>
+          <span>Mark age</span>
+          <strong className="mono">
+            {markPrice?.E ? `${Math.max(0, Math.round((now - markPrice.E) / 1000))}s` : "—"}
+          </strong>
+        </div>
+      </div>
+    </section>
+  );
 }
 
 export function WalletPage({ backends, userId, onUserId }: Props) {
@@ -100,6 +232,35 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
     perpQuote?.free ?? "0",
   );
 
+  // Ledger accounts are shared across markets: the same USDT account is
+  // returned by every spot target. Deduplicate by (account type, asset) so the
+  // overview shows each balance once instead of one row per trading symbol.
+  const accountRows = useMemo(() => {
+    const rows = new Map<
+      string,
+      { account: "Spot" | "Perpetual"; asset: string; free: string; locked: string }
+    >();
+    for (const target of wallet.targets) {
+      const assets = wallet.assetsByTarget[target.id];
+      if (!assets?.balances.length) continue;
+      const account = target.product === "perpetual" ? "Perpetual" : "Spot";
+      for (const balance of assets.balances) {
+        const key = `${account}:${balance.asset}`;
+        if (rows.has(key)) continue;
+        rows.set(key, {
+          account,
+          asset: balance.asset,
+          free: balance.free,
+          locked: balance.locked,
+        });
+      }
+    }
+    return [...rows.values()].sort((left, right) => {
+      if (left.account !== right.account) return left.account === "Spot" ? -1 : 1;
+      return left.asset.localeCompare(right.asset);
+    });
+  }, [wallet.assetsByTarget, wallet.targets]);
+
   const submit = async () => {
     const value = amount.trim();
     if (!value || !(Number(value) > 0)) {
@@ -119,7 +280,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
       const result = await wallet.transfer(direction, value);
       setNotice({
         tone: "good",
-        text: `${directionShort(direction)} ${shortId(result.transfer_id)} submitted (${result.state}); the bridge state updates below.`,
+        text: `Transfer ${shortId(result.transfer_id)} submitted (${result.state}); the state updates below.`,
       });
       setAmount("");
     } catch (error) {
@@ -137,7 +298,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
       <div className="wallet-page-head">
         <div>
           <h1>Wallet</h1>
-          <p>Collateral, spot balances and the spot ↔ perp bridge.</p>
+          <p>Collateral, spot balances and spot ↔ perp transfers.</p>
         </div>
         <label className="wallet-user">
           user
@@ -194,7 +355,9 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
             wallet.spotAssets.balances.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono">{formatAmount(balance.free)}</span>
+                <span className="mono" title={formatAmount(balance.free)}>
+                  {formatAmountCompact(balance.free)}
+                </span>
               </div>
             ))
           ) : (
@@ -216,7 +379,9 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
             wallet.perpAssets.balances.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
-                <span className="mono">{formatAmount(balance.free)}</span>
+                <span className="mono" title={formatAmount(balance.free)}>
+                  {formatAmountCompact(balance.free)}
+                </span>
               </div>
             ))
           ) : (
@@ -224,7 +389,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
           )}
           <div className="wallet-card-foot muted small">
             {openPositions.length} open position{openPositions.length === 1 ? "" : "s"} ·
-            margin {formatAmount(
+            margin {formatAmountCompact(
               openPositions
                 .reduce((sum, entry) => sum + Number(entry.position.margin), 0)
                 .toFixed(6),
@@ -237,13 +402,21 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
             <h3>Bridge available</h3>
             <span className="badge neutral">{quote}</span>
           </div>
-          <div className="wallet-total">{formatAmount(totalCollateral)}</div>
+          <div className="wallet-total" title={formatAmount(totalCollateral)}>
+            {formatAmountCompact(totalCollateral, 2)}
+          </div>
           <div className="wallet-split">
             <span>
-              spot <strong className="mono">{formatAmount(spotQuote?.free ?? "0")}</strong>
+              spot{" "}
+              <strong className="mono" title={formatAmount(spotQuote?.free ?? "0")}>
+                {formatAmountCompact(spotQuote?.free ?? "0")}
+              </strong>
             </span>
             <span>
-              perp <strong className="mono">{formatAmount(perpQuote?.free ?? "0")}</strong>
+              perp{" "}
+              <strong className="mono" title={formatAmount(perpQuote?.free ?? "0")}>
+                {formatAmountCompact(perpQuote?.free ?? "0")}
+              </strong>
             </span>
           </div>
           <div className="wallet-card-foot muted small">
@@ -253,6 +426,8 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
           </div>
         </section>
       </div>
+
+      <RiskPanel state={wallet.perpState} quote={quote} />
 
       <section className="panel wallet-transfer-panel">
         <div className="panel-head">
@@ -267,14 +442,14 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                 className={direction === "deposit" ? "active" : ""}
                 onClick={() => setDirection("deposit")}
               >
-                Deposit <span>Spot → Perp</span>
+                To Perp <span>Spot → Perp</span>
               </button>
               <button
                 type="button"
                 className={direction === "withdraw" ? "active" : ""}
                 onClick={() => setDirection("withdraw")}
               >
-                Withdraw <span>Perp → Spot</span>
+                To Spot <span>Perp → Spot</span>
               </button>
             </div>
 
@@ -283,7 +458,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                 <span className="muted small">From</span>
                 <strong>{direction === "deposit" ? "Spot account" : "Perp collateral"}</strong>
                 <span className="mono small">
-                  {formatAmount(source?.free ?? "0")} {quote} free
+                  {formatAmountCompact(source?.free ?? "0")} {quote} free
                 </span>
               </div>
               <div className="wallet-transfer-arrow">→</div>
@@ -291,7 +466,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                 <span className="muted small">To</span>
                 <strong>{direction === "deposit" ? "Perp collateral" : "Spot account"}</strong>
                 <span className="mono small">
-                  {formatAmount(destination?.free ?? "0")} {quote} free
+                  {formatAmountCompact(destination?.free ?? "0")} {quote} free
                 </span>
               </div>
             </div>
@@ -331,11 +506,11 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                 {busy
                   ? "Submitting…"
                   : direction === "deposit"
-                    ? `Deposit ${quote}`
-                    : `Withdraw ${quote}`}
+                    ? `Transfer to Perp`
+                    : `Transfer to Spot`}
               </button>
               <span className="muted small">
-                No fee · bridge worker applies it asynchronously
+                No fee · the transfer worker applies it asynchronously
               </span>
             </div>
 
@@ -401,12 +576,11 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                       </td>
                       <td>
                         <span className={`wallet-direction-tag ${entry.direction}`}>
-                          {directionShort(entry.direction)}
+                          {directionLabel(entry.direction)}
                         </span>
-                        <span className="muted small"> {directionLabel(entry.direction)}</span>
                       </td>
-                      <td className="num mono">
-                        {formatAmount(entry.amount)} {quote}
+                      <td className="num mono" title={formatAmount(entry.amount)}>
+                        {formatAmountCompact(entry.amount)} {quote}
                       </td>
                       <td>
                         <span className={`badge ${stateTone(entry.state)}`}>
@@ -437,6 +611,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                   <th>Side</th>
                   <th className="num">Size</th>
                   <th className="num">Entry</th>
+                  <th className="num">Mark</th>
                   <th className="num">Margin</th>
                   <th className="num">Liq.</th>
                   <th className="num">uPnL</th>
@@ -456,10 +631,21 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                         <td className={size > 0 ? "buy" : "sell"}>
                           {size > 0 ? "Long" : "Short"}
                         </td>
-                        <td className="num mono">{formatAmount(entry.position.size)}</td>
-                        <td className="num mono">{formatAmount(entry.position.entry_price)}</td>
-                        <td className="num mono">{formatAmount(entry.position.margin)}</td>
-                        <td className="num mono">{formatAmount(entry.position.liquidation_price)}</td>
+                        <td className="num mono" title={formatAmount(entry.position.size)}>
+                          {formatAmountCompact(entry.position.size)}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.entry_price)}>
+                          {formatAmountCompact(entry.position.entry_price)}
+                        </td>
+                        <td className="num mono" title={entry.mark?.mark ? formatAmount(entry.mark.mark) : undefined}>
+                          {entry.mark?.mark ? formatAmountCompact(entry.mark.mark) : "—"}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.margin)}>
+                          {formatAmountCompact(entry.position.margin)}
+                        </td>
+                        <td className="num mono" title={formatAmount(entry.position.liquidation_price)}>
+                          {formatAmountCompact(entry.position.liquidation_price)}
+                        </td>
                         <td className={`num mono ${upnl === null ? "" : signClass(upnl)}`}>
                           {upnl === null ? "—" : upnl.toFixed(4)}
                         </td>
@@ -474,7 +660,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
           <section className="panel wallet-all-panel">
             <div className="panel-head">
               <h2>All accounts</h2>
-              <span className="muted small">user {userId}</span>
+              <span className="muted small">shared ledger · user {userId}</span>
             </div>
             <div className="wallet-history-scroll">
               <table className="wallet-table compact">
@@ -487,35 +673,36 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {wallet.targets.flatMap((target) => {
-                    const assets = wallet.assetsByTarget[target.id];
-                    if (!assets || assets.balances.length === 0) {
-                      return [
-                        <tr key={`${target.id}-none`}>
-                          <td>
-                            {target.label ?? target.id}
-                            <span className="muted small"> · {target.product ?? "spot"}</span>
-                          </td>
-                          <td colSpan={3} className="empty small">
-                            {assets?.ledger === false ? "ledger off" : "no balance"}
-                          </td>
-                        </tr>,
-                      ];
-                    }
-                    return assets.balances.map((balance) => (
-                      <tr key={`${target.id}-${balance.asset}`}>
+                  {accountRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="empty small">
+                        {wallet.loading ? "Loading balances…" : "No ledger balances for this user."}
+                      </td>
+                    </tr>
+                  ) : (
+                    accountRows.map((row) => (
+                      <tr key={`${row.account}-${row.asset}`}>
                         <td>
-                          {target.label ?? target.id}
-                          <span className="muted small"> · {target.product ?? "spot"}</span>
+                          {row.account}
+                          <span className="muted small">
+                            {" "}· {row.account === "Perpetual" ? "collateral" : "cash"}
+                          </span>
                         </td>
-                        <td className="wallet-asset">{balance.asset}</td>
-                        <td className="num mono">{formatAmount(balance.free)}</td>
-                        <td className="num mono">{formatAmount(balance.locked)}</td>
+                        <td className="wallet-asset">{row.asset}</td>
+                        <td className="num mono" title={formatAmount(row.free)}>
+                          {formatAmountCompact(row.free)}
+                        </td>
+                        <td className="num mono" title={formatAmount(row.locked)}>
+                          {formatAmountCompact(row.locked)}
+                        </td>
                       </tr>
-                    ));
-                  })}
+                    ))
+                  )}
                 </tbody>
               </table>
+            </div>
+            <div className="wallet-card-foot muted small">
+              Balances are shared across markets and shown once per account.
             </div>
           </section>
         </aside>

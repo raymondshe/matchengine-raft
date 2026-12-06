@@ -17,7 +17,7 @@ import {
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
-import type { MdInfo, MdReady, StatusFrame, TradeFrame } from "../lib/types";
+import type { MarkPriceFrame, MdInfo, MdReady, StatusFrame, TradeFrame } from "../lib/types";
 
 export type KlineInterval = BarInterval;
 
@@ -57,6 +57,8 @@ interface MarketFeedState {
   bookNote: string;
   trades: TapeEntry[];
   statusFrame: StatusFrame | null;
+  /** Latest perpetual mark/index/funding update (`@markPrice@1s`). */
+  markPrice: MarkPriceFrame | null;
   subscribeBars: (interval: BarInterval, handler: (bars: Bar[]) => void) => () => void;
   ready: MdReady | null;
   /** Bars seeded from TDengine by `GET /md/klines` for the active pair/interval. */
@@ -86,6 +88,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const bboRef = useRef<Bbo>({ bid: null, bidSize: null, ask: null, askSize: null });
   const tradesRef = useRef<TapeEntry[]>([]);
   const statusRef = useRef<StatusFrame | null>(null);
+  const markRef = useRef<MarkPriceFrame | null>(null);
   const noteRef = useRef("Waiting for depth.");
   const symbolRef = useRef<string | null>(null);
   const intervalRef = useRef<KlineInterval>("1s");
@@ -101,6 +104,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const [bookNote, setBookNote] = useState(noteRef.current);
   const [trades, setTrades] = useState<TapeEntry[]>([]);
   const [statusFrame, setStatusFrame] = useState<StatusFrame | null>(null);
+  const [markPrice, setMarkPrice] = useState<MarkPriceFrame | null>(null);
 
   // ---- load /info once, then keep /ready fresh ----
   useEffect(() => {
@@ -234,6 +238,10 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         statusRef.current = data as unknown as StatusFrame;
         return;
       }
+      if (kind === "markPriceUpdate") {
+        markRef.current = data as unknown as MarkPriceFrame;
+        return;
+      }
       if (kind === "resync") {
         const outcome = bookRef.current.markStale(String(data.reason ?? "gap"));
         noteRef.current = outcome.note;
@@ -266,6 +274,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       setFrameCount(frameCounter.current);
       for (const entry of barHandlers.current) entry.handler(barsRef.current.series(entry.interval));
       if (statusRef.current !== statusFrame) setStatusFrame(statusRef.current);
+      if (markRef.current !== null) setMarkPrice(markRef.current);
     }, FLUSH_MS);
     return () => clearInterval(timer);
   }, [statusFrame]);
@@ -282,11 +291,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     barsRef.current.reset();
     historyReadyRef.current = false;
     statusRef.current = null;
+    markRef.current = null;
     noteRef.current = "Waiting for depth.";
     frameCounter.current = 0;
     setFrameCount(0);
     setTrades([]);
     setStatusFrame(null);
+    setMarkPrice(null);
     setHistoryCount(0);
     setHistoryError(null);
   }, [symbol]);
@@ -397,6 +408,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       bookNote,
       trades,
       statusFrame,
+      markPrice,
       subscribeBars,
       ready,
       historyCount,
@@ -404,8 +416,8 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     }),
     [
       info, symbol, setSymbol, interval_, setInterval_, status, connDetail,
-      frameCount, bbo, book, bookNote, trades, statusFrame, subscribeBars, ready,
-      historyCount, historyError,
+      frameCount, bbo, book, bookNote, trades, statusFrame, markPrice, subscribeBars,
+      ready, historyCount, historyError,
     ],
   );
 

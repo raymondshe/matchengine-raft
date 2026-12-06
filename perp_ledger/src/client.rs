@@ -754,7 +754,7 @@ impl PerpLedgerClient {
     pub async fn conditional(
         &self,
         order_id: OrderId,
-    ) -> Result<Option<crate::types::ConditionalOrder>, ClientError> {
+    ) -> Result<Option<crate::types::ConditionalOrderView>, ClientError> {
         let value = self.read_json(&format!("conditional:{order_id}")).await?;
         if value.is_null() {
             return Ok(None);
@@ -764,10 +764,21 @@ impl PerpLedgerClient {
             .map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    pub async fn conditionals(
+        &self,
+        user: crate::types::UserId,
+        limit: usize,
+    ) -> Result<Vec<crate::types::ConditionalOrderView>, ClientError> {
+        let value = self
+            .read_json(&format!("conditionals:{user}:{}", limit.clamp(1, 256)))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
     pub async fn decision(
         &self,
         decision_id: crate::types::DecisionId,
-    ) -> Result<Option<crate::types::DecisionRecord>, ClientError> {
+    ) -> Result<Option<crate::types::DecisionRecordView>, ClientError> {
         let value = self.read_json(&format!("decision:{decision_id}")).await?;
         if value.is_null() {
             return Ok(None);
@@ -782,7 +793,7 @@ impl PerpLedgerClient {
         instrument: InstrumentId,
         mark: Fixed,
         limit: usize,
-    ) -> Result<Vec<crate::types::ConditionalOrder>, ClientError> {
+    ) -> Result<Vec<crate::types::ConditionalOrderView>, ClientError> {
         let value = self
             .read_json(&format!("triggerable:{instrument}:{mark}:{limit}"))
             .await?;

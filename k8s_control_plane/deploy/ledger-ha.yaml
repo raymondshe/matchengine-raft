@@ -243,7 +243,7 @@ spec:
               app.kubernetes.io/instance: ledger-ha
       containers:
         - name: ledger
-          image: matchengine-ledger:arm64-v33
+          image: matchengine-ledger:arm64-v41
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -395,7 +395,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ingestor
-          image: matchengine-ledger:arm64-v33
+          image: matchengine-ledger:arm64-v41
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/ingestor
@@ -483,7 +483,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dispatcher
-          image: matchengine-ledger:arm64-v33
+          image: matchengine-ledger:arm64-v41
           imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/dispatcher

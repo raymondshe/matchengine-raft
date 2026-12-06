@@ -154,24 +154,36 @@ npm run dev -- --port 24600
 ```
 
 Open <http://localhost:24600/>. The selected BTC/USDT target is labelled
-`PERP`/`isolated`; the ticket has leverage, base-volume limit/market orders, a
-reduce-only toggle, a ledger-backed collateral wallet (deposit/withdraw with
-transfer state) and a **Positions** tab. uPnL shows `—` until the #46c mark
-service supplies a checkpoint; margin/liquidation/realized fields are live.
+`PERP`/`isolated`; a Binance-style contract strip above the chart shows the live
+**Mark Price**, **Index Price**, funding rate/countdown and next funding from
+the public `<symbol>@markPrice@1s` stream, the 5-minute history endpoint adds
+24h change/high/low/USDT volume, and the replicated perp risk adds open
+interest. The chart draws the mark as a dashed price line and offers
+1s/1m/5m/15m/1H/4H/1D intervals; the order book has a tick-based precision
+selector. The ticket has leverage, base-volume limit/market orders, a
+reduce-only toggle and the isolated account's margin balance, maintenance
+margin and margin ratio. The **Positions** tab shows symbol, size, entry, mark,
+uPnL, ROE, margin and liquidation price with a reduce-only **Close** and a
+TP/SL editor that places full-size mark conditionals. The ticket has a
+conditional (mark-trigger) mode, and the **Conditional** tab lists/cancels the
+durable TP/SL records. A ledger-backed collateral wallet handles spot ↔ perp
+transfers with state.
 
 The header's **Trade / Wallet** switch opens the full Wallet page: spot and
-perp account cards, a spot ↔ perp deposit/withdraw form with `Max` and
-validation, the durable transfer history (time, direction, amount, state,
-reason) and open positions/all-target balances. It polls every configured
-target's `/demo/api/assets` plus the selected perpetual target's
-`/demo/api/wallet/transfers` and `/demo/api/perp/positions` every 3 s, so it
-also works while the Trade view is on a spot market. The OrbStack terminal is
-rolled to `matchengine-trading-terminal:arm64-v19`.
+perp account cards, a spot ↔ perp **transfer** form with `Max` and validation,
+the durable transfer history (time, direction, amount, state, reason) and open
+positions/all-target balances. The wallet also shows funding, insurance-pool,
+open-interest, margin-ratio and ADL-rank cards from the replicated perp state.
+It polls every configured target's `/demo/api/assets` plus the selected
+perpetual target's `/demo/api/wallet/transfers`, `/demo/api/perp/positions` and
+`/demo/api/state` every 3 s, so it also works while the Trade view is on a spot
+market. The OrbStack terminal is rolled to
+`matchengine-trading-terminal:arm64-v40`.
 
 ## Manual demo
 
 1. User `1` is in the ticket's **User ID** field.
-2. In **Collateral wallet**, enter `1000` and click **Deposit**; wait for the
+2. In **Collateral wallet**, enter `1000` and click **To Perp**; wait for the
    transfer state to become `complete`.
 3. Place a **Buy 0.1 BTC @ 60000** limit order.
 4. Change **User ID** to `2`, deposit collateral for that user, then place a
@@ -181,8 +193,8 @@ rolled to `matchengine-trading-terminal:arm64-v19`.
 6. To close, tick **Reduce-only** and submit the opposite side (limit or
    market). A reduce-only order reserves no new initial margin and cannot flip
    the position.
-7. Click **Withdraw** to move collateral back; the perp free balance drops and
-   the spot user balance increases once the bridge completes.
+7. Click **To Spot** to transfer collateral back; the perp free balance drops
+   and the spot user balance increases once the transfer completes.
 
 Without the browser:
 

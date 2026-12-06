@@ -15,6 +15,7 @@ use matchengine_marketdata::SymbolSpec;
 use matchengine_marketdata::archive_path;
 use matchengine_marketdata::archive_source;
 use matchengine_marketdata::config::MAX_HISTORY_SNAPSHOT_BARS;
+use matchengine_marketdata::config::MarkSourceSpec;
 use matchengine_marketdata::config::history_table_name;
 use matchengine_marketdata::config::validate_history_symbol;
 use matchengine_marketdata::jsonl_source;
@@ -31,6 +32,16 @@ struct Opt {
     /// Symbol spec `name:id:base:quote`, repeatable (e.g. eurusd:0:EUR:USD).
     #[clap(long = "symbol", value_name = "NAME:ID:BASE:QUOTE")]
     symbols: Vec<String>,
+
+    /// Perpetual mark source `symbol:instrument:base-url`, repeatable. The
+    /// service polls `<base-url>/v1/mark/<instrument>` and serves
+    /// `<symbol>@markPrice` and `@markPrice@1s` in the Binance shape.
+    #[clap(long = "mark-url", value_name = "SYMBOL:INSTRUMENT:URL")]
+    mark_urls: Vec<String>,
+
+    /// Mark source poll cadence in milliseconds.
+    #[clap(long, default_value_t = 1000)]
+    mark_poll_ms: u64,
 
     /// Engine market-data JSONL file, repeatable and aligned with --symbol.
     #[clap(long, env = "MARKET_DATA_LOG")]
@@ -322,6 +333,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         symbols.push(spec);
     }
 
+    let mut mark_sources = Vec::new();
+    let mut seen_mark_symbols = HashSet::new();
+    for raw in &opt.mark_urls {
+        let parts: Vec<&str> = raw.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            return Err(
+                format!("--mark-url must be symbol:instrument:base-url (got {raw})").into(),
+            );
+        }
+        let symbol = parts[0].trim().to_ascii_lowercase();
+        let Some(spec) = symbols.iter().find(|spec| spec.symbol == symbol) else {
+            return Err(format!("--mark-url references unknown symbol {symbol}").into());
+        };
+        if !seen_mark_symbols.insert(symbol.clone()) {
+            return Err(format!("duplicate --mark-url for {symbol}").into());
+        }
+        let instrument: u32 = parts[1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid instrument in --mark-url {raw}"))?;
+        if instrument == 0 {
+            return Err("--mark-url instrument must be positive".into());
+        }
+        let url = parts[2].trim().trim_end_matches('/').to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!("--mark-url must be an http(s) URL (got {url})").into());
+        }
+        mark_sources.push(MarkSourceSpec {
+            symbol: spec.symbol.clone(),
+            instrument,
+            url,
+            poll_ms: opt.mark_poll_ms.clamp(100, 60_000),
+        });
+    }
+
     // Validate the historical-store identifiers at startup. The store sanitizes
     // '-' into '_' at the storage boundary, but names that cannot be sanitized
     // (too long, or colliding after sanitization) must fail here with a clear
@@ -371,6 +417,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     config.heartbeat_timeout = Duration::from_secs(opt.heartbeat_timeout_secs.max(1));
     config.snapshot_levels = opt.snapshot_levels.max(1);
+    config.mark_sources = mark_sources;
     config.history.enabled = opt.history;
     config.history.read_only = opt.history_read_only;
     config.history.url = opt.tdengine_url;

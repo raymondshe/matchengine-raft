@@ -12,6 +12,7 @@ export const TERMINAL_STREAMS = [
   "bookTicker",
   "depth@100ms",
   "trade",
+  "markPrice@1s",
   "kline_1s",
   "kline_1m",
   "status",

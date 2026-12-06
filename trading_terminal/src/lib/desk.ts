@@ -6,8 +6,11 @@
 // happy (Origin host == proxied Host).
 
 import type {
+  ConditionalBody,
   DeskAssets,
   DeskBackends,
+  DeskConditionalOrder,
+  DeskConditionalResult,
   DeskEventPage,
   DeskOrderStatus,
   DeskPerpPosition,
@@ -124,6 +127,31 @@ export function getEvents(
 
 export function place(body: PlaceBody): Promise<DeskWriteResult> {
   return postJSON<DeskWriteResult>("/demo/api/orders", body);
+}
+
+export function getConditionals(
+  target: string,
+  userId: number,
+  limit = 64,
+): Promise<DeskConditionalOrder[]> {
+  return fetchJSON<DeskConditionalOrder[]>(
+    `/demo/api/perp/conditionals?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
+  );
+}
+
+export function placeConditional(body: ConditionalBody): Promise<DeskConditionalResult> {
+  return postJSON<DeskConditionalResult>("/demo/api/perp/conditional", body);
+}
+
+export function cancelConditional(
+  target: string,
+  userId: number,
+  orderId: string,
+): Promise<DeskConditionalOrder> {
+  return postJSON<DeskConditionalOrder>(
+    `/demo/api/perp/conditionals/${encodeURIComponent(orderId)}/cancel?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}`,
+    {},
+  );
 }
 
 export function cancel(body: {

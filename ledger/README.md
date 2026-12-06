@@ -172,7 +172,7 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
   and the worker claims `PendingOutbox` pages with a replicated short lease before draining them
   through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`, `cancel:<order_id>` and
-  `amend:<order_id>` ids. The lease is persisted in snapshot v6, so a leader change cannot hand the
+  `amend:<order_id>` ids. The lease is persisted in snapshot v7, so a leader change cannot hand the
   same record to another replica until expiry; the deterministic ids keep a retry idempotent.
   `--worker-id` overrides the hostname/pid default, `--lease-ms` sets the lease duration,
   `--await-pending-ms` (default 1000; 0 disables) waits on the ledger's applied-sequence watch for a
@@ -214,10 +214,18 @@ Order lifecycle commands: `PlaceIntent`, `CancelIntent`, `AmendIntent`, `BindOrd
 `CancelOrder`, `ExpireOrder`, `ConfirmAmend`, `RejectAmend`, `SettleFill`, `SettleBatch`,
 `ApplyEngineEvents`, `QuarantineOutbox`, `SetTargetStatus` and `ClaimOutbox`.
 
-The dispatcher lease is a replicated `ClaimOutbox` write persisted in snapshot v6. It prevents a
+The dispatcher lease is a replicated `ClaimOutbox` write persisted in snapshot v7. It prevents a
 leader change or worker restart from handing the same record to another replica before expiry;
 engine client-order ids and ledger idempotency remain the final barrier if a worker crashes
 mid-call.
+
+Terminal-order retention is bounded: the ledger keeps at most 100,000 terminal orders, prunes the
+oldest in 1,000-order slack batches, and drops their client-key, engine-sequence and outbox
+bindings. A persisted `terminal_watermark` records the highest pruned `updated_seq`; `/metrics`
+exposes `ledger_terminal_orders` and `ledger_terminal_watermark`. A retry inside the retained window
+still returns the terminal intent; a retry after it can create a new intent, matching the finite
+engine client-order-id window. A v6 snapshot with more than 100,000 terminal orders is
+pruned during load, so the v7 migration also bounds an existing oversized cell.
 
 Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
 an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
@@ -439,7 +447,9 @@ response. The local baseline is recorded in the implementation doc §8.4.
 
 ## Compatibility
 
-The wire envelope is now 6 and snapshots are v6 (v5/v4 snapshots still load). The new
+The wire envelope is now 6 and snapshots are v7 (v6/v5/v4 snapshots still load). A v7
+snapshot is not readable by older voters: upgrade every voter before a v7 leader writes a
+snapshot. The new
 `Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command and
 a writer task drains up to 128 already-queued commands into one entry, then up to
 `LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8) entries into one `client_write_many` call, so one

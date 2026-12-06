@@ -5940,6 +5940,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: MarketDataServiceSpec {
                 history: None,
+                mark_sources: Vec::new(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {

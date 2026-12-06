@@ -24,7 +24,7 @@ cargo test --lib store::state_machine
 
 ## Supporting unit/snapshot coverage
 
-- `store::state_machine::v6_snapshot_round_trips_a_quarantined_outbox_and_lease` proves snapshot v6
+- `store::state_machine::v7_snapshot_round_trips_a_quarantined_outbox_and_lease` proves snapshot v7
   preserves the quarantined outbox and replicated lease.
 - `store::state_machine::reads_a_v5_snapshot_body_with_the_v6_decoder` and
   `reads_a_v4_snapshot_body_with_the_v6_decoder` prove the older snapshot migrations.

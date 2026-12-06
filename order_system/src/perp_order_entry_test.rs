@@ -43,6 +43,7 @@ use openraft::async_runtime::WatchReceiver;
 use crate::freeze::Product;
 use crate::state::AmendTicket;
 use crate::state::CancelTicket;
+use crate::state::ConditionalTicket;
 use crate::state::DemoApp;
 use crate::state::OrderEntryMode;
 use crate::state::PlaceOutcome;
@@ -425,6 +426,56 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert!(engine_orders(&engine_client).await.is_empty());
     let view = perp.order(intent_id).await.unwrap().unwrap();
     assert!(view.order.state.is_terminal());
+    assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
+
+    // A mark-price conditional is ledger-only: the BFF reserves its hold,
+    // exposes it in the user's conditional list, and writes no engine order
+    // until the trigger worker decides.
+    let conditional = app
+        .place_conditional(ConditionalTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            side: OrderSide::Buy,
+            leverage: Some(10),
+            order_type: OrderType::Limit,
+            tif: "GTC".to_string(),
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            trigger_price: Fixed::from_units(101),
+            trigger_kind: "stop_loss".to_string(),
+            reduce_only: false,
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            client_order_id: Some("perp-conditional-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(conditional.state, "pending");
+    assert!(engine_orders(&engine_client).await.is_empty());
+    let conditionals = app.perp_conditionals("btcusdt", 7, 16).await.unwrap();
+    assert_eq!(conditionals.len(), 1);
+    let conditional_id: u128 = conditional.order_id.parse().unwrap();
+    assert_eq!(conditionals[0].id, conditional.order_id);
+    assert!(!conditionals[0].reduce_only);
+    let stored = app
+        .perp_conditional("btcusdt", conditional_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.trigger_price, Fixed::from_units(101));
+    // The mark trigger worker reads this JSON page with a full-width order id;
+    // it must stay JSON-safe (string id) and include the crossed conditional.
+    let triggerable = perp
+        .triggerable(PERP_INSTRUMENT, Fixed::from_units(102), 16)
+        .await
+        .unwrap();
+    assert_eq!(triggerable.len(), 1);
+    assert_eq!(triggerable[0].id, conditional.order_id);
+    let cancelled = app
+        .cancel_perp_conditional("btcusdt", 7, conditional_id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, "cancelled");
     assert_eq!(perp.account(7, quote).await.unwrap().held, Fixed::ZERO);
 
     // Amend path: the BFF reserves the delta and returns a durable pending

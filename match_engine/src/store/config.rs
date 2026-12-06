@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::DEFAULT_SNAPSHOT_INTERVAL;
 use crate::MatchEngineNodeId;
 use crate::market_data::MarketDataConfig;
+use crate::network::admission::DEFAULT_MAX_INFLIGHT_EVENT_WAITS;
 use crate::network::admission::DEFAULT_MAX_INFLIGHT_WRITES;
 use crate::network::read_policy::ReadPolicyMode;
 use crate::store::state_machine::DEFAULT_MAX_EVENTS;
@@ -122,6 +123,11 @@ pub struct StorageConfig {
     /// `0` disables rejection while still collecting in-flight counters.
     pub max_inflight_writes: usize,
 
+    /// Maximum concurrent `/events` long-poll requests per node.
+    ///
+    /// `0` disables rejection while still collecting in-flight counters.
+    pub max_inflight_event_waits: usize,
+
     /// Prototype asynchronous WAL append. Only effective with the `async-wal`
     /// Cargo feature and `RAFT_WAL_FSYNC_MS=0`; off by default.
     pub async_wal: bool,
@@ -201,6 +207,7 @@ impl Default for StorageConfig {
             min_voters,
             read_policy: ReadPolicyMode::default(),
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
+            max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
             async_wal: false,
         }
     }
@@ -221,6 +228,7 @@ impl StorageConfig {
             min_voters: 1,
             read_policy: ReadPolicyMode::default(),
             max_inflight_writes: DEFAULT_MAX_INFLIGHT_WRITES,
+            max_inflight_event_waits: DEFAULT_MAX_INFLIGHT_EVENT_WAITS,
             async_wal: false,
         }
     }
@@ -291,6 +299,14 @@ impl StorageConfig {
     /// `0` disables rejection while still collecting in-flight counters.
     pub fn with_max_inflight_writes(mut self, max_inflight_writes: usize) -> Self {
         self.max_inflight_writes = max_inflight_writes;
+        self
+    }
+
+    /// Sets the concurrent `/events` long-poll limit.
+    ///
+    /// `0` disables rejection while still collecting in-flight counters.
+    pub fn with_max_inflight_event_waits(mut self, max_inflight_event_waits: usize) -> Self {
+        self.max_inflight_event_waits = max_inflight_event_waits;
         self
     }
 

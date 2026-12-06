@@ -86,14 +86,17 @@ entry lands with #46g. **Perpetual is the next build priority.**
   counterparty). A fill also settles the position's accrued funding before it
   changes size, so a close cannot escape the epoch.
 - **Marks:** `SetMarkCheckpoint` is an optional coarse read/backstop record.
-  Normal placements/fills carry **no mark**; a risk/trigger decision carries the
-  mark it used. Mark ticks are never a WAL stream. `perp-mark`
+  A checkpoint also sweeps resting risk-increasing orders outside the
+  instrument price band (normal cancel outbox; reduce-only orders are never
+  swept). Normal placements/fills carry **no mark**; a risk/trigger decision
+  carries the mark it used. Mark ticks are never a WAL stream. `perp-mark`
   (`src/mark.rs`, `src/bin/perp-mark.rs`) aggregates independent venue quotes,
   filters outliers/quorum, computes `median(P1, P2, P3)` (basis EMA,
-  funding-time basis, contract reference), publishes `GET /v1/mark/{id}` and
-  can write checkpoints and trigger conditionals. The BFF rejects a stale,
-  unhealthy or out-of-band risk-increasing perp placement before the ledger or
-  engine write; reduce-only orders skip the gate. See
+  funding-time basis, contract reference), publishes `GET /v1/mark/{id}` with
+  additive open-interest/insurance/funding-epoch fields, and can write
+  checkpoints and trigger conditionals. The BFF rejects a stale, unhealthy or
+  out-of-band risk-increasing perp placement before the ledger or engine write;
+  reduce-only orders skip the gate. See
   [`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md).
 - **Funding producer (#46f):** `perp-funding` computes
   `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative
@@ -109,6 +112,11 @@ entry lands with #46g. **Perpetual is the next build priority.**
   profitable positions ranked by leveraged PnL (ADL margin clawback), then a
   pro-rata socialized loss. `FundInsurance` seeds a pool from the external
   boundary. See [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
+- **Ingest recovery:** an unbound lifecycle event (cancel/rest/reject/expire/
+  trigger) is ignored and advances the cursor; a fill for an unbound sequence
+  still waits for the bind grace and then closes the target. This prevents a
+  cancel from an order the ledger never tracked (for example during a roll)
+  from permanently closing the market.
 - **Conditional TP/SL (v5):** `PlacePerpConditional` stores a mark-triggered
   take-profit/stop-loss with its own hold and a per-instrument ordered trigger
   index. `TriggerPerpConditional` logs a bounded, idempotent decision carrying
@@ -119,7 +127,12 @@ entry lands with #46g. **Perpetual is the next build priority.**
   triggered conditional conflicts. `CancelPerpConditional` releases the hold.
   `TriggerSource::Last` is refused: last-price stops stay in the engine. The
   v1 perp intent path rejects stop-shaped engine orders until the ingestor can
-  bind stop-child sequences.
+  bind stop-child sequences. Reduce-only placements, amends and triggers
+  reserve sibling open volume, and a fill that would flip a reduce-only
+  position is rejected; the runtime active-liquidation index keeps a mass-crash
+  scan O(1) per decision. The `conditional`, `conditionals`, `triggerable` and
+  `decision` JSON reads render 128-bit ids as strings, so BFF-generated ids
+  never overflow serde_json.
 - **D21 router (v5):** every bind records `(target, engine_sequence, cell)` in
   an append-only binding log. `PerpRouter` consumes each engine stream once,
   resolves sequences through every cell's binding log, applies same-cell pages
@@ -134,7 +147,7 @@ entry lands with #46g. **Perpetual is the next build priority.**
 - **Read surface:** account, order, position(s), positions for a user,
   instrument, mark, risk (with optional mark), instrument risk (mark/funding/
   insurance/open interest/position count), liquidation candidates, conditional
-  order, decision, triggerable page, target status, router bindings, posting
+  order, decision (JSON-safe ids), triggerable page (JSON-safe ids), target status, router bindings, posting
   idempotency, bridge transfer, pending transfers, bridge stats, bridge
   liability/backing, funding, funding sweep, insurance, pending outbox and
   stats through `LedgerApi.Read`.
@@ -234,7 +247,9 @@ cargo run --bin perp-liquidator -- \
 ```
 
 `perp-cli` now exposes `funding`, `funding-settle`, `liquidations`, `liquidate`,
-`insurance` and `fund-insurance` for admin/read/demo use.
+`insurance`, `fund-insurance`, `target-status`, `open-target` and
+`order-by-sequence` for admin/read/demo use. `open-target` clears a replicated
+close-only gate after the ingestor has been fixed/restarted.
 
 Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
 
@@ -418,9 +433,10 @@ per-target cursor fan-out and 32 ms state-hash+reload on the development host.
 ## Next slices (priority order)
 
 1. **Risk hardening** — engine-order ADL, auctioned liquidation/backstop vault,
-   the 10k–100k mass-crash drill, position reservations against concurrent
-   reduce-only orders, band-move cancellation sweeps and liquidation latency
-   SLOs. The MVP waterfall and evidence are in
+   the 100k mass-crash drill and a published liquidation latency SLO. Position
+   reservations, band sweeps, the 10k drill and the active-liquidation index are
+   landed; the waterfall and evidence are in
    [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
-2. **Conditional entry and the perp risk UI** — TP/SL entry, mark-based uPnL,
-   funding/risk/ADL panels and public risk streams (#46g).
+2. **Perp product depth** — user-range shard routing, a multi-voter
+   leader-aware drill and portfolio-margin exploration (#46g). Conditional
+   entry/TP-SL, the risk panels and public risk fields are landed.

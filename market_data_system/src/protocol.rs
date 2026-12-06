@@ -52,10 +52,17 @@ pub enum StreamKind {
     Sweep,
     BookTicker,
     DepthDiff(Speed),
-    DepthPartial { levels: usize, speed: Speed },
-    Kline { interval_ms: u64 },
+    DepthPartial {
+        levels: usize,
+        speed: Speed,
+    },
+    Kline {
+        interval_ms: u64,
+    },
     Status,
     Lifecycle,
+    /// Perpetual mark/index/funding update (`@markPrice` or `@markPrice@1s`).
+    MarkPrice,
 }
 
 /// A validated stream subscription.
@@ -74,7 +81,7 @@ impl StreamSpec {
     pub fn is_latest_value(&self) -> bool {
         matches!(
             self.kind,
-            StreamKind::BookTicker | StreamKind::DepthPartial { .. }
+            StreamKind::BookTicker | StreamKind::DepthPartial { .. } | StreamKind::MarkPrice
         )
     }
 }
@@ -107,6 +114,7 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
         "trade" => StreamKind::Trade,
         "sweep" if config.extensions => StreamKind::Sweep,
         "bookTicker" => StreamKind::BookTicker,
+        "markPrice" | "markPrice@1s" => StreamKind::MarkPrice,
         "status" if config.extensions => StreamKind::Status,
         "lifecycle" if config.lifecycle => StreamKind::Lifecycle,
         rest if rest.starts_with("kline_") => {
@@ -419,6 +427,53 @@ pub fn depth_partial_payload(
         "lastUpdateId": last_update_id,
         "bids": bids.iter().map(|(price, volume, orders)| json!([price.to_string(), volume.to_string(), orders])).collect::<Vec<_>>(),
         "asks": asks.iter().map(|(price, volume, orders)| json!([price.to_string(), volume.to_string(), orders])).collect::<Vec<_>>(),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Latest perpetual index/mark observation. The live mark stays off the
+/// ledger; this is the public market-data projection.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct MarkPriceView {
+    pub epoch: u64,
+    pub mark: Fixed,
+    pub index: Fixed,
+    pub funding_rate: Fixed,
+    pub next_funding_ms: u64,
+    /// Additive public risk snapshot from the perp ledger.
+    pub open_interest: Fixed,
+    pub insurance_balance: Fixed,
+    pub funding_epoch: u64,
+    pub timestamp_ms: u64,
+    pub healthy: bool,
+    pub reason: String,
+    pub sources: Vec<String>,
+}
+
+/// Binance `markPriceUpdate` payload.
+///
+/// `p` is the mark, `i` the index, `P` the estimated settlement price (we
+/// publish the mark), `r` the funding rate and `T` the next funding time.
+/// `healthy`/`reason`/`sources` are additive diagnostic fields; the engine's
+/// public stream otherwise follows the Binance shape.
+pub fn mark_price_payload(symbol: &SymbolSpec, view: &MarkPriceView) -> Vec<u8> {
+    json!({
+        "e": "markPriceUpdate",
+        "E": view.timestamp_ms,
+        "s": symbol.symbol,
+        "p": view.mark,
+        "i": view.index,
+        "P": view.mark,
+        "r": view.funding_rate,
+        "T": view.next_funding_ms,
+        "openInterest": view.open_interest,
+        "insuranceBalance": view.insurance_balance,
+        "fundingEpoch": view.funding_epoch,
+        "epoch": view.epoch,
+        "healthy": view.healthy,
+        "reason": view.reason,
+        "sources": view.sources,
     })
     .to_string()
     .into_bytes()

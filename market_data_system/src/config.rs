@@ -234,6 +234,19 @@ pub struct SymbolSpec {
     pub quote_asset: String,
 }
 
+/// A perpetual index/mark source polled from the `perp-mark` HTTP API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarkSourceSpec {
+    /// Lowercase stream symbol, e.g. `btcusdt-perp`.
+    pub symbol: String,
+    /// Perp-ledger instrument id used by `/v1/mark/<instrument>`.
+    pub instrument: u32,
+    /// Base URL of the mark service, e.g. `http://perp-mark:7300`.
+    pub url: String,
+    /// Poll cadence in milliseconds.
+    pub poll_ms: u64,
+}
+
 /// Aeron source for one symbol.
 #[derive(Clone, Debug)]
 pub struct AeronSpec {
@@ -347,6 +360,8 @@ pub struct Config {
     pub broadcast_capacity: usize,
     /// Optional TDengine historical bar tier.
     pub history: HistoryConfig,
+    /// Perpetual index/mark sources served as `<symbol>@markPrice`.
+    pub mark_sources: Vec<MarkSourceSpec>,
 }
 
 impl Config {
@@ -381,6 +396,7 @@ impl Config {
             snapshot_levels: DEFAULT_SNAPSHOT_LEVELS,
             broadcast_capacity: 1_024,
             history: HistoryConfig::default(),
+            mark_sources: Vec::new(),
         }
     }
 

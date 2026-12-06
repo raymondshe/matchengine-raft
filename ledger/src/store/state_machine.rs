@@ -30,6 +30,7 @@ use crate::LedgerTypeConfig;
 use crate::state::CanonicalState;
 use crate::state::CanonicalStateV4;
 use crate::state::CanonicalStateV5;
+use crate::state::CanonicalStateV6;
 use crate::state::LedgerState;
 use crate::types::AccountView;
 use crate::types::LedgerResponse;
@@ -41,10 +42,12 @@ use crate::types::TargetId;
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRLGSNAP";
 /// v5 adds `OutboxState::Quarantined` and the replicated target close-only
-/// gate. v6 adds the replicated dispatcher outbox leases. v4 bodies use
-/// `CanonicalStateV4` and v5 bodies use `CanonicalStateV5` because postcard has
-/// no field defaults; the migrations set the newer fields empty.
-const SNAPSHOT_VERSION: u32 = 6;
+/// gate. v6 adds the replicated dispatcher outbox leases. v7 adds the
+/// terminal-order retention watermark. v4/v5/v6 bodies use their explicit
+/// canonical shapes because postcard has no field defaults; the migrations
+/// set the newer fields empty.
+const SNAPSHOT_VERSION: u32 = 7;
+const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_VERSION_V5: u32 = 5;
 const SNAPSHOT_VERSION_V4: u32 = 4;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
@@ -79,6 +82,13 @@ pub struct LedgerStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV6<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV6,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -450,6 +460,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .expect("slice length checked"),
     );
     if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V6
         && version != SNAPSHOT_VERSION_V5
         && version != SNAPSHOT_VERSION_V4
     {
@@ -475,6 +486,13 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
 
     let (meta, state) = if version == SNAPSHOT_VERSION_V4 {
         let payload: SnapshotFileV4<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (
+            payload.meta,
+            LedgerState::from_canonical(payload.state.into()),
+        )
+    } else if version == SNAPSHOT_VERSION_V6 {
+        let payload: SnapshotFileV6<C> = postcard::from_bytes(body)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (
             payload.meta,
@@ -519,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_snapshot_round_trips_a_quarantined_outbox_and_lease() {
+    fn v7_snapshot_round_trips_a_quarantined_outbox_and_lease() {
         let mut state = LedgerState::default();
         assert!(
             state
@@ -632,7 +650,42 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_v5_snapshot_body_with_the_v6_decoder() {
+    fn reads_a_v6_snapshot_body_with_the_v7_decoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-ledger-snapshot-v6-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = LedgerState::default();
+        let body = postcard::to_allocvec(&SnapshotFileV6::<LedgerTypeConfig> {
+            meta: SnapshotMetaOf::<LedgerTypeConfig> {
+                last_log_id: None,
+                last_membership: StoredMembership::default(),
+            },
+            state: state.canonical().into(),
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V6.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (meta, loaded, _) = read_snapshot::<LedgerTypeConfig>(&dir).unwrap().unwrap();
+        assert!(meta.last_log_id.is_none());
+        assert_eq!(loaded.seq(), state.seq());
+        assert_eq!(loaded.stats().terminal_watermark, 0);
+        loaded.validate().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_a_v5_snapshot_body_with_the_v7_decoder() {
         let dir = std::env::temp_dir().join(format!(
             "matchengine-ledger-snapshot-v5-{}-{}",
             std::process::id(),
@@ -666,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_v4_snapshot_body_with_the_v6_decoder() {
+    fn reads_a_v4_snapshot_body_with_the_v7_decoder() {
         let dir = std::env::temp_dir().join(format!(
             "matchengine-ledger-snapshot-v4-{}-{}",
             std::process::id(),

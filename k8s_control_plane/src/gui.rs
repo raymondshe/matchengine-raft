@@ -1,16 +1,89 @@
 //! Embedded manager GUI. One HTML file, no build step, no external assets.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use axum::http::HeaderMap;
+use axum::http::HeaderName;
+use axum::http::HeaderValue;
+use axum::http::header;
 use axum::response::{Html, IntoResponse};
+use sha2::{Digest, Sha256};
 
 const INDEX: &str = include_str!("../static/index.html");
+const CSP_NONCE: &str = "__CSP_NONCE__";
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn nonce() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let counter = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(now.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    let digest = hasher.finalize();
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Renders the GUI with a fresh script nonce and the enforced CSP.
+pub(crate) fn render_index() -> (HeaderMap, String) {
+    let nonce = nonce();
+    let body = INDEX.replace(CSP_NONCE, &nonce);
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}';          style-src 'self' 'unsafe-inline'; img-src 'self' data:;          connect-src 'self'; font-src 'self'; base-uri 'none';          form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_str(&csp).expect("CSP header"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
+    );
+    (headers, body)
+}
 
 pub async fn index() -> impl IntoResponse {
-    Html(INDEX)
+    let (headers, body) = render_index();
+    (headers, Html(body))
 }
 
 #[cfg(test)]
 mod tests {
     use super::INDEX;
+
+    #[test]
+    fn index_has_a_nonce_csp_and_no_inline_handlers() {
+        let (headers, body) = super::render_index();
+        let csp = headers
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP header");
+        assert!(csp.contains("script-src 'self' 'nonce-"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(!body.contains("__CSP_NONCE__"));
+        assert!(body.contains("nonce=\""));
+        assert!(!body.contains("onclick="));
+        assert!(body.contains("data-action=\"open-symbol\""));
+    }
 
     #[test]
     fn lifecycle_guards_use_the_api_error_code() {

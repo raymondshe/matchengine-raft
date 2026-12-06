@@ -1,6 +1,6 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF defaults to ledger-only mutation for targets with a ledger address; [`ENGINE_WRITE_OWNERSHIP.md`](./ENGINE_WRITE_OWNERSHIP.md) records the handoff and the outbox dispatcher is the sole engine writer (#37f). A standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v6), while the clearing policy service and projector remain.
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF defaults to ledger-only mutation for targets with a ledger address; [`ENGINE_WRITE_OWNERSHIP.md`](./ENGINE_WRITE_OWNERSHIP.md) records the handoff and the outbox dispatcher is the sole engine writer (#37f). A standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v7), while the clearing policy service and projector remain.
 
 **Date:** 2026-12-01
 
@@ -25,7 +25,7 @@ lifecycle invariant test. The engine ingestor reads gRPC `StreamEvents` or JSON 
 order, stores the cursor in the same Raft entry as the postings, blocks on unknown sequences or
 unavailable exact fields, follows a failed-over leader through `NodeStatus`, and supports CL1
 in-process or CL2 clearing-side submission. The dispatcher claims a page with a short replicated
-lease (snapshot v6) so replicas can share recovery work without duplicating engine calls across a
+lease (snapshot v7) so replicas can share recovery work without duplicating engine calls across a
 leader change.
 The clearing policy service, PostgreSQL projector, Raft read policy (`read_index`/lease) and
 per-stream transport counters are the next slices. The admin/membership RPCs, status listener,
@@ -520,7 +520,7 @@ Rules for the hot path:
 
 - `PlaceIntent`/`CancelIntent`/`AmendIntent` write an outbox record in the same Raft entry.
 - The dispatcher asks the ledger leader for a page of pending records (`ClaimOutbox`) and receives
-  a short lease per record. The lease is submitted through Raft and persisted in snapshot v6, so a
+  a short lease per record. The lease is submitted through Raft and persisted in snapshot v7, so a
   leader change or restart cannot hand the same record to a different worker before expiry. A
   stable leader still distributes records across replicas so an HPA does not duplicate engine calls.
 - A claimant may renew its own lease; another worker can take a record only after expiry. A
@@ -758,7 +758,7 @@ the benchmark is stable.
 
 ### Slice 1 — state machine
 
-- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v6 (v5/v4 read migration); state hash.
+- Accounts/holds/intents/outbox; `RaftStateMachine`; snapshot v7 (v6/v5/v4 read migration); terminal retention watermark; state hash.
 - Property tests for double-entry and hold invariants.
 
 ### Slice 2 — transport and cluster

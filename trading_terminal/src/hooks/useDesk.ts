@@ -6,8 +6,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as desk from "../lib/desk";
 import type {
+  ConditionalBody,
   DeskAssets,
   DeskBackends,
+  DeskConditionalOrder,
+  DeskConditionalResult,
   DeskEvent,
   DeskOrderEntry,
   DeskPerpPosition,
@@ -24,6 +27,7 @@ export interface DeskSnapshot {
   assets: DeskAssets | null;
   positions: DeskPerpPosition[] | null;
   transfers: DeskWalletTransfer[];
+  conditionals: DeskConditionalOrder[];
   isPerp: boolean;
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
@@ -31,7 +35,11 @@ export interface DeskSnapshot {
   warning: string | null;
   togglePause: () => void;
   resetEvents: () => void;
-  place: (body: PlaceBody) => Promise<DeskWriteResult>;
+  place: (body: Omit<PlaceBody, "user_id" | "target">) => Promise<DeskWriteResult>;
+  placeConditional: (
+    body: Omit<ConditionalBody, "user_id" | "target">,
+  ) => Promise<DeskConditionalResult>;
+  cancelConditional: (entry: DeskConditionalOrder) => Promise<DeskConditionalOrder>;
   cancelOrder: (entry: DeskOrderEntry) => Promise<DeskWriteResult>;
   amendOrder: (
     entry: DeskOrderEntry,
@@ -66,6 +74,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const [assets, setAssets] = useState<DeskAssets | null>(null);
   const [positions, setPositions] = useState<DeskPerpPosition[] | null>(null);
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
+  const [conditionals, setConditionals] = useState<DeskConditionalOrder[]>([]);
   const [events, setEvents] = useState<DeskEvent[]>([]);
   const [cursor, setCursor] = useState<{ log_index: number; ordinal: number } | null>(null);
   const [paused, setPaused] = useState(false);
@@ -118,17 +127,19 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       if (document.hidden || loadingRef.current.state) return;
       loadingRef.current.state = true;
       try {
-        const [next, nextAssets, nextPositions, nextTransfers] = await Promise.all([
+        const [next, nextAssets, nextPositions, nextTransfers, nextConditionals] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
           isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
           isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
+          isPerp ? desk.getConditionals(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         if (!cancelled) {
           applyState(next);
           if (nextAssets) setAssets(nextAssets);
           setPositions(nextPositions);
           setTransfers(nextTransfers);
+          setConditionals(nextConditionals ?? []);
         }
       } catch (error) {
         if (!cancelled) setWarning(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
@@ -219,16 +230,18 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const afterWrite = useCallback(() => {
     void (async () => {
       try {
-        const [next, nextAssets, nextPositions, nextTransfers] = await Promise.all([
+        const [next, nextAssets, nextPositions, nextTransfers, nextConditionals] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
           isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
           isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
+          isPerp ? desk.getConditionals(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         applyState(next);
         if (nextAssets) setAssets(nextAssets);
         setPositions(nextPositions);
         setTransfers(nextTransfers);
+        setConditionals(nextConditionals ?? []);
       } catch {
         // the next poll surfaces the failure
       }
@@ -237,8 +250,26 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   }, [target, userId, isPerp, applyState, pullEvents]);
 
   const place = useCallback(
-    async (body: PlaceBody) => {
+    async (body: Omit<PlaceBody, "user_id" | "target">) => {
       const result = await desk.place({ ...body, user_id: userId, target });
+      afterWrite();
+      return result;
+    },
+    [userId, target, afterWrite],
+  );
+
+  const placeConditional = useCallback(
+    async (body: Omit<ConditionalBody, "user_id" | "target">) => {
+      const result = await desk.placeConditional({ ...body, user_id: userId, target });
+      afterWrite();
+      return result;
+    },
+    [userId, target, afterWrite],
+  );
+
+  const cancelConditional = useCallback(
+    async (entry: DeskConditionalOrder) => {
+      const result = await desk.cancelConditional(target, userId, entry.id);
       afterWrite();
       return result;
     },
@@ -333,6 +364,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     assets,
     positions,
     transfers,
+    conditionals,
     isPerp,
     events,
     cursor,
@@ -341,6 +373,8 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     togglePause,
     resetEvents,
     place,
+    placeConditional,
+    cancelConditional,
     cancelOrder,
     amendOrder,
     walletTransfer,

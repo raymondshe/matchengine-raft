@@ -261,6 +261,14 @@ impl PerpStateMachine {
         self.inner.lock().await.state.conditional(order_id)
     }
 
+    pub async fn conditionals(
+        &self,
+        user: crate::types::UserId,
+        limit: usize,
+    ) -> Vec<ConditionalOrder> {
+        self.inner.lock().await.state.conditionals(user, limit)
+    }
+
     pub async fn decision(&self, decision_id: crate::types::DecisionId) -> Option<DecisionRecord> {
         self.inner.lock().await.state.decision(decision_id)
     }

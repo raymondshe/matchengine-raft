@@ -888,7 +888,7 @@
   </div>
 </div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 const $ = (id) => document.getElementById(id);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -2366,7 +2366,7 @@ function renderOverview() {
       <td class="mono">${entry ? `<a href="${esc(entry.proxyUrl || entry.url)}" target="_blank" rel="noreferrer" title="Open the engine console on pod ${esc(entry.pod)}${entry.leader ? " (leader)" : ""} through the manager">open ↗</a>` : "—"}</td>
       <td>${action}</td>
     </tr>`;
-  }).join("") : `<tr><td colspan="9" class="muted">No engine processes — this shard is reserved. Use <button class="primary" type="button" onclick="openSymbolModal()">+ symbol</button> to bind the first symbol and materialize the StatefulSet.</td></tr>`;
+  }).join("") : `<tr><td colspan="9" class="muted">No engine processes — this shard is reserved. Use <button class="primary" type="button" data-action="open-symbol">+ symbol</button> to bind the first symbol and materialize the StatefulSet.</td></tr>`;
   document.querySelectorAll("[data-stop]").forEach((button) => {
     button.addEventListener("click", () => shutdownSymbol(button.dataset.stop));
   });
@@ -3000,6 +3000,13 @@ async function submitShard(event) {
 
 function bind() {
   $("newSymbolBtn").addEventListener("click", openSymbolModal);
+  document.addEventListener("click", (event) => {
+    const trigger = event.target.closest('[data-action="open-symbol"]');
+    if (trigger) {
+      event.preventDefault();
+      openSymbolModal();
+    }
+  });
   $("newShardBtn").addEventListener("click", openShardModal);
   $("symbolForm").addEventListener("submit", submitSymbol);
   $("shardForm").addEventListener("submit", submitShard);

@@ -93,9 +93,23 @@ stale mark/sequence is rejected so the worker re-reads.
 
 The dispatcher is still the sole engine writer. The engine fill flows through `ApplyPerpEvents`
 like any other fill. A partial fill leaves the position open; the next scan uses the new position
-sequence and either stops (healthy) or escalates (full/backstop).
+sequence and either stops (healthy) or escalates (full/backstop). The ledger keeps one runtime
+`active_liquidations` entry per position (rebuilt from the order/decision log on restart), so a
+10k-position crash scan does not rescan every order per decision.
+
+A coarse `SetMarkCheckpoint` also sweeps resting **risk-increasing** orders whose limit price is
+outside the instrument's `price_band_bps` of the new mark. The sweep enqueues the normal
+`CancelPerpIntent` outbox record; reduce-only orders are never swept, so a user can still de-risk
+during a fast move.
 
 ### Bankruptcy settlement and the waterfall
+
+A reduce-only user order cannot over-close a position: placement and amend count
+the open volume already promised to sibling reduce-only orders, a triggered
+conditional counts the orders created by earlier triggers, and the fill path
+rejects a reduce-only fill that would flip the position. TP and SL conditionals
+may coexist because the ledger re-checks the live position and the reserved
+volume when each one triggers.
 
 A liquidation fill is settled at the **bankruptcy price**, not the actual fill price:
 
@@ -127,9 +141,18 @@ liquidation fees.
   dispatcher + ingestor: open a 10x long, settle one funding epoch, drop the mark to 89, liquidate,
   fill at the resting bid, and verify the closed position, the maker, the ADL clawback and a
   non-close-only target.
+- `cargo bench --bench positions` mass-crash drill: on 10,000 positions, `liquidation_candidates`
+  at a 40 mark took ~0.42 ms to return 4,096 candidates; 4,096 accepted `StartLiquidation`
+  decisions measured p50 ~0.33 µs / p99 ~0.71 µs (max ~0.36 ms) with the O(1) active-liquidation
+  index. The same run measured a 10,000-position funding chunk at ~3.0 ms and fill apply at
+  p50 0.75 µs / p99 0.96 µs.
+- `state::tests::reduce_only_reservations_block_concurrent_over_close`,
+  `reduce_only_fill_cannot_flip_the_position` and
+  `mark_checkpoint_sweeps_out_of_band_risk_but_not_reduce_only_orders` cover the concurrency and
+  band-sweep guards.
 - `scripts/demo-perp-mvp.sh` starts `perp-mark`, `perp-funding` and `perp-liquidator`; `MVP_SMOKE=1`
   settles a funding epoch after opening positions and still flattens them.
-- **OrbStack lab (2026-12-06):** the v7 perp ledger, v39 shared BFF, mark service, funding worker
+- **OrbStack lab (2026-12-07):** the v9 perp ledger, v42 shared BFF, mark service, funding worker
   and liquidator are deployed in `match-eu-1`. Funding settled epochs 1–5 on the live cell (4
   positions, index 1.25 → 6.125; the 54000-mark epoch settled 3). A liquidation drill rested a
   0.11 BTC bid at 52000 from user 111, lowered the mock mark from 60000 to 54000, and observed:
@@ -138,7 +161,12 @@ liquidation fees.
   balanced at zero, and no further decisions after the mark returned to 60000. The BFF rejected a
   52000 bid at mark 60000 (`perp_price_band`, 1333 bps) and accepted the same bid at mark 54000,
   proving the pre-trade gate. `scripts/perp-mvp-k8s-smoke.sh` (users 111/112) passed with the
-  v7 ledger and mark gate.
+  v7 ledger and mark gate. The 2026-12-07 pass re-rolled the ledger and workers to v9 through the
+  `PerpLedgerService` CR, verified the public mark payload's `openInterest`/`insuranceBalance`/
+  `fundingEpoch`, and placed a BFF-generated stop conditional that the live mark worker triggered
+  on the next tick (order 40, cancelled after verification). The trigger pass had been silently
+  failing on a JSON-unsafe 128-bit conditional id; the JSON-safe `triggerable`/`decision` views
+  fixed it.
 
 ## Explicitly deferred
 
@@ -146,10 +174,9 @@ These are recorded in `TODO.md` #46f rather than implemented in the MVP:
 
 - engine-order ADL (the MVP ADL is a margin clawback), auctioned liquidation and a backstop vault;
 - cross-margin/portfolio shortfall, socialized-loss governance and insurance-fund governance;
-- the 10k–100k mass-liquidation drill, multi-host/venue-outage evidence and liquidation latency SLOs;
+- the 100k mass-liquidation drill and a published liquidation latency SLO (the 10k drill is in the
+  positions bench);
 - dynamic premium-index/interest curves (the MVP uses the venue funding rate + instrument interest);
-- cancel/replace of resting orders that fall outside the band after a mark move;
-- position reservations against concurrent reduce-only user orders;
 - a leader-aware multi-voter perp client and per-cell liquidation budgets beyond the worker budget.
 
 ## Running it

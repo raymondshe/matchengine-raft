@@ -141,6 +141,25 @@ enum Command {
         #[arg(long)]
         amount: String,
     },
+    /// Resolve one engine sequence to its perp order as JSON.
+    OrderBySequence {
+        #[arg(long, default_value_t = 1)]
+        target: u64,
+        #[arg(long)]
+        sequence: u64,
+    },
+    /// Print one target's close-only gate as JSON.
+    TargetStatus {
+        #[arg(long, default_value_t = 1)]
+        target: u64,
+    },
+    /// Clear a target's close-only gate (operator recovery).
+    OpenTarget {
+        #[arg(long, default_value_t = 1)]
+        target: u64,
+        #[arg(long, default_value = "operator reopen")]
+        reason: String,
+    },
     /// Print ledger stats as JSON.
     Stats,
     /// Print the deterministic asset id for a code.
@@ -314,6 +333,18 @@ async fn main() -> Result<()> {
                     parse_fixed(&amount)?,
                 )
                 .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::OrderBySequence { target, sequence } => {
+            let order = client.order_by_sequence(target, sequence).await?;
+            println!("{}", serde_json::to_string_pretty(&order)?);
+        }
+        Command::TargetStatus { target } => {
+            let status = client.target_status(target).await?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        Command::OpenTarget { target, reason } => {
+            let response = client.set_target_status(target, false, &reason).await?;
             println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
         Command::Stats => {

@@ -69,6 +69,10 @@ struct Opt {
     /// Coarse checkpoint cadence; 0 disables checkpoints.
     #[arg(long, default_value_t = 60_000)]
     checkpoint_ms: u64,
+    /// Public risk snapshot cadence (open interest, insurance, funding epoch);
+    /// 0 disables the additive fields.
+    #[arg(long, default_value_t = 5_000)]
+    risk_ms: u64,
     /// Run the live mark-based conditional trigger worker.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     trigger: bool,
@@ -205,6 +209,8 @@ async fn main() -> anyhow::Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_checkpoint_ms = 0u64;
+    let mut last_risk_ms = 0u64;
+    let mut cached_risk: Option<matchengine_perp_ledger::types::InstrumentRiskView> = None;
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -233,6 +239,21 @@ async fn main() -> anyhow::Result<()> {
             quotes.retain(|quote| quote.venue == "binance");
         }
         let mut view = engine.observe(opt.instrument, &quotes, &config, now_ms);
+        if opt.risk_ms > 0 && now_ms.saturating_sub(last_risk_ms) >= opt.risk_ms {
+            match client.instrument_risk(opt.instrument).await {
+                Ok(risk) => cached_risk = risk,
+                Err(error) => warn!(%error, "mark risk snapshot failed; keeping the last one"),
+            }
+            last_risk_ms = now_ms;
+        }
+        if let Some(risk) = &cached_risk {
+            view.open_interest = risk.open_interest;
+            view.insurance_balance = risk
+                .insurance
+                .as_ref()
+                .map_or(Fixed::ZERO, |fund| fund.balance);
+            view.funding_epoch = risk.funding.as_ref().map_or(0, |funding| funding.epoch);
+        }
         if opt.binance_index && view.index > Fixed::ZERO {
             // D6 MVP: the published mark is the Binance index price itself.
             view.mark = view.index;

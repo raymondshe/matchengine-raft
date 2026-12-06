@@ -1958,3 +1958,95 @@ async fn kline_subscribe_replays_retained_bars() {
 
     running.shutdown().await;
 }
+
+#[tokio::test]
+async fn mark_price_source_publishes_the_public_stream() {
+    use matchengine_marketdata::config::MarkSourceSpec;
+    use std::collections::HashMap;
+
+    // A tiny mark service: every request gets the same healthy observation.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mark listener");
+    let mark_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let body = json!({
+                "instrument": 1,
+                "epoch": 42,
+                "mark": "60001",
+                "index": "60000",
+                "price1": "60001",
+                "price2": "60003",
+                "price3": "60001",
+                "basisEma": "0",
+                "fundingRate": "0.0001",
+                "nextFundingMs": 1_796_572_800_000u64,
+                "timestampMs": 1_796_558_273_388u64,
+                "healthy": true,
+                "reason": "",
+                "sources": ["binance", "okx", "bybit"]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let spec = SymbolSpec {
+        symbol: "btcusdt-perp".to_string(),
+        symbol_id: 0,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    };
+    let mut config = Config::new("127.0.0.1:0", vec![spec.clone()]);
+    config.mark_sources = vec![MarkSourceSpec {
+        symbol: spec.symbol.clone(),
+        instrument: 1,
+        url: format!("http://{mark_addr}"),
+        poll_ms: 100,
+    }];
+    let (_tx, source) = channel_source(16);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, source)],
+        HashMap::<String, SnapshotRequester>::new(),
+    )
+    .await
+    .expect("start");
+
+    let url = format!("ws://{}/ws/btcusdt-perp@markPrice@1s", running.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("mark websocket");
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = ws.next().await {
+            let Ok(Message::Text(text)) = message else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value["e"] == "markPriceUpdate" {
+                return value;
+            }
+        }
+        panic!("websocket closed before a mark frame");
+    })
+    .await
+    .expect("mark frame");
+
+    assert_eq!(frame["s"], "btcusdt-perp");
+    assert_eq!(frame["p"], "60001");
+    assert_eq!(frame["i"], "60000");
+    assert_eq!(frame["r"], "0.0001");
+    assert_eq!(frame["T"], 1_796_572_800_000u64);
+    assert_eq!(frame["healthy"], true);
+    assert_eq!(frame["sources"].as_array().unwrap().len(), 3);
+
+    running.shutdown().await;
+}

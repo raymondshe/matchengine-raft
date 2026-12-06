@@ -384,11 +384,19 @@ restarts.
 | `<symbol>@depth@100ms` / `@1000ms` | conflated `U`..`u` diff depth, absolute levels |
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | partial book depth (`lastUpdateId`, `bids`, `asks`, plus `s` for raw multi-symbol connections) |
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
+| `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle = mark), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
 | `<symbol>@status` | engine watermark, epoch, leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle, no fees/errors (engine extension; `--no-lifecycle` hides it) |
 | `resync` notice | sent on a gap/reset before a fresh snapshot (engine extension) |
 | `depthSnapshot` | subscribe-time full book (engine extension; Binance clients would fetch REST depth) |
+
+The `markPrice` stream is the public projection of the private `perp-mark`
+service. Configure it per symbol with
+`--mark-url <symbol>:<instrument>:<base-url>` (repeatable) and
+`--mark-poll-ms`; the service polls `<base-url>/v1/mark/<instrument>` and serves
+the last cached view at subscribe time. The stream is latest-value and silent
+for a symbol without a configured source. Marks remain off the ledger.
 
 A terminal-profile `trade` subscription first replays the last 50 cached prints
 (oldest first, then live frames) so the tape is not blank until the next fill.

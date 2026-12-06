@@ -215,6 +215,8 @@ fn metrics_text(
          ledger_outbox_quarantined {outbox_quarantined}\n\
          ledger_outbox_oldest_lag_seqs {outbox_oldest_lag_seqs}\n\
          ledger_targets_close_only {targets_close_only}\n\
+         ledger_terminal_orders {terminal_orders}\n\
+         ledger_terminal_watermark {terminal_watermark}\n\
          ledger_outbox_leases {outbox_leases}\n\
          ledger_submit_batches {submit_batches}\n\
          ledger_submit_commands {submit_commands}\n\
@@ -236,6 +238,8 @@ fn metrics_text(
         outbox_quarantined = stats.outbox_quarantined,
         outbox_oldest_lag_seqs = stats.outbox_oldest_lag_seqs,
         targets_close_only = stats.targets_close_only,
+        terminal_orders = stats.terminal_orders,
+        terminal_watermark = stats.terminal_watermark,
         outbox_leases = stats.outbox_leases,
         submit_batches = crate::submit::SUBMIT_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
         submit_commands = crate::submit::SUBMIT_COMMANDS.load(std::sync::atomic::Ordering::Relaxed),
@@ -336,6 +340,8 @@ struct StatsSnapshot {
     outbox_quarantined: usize,
     outbox_oldest_lag_seqs: u64,
     outbox_leases: usize,
+    terminal_orders: usize,
+    terminal_watermark: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +417,8 @@ async fn collect_node(state: &ConsoleState) -> NodeSnapshot {
             outbox_quarantined: stats.outbox_quarantined,
             outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
+            terminal_orders: stats.terminal_orders,
+            terminal_watermark: stats.terminal_watermark,
         },
         cursors: cursor_rows(&current),
         capabilities: vec![
@@ -765,6 +773,8 @@ async fn ledger(State(state): State<Arc<ConsoleState>>) -> Json<LedgerSnapshot> 
             outbox_quarantined: stats.outbox_quarantined,
             outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
+            terminal_orders: stats.terminal_orders,
+            terminal_watermark: stats.terminal_watermark,
         },
         accounts,
         internal_accounts,

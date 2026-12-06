@@ -603,6 +603,19 @@ pub async fn events(
     req: Json<EventsRequest>,
 ) -> actix_web::Result<impl Responder> {
     validate_events_request(&req).map_err(actix_web::error::ErrorBadRequest)?;
+    let wait_ms = req.wait_ms.unwrap_or(0);
+    // Long-polls hold a watch, not a Raft/apply slot. Bound them separately so
+    // an idle clearing fleet cannot create unbounded parked requests; a normal
+    // page (wait_ms = 0) never takes this slot.
+    let _wait_guard = if wait_ms > 0 {
+        Some(app.event_wait_admission.try_enter().ok_or_else(|| {
+            actix_web::error::ErrorTooManyRequests(
+                "too many concurrent /events long-polls; retry or use wait_ms=0",
+            )
+        })?)
+    } else {
+        None
+    };
     let ret = match app
         .read_policy
         .linearizer(&app.raft, ReadPath::Events)
@@ -637,13 +650,7 @@ pub async fn events(
         .limit
         .unwrap_or(DEFAULT_EVENTS_PAGE)
         .clamp(1, MAX_EVENTS_PAGE);
-    let response = read_events_page(
-        &app.state_machine_store,
-        req.after,
-        limit,
-        req.wait_ms.unwrap_or(0),
-    )
-    .await;
+    let response = read_events_page(&app.state_machine_store, req.after, limit, wait_ms).await;
     let res: Result<EventsResponse, LinearizableReadError<MatchEngineTypeConfig>> = Ok(response);
     Ok(Json(res))
 }
@@ -688,6 +695,12 @@ pub(crate) async fn read_events_page(
             _ = tokio::time::sleep_until(deadline) => {}
         }
     }
+}
+
+/// Reports the long-poll admission counters.
+#[get("/events/admission")]
+pub async fn events_admission(app: Data<MatchEngineApp>) -> actix_web::Result<impl Responder> {
+    Ok(Json(app.event_wait_admission.status()))
 }
 
 /// Reports the retained event window and eviction counters.

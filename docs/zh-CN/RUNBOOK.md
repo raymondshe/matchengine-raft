@@ -35,7 +35,7 @@ docker build --platform linux/arm64 \
 
 # 纯前端终端（独立 Vite 构建，无 Rust）。
 docker build --platform linux/arm64 -f trading_terminal/Dockerfile \
-  -t matchengine-trading-terminal:arm64-v19 trading_terminal
+  -t matchengine-trading-terminal:arm64-v40 trading_terminal
 ```
 
 ### 2. Namespace、CRD 与期望状态

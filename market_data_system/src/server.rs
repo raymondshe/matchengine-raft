@@ -317,6 +317,21 @@ pub async fn start_with_snapshot_requesters(
         );
     }
 
+    // Optional perpetual index/mark sources. They are independent of the
+    // engine feed: one poller per configured symbol writes the latest view and
+    // fans out `<symbol>@markPrice` / `@markPrice@1s`.
+    for spec in config.mark_sources.clone() {
+        let Some(runtime) = symbols.get(&spec.symbol).cloned() else {
+            tracing::warn!(symbol = %spec.symbol, "mark source has no configured symbol");
+            continue;
+        };
+        tokio::spawn(crate::mark_source::run(
+            spec,
+            runtime,
+            registry.clone(),
+            stop_rx.clone(),
+        ));
+    }
     let state = AppState {
         config: Arc::new(config),
         symbols: Arc::new(symbols),
@@ -413,6 +428,9 @@ async fn info(state: Data<AppState>) -> HttpResponse {
         "kline_1s",
         "kline_1m",
     ];
+    if !state.config.mark_sources.is_empty() {
+        streams.extend(["markPrice", "markPrice@1s"]);
+    }
     if state.config.extensions {
         streams.extend(["sweep", "status"]);
     }
@@ -431,6 +449,7 @@ async fn info(state: Data<AppState>) -> HttpResponse {
             vec!["fast", "terminal"]
         },
         "streams": streams,
+        "mark_sources": state.config.mark_sources,
     }))
 }
 
@@ -478,6 +497,12 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
                 "last_ts_ms": state.last_ts_ms,
                 "event_watermark_ms": state.event_watermark_ms,
                 "history": progress,
+                "mark": state.mark_price.as_ref().map(|mark| json!({
+                    "healthy": mark.healthy,
+                    "ts_ms": mark.timestamp_ms,
+                    "mark": mark.mark,
+                    "index": mark.index,
+                })),
                 "epoch": state.epoch,
                 "leader_id": state.leader_id,
             }),
@@ -654,6 +679,14 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
                 "last_ts_ms": shared.last_ts_ms,
                 "event_watermark_ms": shared.event_watermark_ms,
                 "history": history_progress.get(&name),
+                "mark": shared.mark_price.as_ref().map(|mark| json!({
+                    "healthy": mark.healthy,
+                    "ts_ms": mark.timestamp_ms,
+                    "mark": mark.mark,
+                    "index": mark.index,
+                    "funding_rate": mark.funding_rate,
+                    "next_funding_ms": mark.next_funding_ms,
+                })),
                 "streams": streams,
                 "subscribers": subscribers,
             }),

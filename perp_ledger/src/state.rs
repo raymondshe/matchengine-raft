@@ -349,6 +349,10 @@ pub struct PerpState {
     position_counts: FxHashMap<InstrumentId, u64>,
     instrument_positions: FxHashMap<InstrumentId, std::collections::BTreeSet<UserId>>,
     risk_index: FxHashMap<InstrumentId, RiskIndex>,
+    /// One active liquidation order per position, maintained for O(1)
+    /// duplicate checks during a mass-crash scan. Rebuilt from the order and
+    /// decision logs on restart; not part of the snapshot.
+    active_liquidations: FxHashMap<(UserId, InstrumentId), OrderId>,
     mark_epoch: u64,
     outbox_seq: u64,
     seq: u64,
@@ -521,6 +525,26 @@ impl PerpState {
 
     pub fn conditional(&self, order_id: OrderId) -> Option<ConditionalOrder> {
         self.conditionals.get(&order_id).cloned()
+    }
+
+    /// Bounded newest-first conditionals for one user. The set is small (only
+    /// open/cancelled/triggered TP/SL records), so a scan keeps the snapshot
+    /// schema unchanged; a per-user index is a later scale optimization.
+    pub fn conditionals(&self, user: UserId, limit: usize) -> Vec<ConditionalOrder> {
+        let mut rows: Vec<ConditionalOrder> = self
+            .conditionals
+            .values()
+            .filter(|conditional| conditional.user == user)
+            .cloned()
+            .collect();
+        rows.sort_by(|left, right| {
+            right
+                .created_seq
+                .cmp(&left.created_seq)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        rows.truncate(limit.clamp(1, 256));
+        rows
     }
 
     pub fn decision(&self, decision_id: DecisionId) -> Option<DecisionRecord> {
@@ -1023,7 +1047,7 @@ impl PerpState {
                 now_ms,
             } => self.set_bridge_backing(*asset, *spot_escrow, *liability, reason, *now_ms, seq),
             PerpCommand::SetMarkCheckpoint { epoch, marks } => {
-                self.set_mark_checkpoint(*epoch, marks)
+                self.set_mark_checkpoint(*epoch, marks, seq)
             }
             PerpCommand::BeginFundingSweep {
                 instrument,
@@ -1408,10 +1432,11 @@ impl PerpState {
             .positions
             .get(&(user, instrument))
             .map_or(Fixed::ZERO, |position| position.size);
+        let reserved = self.reserved_reduce_volume(user, instrument, side, order_id);
         if reduce_only
             && (current == Fixed::ZERO
                 || current.raw().signum() == side.sign()
-                || volume > current.abs())
+                || volume + reserved > current.abs())
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
@@ -1759,9 +1784,15 @@ impl PerpState {
             let Some(position) = position.filter(Position::is_open) else {
                 return Err(PerpErrorCode::StalePosition);
             };
+            let reserved = self.reserved_reduce_volume(
+                conditional.user,
+                conditional.instrument,
+                conditional.side,
+                conditional.id,
+            );
             if position.updated_seq != position_seq
                 || position.size.raw().signum() == conditional.side.sign()
-                || conditional.volume > position.size.abs()
+                || conditional.volume + reserved > position.size.abs()
             {
                 return Err(PerpErrorCode::StalePosition);
             }
@@ -2138,10 +2169,12 @@ impl PerpState {
             .positions
             .get(&(order.user, order.instrument))
             .map_or(Fixed::ZERO, |position| position.size);
+        let reserved =
+            self.reserved_reduce_volume(order.user, order.instrument, order.side, order.id);
         if order.reduce_only
             && (current == Fixed::ZERO
                 || current.raw().signum() == order.side.sign()
-                || new_volume > current.abs())
+                || new_volume + reserved > current.abs())
         {
             return Err(PerpErrorCode::InvalidOrder);
         }
@@ -2437,6 +2470,14 @@ impl PerpState {
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        if self
+            .active_liquidations
+            .get(&(order.user, order.instrument))
+            == Some(&order_id)
+        {
+            self.active_liquidations
+                .remove(&(order.user, order.instrument));
+        }
         let view = self.account_view(order.user, order.hold_asset);
         Ok(PerpOutcome::Applied {
             available: view.available,
@@ -2489,12 +2530,12 @@ impl PerpState {
                 | PerpEventKind::Expired
                 | PerpEventKind::Rested
                 | PerpEventKind::Triggered => {
-                    if !self
-                        .sequence_orders
-                        .contains_key(&(target, event.order_sequence))
-                    {
-                        return Err(PerpErrorCode::UnknownSequence);
-                    }
+                    // An unbound lifecycle event belongs to an engine order
+                    // this ledger never tracked (for example an order placed
+                    // before a roll or a cancel for an already-evicted
+                    // sequence). It carries no postings; ignore it and advance
+                    // the cursor. A fill for an unbound sequence still blocks
+                    // above because it would change a position.
                 }
                 PerpEventKind::Amended => {
                     // The previous or the new sequence may be the bound one;
@@ -2533,8 +2574,9 @@ impl PerpState {
                     )?;
                 }
                 PerpEventKind::Rested => {
-                    let order_id = self.sequence_orders[&(target, event.order_sequence)];
-                    if let Some(order) = self.orders.get_mut(&order_id)
+                    if let Some(&order_id) =
+                        self.sequence_orders.get(&(target, event.order_sequence))
+                        && let Some(order) = self.orders.get_mut(&order_id)
                         && !order.state.is_terminal()
                     {
                         order.state = OrderState::Open;
@@ -2542,15 +2584,24 @@ impl PerpState {
                     }
                 }
                 PerpEventKind::Cancelled | PerpEventKind::Expired => {
-                    let order_id = self.sequence_orders[&(target, event.order_sequence)];
-                    let state = match event.kind {
-                        PerpEventKind::Cancelled => OrderState::Cancelled,
-                        _ => OrderState::Expired,
-                    };
-                    self.terminate_order(order_id, state, seq)?;
+                    if let Some(&order_id) =
+                        self.sequence_orders.get(&(target, event.order_sequence))
+                    {
+                        let state = match event.kind {
+                            PerpEventKind::Cancelled => OrderState::Cancelled,
+                            _ => OrderState::Expired,
+                        };
+                        self.terminate_order(order_id, state, seq)?;
+                    }
                 }
                 PerpEventKind::Rejected => {
-                    let order_id = self.sequence_orders[&(target, event.order_sequence)];
+                    let Some(&order_id) = self.sequence_orders.get(&(target, event.order_sequence))
+                    else {
+                        // Unbound rejection: no postings, advance the cursor.
+                        self.seen_fills.insert(key);
+                        cursor = Some(event.event_id);
+                        continue;
+                    };
                     let order = *self
                         .orders
                         .get(&order_id)
@@ -2636,7 +2687,17 @@ impl PerpState {
         fee: Fixed,
         seq: u64,
     ) -> Result<(), PerpErrorCode> {
-        let (user, instrument, side, quote_asset, leverage, hold_id, order_full, decision_id) = {
+        let (
+            user,
+            instrument,
+            side,
+            quote_asset,
+            leverage,
+            hold_id,
+            order_full,
+            decision_id,
+            reduce_only,
+        ) = {
             let order = self
                 .orders
                 .get_mut(&order_id)
@@ -2664,6 +2725,7 @@ impl PerpState {
                 order.hold_id,
                 order.state == OrderState::Filled,
                 order.decision_id,
+                order.reduce_only,
             )
         };
 
@@ -2677,6 +2739,18 @@ impl PerpState {
             .get(&(user, instrument))
             .copied()
             .unwrap_or_else(|| Position::empty(user, instrument));
+        // A reduce-only fill must never flip the position. Placement reserves
+        // sibling reduce-only volume, but a normal opposite fill or a missing
+        // reservation after failover can still shrink the position first.
+        // Reject the event rather than opening unintended exposure; the
+        // ingestor's target gate makes the divergence explicit.
+        if reduce_only
+            && (old.size == Fixed::ZERO
+                || old.size.raw().signum() == side.sign()
+                || volume > old.size.abs())
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
         let old_abs = old.size.abs();
         let signed = Fixed::from_raw(volume.raw() * side.sign());
         let close_qty = if old.size != Fixed::ZERO && (old.size.raw() > 0) != (signed.raw() > 0) {
@@ -2864,6 +2938,14 @@ impl PerpState {
 
         if order_full && let Some(order) = self.orders.get(&order_id).copied() {
             self.release_hold(&order);
+            if self
+                .active_liquidations
+                .get(&(order.user, order.instrument))
+                == Some(&order_id)
+            {
+                self.active_liquidations
+                    .remove(&(order.user, order.instrument));
+            }
         }
         Ok(())
     }
@@ -3381,16 +3463,7 @@ impl PerpState {
         // One active liquidation order per position. A partial fill keeps the
         // order active until the engine terminal event; the next scan then
         // uses the new position sequence.
-        if self.orders.values().any(|order| {
-            order.user == user
-                && order.instrument == instrument
-                && !order.state.is_terminal()
-                && order.decision_id.is_some_and(|decision_id| {
-                    self.decisions
-                        .get(&decision_id)
-                        .is_some_and(|record| record.trigger_kind == TriggerKind::Liquidate)
-                })
-        }) {
+        if self.active_liquidations.contains_key(&(user, instrument)) {
             return Err(PerpErrorCode::DecisionConflict);
         }
         let risk = self
@@ -3466,6 +3539,8 @@ impl PerpState {
             updated_seq: seq,
         };
         self.orders.insert(order_id, intent);
+        self.active_liquidations
+            .insert((user, instrument), order_id);
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
         self.push_decision(DecisionRecord {
             decision_id,
@@ -3729,6 +3804,48 @@ impl PerpState {
             .map_or(Fixed::ZERO, |position| position.margin)
     }
 
+    /// Open volume already promised to other reduce-only orders for this
+    /// position. Pending conditionals are deliberately excluded: a take-profit
+    /// and a stop-loss for the same position may coexist, and each conditional
+    /// re-checks the live position when it triggers. Triggered conditionals
+    /// have become normal orders and count here, so two triggers cannot both
+    /// over-close the same position.
+    ///
+    /// This is a linear scan over open orders. The number of reduce-only
+    /// orders per instrument is small; a per-position index is a later scale
+    /// optimization, not a correctness requirement.
+    fn reserved_reduce_volume(
+        &self,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        exclude: OrderId,
+    ) -> Fixed {
+        let mut reserved = Fixed::ZERO;
+        for order in self.orders.values() {
+            if order.id == exclude
+                || order.user != user
+                || order.instrument != instrument
+                || order.side != side
+                || !order.reduce_only
+                || order.state.is_terminal()
+            {
+                continue;
+            }
+            reserved += order.open_volume();
+        }
+        reserved
+    }
+
+    /// True when `price` is farther than `band_bps` from the mark.
+    fn out_of_band(price: Fixed, mark: Fixed, band_bps: u32) -> bool {
+        if mark <= Fixed::ZERO || band_bps == 0 {
+            return false;
+        }
+        let deviation = (price - mark).abs().raw().saturating_mul(10_000) / mark.raw();
+        deviation > i128::from(band_bps)
+    }
+
     /// Debit isolated margin for ADL/socialized loss, keeping the held claim
     /// and the risk index consistent.
     fn debit_margin(
@@ -3821,6 +3938,7 @@ impl PerpState {
         &mut self,
         epoch: u64,
         marks: &[(InstrumentId, MarkPoint)],
+        seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
         if epoch <= self.mark_epoch {
             return Err(PerpErrorCode::StaleMark);
@@ -3835,6 +3953,35 @@ impl PerpState {
             self.mark_checkpoint.insert(*instrument, *mark);
         }
         self.mark_epoch = epoch;
+        // A coarse checkpoint that moves the mark also sweeps resting
+        // risk-increasing orders that are now outside the instrument's price
+        // band. Reduce-only orders are never swept: de-risking must remain
+        // possible during a fast move. The dispatcher performs the engine
+        // cancel and the ingestor confirms it, exactly like an API cancel.
+        for (instrument, mark) in marks {
+            let Some(spec) = self.instruments.get(instrument).cloned() else {
+                continue;
+            };
+            if mark.mark <= Fixed::ZERO || spec.price_band_bps == 0 {
+                continue;
+            }
+            let swept: Vec<OrderId> = self
+                .orders
+                .values()
+                .filter(|order| {
+                    order.instrument == *instrument
+                        && !order.reduce_only
+                        && !order.state.is_terminal()
+                        && order.engine_sequence.is_some()
+                        && order.price > Fixed::ZERO
+                        && Self::out_of_band(order.price, mark.mark, spec.price_band_bps)
+                })
+                .map(|order| order.id)
+                .collect();
+            for order_id in swept {
+                let _ = self.cancel_intent(order_id, seq);
+            }
+        }
         Ok(PerpOutcome::MarkCheckpoint {
             epoch,
             instruments: marks.len() as u32,
@@ -4115,6 +4262,7 @@ impl PerpState {
             position_counts: FxHashMap::default(),
             instrument_positions: FxHashMap::default(),
             risk_index: FxHashMap::default(),
+            active_liquidations: FxHashMap::default(),
             mark_epoch: state.mark_epoch,
             outbox_seq: state.outbox_seq,
             seq: state.seq,
@@ -4136,6 +4284,21 @@ impl PerpState {
         self.instrument_positions.clear();
         self.risk_index.clear();
         self.conditional_index.clear();
+        self.active_liquidations.clear();
+        for order in self.orders.values() {
+            if order.state.is_terminal() {
+                continue;
+            }
+            if let Some(decision_id) = order.decision_id
+                && self
+                    .decisions
+                    .get(&decision_id)
+                    .is_some_and(|decision| decision.trigger_kind == TriggerKind::Liquidate)
+            {
+                self.active_liquidations
+                    .insert((order.user, order.instrument), order.id);
+            }
+        }
         for conditional in self.conditionals.values() {
             if conditional.state == ConditionalState::Pending {
                 self.conditional_index
@@ -5341,6 +5504,269 @@ mod tests {
         );
         let order = state.order_view(300).expect("reduce-only order");
         assert!(order.order.reduce_only);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn reduce_only_fill_cannot_flip_the_position() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                })
+                .is_ok()
+        );
+        // A full-size reduce-only order rests, then a normal sell flips the
+        // position before the reduce-only fill. The ledger must reject the
+        // stale reduce-only fill instead of opening unintended exposure.
+        assert!(
+            state
+                .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 30, 1))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(30, 3)).is_ok());
+        assert!(
+            state
+                .apply(&place(31, 7, OrderSide::Sell, 100, 2, 10, false, 31, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(31, 4)).is_ok());
+        assert!(
+            state
+                .apply(&place(33, 8, OrderSide::Buy, 100, 2, 10, false, 33, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(33, 5)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(2, 4, 5, OrderSide::Sell, 100, 2)],
+                })
+                .is_ok()
+        );
+        assert!(state.position_view(7, 1).unwrap().position.size < Fixed::ZERO);
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(3, 3, 5, OrderSide::Sell, 100, 1)],
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+    }
+
+    #[test]
+    fn mark_checkpoint_sweeps_out_of_band_risk_but_not_reduce_only_orders() {
+        let mut state = two_user_state();
+        let checkpoint = |epoch: u64, mark: u64| PerpCommand::SetMarkCheckpoint {
+            epoch,
+            marks: vec![(
+                1,
+                MarkPoint {
+                    index: Fixed::from_units(i128::from(mark)),
+                    mark: Fixed::from_units(i128::from(mark)),
+                    timestamp_ms: 1,
+                },
+            )],
+        };
+        assert!(state.apply(&checkpoint(1, 100)).is_ok());
+        // Open a one-unit long.
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                })
+                .is_ok()
+        );
+        // One new-risk buy and one reduce-only sell, both at 100.
+        assert!(
+            state
+                .apply(&place(30, 7, OrderSide::Buy, 100, 1, 10, false, 30, 10))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(30, 3)).is_ok());
+        assert!(
+            state
+                .apply(&place(31, 7, OrderSide::Sell, 100, 1, 10, true, 31, 1))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(31, 4)).is_ok());
+        // A 20% mark move (100 -> 80) is beyond the 5% band.
+        assert!(state.apply(&checkpoint(2, 80)).is_ok());
+        assert!(state.order_view(30).unwrap().order.cancel_pending);
+        assert!(
+            state
+                .outbox
+                .get(&(30, OutboxKind::Cancel))
+                .is_some_and(|record| record.state == OutboxState::Pending)
+        );
+        assert!(!state.order_view(31).unwrap().order.cancel_pending);
+        assert!(!state.outbox.contains_key(&(31, OutboxKind::Cancel)));
+    }
+
+    #[test]
+    fn conditionals_are_listed_per_user_newest_first() {
+        let mut state = two_user_state();
+        for (id, user) in [(100, 7), (101, 7), (102, 8)] {
+            assert!(
+                state
+                    .apply(&conditional(
+                        id,
+                        user,
+                        OrderSide::Buy,
+                        100,
+                        1,
+                        10,
+                        false,
+                        TriggerKind::StopLoss,
+                        101,
+                        TriggerSource::Mark,
+                    ))
+                    .is_ok()
+            );
+        }
+        let rows = state.conditionals(7, 16);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, 101);
+        assert_eq!(rows[1].id, 100);
+        assert!(rows.iter().all(|row| row.user == 7));
+        assert_eq!(state.conditionals(7, 1).len(), 1);
+        assert_eq!(state.conditionals(8, 16)[0].id, 102);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn reduce_only_reservations_block_concurrent_over_close() {
+        let mut state = two_user_state();
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, 100, 2, 10, false, 22, 20))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
+                })
+                .is_ok()
+        );
+        // Two one-unit reduce-only orders fit the two-unit long.
+        assert!(
+            state
+                .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 30, 1))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(31, 7, OrderSide::Sell, 100, 1, 10, true, 31, 1))
+                .is_ok()
+        );
+        // A third would over-close and is rejected while the first two rest.
+        assert!(matches!(
+            state
+                .apply(&place(32, 7, OrderSide::Sell, 100, 1, 10, true, 32, 1))
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::InvalidOrder
+            }
+        ));
+        // TP and SL conditionals may coexist before either fires.
+        assert!(
+            state
+                .apply(&conditional(
+                    40,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    true,
+                    TriggerKind::StopLoss,
+                    90,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&conditional(
+                    41,
+                    7,
+                    OrderSide::Sell,
+                    100,
+                    1,
+                    10,
+                    true,
+                    TriggerKind::TakeProfit,
+                    110,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+        // The two resting orders already reserve the whole position, so the
+        // stop cannot also trigger.
+        let position_seq = state.position_view(7, 1).unwrap().position.updated_seq;
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::TriggerPerpConditional {
+                    decision_id: 700,
+                    order_id: 40,
+                    trigger_kind: TriggerKind::StopLoss,
+                    position_seq,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(89),
+                    reason: "stop".to_string(),
+                    evidence: "test".to_string(),
+                })
+                .outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::StalePosition
+            }
+        ));
         state.validate().unwrap();
     }
 
@@ -6991,6 +7417,61 @@ mod tests {
             .expect("ADL decision");
         assert_eq!(adl.user, 8);
         assert_eq!(adl.trigger_price, Fixed::from_units(60));
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn unbound_lifecycle_events_advance_the_cursor_but_unbound_fills_block() {
+        let mut state = two_user_state();
+        let cancelled = PerpEvent {
+            event_id: EventId {
+                log_index: 40,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Cancelled,
+            order_sequence: 999,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::ZERO,
+            volume: Fixed::ZERO,
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        };
+        let response = state.apply(&PerpCommand::ApplyPerpEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![cancelled],
+        });
+        match response.outcome {
+            PerpOutcome::Ingested {
+                applied, cursor, ..
+            } => {
+                assert_eq!(applied, 1);
+                assert_eq!(
+                    cursor,
+                    EventId {
+                        log_index: 40,
+                        ordinal: 0
+                    }
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let fill = fill(41, 998, 997, OrderSide::Buy, 100, 1);
+        let response = state.apply(&PerpCommand::ApplyPerpEvents {
+            target: 1,
+            engine_id: 1,
+            events: vec![fill],
+        });
+        assert!(matches!(
+            response.outcome,
+            PerpOutcome::Rejected {
+                code: PerpErrorCode::UnknownSequence
+            }
+        ));
         state.validate().unwrap();
     }
 

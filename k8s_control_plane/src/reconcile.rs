@@ -1715,6 +1715,7 @@ mod tests {
                 resources: None,
                 paused: false,
                 history: None,
+                mark_sources: Vec::new(),
             },
             status: Default::default(),
         };

@@ -12,8 +12,10 @@ import {
   CandlestickSeries,
   ColorType,
   HistogramSeries,
+  LineStyle,
   createChart,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
@@ -24,7 +26,8 @@ export function Chart() {
   const chartRef = useRef<IChartApi | null>(null);
   const candlesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
-  const { interval, subscribeBars, historyCount, historyError } = useMarketFeed();
+  const markLineRef = useRef<IPriceLine | null>(null);
+  const { interval, subscribeBars, historyCount, historyError, markPrice } = useMarketFeed();
   const [hasBars, setHasBars] = useState(false);
 
   // ---- create the chart once ----
@@ -90,6 +93,32 @@ export function Chart() {
       chart.remove();
     };
   }, []);
+
+  // ---- mark-price line (perp only; the stream is silent for spot) ----
+  useEffect(() => {
+    const candles = candlesRef.current;
+    if (!candles) return;
+    if (markLineRef.current) {
+      candles.removePriceLine(markLineRef.current);
+      markLineRef.current = null;
+    }
+    const price = Number(markPrice?.p ?? 0);
+    if (!Number.isFinite(price) || price <= 0) return;
+    markLineRef.current = candles.createPriceLine({
+      price,
+      color: "#f0b90b",
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      axisLabelVisible: true,
+      title: "Mark",
+    });
+    return () => {
+      if (markLineRef.current) {
+        candles.removePriceLine(markLineRef.current);
+        markLineRef.current = null;
+      }
+    };
+  }, [markPrice?.p]);
 
   // ---- follow the selected interval ----
   useEffect(() => {
@@ -173,14 +202,14 @@ function IntervalToggle() {
   const { interval, setInterval_ } = useMarketFeed();
   return (
     <div className="interval-toggle" role="tablist" aria-label="Kline interval">
-      {(["1s", "1m", "5m", "30m"] as const).map((option) => (
+      {(["1s", "1m", "5m", "15m", "1h", "4h", "1d"] as const).map((option) => (
         <button
           key={option}
           type="button"
           className={option === interval ? "active" : ""}
           onClick={() => setInterval_(option)}
         >
-          {option}
+          {option === "1h" ? "1H" : option === "4h" ? "4H" : option === "1d" ? "1D" : option}
         </button>
       ))}
     </div>

@@ -45,6 +45,7 @@ use crate::config::SymbolSpec;
 use crate::history::HistoryEvent;
 use crate::history::HistoryTrade;
 use crate::protocol;
+use crate::protocol::MarkPriceView;
 use crate::protocol::Speed;
 use crate::source::BoxedSource;
 use crate::source::SnapshotRequester;
@@ -152,6 +153,8 @@ pub struct SharedState {
     /// revised or when history is disabled.
     pub bar_rev: HashMap<(u64, u64), u32>,
     pub status: Option<matchengine_raft::market_data::StatusRecord>,
+    /// Latest public mark/index observation from an optional mark source.
+    pub mark_price: Option<MarkPriceView>,
     /// Update id (= `market_seq + 1`) of the last applied diff depth.
     pub last_update_id: u64,
     pub last_ts_ms: u64,

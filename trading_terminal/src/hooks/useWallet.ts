@@ -9,6 +9,7 @@ import type {
   DeskAssets,
   DeskBackends,
   DeskPerpPosition,
+  DeskState,
   DeskTarget,
   DeskWalletTransfer,
   DeskWalletTransferResult,
@@ -25,6 +26,7 @@ export interface WalletSnapshot {
   spotAssets: DeskAssets | null;
   transfers: DeskWalletTransfer[];
   positions: DeskPerpPosition[];
+  perpState: DeskState | null;
   loading: boolean;
   refreshing: boolean;
   error: string | null;
@@ -79,6 +81,7 @@ export function useWallet(
   >({});
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
   const [positions, setPositions] = useState<DeskPerpPosition[]>([]);
+  const [perpState, setPerpState] = useState<DeskState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -102,10 +105,12 @@ export function useWallet(
       );
       let nextTransfers: DeskWalletTransfer[] = [];
       let nextPositions: DeskPerpPosition[] = [];
+      let nextState: DeskState | null = null;
       if (perpTarget) {
-        [nextTransfers, nextPositions] = await Promise.all([
+        [nextTransfers, nextPositions, nextState] = await Promise.all([
           desk.getWalletTransfers(perpTarget.id, userId, 64).catch(() => []),
           desk.getPerpPositions(perpTarget.id, userId).catch(() => []),
+          desk.getState(perpTarget.id, 1, userId).catch(() => null),
         ]);
       }
       if (run !== generation.current) return;
@@ -117,6 +122,7 @@ export function useWallet(
       setAssetsByTarget(nextAssets);
       setTransfers(nextTransfers);
       setPositions(nextPositions);
+      setPerpState(nextState);
       setUpdatedAt(Date.now());
       setError(null);
     } catch (caught) {
@@ -167,6 +173,7 @@ export function useWallet(
     spotAssets: spotTarget ? assetsByTarget[spotTarget.id] ?? null : null,
     transfers,
     positions,
+    perpState,
     loading,
     refreshing,
     error,

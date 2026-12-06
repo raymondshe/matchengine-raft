@@ -14,6 +14,20 @@ export function formatAmount(value: string): string {
   return `${negative ? "-" : ""}${grouped}${fraction ? `.${fraction}` : ""}`;
 }
 
+/**
+ * Truncates the fraction to `maxFraction` digits without rounding through
+ * `Number`, so a compact table cell keeps the exact ledger digits available in
+ * its `title`. Trailing zeros are stripped.
+ */
+export function formatAmountCompact(value: string, maxFraction = 6): string {
+  const negative = value.startsWith("-");
+  const magnitude = negative ? value.slice(1) : value;
+  const [whole, fraction = ""] = magnitude.split(".");
+  const kept = fraction.slice(0, maxFraction).replace(/0+$/, "");
+  const grouped = (whole || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${negative ? "-" : ""}${grouped}${kept ? `.${kept}` : ""}`;
+}
+
 /** Adds two non-negative decimal strings exactly (`free + locked`). */
 export function addAmounts(left: string, right: string): string {
   const [leftWhole, leftFraction = ""] = left.split(".");

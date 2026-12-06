@@ -6,7 +6,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { getOrderStatus, newClientId } from "../lib/desk";
-import { formatAmount } from "../lib/format";
+import { formatAmount, formatAmountCompact } from "../lib/format";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type { DeskSnapshot } from "../hooks/useDesk";
@@ -33,6 +33,9 @@ const DEFAULT_FORM: TicketForm = {
   displayVolume: "",
   stopPrice: "",
   expiry: "",
+  conditional: false,
+  triggerPrice: "",
+  triggerKind: "stop_loss",
   makerFeeRate: "",
   takerFeeRate: "",
   leverage: 10,
@@ -173,6 +176,50 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!target) return;
+    if (isPerp && form.conditional) {
+      const volume = form.volume.trim();
+      const price = form.price.trim();
+      const trigger = form.triggerPrice.trim();
+      if (!volume || !price || !trigger) {
+        setResult({
+          ok: false,
+          title: "Invalid conditional",
+          text: "Volume, limit price and trigger price are required",
+        });
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const response = await desk.placeConditional({
+          side: form.side,
+          leverage: form.leverage,
+          type: "Limit",
+          tif: form.tif,
+          price,
+          volume,
+          trigger_price: trigger,
+          trigger_kind: form.triggerKind,
+          reduce_only: form.reduceOnly,
+          maker_fee_rate: form.makerFeeRate.trim() || "0",
+          taker_fee_rate: form.takerFeeRate.trim() || "0",
+          client_order_id: newClientId(),
+        });
+        setResult({
+          ok: true,
+          title: `Conditional ${response.state} · ${response.order_id}`,
+          text: response.message,
+        });
+      } catch (error) {
+        setResult({
+          ok: false,
+          title: "Conditional rejected",
+          text: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
     const built = buildPlaceBody(form, userId, target, true, isPerp);
     if (built.error || !built.body) {
       setResult({ ok: false, title: "Invalid ticket", text: built.error ?? "invalid ticket" });
@@ -248,6 +295,17 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   const spendBalance = balances.find((balance) => balance.asset === spendAsset) ?? null;
   const spendFree = Number(spendBalance?.free ?? "0");
   const referencePrice = Number(form.price || (form.side === "Buy" ? bbo.ask : bbo.bid) || 0);
+  const perpAccount = isPerp ? desk.state?.perp?.account ?? null : null;
+  const accountRisk = isPerp ? desk.state?.perp?.account_risk ?? null : null;
+  const marginBalance =
+    perpAccount !== null
+      ? Number(perpAccount.available) + Number(perpAccount.held) + Number(accountRisk?.unrealized_pnl ?? 0)
+      : null;
+  const maintenanceMargin = accountRisk ? Number(accountRisk.maintenance_margin) : null;
+  const marginRatio =
+    marginBalance !== null && marginBalance > 0 && maintenanceMargin !== null
+      ? (maintenanceMargin / marginBalance) * 100
+      : null;
   const reducePosition = form.reduceOnly
     ? (desk.positions ?? []).find((entry) => {
         const size = Number(entry.position.size);
@@ -307,6 +365,29 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
         <span className="muted small">{isPerp ? "Isolated · perpetual" : "Spot"}</span>
       </div>
 
+      {isPerp && marginBalance !== null ? (
+        <div className="ticket-risk" aria-label="Margin account">
+          <div>
+            <span className="muted small">Margin balance</span>
+            <strong className="mono">
+              {formatAmountCompact(String(marginBalance), 2)} {quote}
+            </strong>
+          </div>
+          <div>
+            <span className="muted small">Maint. margin</span>
+            <strong className="mono" title={maintenanceMargin !== null ? formatAmount(String(maintenanceMargin)) : undefined}>
+              {maintenanceMargin !== null ? formatAmountCompact(String(maintenanceMargin), 2) : "—"}
+            </strong>
+          </div>
+          <div>
+            <span className="muted small">Margin ratio</span>
+            <strong className={`mono ${marginRatio !== null && marginRatio >= 80 ? "sell" : marginRatio !== null && marginRatio >= 50 ? "warn" : ""}`}>
+              {marginRatio !== null ? `${marginRatio.toFixed(2)}%` : "—"}
+            </strong>
+          </div>
+        </div>
+      ) : null}
+
       <div className="side-tabs">
         <button
           type="button"
@@ -326,12 +407,68 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
 
       <form onSubmit={submit} className="ticket-form">
         <div className="type-row">
-          <select value={form.type} onChange={(event) => update("type", event.target.value as OrderType)}>
+          <select
+            value={form.type}
+            disabled={isPerp && form.conditional}
+            onChange={(event) => update("type", event.target.value as OrderType)}
+          >
             <option value="Limit">Limit</option>
             <option value="Market">Market</option>
           </select>
           <span className="type-hint">{isPerp ? `${form.leverage}x` : "Spot"}</span>
         </div>
+
+        {isPerp ? (
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={form.conditional}
+              onChange={(event) => {
+                const conditional = event.target.checked;
+                setForm((previous) => ({
+                  ...previous,
+                  conditional,
+                  type: conditional ? "Limit" : previous.type,
+                }));
+              }}
+            />
+            Conditional (mark trigger)
+          </label>
+        ) : null}
+
+        {isPerp && form.conditional ? (
+          <>
+            <label className="line-field">
+              <span className="line-label">Trigger price</span>
+              <input
+                value={form.triggerPrice}
+                inputMode="decimal"
+                onChange={(event) => update("triggerPrice", event.target.value)}
+              />
+              <span className="line-unit">{quote}</span>
+            </label>
+            <label className="line-field">
+              <span className="line-label">Trigger</span>
+              <select
+                value={form.triggerKind}
+                onChange={(event) =>
+                  update("triggerKind", event.target.value as TicketForm["triggerKind"])
+                }
+              >
+                <option value="stop_loss">Stop loss</option>
+                <option value="take_profit">Take profit</option>
+              </select>
+              <span className="line-unit" />
+            </label>
+            <div className="muted small">
+              {form.triggerPrice
+                ? `Submits the ${form.type.toLowerCase()} order when mark ${
+                    (form.side === "Buy") === (form.triggerKind === "stop_loss") ? "≥" : "≤"
+                  } ${form.triggerPrice}.`
+                : "The mark trigger worker submits the limit order when the condition crosses."}
+            </div>
+          </>
+        ) : null}
 
         {isPerp ? (
           <label className="line-field">
@@ -432,7 +569,7 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
         </div>
         {total !== null && Number.isFinite(total) ? (
           <div className="total-row">
-            <span className="muted small">Total</span>
+            <span className="muted small">{isPerp ? "Cost" : "Total"}</span>
             <span className="num">{trim(total)} {quote}</span>
           </div>
         ) : null}

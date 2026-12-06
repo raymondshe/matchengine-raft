@@ -125,6 +125,9 @@ pub struct CanonicalState {
     pub seen_settlements: Vec<(SettlementId, u64)>,
     pub target_status: Vec<(TargetId, TargetStatus)>,
     pub seq: u64,
+    /// Highest `updated_seq` of a terminal order removed by the retention cap.
+    /// A v6 snapshot loads with 0 because it had no pruning.
+    pub terminal_watermark: u64,
 }
 
 /// Canonical state before the v6 replicated outbox leases. Only the snapshot
@@ -177,6 +180,7 @@ impl From<CanonicalStateV4> for CanonicalState {
             seen_settlements: state.seen_settlements,
             target_status: Vec::new(),
             seq: state.seq,
+            terminal_watermark: 0,
         }
     }
 }
@@ -189,6 +193,66 @@ impl From<CanonicalStateV5> for CanonicalState {
             orders: state.orders,
             outbox: state.outbox,
             outbox_leases: Vec::new(),
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: 0,
+        }
+    }
+}
+
+/// Canonical state before the v7 terminal-order retention watermark. Only the
+/// snapshot decoder uses it: postcard is not self-describing, so a v6 body
+/// cannot be decoded into the extended `CanonicalState` without this shape.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV6 {
+    accounts: Vec<(AccountKey, Fixed)>,
+    holds: Vec<(HoldId, Hold)>,
+    orders: Vec<(OrderId, OrderIntent)>,
+    outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    seen_external: Vec<(u8, ExternalRef)>,
+    seen_fills: Vec<(FillKey, u64)>,
+    sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    engine_cursors: Vec<((TargetId, u64), EventId)>,
+    seen_settlements: Vec<(SettlementId, u64)>,
+    target_status: Vec<(TargetId, TargetStatus)>,
+    seq: u64,
+}
+
+impl From<CanonicalStateV6> for CanonicalState {
+    fn from(state: CanonicalStateV6) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
+            seen_external: state.seen_external,
+            seen_fills: state.seen_fills,
+            sequence_orders: state.sequence_orders,
+            engine_cursors: state.engine_cursors,
+            seen_settlements: state.seen_settlements,
+            target_status: state.target_status,
+            seq: state.seq,
+            terminal_watermark: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV6 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            orders: state.orders,
+            outbox: state.outbox,
+            outbox_leases: state.outbox_leases,
             seen_external: state.seen_external,
             seen_fills: state.seen_fills,
             sequence_orders: state.sequence_orders,
@@ -259,6 +323,11 @@ pub struct LedgerState {
     seen_settlements: FxHashMap<SettlementId, u64>,
     /// Replicated close-only gate per engine target. Absent means open.
     target_status: BTreeMap<TargetId, TargetStatus>,
+    /// Runtime index of retained terminal orders, oldest first. Rebuilt on
+    /// load; not part of the snapshot because it is derivable from `orders`.
+    terminal_orders: std::collections::BTreeSet<(u64, OrderId)>,
+    /// Highest terminal `updated_seq` pruned by the cap. Persisted in v7.
+    terminal_watermark: u64,
     seq: u64,
 }
 
@@ -288,6 +357,10 @@ pub struct LedgerStats {
     pub targets_close_only: usize,
     /// Active advisory dispatcher claims in this process.
     pub outbox_leases: usize,
+    /// Retained terminal orders (bounded by `MAX_TERMINAL_ORDERS`).
+    pub terminal_orders: usize,
+    /// Highest terminal sequence removed by retention; 0 means none.
+    pub terminal_watermark: u64,
 }
 
 impl LedgerState {
@@ -325,6 +398,8 @@ impl LedgerState {
             outbox_oldest_lag_seqs: oldest_pending.map_or(0, |seq| self.seq.saturating_sub(seq)),
             targets_close_only: self.target_status.len(),
             outbox_leases: self.outbox_leases.len(),
+            terminal_orders: self.terminal_orders.len(),
+            terminal_watermark: self.terminal_watermark,
         }
     }
 
@@ -1032,6 +1107,8 @@ impl LedgerState {
             return Err(LedgerErrorCode::SequenceAlreadyBound);
         }
         let previous_sequence = order.engine_sequence;
+        let previous_updated_seq = order.updated_seq;
+        let was_terminal = order.state.is_terminal();
         {
             let Some(order) = self.orders.get_mut(&order_id) else {
                 return Err(LedgerErrorCode::OrderNotFound);
@@ -1042,6 +1119,14 @@ impl LedgerState {
             order.engine_id = Some(engine_id);
             order.engine_sequence = Some(engine_sequence);
             order.updated_seq = seq;
+        }
+        // A fill can reach the ledger before the engine write response binds
+        // its sequence. The late bind updates `updated_seq` on a terminal
+        // order, so keep its retention-index key in sync.
+        if was_terminal {
+            self.terminal_orders
+                .remove(&(previous_updated_seq, order_id));
+            self.terminal_orders.insert((seq, order_id));
         }
         if let Some(previous) = previous_sequence
             && previous != engine_sequence
@@ -1855,6 +1940,9 @@ impl LedgerState {
             }
         }
         if terminal {
+            if let Some(updated) = self.orders.get(&order.id).copied() {
+                self.note_terminal_order(&updated);
+            }
             self.mark_outbox(order.id, OutboxKind::Submit, OutboxState::Done);
             self.mark_outbox(order.id, OutboxKind::Cancel, OutboxState::Dead);
             self.mark_outbox(order.id, OutboxKind::Amend, OutboxState::Dead);
@@ -1961,12 +2049,64 @@ impl LedgerState {
         order.updated_seq = seq;
         let updated = *order;
         let outcome = self.intent_outcome(&updated);
+        self.note_terminal_order(&updated);
         self.mark_outbox(order_id, OutboxKind::Submit, OutboxState::Done);
         if state == OrderState::Cancelled || state == OrderState::Expired {
             self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
         }
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Dead);
         Ok(outcome)
+    }
+
+    /// Records a terminal transition in the retention index and prunes when
+    /// the retained terminal set exceeds the cap by one slack batch.
+    fn note_terminal_order(&mut self, order: &OrderIntent) {
+        if !order.state.is_terminal() {
+            return;
+        }
+        self.terminal_orders.insert((order.updated_seq, order.id));
+        if self.terminal_orders.len() > MAX_TERMINAL_ORDERS + TERMINAL_PRUNE_SLACK {
+            self.prune_terminal_orders();
+        }
+    }
+
+    fn prune_terminal_orders(&mut self) {
+        self.prune_terminal_orders_to(MAX_TERMINAL_ORDERS);
+    }
+
+    /// Removes the oldest terminal orders until at most `limit` remain. Open,
+    /// partially filled and unknown orders are never touched. The client key
+    /// and sequence binding are dropped with the order, so a retry after the
+    /// retention window can create a new intent; the engine's own
+    /// client-order-id window is the same kind of bounded contract.
+    fn prune_terminal_orders_to(&mut self, limit: usize) {
+        if self.terminal_orders.len() <= limit {
+            return;
+        }
+        let remove = self.terminal_orders.len() - limit;
+        let victims: Vec<(u64, OrderId)> =
+            self.terminal_orders.iter().take(remove).copied().collect();
+        for (seq, order_id) in victims {
+            self.terminal_orders.remove(&(seq, order_id));
+            let Some(order) = self.orders.remove(&order_id) else {
+                continue;
+            };
+            let client_key = (order.user, order.target, order.client_key);
+            if self.client_orders.get(&client_key) == Some(&order_id) {
+                self.client_orders.remove(&client_key);
+            }
+            if let Some(engine_sequence) = order.engine_sequence
+                && self.sequence_orders.get(&(order.target, engine_sequence)) == Some(&order_id)
+            {
+                self.sequence_orders
+                    .remove(&(order.target, engine_sequence));
+            }
+            for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
+                self.outbox.remove(&(order_id, kind));
+                self.outbox_leases.remove(&(order_id, kind));
+            }
+            self.terminal_watermark = self.terminal_watermark.max(order.updated_seq);
+        }
     }
 
     fn release_order_hold(&mut self, hold_id: HoldId) -> Result<(), LedgerErrorCode> {
@@ -2312,6 +2452,34 @@ impl LedgerState {
                 ));
             }
         }
+        if self.terminal_watermark > self.seq {
+            return Err(format!(
+                "terminal watermark {} exceeds seq {}",
+                self.terminal_watermark, self.seq
+            ));
+        }
+        for (seq, order_id) in &self.terminal_orders {
+            match self.orders.get(order_id) {
+                Some(order) if order.state.is_terminal() && order.updated_seq == *seq => {}
+                _ => {
+                    return Err(format!(
+                        "terminal index entry {order_id} is missing or not terminal"
+                    ));
+                }
+            }
+        }
+        for order in self.orders.values() {
+            if order.state.is_terminal()
+                && !self
+                    .terminal_orders
+                    .contains(&(order.updated_seq, order.id))
+            {
+                return Err(format!(
+                    "terminal order {} is missing from the retention index",
+                    order.id
+                ));
+            }
+        }
 
         for ((order_id, _), record) in &self.outbox {
             if !self.orders.contains_key(order_id) {
@@ -2412,6 +2580,7 @@ impl LedgerState {
             seen_settlements,
             target_status,
             seq: self.seq,
+            terminal_watermark: self.terminal_watermark,
         }
     }
 
@@ -2450,6 +2619,8 @@ impl LedgerState {
                 Default::default(),
             ),
             target_status: BTreeMap::new(),
+            terminal_orders: std::collections::BTreeSet::new(),
+            terminal_watermark: canonical.terminal_watermark,
             seq: canonical.seq,
         };
         state.accounts.extend(canonical.accounts);
@@ -2468,6 +2639,13 @@ impl LedgerState {
         state.engine_cursors.extend(canonical.engine_cursors);
         state.seen_settlements.extend(canonical.seen_settlements);
         state.target_status.extend(canonical.target_status);
+        state.terminal_orders = state
+            .orders
+            .values()
+            .filter(|order| order.state.is_terminal())
+            .map(|order| (order.updated_seq, order.id))
+            .collect();
+        state.prune_terminal_orders();
         state
     }
 
@@ -2567,6 +2745,11 @@ const MAX_ENGINE_EVENTS: usize = 1024;
 /// Completed outbox records kept for the console. Pending/Dead records are
 /// never pruned.
 const MAX_DONE_OUTBOX: usize = 4096;
+/// Retained terminal orders. The cap bounds snapshot/apply growth while a
+/// retry inside the window remains idempotent by client key.
+const MAX_TERMINAL_ORDERS: usize = 100_000;
+/// Prune in batches so a terminal transition does not scan the whole map.
+const TERMINAL_PRUNE_SLACK: usize = 1_000;
 
 fn fee_asset(order: &OrderIntent, leg: FeeLeg) -> AssetId {
     match leg {
@@ -3000,6 +3183,71 @@ mod tests {
         assert!(state.outbox_lease(100, OutboxKind::Submit).is_none());
         assert!(state.outbox_lease(101, OutboxKind::Submit).is_some());
         assert_eq!(state.claim_outbox(12, 1_700, 500, 10, &[1]).len(), 1);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn terminal_orders_are_capped_and_survive_snapshot_restart() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        for (index, order) in [100u128, 101, 102, 103].into_iter().enumerate() {
+            place_buy(&mut state, order, 900 + index as u128, 7, 100, 1, 100);
+            bind(&mut state, order, 7, 10 + index as u64);
+            assert!(
+                state
+                    .apply(&LedgerCommand::CancelOrder { order_id: order })
+                    .is_ok()
+            );
+        }
+        // Keep one open order outside the retention set.
+        place_buy(&mut state, 104, 904, 7, 100, 1, 100);
+        assert_eq!(state.stats().terminal_orders, 4);
+        assert_eq!(state.orders().len(), 5);
+
+        state.prune_terminal_orders_to(2);
+        assert_eq!(state.orders().len(), 3);
+        assert_eq!(state.stats().terminal_orders, 2);
+        assert!(state.stats().terminal_watermark > 0);
+        assert!(state.order(100).is_none());
+        assert!(state.order(101).is_none());
+        assert!(state.order_by_sequence(1, 10).is_none());
+        assert!(state.client_order(7, 1, 900).is_none());
+        assert!(state.order(102).is_some());
+        assert!(state.order(104).is_some());
+        state.validate().unwrap();
+
+        // The pruned state, watermark and index are restored from a snapshot.
+        let canonical = state.canonical();
+        let watermark = canonical.terminal_watermark;
+        let loaded = LedgerState::from_canonical(canonical);
+        assert_eq!(loaded.stats().terminal_orders, 2);
+        assert_eq!(loaded.stats().terminal_watermark, watermark);
+        assert!(loaded.order(100).is_none());
+        assert!(loaded.order(102).is_some());
+        assert!(loaded.order(104).is_some());
+        loaded.validate().unwrap();
+
+        // A client key forgotten by retention can form a new intent; an
+        // in-window retry still returns the retained terminal order.
+        place_buy(&mut state, 105, 900, 7, 100, 1, 100);
+        assert!(state.order(105).is_some());
+        let retained = state.apply(&LedgerCommand::PlaceIntent {
+            order_id: 106,
+            client_key: 902,
+            user: 7,
+            target: 1,
+            side: OrderSide::Buy,
+            base_asset: BASE,
+            quote_asset: QUOTE,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            hold_id: 1_006,
+            hold_asset: QUOTE,
+            hold_amount: Fixed::from_units(100),
+            engine_order: engine_order(OrderSide::Buy, 100, 1),
+        });
+        assert_eq!(intent_state(&retained), OrderState::Cancelled);
+        assert!(state.order(106).is_none());
         state.validate().unwrap();
     }
 

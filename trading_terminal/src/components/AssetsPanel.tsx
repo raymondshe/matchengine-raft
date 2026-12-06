@@ -4,7 +4,7 @@
 
 import { useState } from "react";
 import type { DeskSnapshot } from "../hooks/useDesk";
-import { addAmounts, formatAmount } from "../lib/format";
+import { addAmounts, formatAmount, formatAmountCompact } from "../lib/format";
 
 interface Props {
   desk: DeskSnapshot;
@@ -32,7 +32,7 @@ export function AssetsPanel({ desk, userId }: Props) {
     setHint(null);
     try {
       const result = await desk.walletTransfer(direction, value);
-      setHint(`${direction} ${result.transfer_id.slice(-8)} submitted; the bridge state updates below.`);
+      setHint(`Transfer ${result.transfer_id.slice(-8)} submitted; the state updates below.`);
       setAmount("");
     } catch (error) {
       setHint(error instanceof Error ? error.message : String(error));
@@ -64,9 +64,15 @@ export function AssetsPanel({ desk, userId }: Props) {
             {balances.map((balance) => (
               <tr key={balance.asset}>
                 <td className="asset-code">{balance.asset}</td>
-                <td className="num mono">{formatAmount(addAmounts(balance.free, balance.locked))}</td>
-                <td className="num mono">{formatAmount(balance.free)}</td>
-                <td className="num mono">{formatAmount(balance.locked)}</td>
+                <td className="num mono" title={formatAmount(addAmounts(balance.free, balance.locked))}>
+                  {formatAmountCompact(addAmounts(balance.free, balance.locked))}
+                </td>
+                <td className="num mono" title={formatAmount(balance.free)}>
+                  {formatAmountCompact(balance.free)}
+                </td>
+                <td className="num mono" title={formatAmount(balance.locked)}>
+                  {formatAmountCompact(balance.locked)}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -84,7 +90,7 @@ export function AssetsPanel({ desk, userId }: Props) {
       {isPerp ? (
         <div className="wallet-bridge">
           <div className="wallet-bridge-head">
-            <span className="muted small">Collateral bridge</span>
+            <span className="muted small">Collateral transfer</span>
             <span className="muted small">spot escrow ↔ perp</span>
           </div>
           <div className="wallet-bridge-controls">
@@ -96,14 +102,14 @@ export function AssetsPanel({ desk, userId }: Props) {
               onChange={(event) => setAmount(event.target.value)}
             />
             <button type="button" disabled={!ledger || busy} onClick={() => void transfer("deposit")}>
-              Deposit
+              To Perp
             </button>
             <button type="button" className="ghost" disabled={!ledger || busy} onClick={() => void transfer("withdraw")}>
-              Withdraw
+              To Spot
             </button>
           </div>
           <div className="muted small wallet-hint">
-            {hint ?? "Deposit moves spot USDT into the perp escrow; withdraw moves it back."}
+            {hint ?? "Transfer USDT between the spot account and perp collateral."}
           </div>
           <table className="data-table assets-table transfer-table">
             <thead>
@@ -124,7 +130,9 @@ export function AssetsPanel({ desk, userId }: Props) {
                   <tr key={entry.transfer_id}>
                     <td className="mono muted">{entry.transfer_id.slice(-8)}</td>
                     <td>{entry.direction}</td>
-                    <td className="num mono">{formatAmount(entry.amount)}</td>
+                    <td className="num mono" title={formatAmount(entry.amount)}>
+                      {formatAmountCompact(entry.amount)}
+                    </td>
                     <td>
                       <span className={`badge ${entry.state === "complete" ? "good" : entry.state === "failed" ? "bad" : "warn"}`}>
                         {entry.state}

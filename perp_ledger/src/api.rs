@@ -444,13 +444,40 @@ impl LedgerApi for LedgerApiService {
                 let order_id = order_id
                     .parse::<crate::types::OrderId>()
                     .map_err(|_| Status::invalid_argument("invalid order id"))?;
-                serde_json::json!(self.state_machine.conditional(order_id).await)
+                serde_json::json!(
+                    self.state_machine
+                        .conditional(order_id)
+                        .await
+                        .map(crate::types::ConditionalOrderView::from)
+                )
+            }
+            ["conditionals", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 256);
+                let rows: Vec<crate::types::ConditionalOrderView> = self
+                    .state_machine
+                    .conditionals(user, limit)
+                    .await
+                    .into_iter()
+                    .map(crate::types::ConditionalOrderView::from)
+                    .collect();
+                serde_json::json!(rows)
             }
             ["decision", decision_id] => {
                 let decision_id = decision_id
                     .parse::<crate::types::DecisionId>()
                     .map_err(|_| Status::invalid_argument("invalid decision id"))?;
-                serde_json::json!(self.state_machine.decision(decision_id).await)
+                serde_json::json!(
+                    self.state_machine
+                        .decision(decision_id)
+                        .await
+                        .map(crate::types::DecisionRecordView::from)
+                )
             }
             ["triggerable", instrument, mark, limit] => {
                 let instrument = instrument
@@ -463,11 +490,14 @@ impl LedgerApi for LedgerApiService {
                     .parse::<usize>()
                     .map_err(|_| Status::invalid_argument("invalid limit"))?
                     .clamp(1, 4096);
-                serde_json::json!(
-                    self.state_machine
-                        .triggerable(instrument, mark, None, limit)
-                        .await
-                )
+                let rows: Vec<crate::types::ConditionalOrderView> = self
+                    .state_machine
+                    .triggerable(instrument, mark, None, limit)
+                    .await
+                    .into_iter()
+                    .map(crate::types::ConditionalOrderView::from)
+                    .collect();
+                serde_json::json!(rows)
             }
             ["triggerable", instrument, mark, cursor, limit] => {
                 let instrument = instrument
@@ -483,11 +513,14 @@ impl LedgerApi for LedgerApiService {
                     .parse::<usize>()
                     .map_err(|_| Status::invalid_argument("invalid limit"))?
                     .clamp(1, 4096);
-                serde_json::json!(
-                    self.state_machine
-                        .triggerable(instrument, mark, Some(cursor), limit)
-                        .await
-                )
+                let rows: Vec<crate::types::ConditionalOrderView> = self
+                    .state_machine
+                    .triggerable(instrument, mark, Some(cursor), limit)
+                    .await
+                    .into_iter()
+                    .map(crate::types::ConditionalOrderView::from)
+                    .collect();
+                serde_json::json!(rows)
             }
             ["target", target] => {
                 let target = target

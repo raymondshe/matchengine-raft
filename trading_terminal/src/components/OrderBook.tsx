@@ -10,6 +10,7 @@
 // Each row paints its cumulative depth bar from the right, summed from the
 // spread outward, and clicking a level fills the ticket price.
 
+import { useMemo, useState } from "react";
 import type { BookView, Bbo } from "../lib/book";
 
 interface Props {
@@ -18,6 +19,8 @@ interface Props {
   note: string;
   quoteAsset: string;
   baseAsset: string;
+  /** Exchange tick size; drives the Binance-style price aggregation menu. */
+  tick?: string;
   lastTrade: { price: string; side: "BUY" | "SELL" | null } | null;
   onPrice: (price: string) => void;
 }
@@ -38,6 +41,27 @@ interface Row {
  * feed sends both sides best-price-first, so one pass suffices; the caller
  * reverses the ask rows for display.
  */
+function decimalsOf(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const text = value.toFixed(12).replace(/0+$/, "");
+  const dot = text.indexOf(".");
+  return dot < 0 ? 0 : text.length - dot - 1;
+}
+
+/** Group levels into fixed price buckets, preserving best-price-first order. */
+function aggregate(levels: [string, string][], bucket: number): [string, string][] {
+  if (!Number.isFinite(bucket) || bucket <= 0) return levels;
+  const decimals = decimalsOf(bucket);
+  const grouped = new Map<string, number>();
+  for (const [price, size] of levels) {
+    const value = Number(price);
+    if (!Number.isFinite(value)) continue;
+    const key = (Math.floor(value / bucket + 1e-9) * bucket).toFixed(decimals);
+    grouped.set(key, (grouped.get(key) ?? 0) + (Number(size) || 0));
+  }
+  return [...grouped].map(([price, size]) => [price, String(size)]);
+}
+
 function withCumulative(levels: [string, string][]): Row[] {
   let running = 0;
   return levels.map(([price, size]) => {
@@ -46,12 +70,37 @@ function withCumulative(levels: [string, string][]): Row[] {
   });
 }
 
-export function OrderBook({ book, bbo, note, quoteAsset, baseAsset, lastTrade, onPrice }: Props) {
+export function OrderBook({
+  book,
+  bbo,
+  note,
+  quoteAsset,
+  baseAsset,
+  tick,
+  lastTrade,
+  onPrice,
+}: Props) {
+  const tickValue = Number(tick ?? 0);
+  const precisionOptions = useMemo(() => {
+    const base = Number.isFinite(tickValue) && tickValue > 0 ? tickValue : 0;
+    if (base <= 0) return [] as { value: number; label: string }[];
+    const values = [1, 10, 100, 1000]
+      .map((factor) => Number((base * factor).toPrecision(12)))
+      .filter((value, index, list) => list.indexOf(value) === index);
+    return values.map((value) => ({ value, label: value.toFixed(decimalsOf(value)) }));
+  }, [tickValue]);
+  const [bucket, setBucket] = useState(() => precisionOptions[0]?.value ?? 0);
+  const effectiveBucket = precisionOptions.some((option) => option.value === bucket)
+    ? bucket
+    : precisionOptions[0]?.value ?? 0;
+  const asksRaw = aggregate(book.asks, effectiveBucket);
+  const bidsRaw = aggregate(book.bids, effectiveBucket);
+
   // Display order: worst ask at the top, best ask nearest the spread.
-  const askRows = withCumulative(book.asks);
+  const askRows = withCumulative(asksRaw);
   const asks = [...askRows].reverse();
   // Display order: best bid nearest the spread, worst at the bottom.
-  const bids = withCumulative(book.bids);
+  const bids = withCumulative(bidsRaw);
 
   const spread = bbo.bid !== null && bbo.ask !== null ? Number(bbo.ask) - Number(bbo.bid) : null;
   const maxCumulative = Math.max(bids.at(-1)?.cumulative ?? 0, askRows.at(-1)?.cumulative ?? 0, 0);
@@ -97,9 +146,27 @@ export function OrderBook({ book, bbo, note, quoteAsset, baseAsset, lastTrade, o
     <div className="panel book-panel">
       <div className="panel-head">
         <h2>Order book</h2>
-        <span className={`badge ${book.stale ? "warn" : book.source ? "good" : "neutral"}`}>
-          {book.stale ? "stale" : book.source ?? "no data"}
-        </span>
+        <div className="book-tools">
+          {precisionOptions.length ? (
+            <label className="book-precision">
+              <span className="muted small">Precision</span>
+              <select
+                value={effectiveBucket}
+                onChange={(event) => setBucket(Number(event.target.value))}
+                aria-label="Price precision"
+              >
+                {precisionOptions.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <span className={`badge ${book.stale ? "warn" : book.source ? "good" : "neutral"}`}>
+            {book.stale ? "stale" : book.source ?? "no data"}
+          </span>
+        </div>
       </div>
       <div className="book-head">
         <span className="num">Price ({quoteAsset})</span>

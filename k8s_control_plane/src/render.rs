@@ -1455,6 +1455,7 @@ fn market_data_config(ctx: &MarketDataCtx<'_>) -> Value {
         "feedGroups": groups,
         "transport": ctx.service.spec.transport,
         "websocket": ctx.service.spec.websocket,
+        "markSources": ctx.service.spec.mark_sources,
         "paused": ctx.service.spec.paused,
     })
 }
@@ -1522,6 +1523,17 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
             entry.symbol.spec.base.code,
             entry.symbol.spec.quote.code
         )));
+    }
+    for mark in &ctx.service.spec.mark_sources {
+        args.push(json!("--mark-url"));
+        args.push(json!(format!(
+            "{}:{}:{}",
+            mark.symbol, mark.instrument, mark.url
+        )));
+    }
+    if let Some(mark) = ctx.service.spec.mark_sources.first() {
+        args.push(json!("--mark-poll-ms"));
+        args.push(json!(mark.poll_ms.to_string()));
     }
     match ctx.service.spec.transport.mode {
         MarketDataTransportMode::Multicast => {
@@ -1934,6 +1946,28 @@ fn market_data_hpa(ctx: &MarketDataCtx<'_>) -> Value {
     })
 }
 
+/// Ports used by configured mark sources, defaulting to HTTP(S) ports.
+fn mark_source_ports(sources: &[crate::model::MarketDataMarkSource]) -> Vec<u16> {
+    let mut ports = std::collections::BTreeSet::new();
+    for source in sources {
+        let after_scheme = source
+            .url
+            .split_once("://")
+            .map_or(source.url.as_str(), |(_, rest)| rest);
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let port = authority
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .unwrap_or(if source.url.starts_with("https://") {
+                443
+            } else {
+                80
+            });
+        ports.insert(port);
+    }
+    ports.into_iter().collect()
+}
+
 fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
     let ws = &ctx.service.spec.websocket;
     let transport = &ctx.service.spec.transport;
@@ -2002,6 +2036,19 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
             }));
         }
         MarketDataTransportMode::Bridge => {}
+    }
+    if !ctx.service.spec.mark_sources.is_empty() {
+        // The mark service is internal; scope egress to its pod label and the
+        // ports parsed from the configured URLs instead of opening a
+        // namespace-wide rule.
+        let ports: Vec<Value> = mark_source_ports(&ctx.service.spec.mark_sources)
+            .into_iter()
+            .map(|port| json!({ "protocol": "TCP", "port": port }))
+            .collect();
+        egress.push(json!({
+            "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-mark" } } }],
+            "ports": ports,
+        }));
     }
     if ctx.service.spec.history.is_some() {
         // taosAdapter is internal only: admit the market-data pods to 6041
@@ -2256,6 +2303,59 @@ pub fn render_market_data_service(
             channel,
             nats_subject_prefix: nats_prefix,
         });
+    }
+    let mut mark_symbols = std::collections::BTreeSet::new();
+    let mut mark_poll_ms = None;
+    for mark in &service.spec.mark_sources {
+        if !symbols.iter().any(|entry| entry.symbol.name == mark.symbol) {
+            return Err(market_data_error(
+                "market_data_mark_symbol",
+                name,
+                format!(
+                    "mark source {} is not an active symbol of this service",
+                    mark.symbol
+                ),
+            ));
+        }
+        if !mark_symbols.insert(mark.symbol.clone()) {
+            return Err(market_data_error(
+                "market_data_mark_symbol",
+                name,
+                format!("duplicate mark source for {}", mark.symbol),
+            ));
+        }
+        if mark.instrument == 0 {
+            return Err(market_data_error(
+                "market_data_mark",
+                name,
+                format!("mark source {} needs a positive instrument", mark.symbol),
+            ));
+        }
+        let url = mark.url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(market_data_error(
+                "market_data_mark",
+                name,
+                format!("mark source {} needs an http(s) URL", mark.symbol),
+            ));
+        }
+        if !(100..=60_000).contains(&mark.poll_ms) {
+            return Err(market_data_error(
+                "market_data_mark",
+                name,
+                format!("mark source {} pollMs must be 100..=60000", mark.symbol),
+            ));
+        }
+        if let Some(previous) = mark_poll_ms
+            && previous != mark.poll_ms
+        {
+            return Err(market_data_error(
+                "market_data_mark",
+                name,
+                "all mark sources must use the same pollMs (one --mark-poll-ms arg)",
+            ));
+        }
+        mark_poll_ms = Some(mark.poll_ms);
     }
     let namespace = namespace
         .map(str::to_string)
@@ -5691,6 +5791,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: MarketDataServiceSpec {
                 history: None,
+                mark_sources: Vec::new(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {
@@ -5735,6 +5836,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: MarketDataServiceSpec {
                 history: None,
+                mark_sources: Vec::new(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {
@@ -6240,6 +6342,7 @@ mod tests {
                 namespace: "match-eu-1".to_string(),
                 spec: MarketDataServiceSpec {
                     history: None,
+                    mark_sources: Vec::new(),
                     cell: "eu-1".to_string(),
                     symbols: Vec::new(),
                     feed_groups: vec![MarketDataFeedGroup {
@@ -6778,6 +6881,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: MarketDataServiceSpec {
                 history: None,
+                mark_sources: Vec::new(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![
@@ -6883,6 +6987,83 @@ mod tests {
         assert_eq!(
             ingress["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"],
             "global-marketdata"
+        );
+    }
+
+    #[test]
+    fn market_data_service_renders_perp_mark_sources() {
+        let mut catalog = demo_catalog();
+        let mut service = demo_market_data(&mut catalog, "fx-mark");
+        service.spec.mark_sources = vec![crate::model::MarketDataMarkSource {
+            symbol: "btcusdt".to_string(),
+            instrument: 1,
+            url: "http://perp-mark.match-eu-1.svc.cluster.local:7300".to_string(),
+            poll_ms: 1_000,
+        }];
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let objects = render_market_data_service(&catalog, "fx-mark", None).unwrap();
+        let deployment = object(&objects, "Deployment");
+        let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--mark-url"
+                    && pair[1] == "btcusdt:1:http://perp-mark.match-eu-1.svc.cluster.local:7300"
+            }),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--mark-poll-ms" && pair[1] == "1000"),
+            "{args:?}"
+        );
+        let config: Value = serde_json::from_str(
+            object(&objects, "ConfigMap")["data"]["marketdata.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["markSources"][0]["symbol"], "btcusdt");
+        let policy = object(&objects, "NetworkPolicy");
+        let mark_port = policy["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["ports"].as_array().is_some_and(|ports| {
+                    ports.iter().any(|port| port["port"].as_u64() == Some(7300))
+                })
+            });
+        assert!(mark_port, "{policy}");
+    }
+
+    #[test]
+    fn market_data_service_rejects_a_mark_source_outside_the_service() {
+        let mut catalog = demo_catalog();
+        let mut service = demo_market_data(&mut catalog, "fx-mark");
+        service.spec.mark_sources = vec![crate::model::MarketDataMarkSource {
+            symbol: "btcusdt-perp".to_string(),
+            instrument: 1,
+            url: "http://perp-mark:7300".to_string(),
+            poll_ms: 1_000,
+        }];
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let error = render_market_data_service(&catalog, "fx-mark", None).unwrap_err();
+        assert!(
+            error.code == "market_data_mark_symbol"
+                || error
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "market_data_mark_symbol"),
+            "{error:?}"
         );
     }
 
@@ -7115,6 +7296,7 @@ mod tests {
             namespace: "match-eu-1".to_string(),
             spec: MarketDataServiceSpec {
                 history: None,
+                mark_sources: Vec::new(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![

@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, StatusCode, header};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Extension, Json, Router};
 use http_body_util::{BodyExt, Full};
@@ -196,8 +196,91 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route("/api/v1/validate", get(validate))
         .route("/api/v1/bundles", post(upsert_bundle))
         .route("/api/v1/audit", get(audit))
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(Extension(console))
         .with_state(store)
+}
+
+/// Rejects browser cross-origin mutations. Non-browser clients without an
+/// `Origin`/`Sec-Fetch-Site` header keep working (curl, CLI, probes); a browser
+/// mutation must name the same host it was served from.
+fn origin_allowed(request: &Request) -> bool {
+    if let Some(site) = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        && site.eq_ignore_ascii_case("cross-site")
+    {
+        return false;
+    }
+    let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return true;
+    };
+    if origin == "null" {
+        return false;
+    }
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            request
+                .headers()
+                .get("x-forwarded-host")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(',').next())
+                .map(str::trim)
+        });
+    let Some(host) = host else {
+        return false;
+    };
+    let origin_host = origin
+        .split_once("://")
+        .map_or(origin, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or(origin);
+    origin_host.eq_ignore_ascii_case(host)
+}
+
+/// Adds baseline browser security headers and refuses cross-origin mutations.
+async fn security_headers(request: Request, next: axum::middleware::Next) -> Response {
+    let mutation = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if mutation && request.uri().path().starts_with("/api/") && !origin_allowed(&request) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "code": "cross_origin_mutation",
+                    "message": "cross-origin mutation refused",
+                }
+            })),
+        )
+            .into_response();
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
+    );
+    response
 }
 
 async fn health(State(store): State<Arc<Store>>) -> Json<Value> {
@@ -5022,5 +5105,38 @@ mod tests {
             detail["perpLedgerService"]["status"]["previousImage"],
             "matchengine-perp-ledger:mvp-v1"
         );
+    }
+
+    fn mutation_request(origin: &str, host: &str) -> Request<Body> {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/shards")
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn mutations_require_a_matching_origin_or_no_origin() {
+        assert!(origin_allowed(&mutation_request(
+            "http://console.example",
+            "console.example"
+        )));
+        assert!(!origin_allowed(&mutation_request(
+            "http://evil.example",
+            "console.example"
+        )));
+        assert!(!origin_allowed(&mutation_request(
+            "null",
+            "console.example"
+        )));
+        let cli = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/shards")
+            .header(header::HOST, "console.example")
+            .body(Body::empty())
+            .unwrap();
+        assert!(origin_allowed(&cli));
     }
 }

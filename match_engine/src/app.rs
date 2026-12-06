@@ -68,6 +68,11 @@ pub struct MatchEngineApp {
     /// Bounded in-flight admission for `/write` and `/write_batch`.
     pub admission: AdmissionControl,
 
+    /// Bounded in-flight admission for `/events` long-polls. A non-waiting
+    /// page never takes a slot, so normal cursors keep flowing when the
+    /// long-poll budget is exhausted.
+    pub event_wait_admission: AdmissionControl,
+
     /// Process-local gRPC transport counters (streams and snapshot transfers).
     pub transport: Arc<TransportMetrics>,
 

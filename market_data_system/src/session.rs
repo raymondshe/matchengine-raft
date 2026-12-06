@@ -1081,6 +1081,7 @@ fn wrap(key: &str, payload: &[u8]) -> Bytes {
 /// [`render_snapshot`] after the lock is released.
 enum SnapshotBatch {
     Resync(&'static str),
+    MarkPrice(crate::protocol::MarkPriceView),
     ResyncTrades(Vec<TradeRecord>),
     BookTicker {
         bbo: BboRecord,
@@ -1119,7 +1120,7 @@ fn snapshot_input(
     history_snapshot_bars: usize,
     include_trades: bool,
 ) -> SnapshotBatch {
-    if state.depth_stale && !matches!(kind, StreamKind::BookTicker) {
+    if state.depth_stale && !matches!(kind, StreamKind::BookTicker | StreamKind::MarkPrice) {
         if matches!(kind, StreamKind::Trade) && include_trades {
             return SnapshotBatch::ResyncTrades(state.recent_trades.iter().cloned().collect());
         }
@@ -1145,6 +1146,11 @@ fn snapshot_input(
             bids: state.depth.top(OrderSide::Buy, levels),
             asks: state.depth.top(OrderSide::Sell, levels),
         },
+        StreamKind::MarkPrice => state
+            .mark_price
+            .clone()
+            .map(SnapshotBatch::MarkPrice)
+            .unwrap_or(SnapshotBatch::Empty),
         StreamKind::Kline { interval_ms } => state
             .bar_history
             .get(&interval_ms)
@@ -1223,6 +1229,9 @@ fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
             &bids,
             &asks,
         )],
+        SnapshotBatch::MarkPrice(view) => {
+            vec![protocol::mark_price_payload(symbol, &view)]
+        }
         SnapshotBatch::Klines(bars) => bars
             .into_iter()
             .map(|snapshot| {

@@ -389,6 +389,54 @@ impl ConditionalState {
     }
 }
 
+/// JSON-safe view of a conditional order. Ledger IDs are 128-bit and can
+/// exceed the JSON number range, so the read API renders them as strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConditionalOrderView {
+    pub id: String,
+    pub client_key: String,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub side: String,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub leverage: u32,
+    pub reduce_only: bool,
+    pub trigger_kind: String,
+    pub trigger_price: Fixed,
+    pub trigger_source: String,
+    pub state: String,
+    pub decision_id: Option<String>,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+impl From<ConditionalOrder> for ConditionalOrderView {
+    fn from(order: ConditionalOrder) -> Self {
+        Self {
+            id: order.id.to_string(),
+            client_key: order.client_key.to_string(),
+            user: order.user,
+            instrument: order.instrument,
+            side: match order.side {
+                OrderSide::Buy => "buy".to_string(),
+                OrderSide::Sell => "sell".to_string(),
+            },
+            price: order.price,
+            volume: order.volume,
+            leverage: order.leverage,
+            reduce_only: order.reduce_only,
+            trigger_kind: order.trigger_kind.as_str().to_string(),
+            trigger_price: order.trigger_price,
+            trigger_source: order.trigger_source.as_str().to_string(),
+            state: order.state.as_str().to_string(),
+            decision_id: order.decision_id.map(|id| id.to_string()),
+            created_seq: order.created_seq,
+            updated_seq: order.updated_seq,
+        }
+    }
+}
+
 /// A durable mark-price TP/SL condition. The margin/fee hold is reserved at
 /// placement, so an accepted trigger cannot fail on collateral. The engine
 /// payload is supplied by the caller because only the gateway knows the full
@@ -417,6 +465,43 @@ pub struct ConditionalOrder {
     pub state: ConditionalState,
     pub created_seq: u64,
     pub updated_seq: u64,
+}
+
+/// JSON-safe view of a mark decision. The order id is a full-width u128 and
+/// is rendered as a string by the read API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRecordView {
+    pub decision_id: String,
+    pub order_id: String,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub trigger_kind: String,
+    pub trigger_price: Fixed,
+    pub position_seq: u64,
+    pub mark_epoch: u64,
+    pub mark: Fixed,
+    pub reason: String,
+    pub evidence: String,
+    pub created_seq: u64,
+}
+
+impl From<DecisionRecord> for DecisionRecordView {
+    fn from(record: DecisionRecord) -> Self {
+        Self {
+            decision_id: record.decision_id.to_string(),
+            order_id: record.order_id.to_string(),
+            user: record.user,
+            instrument: record.instrument,
+            trigger_kind: record.trigger_kind.as_str().to_string(),
+            trigger_price: record.trigger_price,
+            position_seq: record.position_seq,
+            mark_epoch: record.mark_epoch,
+            mark: record.mark,
+            reason: record.reason,
+            evidence: record.evidence,
+            created_seq: record.created_seq,
+        }
+    }
 }
 
 /// The durable audit record of a mark-based trigger decision. `apply` stores

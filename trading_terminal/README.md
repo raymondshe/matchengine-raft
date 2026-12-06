@@ -87,6 +87,20 @@ shows the selected pair plus the enforced pair while the ticket shows
 
 ### Perpetual mode
 
+A Binance-style contract strip above the chart consumes
+`<symbol>@markPrice@1s` from the market-data service and the 5-minute klines
+from `/md/klines`: **Mark Price**, **Index Price**, funding rate with a live
+countdown to `T`, **24h Change**, **24h High/Low**, **24h USDT volume** and
+replicated **Open Interest** (base × mark). The ticket adds the isolated
+account's **margin balance**, **maintenance margin** and **margin ratio**, and
+the order book has a tick-based **precision** selector. The chart draws a
+dashed `Mark` price line and offers `1s/1m/5m/15m/1H/4H/1D` intervals; the
+Positions tab shows symbol, size, entry, mark, uPnL, ROE, margin and
+liquidation price with a reduce-only **Close**. The values are public
+stream/history data; the terminal never calls the private `perp-mark` HTTP
+API. The strip appears only for a perpetual target.
+
+
 The market selector lists every market-data symbol and matches it to the order
 desk target with the same id. When that target's `product` is `perpetual`, the
 terminal switches to the isolated perp layout:
@@ -167,11 +181,11 @@ npm run build        # dist/
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v19 .
+docker build -t matchengine-trading-terminal:arm64-v40 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v19","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v40","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 
