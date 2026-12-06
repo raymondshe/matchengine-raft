@@ -498,7 +498,8 @@ must cover both open orders and the current position. This is decision **D10**.
   position makes duplicate proposals idempotent.
   Emit an **incremental** IOC/market reduce-only liquidation first (target maintenance + buffer);
   re-check after the fill and stop if healthy, escalating to full/backstop only if still
-  under-margined. This is the Deribit/Hyperliquid/dYdX pattern and reduces market impact.
+  under-margined. This is the Deribit/Hyperliquid/dYdX pattern and reduces market impact. See
+  §6.4.3 for the worker lifecycle, freshness contract, idempotency and failover details.
 - **Liquidation waterfall:** take over at the **bankruptcy price**; surplus goes to the insurance
   pool, a deficit is covered by the pool, and ADL (ranked by leveraged PnL) or a defined socialized
   loss is the last resort. **D8** fixes partial vs full, the bankruptcy-price formula, the ADL
@@ -611,6 +612,136 @@ Apply rules:
 
 This is the rule that reconciles the two requirements: **mark ticks are not transactional, but
 risk decisions are.** The WAL cost is proportional to decisions/executions, not to mark ticks.
+
+#### 6.4.3 Liquidation worker: lifecycle, ownership and failure handling
+
+**Status.** This subsection is the target design for the risk worker. The perp ledger already
+maintains the per-instrument liquidation index and position risk data (#46d); the worker, the
+`StartLiquidation` decision log and the insurance/ADL execution path remain #46f and depend on
+D6 (stale-mark policy) and D8 (partial/full, bankruptcy and shortfall policy).
+
+**Responsibility boundary.** The liquidation worker is a **proposer**, not the position owner. It
+reads the live mark and a bounded page of ledger risk state, decides whether a position should be
+liquidated, and submits a replicated decision. The perp ledger remains the only authority for the
+position, margin, risk index, insurance pool and the resulting postings. The worker never keeps a
+second authoritative position table, never writes the engine directly, and never applies a mark to
+state outside a ledger command.
+
+**Inputs and freshness contract.**
+
+- The mark service publishes `{instrument, mark_epoch, mark, index, timestamp_ms, source_health}`.
+  The worker rejects a candidate when the mark is older than the configured maximum, when source
+  health/quorum is below the listing gate, or when the three references diverge beyond the D6
+  threshold. It never uses the last trade as a liquidation trigger.
+- The ledger exposes `GetLiquidatable(instrument, mark, cursor, limit)`, backed by the
+  per-instrument risk index: longs are candidates when `mark <= liquidation_price`, shorts when
+  `mark >= liquidation_price`. The index is bounded and lazily deleted, so a scan costs
+  `O(liquidatable + log n_instrument)` rather than scanning all 1M positions.
+- For each candidate the worker reads the current `PositionRisk`: signed size, entry price, isolated
+  margin, equity, unrealized PnL, maintenance margin, health, liquidation price, ADL rank,
+  `position_seq` and any reduce-only reservations. It also reads the instrument's risk limits,
+  maintenance-margin tiers, liquidation fee, price band, insurance pool and the cell's liquidation
+  budget.
+- The mark is an **observation**, not a ledger transaction. A scan may see a newer candidate than
+  the mark service or a position changed by a fill; the decision command carries the exact
+  `mark_epoch` and `position_seq` it used, and the ledger rejects it if either is stale.
+
+**Scan and prioritisation.**
+
+1. Take the current mark and a bounded page from each active instrument's risk index.
+2. Drop terminal/zero positions, positions already in an open liquidation decision, and candidates
+   whose reservation/order state means a reduce-only order is already closing the position.
+3. Recompute health from current `equity / maintenance_margin`; rank by lowest health first, then
+   by ADL rank and position age. Size/notional is a tie-breaker, not the primary ordering.
+4. Respect the per-cell budget: a maximum number of new decisions per tick, a maximum notional in
+   flight, and a maximum number of engine orders per interval. A mass-mark move must queue work,
+   not create an unbounded command burst.
+5. Skip the instrument entirely if its mark is stale/divergent or its market is in a close-only or
+   halt state. A stale mark must not silently move to the next instrument with an old price.
+
+**Decision and command lifecycle.**
+
+1. The worker builds a `LiquidationProposal` with `decision_id =
+   hash(instrument, position_seq, action, mark_epoch)`, target volume, target health, bankruptcy
+   price, reason and evidence. A re-decision after a partial fill uses the new `position_seq`, so it
+   gets a new id; retries of the same decision keep the same id.
+2. It submits `StartLiquidation { decision_id, position, position_seq, target_volume, mark_epoch,
+   mark, bankruptcy_price, evidence }` to the perp leader. `apply` checks the mark epoch, the
+   position sequence, the instrument risk limits, the price band/backstop and the decision's
+   deterministic id. A stale or duplicate decision is rejected/ignored; the worker re-reads and
+   either submits a new decision or stops.
+3. The ledger creates the decision record and its outbox record in the same apply. A crash after
+   the log append cannot lose the intended execution: the dispatcher's replicated claim/lease
+   resumes it, and the deterministic engine key prevents a second unconditional order.
+4. The dispatcher places an IOC/market **reduce-only** order with a deterministic
+   `liq:<decision_id>` key. The existing ordered fill path applies the fill to the position; the
+   decision record links the outbox, engine sequence and fill. The target command set also lists
+   `ApplyLiquidationFill`/`CompleteLiquidation` for explicit decision accounting; whichever form is
+   used, the fill, fees and clearing postings stay in the same perp Raft log.
+5. After every partial fill the worker re-reads health at the latest fresh mark. If the position is
+   above the target-health buffer it stops; otherwise it escalates to a full/backstop liquidation.
+   It never sends a blind full-size order after a partial fill.
+6. When the position is closed or the decision fails, `CompleteLiquidation` records the outcome
+   (`filled`, `partially_filled`, `rejected`, `no_liquidity`, `stale`, `insurance_used`, `adl`).
+   A failed/illiquid decision remains an auditable record rather than disappearing.
+
+**Partial-first sizing and the waterfall.** The first target is the smallest lot that restores
+health above maintenance plus a configurable buffer, capped by available depth, the per-cell
+budget, the price band and the instrument's maximum order size. The target volume is a policy
+input, not a fixed fraction of the position. Bankruptcy price is computed before the order; a
+surplus goes to the grouped insurance pool and a deficit is charged to that pool. If the pool cannot
+cover the deficit, the D8 ADL/socialized-loss fallback runs with its own `decision_id`. Liquidation
+fees are posted to the same grouped pool, never to a per-instrument silo. Partial-first is the
+default; a full liquidation is an escalation, not the first action.
+
+**Concurrency, idempotency and failover.**
+
+- One lease-elected worker owns a position/instrument shard. Do not run active-active writers for
+  the same shard. The lease may be Kubernetes-based or a ledger-issued lease; the replicated
+  `decision_id` plus `position_seq` is the final guard even if two workers briefly overlap.
+- A lease expiry or leader change does not move a position. The new worker re-reads the risk index
+  and current `position_seq`; the old worker's command is rejected if it is stale. The old decision
+  record stays as evidence.
+- A duplicate `StartLiquidation` is ignored by `decision_id`; a duplicate fill is deduped by
+  `(target, log_index, ordinal)`. A retry must reuse the same decision id, not mint a new one.
+- A crash after the decision append but before the engine write is recovered by the outbox
+  dispatcher. A crash after the engine write but before the fill is recovered by the ingestor's
+  cursor. A crash after a partial fill resumes from the new position sequence.
+- If the mark goes stale during a retry, the worker halts new decisions and follows D6 rather than
+  liquidating at the last trade or an arbitrarily old mark. If the engine is unreachable, the
+  decision stays pending with bounded backoff; an operator can move the market to close-only.
+
+**Backpressure, fairness and circuit breakers.**
+
+- A mark crash can make thousands of positions liquidatable at once. The worker applies a per-cell
+  decision budget, per-instrument fairness (round-robin between instruments rather than draining one
+  book), and a bounded in-flight order count. The budget is a risk control, not just a performance
+  knob.
+- A mass-liquidation circuit breaker stops new risk-increasing orders, preserves cancels and
+  reduce-only orders, and pages the on-call operator when queue age, insurance drawdown or
+  liquidation failure rate crosses a threshold.
+- The worker must not liquidate on a single-source mark, a stale mark, or a mark that diverges from
+  the index beyond the D6 threshold. Price bands apply to orders, not to the mark; a clamp must not
+  hide a real index move.
+- An in-flight liquidation order reserves the position size so a concurrent reduce-only order does
+  not over-close it; a fill rechecks the position sequence. A failed order releases its reservation
+  through the normal terminal-order path.
+
+**Observability and acceptance.** Emit per-instrument `liquidatable_positions`,
+`liquidation_decisions_total{result}`, `liquidation_queue_age_seconds`,
+`liquidation_time_to_first_fill_seconds`, `liquidation_partial_total`, `liquidation_full_total`,
+`liquidation_failed_total{reason}`, `insurance_pool_balance`, `adl_total` and
+`liquidation_budget_saturation`. Every decision record carries the mark, `mark_epoch`,
+`position_seq`, target volume,
+reason and evidence; raw mark ticks stay in market data, not the perp WAL. The acceptance drill
+must cover a stale mark, a worker/leader kill mid-decision, duplicate decisions, a partial fill
+followed by a crash, an engine leader change, no liquidity/price-band rejection, insurance
+depletion/ADL, and a mass crash with 10k–100k liquidatable positions. The replay must reproduce the
+same decision and clearing state hash without re-deriving the decision from a live mark.
+
+**Non-goals.** The worker does not own positions, does not run per-mark ticks through Raft, does not
+place untracked engine orders, and does not silently retry a stale decision under a new id. The
+ledger orders decisions and fills; the mark service supplies observations.
 
 ### 6.5 Consistency, ordering and sharding
 
@@ -1081,11 +1212,11 @@ The perp ledger is in-memory and deterministic:
 | **2. Instrument and target registry** | `InstrumentSpec`, `ConfigureInstrument`, `ConfigureTarget`, control-plane CRD/settings, BFF reads. | A perp target resolves to one instrument/spec; a bad/unknown target is rejected before Raft. |
 | **3. Collateral bridge** | Spot escrow account/transfer, perp credit/debit commands, idempotent `transfer_id`, worker, reconciliation report and alerts. | Spot→perp→spot round trips are exactly-once across restart; escrow equals perp liabilities; a stuck transfer alerts and blocks new risk. |
 | **4. Mark/index service** | Oracle sources, robust aggregation, three-reference median + deviation guard, 1–3 s live cadence, stale/deviation guards, sharded symbol loops; risk/trigger decisions carry the mark; optional coarse `SetMarkCheckpoint`. | The live mark is deterministic per epoch and blocks new risk on stale/divergence; normal placements/fills write zero mark bytes; only decisions + the optional checkpoint touch the WAL. |
-| **5. Position/margin core** | Positions, perp margin holds, PnL, cumulative funding index, **per-instrument** liquidation index, chunked funding sweeps, clearing/funding/insurance accounts, incremental aggregates, model tests. **Landed (#46d, snapshot/wire v2)**: hold→position margin, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate long/short price index, nearest-first liquidation candidates, OI/counts, grouped insurance registration and funding sweeps. | Deterministic replay reproduces the state hash; 1M-position memory/snapshot/restart passes within the published per-cell budget. **Measured**: 1M positions, 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk, 128 B/position. |
+| **5. Position/margin core** | Positions, perp margin holds, PnL, cumulative funding index, **per-instrument** liquidation index, chunked funding sweeps, clearing/funding/insurance accounts, incremental aggregates, model tests. **Landed (#46d, snapshot/wire v3)**: hold→position margin, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate long/short price index, nearest-first liquidation candidates, OI/counts, grouped insurance registration and funding sweeps. | Deterministic replay reproduces the state hash; 1M-position memory/snapshot/restart passes within the published per-cell budget. **Measured**: 1M positions, 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk, 128 B/position. |
 | **6. Perp order path** | `PlacePerpIntent`/cancel/amend, pre-trade margin, perp outbox/dispatcher, bind/reject, 202/status. **Landed**: place/cancel, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing, one ledger batch per page and rejected-cancel handling. Remaining: amend. | Place→rest/cancel and reject paths are idempotent across restart; perp margin is reserved/released exactly once. |
 | **7. Fill ingestion and position lifecycle** | Multi-target coalescing perp ingestor and dispatcher lanes, `ApplyPerpEvents` without marks, `TriggerPerpConditional` decision log, open/increase/reduce/close, fees, realized PnL, reduce-only reservation; D21 router/cross-cell protocol for the sharded step. **Landed**: `PerpIngestorSet`, repeated `--ingest` mappings, two-target/two-engine e2e and 1,000-target claim/bind/cursor evidence. Remaining: TP/SL decisions and D21. | Partial fills, flips, reduce-only races and duplicate pages settle correctly; 1,000 targets ingest without one process per symbol; cross-cell postings reconcile when sharding is enabled. |
 | **8. Funding** | Funding schedule, premium index, cumulative index, bounded/resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, API/UI. The sweep engine and funding-index accrual are landed in #46d; the schedule/premium producer remains #46f. | Longs/shorts pay correctly at the boundary; a 1M-position sweep completes in bounded chunks and resumes after a leader kill; funding is idempotent and zero-sum. |
-| **9. Liquidation and insurance** | Per-instrument risk index (landed in #46d), lease-guarded decision producer, prioritized/batched liquidation orders under a per-cell budget, **incremental partial-first** liquidation, `decision_id`/`position_seq` staleness and replay, bankruptcy-price accounting, grouped `InsurancePoolId` funds with new-listing seeding, ADL ranked by leveraged PnL, socialized-loss/backstop fallback. | A mass-mark-crash drill (10k–100k liquidatable positions) stays within the liquidation budget; queue age is bounded; the grouped insurance pool balances; a depletion drill has a defined outcome. |
+| **9. Liquidation and insurance** | Per-instrument risk index (landed in #46d), lease-guarded decision producer, prioritized/batched liquidation orders under a per-cell budget, **incremental partial-first** liquidation, `decision_id`/`position_seq` staleness and replay, bankruptcy-price accounting, grouped `InsurancePoolId` funds with new-listing seeding, ADL ranked by leveraged PnL, socialized-loss/backstop fallback. **See §6.4.3 for the worker lifecycle, freshness contract, idempotency and failover.** | A mass-mark-crash drill (10k–100k liquidatable positions) stays within the liquidation budget; queue age is bounded; the grouped insurance pool balances; a depletion drill has a defined outcome. |
 | **10. BFF/API/UI and market data** | Perp ticket, positions, margin, PnL, liquidation price, funding, risk, ADL rank, insurance-pool balance, TP/SL with explicit mark-vs-last trigger source, spot↔perp transfer; keyed/paged reads and incremental aggregates; mark/funding/liquidation/ADL streams; low-latency gateway path. | A user can transfer collateral, trade, monitor and close a perp position; private data is isolated; no read path clones the full position cell; public risk feeds match the industry contract. |
 | **11. Control plane and ops** | PerpLedgerService CRD/renderer/operator, oracle/bridge workloads, shard map/event router, images, rollout, metrics/alerts/runbooks, kill switch. | The lab cell deploys, rolls and recovers a perp market independently of the spot ledger; the supported symbol/cell ceiling is tested or documented. |
 | **12. Performance, chaos and compliance** | The scale-audit matrix plus the industry benchmark: 1M positions in one cell and in 10 user cells, 1,000–5,000 symbols, 100k fills/s, mark A/B (1 s batch vs off-ledger + decision-only mark + optional 60 s checkpoint), 1–3 s live mark, 1/2/4/8 h funding, incremental liquidation, grouped insurance/ADL, leader kills, bridge/oracle failure, retention; KYC/jurisdiction decisions. | Measured targets and WAL/memory/snapshot numbers are recorded; failover preserves positions/collateral; the one-cell decision (or the user-cell shard trigger) is evidence-based; the regulatory checklist is signed off. |
