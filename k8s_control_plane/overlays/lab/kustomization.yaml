@@ -14,4 +14,4 @@ images:
     newTag: operator-v135
   - name: matchengine-trading-terminal
     newName: matchengine-trading-terminal
-    newTag: arm64-v14
+    newTag: arm64-v19

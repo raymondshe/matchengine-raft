@@ -41,7 +41,7 @@ docker build --platform linux/arm64 \
 
 # Pure frontend terminal (own Vite build, no Rust).
 docker build --platform linux/arm64 -f trading_terminal/Dockerfile \
-  -t matchengine-trading-terminal:arm64-v15 trading_terminal
+  -t matchengine-trading-terminal:arm64-v19 trading_terminal
 ```
 
 ### 2. Namespaces, CRDs and desired state

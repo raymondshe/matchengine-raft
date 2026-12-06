@@ -159,6 +159,15 @@ reduce-only toggle, a ledger-backed collateral wallet (deposit/withdraw with
 transfer state) and a **Positions** tab. uPnL shows `—` until the #46c mark
 service supplies a checkpoint; margin/liquidation/realized fields are live.
 
+The header's **Trade / Wallet** switch opens the full Wallet page: spot and
+perp account cards, a spot ↔ perp deposit/withdraw form with `Max` and
+validation, the durable transfer history (time, direction, amount, state,
+reason) and open positions/all-target balances. It polls every configured
+target's `/demo/api/assets` plus the selected perpetual target's
+`/demo/api/wallet/transfers` and `/demo/api/perp/positions` every 3 s, so it
+also works while the Trade view is on a spot market. The OrbStack terminal is
+rolled to `matchengine-trading-terminal:arm64-v19`.
+
 ## Manual demo
 
 1. User `1` is in the ticket's **User ID** field.

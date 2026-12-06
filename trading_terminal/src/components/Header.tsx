@@ -6,7 +6,19 @@ function trim(value: number): string {
   return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export function Header({ isPerp, targets }: { isPerp: boolean; targets: DeskTarget[] }) {
+export type TerminalView = "trade" | "wallet";
+
+export function Header({
+  isPerp,
+  targets,
+  view,
+  onView,
+}: {
+  isPerp: boolean;
+  targets: DeskTarget[];
+  view: TerminalView;
+  onView: (view: TerminalView) => void;
+}) {
   const { symbols, symbol, setSymbol, status, connDetail, bbo, ready, frameCount, statusFrame, trades } =
     useMarketFeed();
 
@@ -27,37 +39,58 @@ export function Header({ isPerp, targets }: { isPerp: boolean; targets: DeskTarg
 
   const connLabel = status === "connected" ? "live" : status === "connecting" ? "connecting" : status;
   const connTone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
+  const isWallet = view === "wallet";
 
   return (
     <header className="terminal-header">
       <div className="brand">
         <span className="brand-mark">match</span>
         <span className="brand-rest">terminal</span>
-        <span className={`badge ${isPerp ? "perp" : ""}`}>{isPerp ? "PERP" : "SPOT"}</span>
+        <span className={`badge ${isWallet ? "wallet" : isPerp ? "perp" : ""}`}>
+          {isWallet ? "WALLET" : isPerp ? "PERP" : "SPOT"}
+        </span>
       </div>
-      <div className="terminal-switch" role="group" aria-label="Trading terminal">
+      <div className="terminal-switch page-switch" role="group" aria-label="Terminal page">
         <button
           type="button"
-          className={!isPerp ? "active" : ""}
-          disabled={spotSymbols.length === 0}
-          onClick={() => {
-            if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
-          }}
+          className={view === "trade" ? "active" : ""}
+          onClick={() => onView("trade")}
         >
-          Spot
+          Trade
         </button>
         <button
           type="button"
-          className={isPerp ? "active" : ""}
-          disabled={perpSymbols.length === 0}
-          onClick={() => {
-            if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
-          }}
+          className={view === "wallet" ? "active" : ""}
+          onClick={() => onView("wallet")}
         >
-          Perpetual
+          Wallet
         </button>
       </div>
-      <div className="pair-block">
+      {!isWallet ? (
+        <>
+          <div className="terminal-switch" role="group" aria-label="Trading terminal">
+            <button
+              type="button"
+              className={!isPerp ? "active" : ""}
+              disabled={spotSymbols.length === 0}
+              onClick={() => {
+                if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
+              }}
+            >
+              Spot
+            </button>
+            <button
+              type="button"
+              className={isPerp ? "active" : ""}
+              disabled={perpSymbols.length === 0}
+              onClick={() => {
+                if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
+              }}
+            >
+              Perpetual
+            </button>
+          </div>
+          <div className="pair-block">
         <select
           className="pair-select"
           value={symbol ?? ""}
@@ -83,9 +116,11 @@ export function Header({ isPerp, targets }: { isPerp: boolean; targets: DeskTarg
             </optgroup>
           ) : null}
         </select>
-        <div className="pair-meta muted">{info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}</div>
-      </div>
-      <div className="price-block">
+            <div className="pair-meta muted">
+              {info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}
+            </div>
+          </div>
+          <div className="price-block">
         <span className={`last-price ${lastTrade ? priceTone : ""}`}>{lastTrade ?? (mid ? trim(mid) : "—")}</span>
         <span className="price-caption muted">
           {lastTrade ? `last trade · ${quoteOf(info)}` : "no trade yet"}
@@ -104,22 +139,35 @@ export function Header({ isPerp, targets }: { isPerp: boolean; targets: DeskTarg
           <span className="stat-label">Spread</span>
           <span className="stat-value">{spread === null ? "—" : trim(spread)}</span>
         </div>
-        <div className="stat">
-          <span className="stat-label">Book seq</span>
-          <span className="stat-value">{statusFrame?.bookSequence ?? "—"}</span>
+            <div className="stat">
+              <span className="stat-label">Book seq</span>
+              <span className="stat-value">{statusFrame?.bookSequence ?? "—"}</span>
+            </div>
+          </div>
+        </>
+      ) : (
+        <div className="wallet-header-context">
+          <strong>Collateral wallet</strong>
+          <span className="muted small">spot escrow ↔ perpetual ledger</span>
         </div>
-      </div>
+      )}
       <div className="header-chips">
-        <span className={`chip ${connTone}`}>
-          <span className={`dot ${connTone}`} />
-          {connLabel}
-        </span>
-        <span className={`chip ${symbolReady ? "good" : "warn"}`}>
-          <span className={`dot ${symbolReady ? "good" : "warn"}`} />
-          feed {symbolReady ? "ready" : "waiting"}
-        </span>
-        <span className="chip neutral">{frameCount.toLocaleString()} frames</span>
-        {connDetail ? <span className="chip warn" title={connDetail}>detail</span> : null}
+        {!isWallet ? (
+          <>
+            <span className={`chip ${connTone}`}>
+              <span className={`dot ${connTone}`} />
+              {connLabel}
+            </span>
+            <span className={`chip ${symbolReady ? "good" : "warn"}`}>
+              <span className={`dot ${symbolReady ? "good" : "warn"}`} />
+              feed {symbolReady ? "ready" : "waiting"}
+            </span>
+            <span className="chip neutral">{frameCount.toLocaleString()} frames</span>
+            {connDetail ? <span className="chip warn" title={connDetail}>detail</span> : null}
+          </>
+        ) : (
+          <span className="chip neutral">demo · ledger-backed</span>
+        )}
       </div>
     </header>
   );

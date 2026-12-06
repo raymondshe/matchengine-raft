@@ -2,10 +2,12 @@ import { useCallback, useState } from "react";
 import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { Header } from "./components/Header";
+import type { TerminalView } from "./components/Header";
 import { OrderBook } from "./components/OrderBook";
 import { OrdersPanel } from "./components/OrdersPanel";
 import { Ticket } from "./components/Ticket";
 import { Trades } from "./components/Trades";
+import { WalletPage } from "./components/WalletPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 
@@ -18,6 +20,7 @@ export function App() {
   const [userId, setUserId] = useState(1);
   const desk = useDesk(feed.symbol, userId);
   const [pendingPrice, setPendingPrice] = useState<string | null>(null);
+  const [view, setView] = useState<TerminalView>("trade");
 
   const onPrice = useCallback((price: string) => setPendingPrice(price), []);
   const consumePrice = useCallback(() => setPendingPrice(null), []);
@@ -31,36 +34,49 @@ export function App() {
 
   return (
     <div className="terminal">
-      <Header isPerp={desk.isPerp} targets={desk.backends?.targets ?? []} />
+      <Header
+        isPerp={desk.isPerp}
+        targets={desk.backends?.targets ?? []}
+        view={view}
+        onView={setView}
+      />
       {desk.warning ? <div className="warning-banner">{desk.warning}</div> : null}
-      <main className="terminal-grid">
-        <section className="col market-column">
-          <OrderBook
-            book={feed.book}
-            bbo={feed.bbo}
-            note={feed.bookNote}
-            quoteAsset={config?.quote_asset.code ?? "quote"}
-            baseAsset={config?.base_asset.code ?? "base"}
-            lastTrade={lastTrade}
-            onPrice={onPrice}
-          />
-          <Trades trades={feed.trades} />
-        </section>
-        <section className="col center-column">
-          <Chart />
-          <OrdersPanel desk={desk} />
-        </section>
-        <section className="col ticket-column">
-          <AssetsPanel desk={desk} userId={userId} />
-          <Ticket
-            desk={desk}
-            userId={userId}
-            onUserId={setUserId}
-            pendingPrice={pendingPrice}
-            onConsumePrice={consumePrice}
-          />
-        </section>
-      </main>
+      {view === "wallet" ? (
+        <WalletPage
+          backends={desk.backends}
+          userId={userId}
+          onUserId={setUserId}
+        />
+      ) : (
+        <main className="terminal-grid">
+          <section className="col market-column">
+            <OrderBook
+              book={feed.book}
+              bbo={feed.bbo}
+              note={feed.bookNote}
+              quoteAsset={config?.quote_asset.code ?? "quote"}
+              baseAsset={config?.base_asset.code ?? "base"}
+              lastTrade={lastTrade}
+              onPrice={onPrice}
+            />
+            <Trades trades={feed.trades} />
+          </section>
+          <section className="col center-column">
+            <Chart />
+            <OrdersPanel desk={desk} />
+          </section>
+          <section className="col ticket-column">
+            <AssetsPanel desk={desk} userId={userId} />
+            <Ticket
+              desk={desk}
+              userId={userId}
+              onUserId={setUserId}
+              pendingPrice={pendingPrice}
+              onConsumePrice={consumePrice}
+            />
+          </section>
+        </main>
+      )}
       <footer className="terminal-footer">
         <span>matchengine terminal · demo</span>
         <span>
