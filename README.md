@@ -61,7 +61,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
 | 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
 | 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, a claim/lease dispatcher as the sole engine writer, coalesced `Submit` batching (one Raft entry per queued batch) and exact postcard wire format — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
-| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger foundation (instruments, USDT collateral, perp intents/outbox, mark checkpoints, snapshots), BFF target routing, and the dispatcher→engine→ingestor→position vertical slice are in place. Position/margin core, collateral bridge, funding/liquidation/ADL and the perp terminal flow are next. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
+| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger, BFF target routing and the dispatcher→engine→ingestor→position path are in place; the #46d margin/risk core and #46e lease/coalescing/multi-target hardening are landed. The collateral bridge, live mark service, funding/liquidation/ADL and perp UI remain. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
 ## 🚧 Next priority: perpetual markets
@@ -90,12 +90,12 @@ The foundation is already checked in:
 
 Still to build, in priority order:
 
-1. position/margin core: margin lifecycle, PnL, funding index and the per-instrument risk index;
+1. perp amend and the mark-based TP/SL decision log;
 2. spot↔perp collateral bridge worker with escrow reconciliation;
-3. index/mark service and funding/liquidation/insurance/ADL with the risk-decision log;
-4. perp ticket/positions/PnL/funding UI, public risk streams and the control-plane perp ledger CRD;
-5. multi-target coalescing and replicated outbox leases for 1,000-target fleets;
-6. the portfolio-margin decision (D19) and multi-symbol/scale evidence.
+3. live index/mark service, funding schedule and liquidation/insurance/ADL;
+4. perp ticket/positions/PnL/funding UI, public risk streams and the `PerpLedgerService` CRD;
+5. the sequence→cell router and multi-cell evidence for user-range sharding;
+6. the portfolio-margin decision (D19) and scale/compliance evidence.
 
 See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md) and
