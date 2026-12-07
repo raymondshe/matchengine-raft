@@ -608,6 +608,30 @@ pub fn bybit_quote(tickers: &Value, timestamp_ms: u64) -> Option<VenueQuote> {
     })
 }
 
+/// Parse a Gate.io USD-margined futures ticker and contract payload.
+///
+/// The ticker carries the index, best bid/ask, last and funding rate; the
+/// contract carries the next funding boundary in seconds. Gate is a useful
+/// fallback in labs where the other venues are only reachable through a proxy.
+pub fn gate_quote(ticker: &Value, contract: &Value, timestamp_ms: u64) -> Option<VenueQuote> {
+    let item = ticker.as_array()?.first()?;
+    let next_funding_ms = value_u64(contract, "funding_next_apply")
+        .map(|seconds| seconds.saturating_mul(1_000))
+        .unwrap_or(0);
+    Some(VenueQuote {
+        venue: "gate".to_string(),
+        index: value_fixed(item, "index_price")?,
+        bid: value_fixed(item, "highest_bid")?,
+        ask: value_fixed(item, "lowest_ask")?,
+        last: value_fixed(item, "last")?,
+        funding_rate: value_fixed(item, "funding_rate")
+            .or_else(|| value_fixed(item, "funding_rate_indicative"))
+            .unwrap_or(Fixed::ZERO),
+        next_funding_ms,
+        timestamp_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +778,36 @@ mod tests {
         assert!(view.healthy, "{view:?}");
         assert_eq!(view.sources.len(), 3);
         assert!(view.mark > view.index);
+    }
+
+    #[test]
+    fn gate_fixture_parses_to_a_quote() {
+        let now = 6_000_000;
+        let ticker = serde_json::json!([{
+            "last": "46140.6",
+            "funding_rate_indicative": "-0.0000428",
+            "index_price": "46161.24",
+            "contract": "BTC_USDT",
+            "funding_rate": "-0.0000428",
+            "mark_price": "46140.6",
+            "highest_bid": "46126.6",
+            "lowest_ask": "46126.7",
+            "cur_time": now
+        }]);
+        let contract = serde_json::json!({
+            "name": "BTC_USDT",
+            "funding_next_apply": 1_796_630_400u64,
+            "funding_interval": 28_800u64
+        });
+        let quote = gate_quote(&ticker, &contract, now).unwrap();
+        assert_eq!(quote.venue, "gate");
+        assert_eq!(quote.index, "46161.24".parse::<Fixed>().unwrap());
+        assert_eq!(quote.bid, "46126.6".parse::<Fixed>().unwrap());
+        assert_eq!(quote.ask, "46126.7".parse::<Fixed>().unwrap());
+        assert_eq!(quote.last, "46140.6".parse::<Fixed>().unwrap());
+        assert_eq!(quote.funding_rate, "-0.0000428".parse::<Fixed>().unwrap());
+        assert_eq!(quote.next_funding_ms, 1_796_630_400_000);
+        assert_eq!(quote.timestamp_ms, now);
     }
 
     #[test]

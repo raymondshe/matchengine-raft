@@ -161,7 +161,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v9
+  image: matchengine-perp-ledger:arm64-v11
   release:
     wireVersion: 7
     snapshotVersion: 6
@@ -217,11 +217,14 @@ spec:
   paused: false
 
 ---
-# Index/mark service and live mark-trigger worker (#46c). The lab uses the
-# deterministic mock at 60000 so the demo orders stay in-band; a production
-# deployment uses `--live` (Binance/OKX/Bybit) or a normalized source file.
-# Mark observations stay off-ledger: the worker writes only the optional coarse
-# `SetMarkCheckpoint` and mark-trigger decisions.
+# Index/mark service and live mark-trigger worker (#46c). This lab deployment
+# uses live Binance/OKX/Bybit + Gate.io quotes. The first three are reached
+# through the QuickQ host proxy relay at host.docker.internal:11003 (the Mac
+# proxy listens only on loopback; run `python3 scripts/quickq-relay.py 11003
+# 127.0.0.1 10903` on the host); Gate.io is fetched directly as a fallback.
+# Mark observations stay
+# off-ledger: the worker writes only the optional coarse `SetMarkCheckpoint`
+# and mark-trigger decisions.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -253,7 +256,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-mark
-          image: matchengine-perp-ledger:arm64-v9
+          image: matchengine-perp-ledger:arm64-v11
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -268,16 +271,11 @@ spec:
             - --checkpoint-ms
             - "60000"
             - --trigger
-            - --mock-index
-            - "60000"
-            - --mock-bid
-            - "59990"
-            - --mock-ask
-            - "60010"
-            - --mock-last
-            - "60000"
-            - --mock-funding
-            - "0.0001"
+            - --live
+            - --venues
+            - binance,okx,bybit,gate
+            - --proxy
+            - http://host.docker.internal:11003
           ports:
             - name: http
               containerPort: 7300
@@ -362,7 +360,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-funding
-          image: matchengine-perp-ledger:arm64-v9
+          image: matchengine-perp-ledger:arm64-v11
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -429,7 +427,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-liquidator
-          image: matchengine-perp-ledger:arm64-v9
+          image: matchengine-perp-ledger:arm64-v11
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:
@@ -445,6 +443,8 @@ spec:
             - "1.25"
             - --budget
             - "16"
+            - --retry-ms
+            - "60000"
           resources:
             requests:
               cpu: 10m
@@ -497,6 +497,20 @@ spec:
         - port: 53
           protocol: UDP
         - port: 53
+          protocol: TCP
+    # QuickQ host-proxy relay for Binance (loopback proxy bridged to the host).
+    - to:
+        - ipBlock:
+            cidr: 0.250.250.254/32
+      ports:
+        - port: 11003
+          protocol: TCP
+    # Direct Gate.io fallback (the other venues are reached through the relay).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - port: 443
           protocol: TCP
 
 # The shared orders OrderSystem (spot + this perp target) and the shared

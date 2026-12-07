@@ -12,6 +12,7 @@
 //!   --instrument 1 --target-health 1.25 --budget 32
 //! ```
 
+use std::collections::HashMap;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -51,6 +52,11 @@ struct Opt {
     /// New decisions submitted per scan (risk budget).
     #[arg(long, default_value_t = 32)]
     budget: usize,
+    /// Minimum delay before retrying a user/instrument whose liquidation did
+    /// not close the position (for example an IOC with no book liquidity).
+    /// `0` disables the backoff.
+    #[arg(long, default_value_t = 60_000)]
+    retry_ms: u64,
     /// Target health after a partial close (1.05–2.0).
     #[arg(long, default_value = "1.25")]
     target_health: String,
@@ -106,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         instruments.push(spec);
     }
 
+    let mut last_attempt: HashMap<(u32, u64), u64> = HashMap::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -117,6 +124,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         let now = now_ms();
+        if opt.retry_ms > 0 {
+            let horizon = opt.retry_ms.saturating_mul(4).max(60_000);
+            last_attempt.retain(|_, at| now.saturating_sub(*at) < horizon);
+        }
         for spec in &instruments {
             let view = match mark.view(spec.instrument_id).await {
                 Ok(Some(view)) => view,
@@ -168,6 +179,15 @@ async fn main() -> anyhow::Result<()> {
                     skipped += 1;
                     continue;
                 }
+                let key = (spec.instrument_id, risk.user);
+                if opt.retry_ms > 0
+                    && last_attempt
+                        .get(&key)
+                        .is_some_and(|last| now.saturating_sub(*last) < opt.retry_ms)
+                {
+                    skipped += 1;
+                    continue;
+                }
                 let Some(position) = client.position(risk.user, spec.instrument_id).await? else {
                     skipped += 1;
                     continue;
@@ -194,6 +214,11 @@ async fn main() -> anyhow::Result<()> {
                     );
                     submitted += 1;
                     continue;
+                }
+                if opt.retry_ms > 0 {
+                    // Record the attempt before the write so a transport error
+                    // cannot turn into a once-per-tick retry storm.
+                    last_attempt.insert(key, now);
                 }
                 match client
                     .start_liquidation(

@@ -18,7 +18,7 @@ engine events, so fills update positions. The core tracks isolated position
 margin, realized and unrealized PnL, liquidation prices, a per-instrument risk
 index, bounded funding sweeps and grouped insurance pools. `perp-bridge` moves
 USDT between the spot escrow and perp collateral with a replicated transfer
-table and reconciliation gate. `perp-mark` aggregates Binance/OKX/Bybit (or a
+table and reconciliation gate. `perp-mark` aggregates Binance/OKX/Bybit/Gate.io (or a
 normalized file/mock), publishes the three-reference mark, writes the optional
 coarse checkpoint and runs the mark-trigger loop. Next is liquidation/ADL; the
 BFF wallet transfer and positions panel are in the V1 MVP, while conditional
@@ -288,10 +288,16 @@ Index/mark service and live trigger worker:
 # mark-based TP/SL conditionals once per second.
 cargo run --bin perp-mark -- \
   --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
-  --live --min-sources 2 --interval-ms 1000 --checkpoint-ms 60000 --trigger
+  --live --venues binance,gate --min-sources 2 --interval-ms 1000 \
+  --checkpoint-ms 60000 --trigger
 
-# Lab mock at 60000; one-shot source probe without a ledger.
-cargo run --bin perp-mark -- --probe --live
+# One-shot source probe without a ledger. `--proxy` routes Binance/OKX/Bybit
+# through an HTTP proxy; Gate.io is always fetched directly.
+cargo run --bin perp-mark -- --probe --live --venues binance,gate \
+  --proxy http://127.0.0.1:10903
+
+# Deterministic lab mock (no --live).
+cargo run --bin perp-mark -- --probe
 ```
 
 A perp `OrderSystem` target sets

@@ -24,6 +24,16 @@ function countdown(target: number | undefined, now: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function displayPrice(value: string | undefined): string {
+  if (!value) return "—";
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return parsed.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
 function price(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "—";
   return value.toLocaleString(undefined, { maximumFractionDigits: 6 });
@@ -70,11 +80,15 @@ export function ContractStats({ openInterest }: { openInterest?: string | null }
     <div className="contract-strip" aria-label="Perpetual contract stats">
       <div className="contract-item contract-mark">
         <span className="contract-label">Mark Price</span>
-        <strong className="contract-value mark">{mark ? formatAmount(mark) : "—"}</strong>
+        <strong className="contract-value mark" title={mark ? formatAmount(mark) : undefined}>
+          {displayPrice(mark)}
+        </strong>
       </div>
       <div className="contract-item">
         <span className="contract-label">Index Price</span>
-        <strong className="contract-value">{index ? formatAmount(index) : "—"}</strong>
+        <strong className="contract-value" title={index ? formatAmount(index) : undefined}>
+          {displayPrice(index)}
+        </strong>
       </div>
       <div className="contract-item">
         <span className="contract-label">

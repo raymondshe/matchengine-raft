@@ -40,6 +40,7 @@ use matchengine_perp_ledger::mark::MockQuoteSpec;
 use matchengine_perp_ledger::mark::VenueQuote;
 use matchengine_perp_ledger::mark::binance_quote;
 use matchengine_perp_ledger::mark::bybit_quote;
+use matchengine_perp_ledger::mark::gate_quote;
 use matchengine_perp_ledger::mark::mock_quotes;
 use matchengine_perp_ledger::mark::okx_quote;
 use matchengine_perp_ledger::mark::parse_quotes;
@@ -115,6 +116,18 @@ struct Opt {
     /// Bybit linear symbol, e.g. `BTCUSDT`.
     #[arg(long, default_value = "BTCUSDT")]
     bybit_symbol: String,
+    /// Comma-separated live venues: `binance`, `okx`, `bybit` or `gate`.
+    #[arg(long, default_value = "binance,okx,bybit", value_delimiter = ',')]
+    venues: Vec<String>,
+    /// Gate.io REST base.
+    #[arg(long, default_value = "https://api.gateio.ws")]
+    gate_url: String,
+    /// Gate.io USD-margined contract, e.g. `BTC_USDT`.
+    #[arg(long, default_value = "BTC_USDT")]
+    gate_contract: String,
+    /// Optional HTTP proxy for live venue requests, e.g. a lab egress relay.
+    #[arg(long, env = "PERP_MARK_PROXY")]
+    proxy: Option<String>,
     /// Minimum independent sources for a healthy index.
     #[arg(long, default_value_t = 1)]
     min_sources: usize,
@@ -177,9 +190,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mock = MockConfig::parse(&opt)?;
-    let live = opt.live.then(|| LiveSources::new(&opt));
+    let live = opt
+        .live
+        .then(|| LiveSources::new(&opt))
+        .transpose()
+        .context("configure live mark sources")?;
     info!(
         live = live.is_some(),
+        venues = ?live.as_ref().map(LiveSources::venue_names),
+        proxy = ?opt.proxy,
         source_file = opt
             .source_file
             .as_ref()
@@ -316,7 +335,7 @@ async fn main() -> anyhow::Result<()> {
 async fn probe(opt: &Opt) -> anyhow::Result<()> {
     let now = now_ms();
     let quotes = if opt.live {
-        LiveSources::new(opt).quotes(now).await
+        LiveSources::new(opt)?.quotes(now).await
     } else if let Some(path) = &opt.source_file {
         load_quotes(path).map_err(anyhow::Error::msg)?
     } else {
@@ -355,11 +374,70 @@ async fn wait_for_instrument(
     }
 }
 
+/// Enabled live venues.
+#[derive(Debug, Clone, Copy)]
+struct LiveVenues {
+    binance: bool,
+    okx: bool,
+    bybit: bool,
+    gate: bool,
+}
+
+impl LiveVenues {
+    fn parse(values: &[String]) -> anyhow::Result<Self> {
+        let mut venues = Self {
+            binance: false,
+            okx: false,
+            bybit: false,
+            gate: false,
+        };
+        for value in values {
+            for name in value.split(',') {
+                match name.trim() {
+                    "" => {}
+                    "binance" => venues.binance = true,
+                    "okx" => venues.okx = true,
+                    "bybit" => venues.bybit = true,
+                    "gate" | "gateio" => venues.gate = true,
+                    other => anyhow::bail!(
+                        "unknown live venue {other:?}; expected binance, okx, bybit or gate"
+                    ),
+                }
+            }
+        }
+        anyhow::ensure!(
+            venues.binance || venues.okx || venues.bybit || venues.gate,
+            "at least one live venue is required"
+        );
+        Ok(venues)
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        let mut names = Vec::with_capacity(4);
+        if self.binance {
+            names.push("binance");
+        }
+        if self.okx {
+            names.push("okx");
+        }
+        if self.bybit {
+            names.push("bybit");
+        }
+        if self.gate {
+            names.push("gate");
+        }
+        names
+    }
+}
+
 /// Live multi-venue source adapters. One failed venue is omitted rather than
 /// failing the whole tick; the instrument's `min_sources` quorum then decides
-/// whether the mark is healthy.
+/// whether the mark is healthy. Binance/OKX/Bybit use the optional proxy;
+/// Gate is fetched directly so it still works when the proxy is unavailable.
 struct LiveSources {
     http: reqwest::Client,
+    direct_http: reqwest::Client,
+    venues: LiveVenues,
     binance_url: String,
     binance_symbol: String,
     okx_url: String,
@@ -367,16 +445,32 @@ struct LiveSources {
     okx_index: String,
     bybit_url: String,
     bybit_symbol: String,
+    gate_url: String,
+    gate_contract: String,
 }
 
 impl LiveSources {
-    fn new(opt: &Opt) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_millis(2_500))
-                .user_agent("matchengine-perp-mark/0.1")
-                .build()
-                .expect("mark HTTP client"),
+    fn new(opt: &Opt) -> anyhow::Result<Self> {
+        let venues = LiveVenues::parse(&opt.venues)?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .user_agent("matchengine-perp-mark/0.1");
+        if let Some(proxy) = &opt.proxy {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy)
+                    .with_context(|| format!("invalid live proxy {proxy:?}"))?,
+            );
+        }
+        let http = builder.build().context("build mark HTTP client")?;
+        let direct_http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(2_500))
+            .user_agent("matchengine-perp-mark/0.1")
+            .build()
+            .context("build direct mark HTTP client")?;
+        Ok(Self {
+            http,
+            direct_http,
+            venues,
             binance_url: opt.binance_url.trim_end_matches('/').to_string(),
             binance_symbol: opt.binance_symbol.clone(),
             okx_url: opt.okx_url.trim_end_matches('/').to_string(),
@@ -384,17 +478,59 @@ impl LiveSources {
             okx_index: opt.okx_index.clone(),
             bybit_url: opt.bybit_url.trim_end_matches('/').to_string(),
             bybit_symbol: opt.bybit_symbol.clone(),
-        }
+            gate_url: opt.gate_url.trim_end_matches('/').to_string(),
+            gate_contract: opt.gate_contract.clone(),
+        })
+    }
+
+    fn venue_names(&self) -> Vec<&'static str> {
+        self.venues.names()
     }
 
     async fn quotes(&self, now_ms: u64) -> Vec<VenueQuote> {
-        let (binance, okx, bybit) =
-            tokio::join!(self.binance(now_ms), self.okx(now_ms), self.bybit(now_ms),);
-        [binance, okx, bybit].into_iter().flatten().collect()
+        let (binance, okx, bybit, gate) = tokio::join!(
+            async {
+                if self.venues.binance {
+                    self.binance(now_ms).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if self.venues.okx {
+                    self.okx(now_ms).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if self.venues.bybit {
+                    self.bybit(now_ms).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if self.venues.gate {
+                    self.gate(now_ms).await
+                } else {
+                    None
+                }
+            },
+        );
+        [binance, okx, bybit, gate].into_iter().flatten().collect()
     }
 
     async fn get_json(&self, venue: &str, url: String) -> Option<Value> {
-        match self.http.get(&url).send().await {
+        Self::get_json_with(&self.http, venue, url).await
+    }
+
+    async fn get_json_direct(&self, venue: &str, url: String) -> Option<Value> {
+        Self::get_json_with(&self.direct_http, venue, url).await
+    }
+
+    async fn get_json_with(client: &reqwest::Client, venue: &str, url: String) -> Option<Value> {
+        match client.get(&url).send().await {
             Ok(response) if response.status().is_success() => {
                 match response.json::<Value>().await {
                     Ok(value) => Some(value),
@@ -491,6 +627,26 @@ impl LiveSources {
             )
             .await?;
         bybit_quote(&tickers, now_ms)
+    }
+
+    async fn gate(&self, now_ms: u64) -> Option<VenueQuote> {
+        let (tickers, contract) = tokio::join!(
+            self.get_json_direct(
+                "gate",
+                format!(
+                    "{}/api/v4/futures/usdt/tickers?contract={}",
+                    self.gate_url, self.gate_contract
+                ),
+            ),
+            self.get_json_direct(
+                "gate",
+                format!(
+                    "{}/api/v4/futures/usdt/contracts/{}",
+                    self.gate_url, self.gate_contract
+                ),
+            ),
+        );
+        gate_quote(&tickers?, &contract?, now_ms)
     }
 }
 

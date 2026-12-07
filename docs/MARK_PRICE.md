@@ -50,11 +50,18 @@ and consumers halt new risk.
 | Binance USD-M | `/fapi/v1/premiumIndex`, `/fapi/v1/ticker/bookTicker`, `/fapi/v1/ticker/price` | `indexPrice`, `bidPrice`/`askPrice`, `price`, `lastFundingRate`, `nextFundingTime` |
 | OKX | `/api/v5/public/mark-price`, `/api/v5/market/index-tickers`, `/api/v5/market/ticker`, `/api/v5/public/funding-rate` | `idxPx`, `bidPx`/`askPx`, `last`, `fundingRate`, `nextFundingTime` |
 | Bybit | `/v5/market/tickers?category=linear` | `indexPrice`, `bid1Price`/`ask1Price`, `lastPrice`, `fundingRate`, `nextFundingTime` |
+| Gate.io USD-M | `/api/v4/futures/usdt/tickers`, `/api/v4/futures/usdt/contracts/{contract}` | `index_price`, `highest_bid`/`lowest_ask`, `last`, `funding_rate`, `funding_next_apply` |
 
 OKX splits the swap instrument (`BTC-USDT-SWAP`, used for mark/ticker/funding) from the index
 instrument (`BTC-USDT`, used for `index-tickers`); both are flags on the binary. Payload decimals
 are parsed as `Fixed` (18-scale) from the source text. Binance JSON numbers are converted through
 their source text, never `f64`, so 18-digit funding values stay exact.
+
+Select venues with `--venues binance,okx,bybit,gate` (default `binance,okx,bybit`).
+`--proxy <http-url>` routes Binance/OKX/Bybit through an HTTP proxy; Gate.io always uses a direct
+client so it remains a fallback when the proxy is unavailable. This is useful in a lab where only
+the host browser has proxy access: the OrbStack manifest uses `--venues binance,gate` and
+`--proxy http://host.docker.internal:11003`.
 
 ## Worked example (deterministic)
 
@@ -182,15 +189,15 @@ Standalone live source:
 
 ```sh
 perp-mark --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
-  --live --min-sources 2 --interval-ms 1000 --checkpoint-ms 60000 \
-  --risk-ms 5000 --trigger
+  --live --venues binance,gate --min-sources 2 --interval-ms 1000 \
+  --checkpoint-ms 60000 --risk-ms 5000 --trigger
 ```
 
 One-shot probe (no ledger):
 
 ```sh
-perp-mark --probe --live --binance-symbol BTCUSDT --okx-inst BTC-USDT-SWAP \
-  --bybit-symbol BTCUSDT
+perp-mark --probe --live --venues binance,gate \
+  --binance-symbol BTCUSDT --okx-inst BTC-USDT-SWAP --bybit-symbol BTCUSDT
 ```
 
 Kubernetes: `k8s_control_plane/deploy/perp-btcusdt.yaml` adds the `perp-btcusdt-mark`

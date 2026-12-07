@@ -14,6 +14,7 @@ import {
   HistogramSeries,
   LineStyle,
   createChart,
+  type AutoscaleInfo,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
@@ -27,6 +28,7 @@ export function Chart() {
   const candlesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const markLineRef = useRef<IPriceLine | null>(null);
+  const markValueRef = useRef<number | null>(null);
   const { interval, subscribeBars, historyCount, historyError, markPrice } = useMarketFeed();
   const [hasBars, setHasBars] = useState(false);
 
@@ -73,6 +75,21 @@ export function Chart() {
       // the plot would sit on top of a flat one-trade candle.
       priceLineVisible: false,
       lastValueVisible: true,
+      // Price lines do not participate in autoscaling. Extend the candle
+      // range with the live mark so the perp mark line stays visible when the
+      // mark trades outside the current bar range.
+      autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+        const info = original();
+        const mark = markValueRef.current;
+        if (!info || info.priceRange === null || mark === null) return info;
+        return {
+          ...info,
+          priceRange: {
+            minValue: Math.min(info.priceRange.minValue, mark),
+            maxValue: Math.max(info.priceRange.maxValue, mark),
+          },
+        };
+      },
     });
     const volume = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
@@ -103,6 +120,9 @@ export function Chart() {
       markLineRef.current = null;
     }
     const price = Number(markPrice?.p ?? 0);
+    markValueRef.current = Number.isFinite(price) && price > 0 ? price : null;
+    const scale = chartRef.current?.priceScale("right");
+    if (scale?.options().autoScale) scale.applyOptions({ autoScale: true });
     if (!Number.isFinite(price) || price <= 0) return;
     markLineRef.current = candles.createPriceLine({
       price,
