@@ -4,6 +4,329 @@
 > `--manifest-path match_engine/Cargo.toml` from the repository root. Run the orchestration scripts
 > from the repository root; standalone projects have their own manifests.
 
+For a laptop-sized single-node demo that does not need Kubernetes, Docker, NATS or TDengine,
+start with the bare-metal section below. It runs one spot symbol and one perpetual symbol
+against single-voter ledgers and engines, includes spot/perpetual simulators and measured
+resource use, and the OrbStack recipe that follows is the full replicated/control-plane path.
+
+## Bare-metal single-node demo (no OrbStack)
+
+`scripts/demo-local-mvp.sh` runs the real spot and perpetual services on one host with the
+smallest useful topology: one engine process and one ledger process per product, one symbol
+each, no Raft peers and no Kubernetes. It is intended for UI walkthroughs, API experiments and
+fast functional checks; it is **not** a production or HA profile.
+
+**What it starts**
+
+| Component | Default address | Notes |
+|---|---|---|
+| Spot ledger | `127.0.0.1:27800` (Raft `27801`) | one voter, `--wal-sync false` |
+| Perp ledger | `127.0.0.1:27900` (Raft `27901`) | one voter, `--wal-sync false` |
+| Spot engine | `127.0.0.1:24901` (gRPC `25901`) | BTC/USDT spot, symbol 1 |
+| Perp engine | `127.0.0.1:24902` (gRPC `25902`) | BTC/USDT perp, symbol 2 |
+| Perp mark | `127.0.0.1:27950` | deterministic mock at 60000 |
+| Order BFF | `127.0.0.1:24900` | desk at `/demo/` |
+| Market data | `127.0.0.1:24980` | optional; both symbols |
+| Terminal | `127.0.0.1:24990` | optional Vite dev server |
+
+The script also starts the spot dispatcher/ingestor, perp dispatcher/ingestor, collateral bridge
+and the mark trigger worker. The perp funding and liquidator workers are off by default
+(`--risk-workers` enables them). Spot ledger target **11** carries the spot target; perp target
+**1**, instrument **1** and symbol **2** carry the perp target. Users **1** and **2** are seeded
+with **10 BTC** and **1,000,000 USDT** on the spot ledger.
+
+**Prerequisites**
+
+- Rust 1.89+ with `cargo` on `PATH`.
+- `curl`, `python3` and a POSIX shell.
+- Node/npm only if you use `--terminal` (run `npm install` once in `trading_terminal/`).
+- No Docker, OrbStack, Kubernetes, NATS or TDengine is required.
+- Ports 24900-24990, 25901-25902 and 27800-27950 must be free; the script refuses to start on a busy port.
+
+**Quick start**
+
+```sh
+./scripts/demo-local-mvp.sh
+```
+
+Open <http://127.0.0.1:24900/demo/>. The ticket's target selector has **BTC/USDT Spot** and
+**BTC/USDT Perp**. The script prints the exact URLs and log path when it is ready.
+
+**Smoke mode**
+
+```sh
+./scripts/demo-local-mvp.sh --smoke
+```
+
+This starts the stack, runs [`scripts/local-stack-smoke.py`](../scripts/local-stack-smoke.py),
+prints the steps and exits 0 on success. It covers:
+
+1. spot limit buy/sell fill, engine dispatch and both ledger balances;
+2. perp collateral bridge deposit;
+3. perp limit and market fills into long/short positions;
+4. one funding epoch settlement;
+5. a reduce-only close back to flat;
+6. a collateral withdrawal back to spot.
+
+`--smoke` skips market data and the terminal unless you add `--market-data` or `--terminal`.
+The smoke reads current balances rather than assuming a fresh seed, so it can also run with
+`--keep-data` after a stopped stack.
+
+The same checker can run against an already-running stack:
+
+```sh
+python3 scripts/local-stack-smoke.py \
+  --bff http://127.0.0.1:24900 \
+  --perp-cli ./perp_ledger/target/debug/perp-cli \
+  --perp-ledger 127.0.0.1:27900
+```
+
+**Lowest-resource profile**
+
+```sh
+./scripts/demo-local-mvp.sh --no-market-data
+```
+
+This runs two engines, two single-voter ledgers, four workers, the bridge, the mark service and
+the BFF — no feed service and no UI process. The ticket and `/demo/api/*` still work; only the
+WebSocket book/chart and the React terminal need market data. `--terminal` is off by default.
+See [Resource footprint](#resource-footprint-on-a-laptop) for measured RSS.
+
+**Release binaries**
+
+```sh
+./scripts/demo-local-mvp.sh --release
+```
+
+Release builds take longer to compile but use less CPU and memory at runtime. Debug builds are
+the default because they rebuild quickly during development.
+
+**Trading terminal**
+
+```sh
+./scripts/demo-local-mvp.sh --terminal
+# open http://127.0.0.1:24990/
+```
+
+The script waits for the BFF and for market data to report `/ready`, then starts Vite with
+`TERMINAL_MD_UPSTREAM` and `TERMINAL_DESK_UPSTREAM` pointed at this stack. It requires Node.js
+18+ (found on `PATH`, or in the Homebrew, volta, asdf or nvm locations) and does not run
+`npm install`; the dependencies must already exist. A missing Node or Vite dependency fails
+before the stack starts with the path to fix; if Vite exits later, the script prints the tail of
+`logs/terminal.log`. The terminal's `/md/info` lists `btcusdt` and `btcusdt-perp`, and the perp
+market carries the live mock mark. This bare-metal stack has no TDengine, so `/md/klines`
+returns 404; the terminal labels the chart `history 404` and derives bars from live trades
+instead, which is expected.
+
+### Spot and perpetual simulators
+
+Two lab clients keep both books and tapes moving without manual order entry. They use the same
+BFF → ledger → dispatcher → engine → ingestor path as the UI. Start the stack with
+`./scripts/demo-local-mvp.sh --terminal` if it is not already running, then run the simulators in
+separate terminals.
+
+Spot (fixed reference price; spot has no mark feed):
+
+```sh
+python3 scripts/spot-sim.py \
+  --bff http://127.0.0.1:24900 \
+  --target btcusdt --price 60000 \
+  --maker-user 1 --taker-user 2 \
+  --levels 6 --spread 10 --step 10 --size 0.001 --trade-every 3
+```
+
+Perpetual (the ladder follows the live mock mark; the taker opens, adds and reduces a position):
+
+```sh
+python3 scripts/perp-sim.py \
+  --bff http://127.0.0.1:24900 \
+  --mark-url http://127.0.0.1:24980/ready \
+  --symbol btcusdt-perp --target btcusdt-perp --spot-target btcusdt \
+  --levels 6 --spread 10 --step 10 --size 0.001 \
+  --max-position 0.006 --trade-every 3
+```
+
+Open <http://127.0.0.1:24990/> and choose **BTC/USDT Spot** or **BTC/USDT Perp**. The spot
+script alternates market buys and sells because spot cannot go short; the perp script cycles a
+long/short position and deposits collateral from spot when `--min-collateral` is not met. Both
+cancel the maker user's existing orders on their target at startup, so a restart resets the
+ladder. Preview either with `--dry-run --once`, or run a single trade with `--once`. Ctrl-C stops
+the simulator; the exchange keeps running.
+
+### Resource footprint on a laptop
+
+The demo is also the quickest way to see the runtime envelope. On an Apple-silicon macOS host
+with the debug build, market data, the terminal and both simulators running (2026-12-07):
+
+| Process group | Processes | RSS |
+| --- | ---: | ---: |
+| Rust engines, ledgers, BFF, market data and workers | 12 | ~257 MiB |
+| Spot + perpetual Python simulators | 2 | ~40 MiB |
+| Vite dev server + esbuild | 2 | ~130 MiB |
+
+RSS is summed per process within each group; shared library pages are counted in each process, so
+the real physical total is lower. `top` sampled the matching and ingestion processes at roughly 1–2% CPU each while the simulators
+traded every three seconds; the remaining services were near idle. The 12 Rust processes are the
+complete exchange path. There is no JVM, database or container runtime in this profile; the
+exchange is native binaries. The Vite process is development tooling only: the deployed terminal
+is static files behind nginx.
+
+Reproduce the snapshot:
+
+```sh
+# macOS
+ps -axo pid=,rss=,pcpu=,command= | \
+  grep -E 'matchengine-raft|matchengine-marketdata|ledger|perp-|vite.js|spot-sim|perp-sim' | \
+  grep -v grep
+top -l 2 -s 1 -n 20 -stats pid,command,cpu,mem
+
+# Linux
+top -b -n 2 -d 1 | tail -40
+```
+
+Build with `--release` for the smaller production-like profile. The same stack with market data
+and no terminal measured about **244 MiB** RSS in debug and about **153 MiB** in release. Treat
+these numbers as host- and workload-specific sanity checks, not an SLO.
+
+**Perp risk workers**
+
+```sh
+./scripts/demo-local-mvp.sh --risk-workers
+```
+
+Adds `perp-funding` (60 s interval, `--settle-on-start`) and `perp-liquidator` (1 s interval,
+16 decisions per page). They are optional because the smoke drives funding explicitly and the
+demo positions stay healthy at the 60000 mock. The mark worker is always started.
+
+**Liquidation auction and the 100k drill**
+
+`perp-liquidator` submits `StartLiquidationAuction`. When a position crosses its liquidation
+price, the ledger creates reduce-only engine ADL orders for profitable counterparties at the
+bankruptcy price, plus an insurance-vault backstop order for any residual, before the liquidation
+IOC. A matched auction settles at current equity without draining the insurance pool. Inspect the
+auction orders and the vault with:
+
+```sh
+./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 \
+  risk-orders --instrument 1 --limit 32
+./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 \
+  backstop --asset USDT
+./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 \
+  liquidations --instrument 1 --mark 45000
+```
+
+The liquidator cancels unfilled auction orders after `--risk-order-ttl-ms` (default 60000); tune
+`--risk-sweep-ms` for the local stack. To run the 100k-position mass-crash drill and enforce the
+published SLO:
+
+```sh
+cd perp_ledger
+cargo bench --bench positions                     # 100k positions, mixed by default
+PERP_MASS_LONG=1 cargo bench --bench positions    # 100k liquidations, no counterparties
+PERP_SLO_CHECK=1 cargo bench --bench positions -- --check
+```
+
+The published limits are decision p99 ≤ 20 µs and a 100k-position drain ≤ 2 s; override with
+`PERP_SLO_DECISION_P99_US` and `PERP_SLO_DRAIN_MS`.
+
+**Ports, data and logs**
+
+All listeners can be overridden with `LOCAL_*` environment variables; run
+`./scripts/demo-local-mvp.sh --help` for the full list. The data directory defaults to
+`/tmp/matchengine-local-mvp` and is deleted on every start unless `--keep-data` is passed. Logs
+are under `<data-dir>/logs/`. `--data-dir DIR` changes both.
+
+```sh
+LOCAL_BFF_ADDR=127.0.0.1:25900 \
+LOCAL_DATA_DIR=/tmp/matchengine-local-mvp-2 \
+  ./scripts/demo-local-mvp.sh
+```
+
+`--keep-data` reuses the ledgers and engines from the previous stop. It is useful for a manual
+UI session, but a changed symbol config, snapshot version or wire version needs a fresh data
+directory. The default (delete on start) avoids stale Raft membership and locked-symbol errors.
+
+**Manual spot flow**
+
+1. Open the desk, choose **BTC/USDT Spot**, user `1`, and place `Buy 0.1 BTC @ 60000` (GTC).
+2. Switch the user to `2` and place `Sell 0.1 BTC @ 60000`.
+3. The fills settle through the spot ledger; the wallet and
+   `GET /demo/api/assets?target=btcusdt&user_id=1` show the BTC/USDT movement.
+
+```sh
+# Place a spot buy; the response is 202 with an intent_id and status_url.
+curl -sS -X POST http://127.0.0.1:24900/demo/api/orders \
+  -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
+  -d '{"side":"Buy","user_id":1,"target":"btcusdt","type":"Limit","tif":"GTC",
+       "price":"60000","volume":"0.1","volume_unit":"base",
+       "client_order_id":"manual-spot-buy"}'
+
+# Poll the intent until it is open/filled.
+curl -sS 'http://127.0.0.1:24900/demo/api/orders/<intent_id>?target=btcusdt'
+
+# Ledger balances for the user.
+./ledger/target/debug/ledger-cli --addr 127.0.0.1:27800 account --user 1 --asset USDT
+```
+
+The spot target enforces ledger holds. Use base-volume orders and the configured
+`Received`/`Quote` fee policy; quote-volume spot orders and a `Base` fee policy are rejected by
+the intent path. The script configures BTC/USDT spot with `fee_asset_policy: received`.
+
+**Manual perpetual flow**
+
+1. Choose **BTC/USDT Perp** and use the wallet's collateral panel to deposit (for example 1000
+   USDT) from spot. Wait for the transfer state `complete`.
+2. Place `Buy 0.1 BTC @ 60000` with 10x leverage as user `1`, then `Sell 0.1 BTC @ 60000` as
+   user `2`. The positions tab shows the long and short.
+3. The mark header, funding countdown and risk cards come from the mock mark service. Use
+   **Reduce-only** on the opposite side to close; the positions return to flat.
+4. Withdraw part of the collateral and confirm the bridge transfer completes.
+
+```sh
+# Deposit spot USDT into perp collateral.
+curl -sS -X POST http://127.0.0.1:24900/demo/api/wallet/transfer \
+  -H 'Content-Type: application/json' -H 'X-Demo-Action: submit' \
+  -d '{"user_id":1,"target":"btcusdt-perp","direction":"deposit",
+       "amount":"1000","client_transfer_id":"manual-perp-deposit"}'
+
+# Positions and perp account.
+curl -sS 'http://127.0.0.1:24900/demo/api/perp/positions?target=btcusdt-perp&user_id=1'
+./perp_ledger/target/debug/perp-cli --perp-addr 127.0.0.1:27900 positions --user 1
+```
+
+Perp placements read the mark service before the ledger reservation. If the mark is not yet
+published, the BFF returns `503 perp_mark_unavailable`; wait for
+`GET http://127.0.0.1:27950/v1/mark/1` to report `healthy: true`.
+
+**Stopping and cleanup**
+
+Press `Ctrl-C` in the script's terminal. The trap stops every child process it started and the
+ports are released. If a previous run was force-killed, check for a listener on the configured
+port and stop that process before restarting:
+
+```sh
+lsof -nP -iTCP:24900 -sTCP:LISTEN
+```
+
+The script refuses to start when a port is occupied, so it will not silently attach to a stale
+stack.
+
+**What this profile deliberately does not cover**
+
+- **Durability and failover.** The ledgers use one voter with `--wal-sync false`; the engines
+  use `RAFT_WAL_FSYNC_MS=0`. A process kill can lose the WAL tail and there is no leader
+  election. Use the OrbStack/Kubernetes path for crash, partition and leader-kill drills.
+- **HA workers and control plane.** One dispatcher/ingestor per product, no Kubernetes Leases,
+  no HPAs, no `PerpLedgerService`, no CRDs and no operator rolls.
+- **Multi-symbol routing.** Spot and perp are separate engines and ledgers with one symbol
+  each. A second symbol needs another engine/ledger pair or the OrbStack deployment.
+- **Market infrastructure.** No NATS, Aeron, TDengine or historical bars. The optional
+  market-data service reads the engines' JSONL feeds; the perp mark is a deterministic mock.
+- **Production auth/TLS.** The listeners are plaintext and unauthenticated by design.
+
+Use this stack to verify a change quickly, then run the same flow through
+`./scripts/operator-acceptance.sh` and the OrbStack recipe for the replicated path.
+
 ## OrbStack: full system from scratch
 
 This recipe brings up all five projects on a fresh OrbStack Kubernetes cluster: four-voter engine

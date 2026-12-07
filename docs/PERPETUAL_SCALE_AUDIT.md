@@ -187,6 +187,12 @@ liquidation batching through the engine `Batch` path, a bounded outbox queue, an
 fallback (insurance/ADL) when the budget is exceeded. Test a mass-liquidation drill at 1M
 positions; measure queue depth, age and shortfall.
 
+**Update 2026-12-07:** the engine-order ADL/backstop auction and a 100,000-position drill are
+landed (`PERP_SLO_CHECK=1 cargo bench --bench positions -- --check`); the mixed drill accepts
+50,000 auction decisions plus 50,000 ADL orders in ~0.24 s (p99 ~12 µs) and the all-long drill
+accepts 100,000 decisions in ~0.25 s (p99 ~6 µs) on the development host. A 1M-position drill and
+the per-cell queue-age budget remain open.
+
 ### P1-4 — Multi-symbol ingestion, oracle and control-plane fan-out
 
 - The existing ingestor is one target per worker. A perp cell with 1,000 symbols needs 1,000
@@ -211,6 +217,14 @@ row snapshot. The spot ledger already has this problem (#41e/#43a). The perp led
 open-state retention, terminal-order retention (TTL/compaction), funding history in the
 projection/archive, and snapshot/tombstone migration from v1.
 
+**Update 2026-12-07:** terminal orders, conditionals and bridge transfers are capped at 100,000
+each; pruning drops client keys, engine-sequence bindings and outbox records/leases, and the
+highest pruned sequence is persisted as the snapshot v7 `terminal_watermark` (v6 snapshots load
+and prune on open). Seen-fill dedupe is a 262,144-event ring plus a cursor skip, and pending
+outbox records are indexed per target. The retention bench retains 100k orders and 262k fill keys
+from a 1M/1M fixture and encodes 11.4 MiB; a 100k pending page claims in ~24 µs. Closed positions
+and funding history still need a separate projection/retention policy.
+
 ### P1-6 — Per-user reads scan the whole cell
 
 **Draft:** positions are keyed `(user, instrument)` and orders by `OrderId`; `GetPositions(user)` and
@@ -223,6 +237,11 @@ single-instrument funding sweep scan all 1M positions, and a flat `(user, instru
 both per-user and per-instrument reads scan. Add a per-user open-order index and remove terminal
 entries. `GetPositions(user)` must cost O(positions for that user), and a funding chunk must cost
 O(positions in its key range), not O(cell).
+
+**Update 2026-12-07:** the per-user position side landed as a derived
+`BTreeSet<(user, instrument)>`; `positions_view` is now a range scan (10.5 ms → ~3 µs on the 1M
+fixture). The per-instrument funding index already existed. Per-user conditional/transfer indexes
+and the open-order index remain.
 
 ### P2-1 — One-cell vs sharding conclusion
 

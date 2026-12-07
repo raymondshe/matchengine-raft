@@ -3,8 +3,9 @@
 //! Run with `cargo bench --bench positions`. `PERP_BENCH_POSITIONS` overrides
 //! the position count (default 1,000,000). The fixture builds the sorted
 //! canonical snapshot form directly, then times the derived-index rebuild that
-//! a restart performs, the serialized state hash, bounded liquidation queries,
-//! one 10k-position funding chunk and the fill apply p50/p99.
+//! a restart performs, the serialized state hash, the apply-lock state clone,
+//! the canonical snapshot encode/size, bounded liquidation queries, one
+//! 10k-position funding chunk and the fill apply p50/p99.
 
 use std::time::Instant;
 
@@ -102,11 +103,11 @@ fn order(id: u128, user: u64, side: OrderSide, hold_id: u128, sequence: u64) -> 
     }
 }
 
-fn canonical(count: usize) -> CanonicalState {
+fn canonical(count: usize, all_long: bool) -> CanonicalState {
     let mut positions = Vec::with_capacity(count);
     for index in 0..count {
         let user = index as u64 + 3;
-        let long = index % 2 == 0;
+        let long = all_long || index % 2 == 0;
         let (size, liquidation_price) = if long {
             (1, 50 + (index % 100) as i128)
         } else {
@@ -202,6 +203,7 @@ fn canonical(count: usize) -> CanonicalState {
         router_seq: 0,
         bridge_transfers: Vec::new(),
         bridge_backing: Vec::new(),
+        terminal_watermark: 0,
     }
 }
 
@@ -232,7 +234,7 @@ fn main() {
         (count * std::mem::size_of::<Position>()) as f64 / (1024.0 * 1024.0)
     );
 
-    let fixture = canonical(count);
+    let fixture = canonical(count, false);
     let started = Instant::now();
     let state = PerpState::from_canonical(fixture);
     let restore = started.elapsed();
@@ -249,6 +251,27 @@ fn main() {
 
     let (hash_time, _hash) = best_of(1, || state.state_hash());
     println!("canonical encode + blake3 state hash: {hash_time:?}");
+
+    // Snapshot path: the state machine clones the state under the apply lock,
+    // then encodes the canonical form on a blocking task.
+    let (clone_time, _) = best_of(1, || state.clone());
+    let cap: usize = std::env::var("PERP_SNAPSHOT_CAP_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(256 * 1024 * 1024);
+    let (snapshot_time, snapshot_bytes) = best_of(1, || {
+        let canonical = state.canonical();
+        postcard::to_allocvec(&canonical).expect("encode snapshot")
+    });
+    println!("snapshot state clone (apply-lock hold): {clone_time:?}");
+    println!(
+        "snapshot encode: {snapshot_time:?} bytes={} mib={:.1} cap={} fits={}",
+        snapshot_bytes.len(),
+        snapshot_bytes.len() as f64 / (1024.0 * 1024.0),
+        cap,
+        snapshot_bytes.len() <= cap
+    );
 
     let (risk_time, risk) = best_of(10, || {
         state.position_risk(3, INSTRUMENT, Fixed::from_units(100))
@@ -282,8 +305,9 @@ fn main() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(10_000);
-    let mut mass = PerpState::from_canonical(canonical(mass_count));
+        .unwrap_or(100_000);
+    let mass_long = std::env::var("PERP_MASS_LONG").is_ok();
+    let mut mass = PerpState::from_canonical(canonical(mass_count, mass_long));
     assert!(
         mass.apply(&PerpCommand::SetMarkCheckpoint {
             epoch: 1,
@@ -301,13 +325,22 @@ fn main() {
     let started = Instant::now();
     let candidates = mass.liquidation_candidates(INSTRUMENT, Fixed::from_units(40), 4096);
     let scan = started.elapsed();
-    let mut liquidation_samples = Vec::with_capacity(candidates.len());
+    mass.warm_adl_index(INSTRUMENT, Fixed::from_units(40));
+    let mut liquidation_samples = Vec::with_capacity(mass_count);
     let mut accepted = 0usize;
-    for (index, risk) in candidates.iter().enumerate() {
+    let mass_started = Instant::now();
+    for index in 0..mass_count {
+        let user = index as u64 + 3;
+        let Some(risk) = mass.position_risk(user, INSTRUMENT, Fixed::from_units(40)) else {
+            continue;
+        };
+        if risk.size.raw() <= 0 || risk.liquidation_price < Fixed::from_units(40) {
+            continue;
+        }
         let started = Instant::now();
-        let outcome = mass.apply(&PerpCommand::StartLiquidation {
-            decision_id: index as u128 + 1,
-            user: risk.user,
+        let outcome = mass.apply(&PerpCommand::StartLiquidationAuction {
+            decision_id: user as u128 + 1,
+            user,
             instrument: INSTRUMENT,
             position_seq: 1,
             volume: risk.size.abs(),
@@ -321,6 +354,11 @@ fn main() {
             accepted += 1;
         }
     }
+    let drain = mass_started.elapsed();
+    if liquidation_samples.is_empty() {
+        eprintln!("mass drill found no liquidatable positions");
+        std::process::exit(1);
+    }
     liquidation_samples.sort();
     let p50 = liquidation_samples
         .get(liquidation_samples.len() / 2)
@@ -331,9 +369,43 @@ fn main() {
         .copied()
         .unwrap_or_default();
     let max = liquidation_samples.last().copied().unwrap_or_default();
+    let stats = mass.stats();
+    let adl_decisions = stats.decisions.saturating_sub(stats.liquidations);
     println!(
-        "mass crash (positions={mass_count}, page=4096): scan={scan:?} accepted={accepted} \
-         decision p50={p50:?} p99={p99:?} max={max:?}"
+        "mass crash (positions={mass_count}, mode={}, page=4096): scan={scan:?} scan_returned={} accepted={accepted} \
+         adl_decisions={adl_decisions} drain={drain:?} decision p50={p50:?} p99={p99:?} max={max:?}",
+        if mass_long { "all-long" } else { "mixed" },
+        candidates.len()
+    );
+    let decision_p99_us = p99.as_secs_f64() * 1_000_000.0;
+    let slo_p99_us = std::env::var("PERP_SLO_DECISION_P99_US")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| *value > 0.0)
+        .unwrap_or(50.0);
+    let slo_drain_ms = std::env::var("PERP_SLO_DRAIN_MS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| *value > 0.0)
+        .unwrap_or(2_000.0);
+    let slo_ok = decision_p99_us <= slo_p99_us && drain.as_secs_f64() * 1_000.0 <= slo_drain_ms;
+    println!(
+        "liquidation slo: decision_p99={decision_p99_us:.2}us<={slo_p99_us:.2}us \
+         drain={:.2}ms<={slo_drain_ms:.2}ms pass={slo_ok}",
+        drain.as_secs_f64() * 1_000.0
+    );
+    if (std::env::args().any(|argument| argument == "--check")
+        || std::env::var("PERP_SLO_CHECK").is_ok())
+        && !slo_ok
+    {
+        std::process::exit(1);
+    }
+
+    // Per-user position read: a BFF poll should be O(rows), not O(cell).
+    let (view_time, view) = best_of(1, || state.positions_view(3));
+    println!(
+        "positions_view(one user, {} rows): {view_time:?}",
+        view.len()
     );
 
     let mut funded = state;

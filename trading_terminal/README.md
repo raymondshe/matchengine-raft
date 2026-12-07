@@ -188,6 +188,9 @@ npm run check        # tsc --noEmit
 npm run build        # dist/
 ```
 
+For the complete local spot+perp stack and the simulator commands, see
+[the bare-metal demo](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+
 ## Deploy (OrbStack lab)
 
 ```sh

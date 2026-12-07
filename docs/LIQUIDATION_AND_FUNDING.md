@@ -1,7 +1,8 @@
 # Funding and liquidation MVP (#46f)
 
 This is the full workflow MVP for perpetual funding and mark-price liquidation. It verifies the
-architecture end to end:
+architecture end to end; the liquidation path now includes engine-order ADL and an insurance
+backstop auction at the bankruptcy price.
 
 ```text
 perp-mark ──live mark──► perp-funding ──Begin/Settle/EndFundingSweep──► perp ledger
@@ -87,6 +88,10 @@ short: bankruptcy = entry + (margin - accrued_funding) / q
 
 and creates one IOC limit order at the mark-relative band edge
 (`mark * (1 ± price_band_bps)`), reduce-only, with an order id in a reserved liquidation namespace.
+The order volume is capped at the position size minus open volume already promised to the user's
+own reduce-only orders on the closing side; when those orders already cover the whole position the
+decision is rejected with `decision_conflict` and the worker retries after they resolve. This keeps
+the liquidation IOC from overlapping a user close and tripping the reduce-only fill guard.
 The decision record and submit outbox record are written in the same apply. A second decision for a
 position with an active liquidation order conflicts; a duplicate decision id is idempotent; a
 stale mark/sequence is rejected so the worker re-reads.
@@ -111,48 +116,124 @@ rejects a reduce-only fill that would flip the position. TP and SL conditionals
 may coexist because the ledger re-checks the live position and the reserved
 volume when each one triggers.
 
-A liquidation fill is settled at the **bankruptcy price**, not the actual fill price:
+A liquidation fill is settled at the position's **current equity**, not the actual fill price and
+not a bankruptcy price frozen at decision time:
 
 ```text
-settlement_pnl = pnl(bankruptcy)
+settlement_pnl = -released_margin
 actual_pnl     = pnl(fill)
 delta          = actual_pnl - settlement_pnl - liquidation_fee
 ```
 
+At decision time current equity equals the recorded bankruptcy price. If funding (or another
+margin change) lands while the IOC is in flight, the fill uses the updated isolated margin, so the
+trader is never charged beyond it and the difference is carried by the waterfall. The decision
+record keeps its decision-time `trigger_price` (bankruptcy) for audit. The bounded decision log
+pins decisions whose order is still non-terminal, so a delayed liquidation fill always finds its
+settlement terms; only settled decisions are evicted.
+
 - `delta > 0`: the pool keeps the surplus (clearing pays the pool).
 - `delta < 0`: the deficit is absorbed in order by the grouped insurance pool, profitable positions
   ranked by leveraged PnL (ADL margin clawback), and a pro-rata socialized loss across open margins.
-  Every debit credits the clearing account; the unallocated remainder is bad debt recorded in the
-  decision evidence.
+  Every debit credits the clearing account; the unallocated remainder is bad debt returned by
+  `absorb_shortfall` (no account is credited for it).
 
-The user is left whole at bankruptcy (their released margin offsets the settlement loss, modulo
-accrued funding). A better-than-bankruptcy fill does not overpay the user; the surplus goes to the
+The trader is left whole at current equity (their released margin offsets the current-equity
+settlement loss). A better-than-equity fill does not overpay the user; the surplus goes to the
 pool. The pool can be seeded with `FundInsurance` (reserved transfer namespace) and accrues
 liquidation fees.
+
+### Engine-order ADL and the bankruptcy-price auction
+
+The MVP margin clawback is still the fallback, but the liquidator now submits
+`StartLiquidationAuction` (the client method `start_liquidation_auction`). The ledger builds a
+single-price auction around the liquidation IOC:
+
+1. It ranks profitable positions on the opposite side through a derived ADL index keyed by
+   `(instrument, position side)` and leveraged PnL (`adl_rank`), so a mass scan does not walk
+   every position for every decision. The index is updated incrementally on position/margin
+   changes; it rebuilds on load or when the checkpoint mark moves more than 1%.
+2. It creates one reduce-only engine order per selected counterparty at the **bankruptcy price**
+   and inserts them before the liquidation IOC in outbox order. The orders rest at the bankruptcy
+   price; the liquidation IOC crosses them. The counterparty realizes the bankruptcy-price profit,
+   not the mark profit, so its foregone profit absorbs the deficit. The trader settles at current
+   equity and the insurance pool is not charged. The ADL orders are visible in the user's order
+   list and carry an `Adl` decision record.
+3. If profitable ADL volume is insufficient, the grouped insurance pool funds a backstop order
+   owned by the reserved `BACKSTOP_USER` at the same bankruptcy price, capped by the pool
+   balance, the instrument maximum leverage and the immediate mark loss the vault would carry. The liquidation IOC crosses it and the vault holds the
+   residual position. `perp-cli backstop --asset USDT` (or the `backstop:<asset>` read key) shows
+   the vault account and positions.
+4. Unfilled auction orders are remaining risk orders. The liquidator sweeps them after
+   `--risk-order-ttl-ms` (default 60 s) through the `risk_orders` read and the existing
+   `CancelPerpIntent` path; the backstop hold returns to the grouped pool when canceled.
+
+The simple `StartLiquidation` command keeps the pre-auction behavior for compatibility and tests.
+If the auction is not used, or the auction orders cannot fill (for example the bankruptcy price is
+outside the allowed band), the existing waterfall still runs: insurance pool, ADL margin clawback
+for users without an active engine ADL order, then the pro-rata socialized loss. The ordinary
+dispatcher remains the sole engine writer for the liquidation IOC, ADL orders and the backstop;
+the auction adds no new writer process.
+
+The auction is consensus-affecting: perp wire and snapshot are **v8**. Upgrade every perp voter
+together (or stop the group) from v7, together with the dispatcher/ingestor/bridge/mark/
+funding/liquidator workers and the BFF client; v7 snapshots still load, but a mixed v7/v8 apply
+would produce different orders for the same `StartLiquidationAuction` entry.
 
 ## Evidence
 
 - `liquidation::tests` — partial sizing, full escalation, caps, decision ids.
 - `funding::tests` — 8 h/1 h normalization, mark/index basis, cap, negative rate, boundary.
 - `state::tests::liquidation_*` — decision idempotency/conflicts, stale mark/sequence, no-op on a
-  healthy position, bankruptcy settlement, insurance surplus/deficit, ADL depletion, funding
-  shortfall.
+  healthy position, long/short exact settlement, partial fills and cancel re-arm, fees, funding
+  between decision and fill, insurance surplus/deficit, ADL ordering, socialized loss and bad debt,
+  reduce-only reservation caps, and funding repricing the risk index.
+- `state::tests::{long_position_operations, short_position_operations, market_orders,
+  fees_are_charged, mark_conditionals}` — limit/market/TIF/post-only shape handling and the full
+  position lifecycle.
 - `perp_pipeline::liquidation_pipeline_closes_at_the_bankruptcy_waterfall` — live ledger + engine +
   dispatcher + ingestor: open a 10x long, settle one funding epoch, drop the mark to 89, liquidate,
   fill at the resting bid, and verify the closed position, the maker, the ADL clawback and a
   non-close-only target.
-- `cargo bench --bench positions` mass-crash drill: on 10,000 positions, `liquidation_candidates`
-  at a 40 mark took ~0.42 ms to return 4,096 candidates; 4,096 accepted `StartLiquidation`
-  decisions measured p50 ~0.33 µs / p99 ~0.71 µs (max ~0.36 ms) with the O(1) active-liquidation
-  index. The same run measured a 10,000-position funding chunk at ~3.0 ms and fill apply at
-  p50 0.75 µs / p99 0.96 µs.
+- `state::tests::{engine_adl_auction_pairs_a_profitable_counterparty_at_bankruptcy,
+  engine_adl_auction_pairs_a_profitable_long_for_a_short_liquidation}` — the auction creates a
+  reduce-only counterparty at the bankruptcy price, the fills leave both users flat, and the
+  insurance pool is untouched.
+- `state::tests::{backstop_auction_funds_the_insurance_vault_and_returns_a_cancel,
+  backstop_auction_fill_opens_the_vault_position}` — the pool funds the backstop hold, a cancel
+  returns it, and a fill opens the `BACKSTOP_USER` position with the expected margin.
+- `perp_pipeline::liquidation_auction_pairs_engine_adl_before_the_book` — live ledger + engine +
+  dispatcher + ingestor: the ADL buy at the bankruptcy price wins over a better-priced competing
+  bid, both positions close, and the target stays open.
+- `cargo bench --bench positions` mass-crash drill:
+  - `PERP_MASS_LONG=1` (100,000 liquidatable positions): 100,000 accepted auction decisions,
+    no ADL counterparties (all positions are on the liquidated side), 4096-candidate scan
+    ~0.79 ms, **drain ~254 ms**, decision p50 ~0.63 µs / p99 ~6.3 µs.
+  - mixed 100,000 positions (50,000 longs liquidated against 50,000 profitable shorts): 50,000
+    accepted liquidations + 50,000 engine ADL decisions, scan ~0.85 ms, **drain ~235-252 ms**,
+    decision p50 ~1.3-1.5 µs / p99 ~11-18 µs.
+  - The drill also fixed the decision-retention scan: a bounded rotation per push prevents an
+    O(open-decisions) walk when every decision is pinned by a live auction order.
+- **Latency SLO:** per-decision apply p99 **≤ 50 µs** and a 100k-position auction drain **≤ 2 s**
+  on the development host. Run `PERP_SLO_CHECK=1 cargo bench --bench positions -- --check` (or
+  `cargo bench --bench positions -- --check`) from `perp_ledger/` to enforce both. Override the
+  limits with `PERP_SLO_DECISION_P99_US` and `PERP_SLO_DRAIN_MS`; use `PERP_MASS_POSITIONS` for a
+  smaller drill. CI uses a looser 100 µs / 10 s regression ceiling because GitHub runners are
+  slower than the development host. The numbers are single-host measurements and exclude the
+  dispatcher/engine network time; the end-to-end pipeline test exercises that path separately. The
+  first auction decision after a restart or a >1% checkpoint move warms the derived ADL index in
+  O(positions); smaller mark ticks re-check live profitability without rebuilding. The drill warms
+  it before timing and reports the steady-state auction path.
+- The existing 10k-position drill remains available with `PERP_MASS_POSITIONS=10000`; the
+  reduction-only reservation, band-sweep and reduce-only concurrency tests are unchanged.
+
 - `state::tests::reduce_only_reservations_block_concurrent_over_close`,
   `reduce_only_fill_cannot_flip_the_position` and
   `mark_checkpoint_sweeps_out_of_band_risk_but_not_reduce_only_orders` cover the concurrency and
   band-sweep guards.
 - `scripts/demo-perp-mvp.sh` starts `perp-mark`, `perp-funding` and `perp-liquidator`; `MVP_SMOKE=1`
   settles a funding epoch after opening positions and still flattens them.
-- **OrbStack lab (2026-12-07):** the v9 perp ledger, v42 shared BFF, mark service, funding worker
+- **OrbStack lab (2026-12-07, pre-auction):** the v9 perp ledger, v42 shared BFF, mark service, funding worker
   and liquidator are deployed in `match-eu-1`. Funding settled epochs 1–5 on the live cell (4
   positions, index 1.25 → 6.125; the 54000-mark epoch settled 3). A liquidation drill rested a
   0.11 BTC bid at 52000 from user 111, lowered the mock mark from 60000 to 54000, and observed:
@@ -170,14 +251,14 @@ liquidation fees.
 
 ## Explicitly deferred
 
-These are recorded in `TODO.md` #46f rather than implemented in the MVP:
+These remain later policy slices (recorded under the #46 design gate and the #46f history):
 
-- engine-order ADL (the MVP ADL is a margin clawback), auctioned liquidation and a backstop vault;
 - cross-margin/portfolio shortfall, socialized-loss governance and insurance-fund governance;
-- the 100k mass-liquidation drill and a published liquidation latency SLO (the 10k drill is in the
-  positions bench);
 - dynamic premium-index/interest curves (the MVP uses the venue funding rate + instrument interest);
 - a leader-aware multi-voter perp client and per-cell liquidation budgets beyond the worker budget.
+
+Engine-order ADL, the bankruptcy-price backstop auction, the 100k drill and the latency SLO are
+implemented in the previous sections.
 
 ## Running it
 
@@ -189,12 +270,17 @@ perp-funding --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
   --instrument 1 --interval-ms 60000 --settle-on-start --rate 0.01
 
 perp-liquidator --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
-  --instrument 1 --target-health 1.25 --budget 16
+  --instrument 1 --target-health 1.25 --budget 16 \
+  --risk-order-ttl-ms 60000 --risk-sweep-ms 5000
 
 perp-cli --perp-addr 127.0.0.1:7200 funding --instrument 1
 perp-cli --perp-addr 127.0.0.1:7200 funding-settle --instrument 1 \
   --epoch 1001 --index 7.25
 perp-cli --perp-addr 127.0.0.1:7200 liquidations --instrument 1 --mark 58900
+perp-cli --perp-addr 127.0.0.1:7200 liquidate --decision-id 1 --user 7 \
+  --instrument 1 --position-seq 1 --volume 1 --mark-epoch 2 --mark 58900 --auction
+perp-cli --perp-addr 127.0.0.1:7200 risk-orders --instrument 1 --limit 256
+perp-cli --perp-addr 127.0.0.1:7200 backstop --asset USDT
 perp-cli --perp-addr 127.0.0.1:7200 insurance --pool 1
 perp-cli --perp-addr 127.0.0.1:7200 fund-insurance \
   --transfer-id 1 --pool 1 --asset USDT --amount 1000

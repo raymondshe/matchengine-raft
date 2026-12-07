@@ -7,12 +7,16 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use matchengine_perp_ledger::PerpLogStore;
+use matchengine_perp_ledger::PerpRaft;
 use matchengine_perp_ledger::PerpStateMachine;
 use matchengine_perp_ledger::api;
 use matchengine_perp_ledger::network::grpc::LedgerGrpcNetworkFactory;
-use matchengine_perp_ledger::network::grpc::spawn_server;
+use matchengine_perp_ledger::network::grpc::MAX_SNAPSHOT_BYTES;
+use matchengine_perp_ledger::network::grpc::spawn_server_with_snapshot_limit;
 use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver;
 use tracing::info;
+use tracing::warn;
 
 #[derive(Parser, Debug)]
 #[command(about = "Raft-replicated perpetual ledger")]
@@ -51,12 +55,60 @@ struct Opt {
     /// Snapshot after this many applied logs.
     #[arg(long, default_value_t = 100_000)]
     snapshot_logs: u64,
+    /// Ask Raft for a snapshot on this interval when new entries were applied.
+    /// 0 disables the timer; the log-count policy still applies.
+    #[arg(long, default_value_t = 30 * 60 * 1000)]
+    snapshot_interval_ms: u64,
+    /// Maximum received snapshot body in bytes. Raise it for a 1M-position
+    /// cell; the default is 256 MiB.
+    #[arg(long, default_value_t = MAX_SNAPSHOT_BYTES)]
+    max_snapshot_bytes: usize,
     /// Fsync the WAL on every append. The default keeps crash durability.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     wal_sync: bool,
     /// Fsync every N ms instead of every append. Omitted/0 keeps every-append.
     #[arg(long, env = "PERP_WAL_FSYNC_MS", conflicts_with = "wal_sync")]
     wal_fsync_ms: Option<u64>,
+}
+
+/// True when a new entry has been applied since the last snapshot. The timer
+/// uses this so an idle node does not rebuild the same snapshot every tick;
+/// this matters now that an idle dispatcher no longer writes claim entries.
+fn snapshot_is_due(last_applied: Option<u64>, snapshot: Option<u64>) -> bool {
+    last_applied.is_some_and(|applied| applied > snapshot.unwrap_or(0))
+}
+
+/// Mirrors the engine's periodic snapshot task. `interval == 0` disables the
+/// timer; the log-count policy still applies.
+fn spawn_snapshot_timer(raft: PerpRaft, interval: Duration) -> Option<tokio::task::JoinHandle<()>> {
+    if interval.is_zero() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let metrics = raft.metrics().borrow_watched().clone();
+            let last_applied = metrics.last_applied.map(|id| id.index);
+            let snapshot = metrics.snapshot.map(|id| id.index);
+            if !snapshot_is_due(last_applied, snapshot) {
+                continue;
+            }
+            match raft.trigger().snapshot().await {
+                Ok(()) => info!(
+                    last_applied = ?last_applied,
+                    snapshot = ?snapshot,
+                    "periodic perp snapshot requested"
+                ),
+                Err(error) => {
+                    warn!(%error, "periodic perp snapshot request failed");
+                    return;
+                }
+            }
+        }
+    }))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -71,6 +123,10 @@ async fn main() -> anyhow::Result<()> {
     if opt.api_addr == opt.raft_addr {
         anyhow::bail!("--api-addr and --raft-addr must differ");
     }
+    anyhow::ensure!(
+        opt.max_snapshot_bytes > 0,
+        "--max-snapshot-bytes must be positive"
+    );
 
     let node_dir = opt
         .data_dir
@@ -117,9 +173,14 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("create Raft node")?;
 
-    let raft_server = spawn_server(raft.clone(), opt.raft_addr)
-        .await
-        .context("serve Raft transport")?;
+    let snapshot_task = spawn_snapshot_timer(
+        raft.clone(),
+        Duration::from_millis(opt.snapshot_interval_ms),
+    );
+    let raft_server =
+        spawn_server_with_snapshot_limit(raft.clone(), opt.raft_addr, opt.max_snapshot_bytes)
+            .await
+            .context("serve Raft transport")?;
     let api_server = api::spawn_at(
         raft.clone(),
         state_machine.clone(),
@@ -130,11 +191,13 @@ async fn main() -> anyhow::Result<()> {
     .context("serve perp ledger API")?;
 
     println!(
-        "perp-ledger id={} api={} raft={} data={}",
+        "perp-ledger id={} api={} raft={} data={} snapshot_interval={}ms max_snapshot={}B",
         opt.id,
         api_server.addr,
         raft_server.addr,
-        node_dir.display()
+        node_dir.display(),
+        opt.snapshot_interval_ms,
+        opt.max_snapshot_bytes
     );
 
     if opt.init {
@@ -189,8 +252,25 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
     println!("perp-ledger shutting down");
+    if let Some(task) = snapshot_task {
+        task.abort();
+    }
     api_server.shutdown().await;
     raft.shutdown().await.context("shutdown Raft")?;
     raft_server.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_is_due;
+
+    #[test]
+    fn periodic_snapshot_skips_idle_and_fires_after_a_new_apply() {
+        assert!(!snapshot_is_due(None, None));
+        assert!(snapshot_is_due(Some(10), None));
+        assert!(snapshot_is_due(Some(10), Some(9)));
+        assert!(!snapshot_is_due(Some(10), Some(10)));
+        assert!(!snapshot_is_due(Some(10), Some(11)));
+    }
 }

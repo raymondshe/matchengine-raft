@@ -2,16 +2,18 @@
 
 The perp ledger is a separate OpenRaft group from the spot ledger. It owns
 perp collateral, positions, perp order intents/outbox, mark checkpoints,
-funding sweeps, insurance-pool registration and the TP/SL decision log;
-liquidation execution remains a later slice. The spot ledger remains untouched;
-USDT moves only through the idempotent collateral bridge.
+funding sweeps, insurance-pool registration, the TP/SL decision log and
+engine-order liquidation/ADL with a bankruptcy-price backstop auction. The spot
+ledger remains untouched; USDT moves only through the idempotent collateral
+bridge.
 
 **Status:** foundation + BFF integration + the dispatcher/ingestor vertical
 slice + the position/margin core (#46d) + the #46e dispatcher/ingestor hardening
 (leases, per-target coalescing, multi-target ingestor, amend, mark-based TP/SL
 decision log and the D21 sequence→cell router) + the #46b collateral bridge +
-the #46c index/mark service and live trigger worker + the #46f funding producer
-and liquidation/insurance/ADL workflow are landed. The BFF reserves
+the #46c index/mark service and live trigger worker + the #46f funding producer,
+liquidation/insurance/ADL workflow, engine-order ADL, backstop auction, 100k
+drill and published latency SLO are landed. The BFF reserves
 perp margin through the ledger and returns a durable pending result;
 `perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered
 engine events, so fills update positions. The core tracks isolated position
@@ -20,9 +22,10 @@ index, bounded funding sweeps and grouped insurance pools. `perp-bridge` moves
 USDT between the spot escrow and perp collateral with a replicated transfer
 table and reconciliation gate. `perp-mark` aggregates Binance/OKX/Bybit/Gate.io (or a
 normalized file/mock), publishes the three-reference mark, writes the optional
-coarse checkpoint and runs the mark-trigger loop. Next is liquidation/ADL; the
-BFF wallet transfer and positions panel are in the V1 MVP, while conditional
-entry lands with #46g. **Perpetual is the next build priority.**
+coarse checkpoint and runs the mark-trigger loop. The BFF wallet transfer,
+positions panel, conditional entry and the auction are in the V1 MVP; the next
+slices are user-range routing and deeper HA/scale (#46g). **Perpetual remains the
+next build priority.**
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 
@@ -31,14 +34,27 @@ entry lands with #46g. **Perpetual is the next build priority.**
 ## What is implemented
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
-  perp state machine with its own snapshot schema (`MRPPSNAP`, v6), CRC,
-  atomic temp-file rename and directory fsync.
-- **Wire schema v7 / snapshot v6:** versioned postcard commands/responses. It is
-  not the spot ledger's v6 and the two services roll independently. Wire v7
-  appends `StartLiquidation`/`FundInsurance` and the liquidation/insurance
-  outcomes after the existing variants (old log entries keep their indices);
-  snapshot v6 adds the collateral-bridge transfer table and backing
-  observations; v5 added
+  perp state machine with its own snapshot schema (`MRPPSNAP`, v8), CRC,
+  atomic temp-file rename and directory fsync. Snapshots use the log-count
+  policy plus a periodic timer (`--snapshot-interval-ms`, default 30 min, 0
+  disables; it skips a node with no newly applied entries), and each voter
+  accepts a configurable received-snapshot cap (`--max-snapshot-bytes`,
+  default 256 MiB). The builder clones the state once under the apply lock and
+  moves that copy into the blocking encoder; at 1M positions the bench measures
+  ~66 ms clone, ~190 ms canonical encode and a 49.6 MiB body. Snapshot v7 added
+  the terminal-retention watermark; v8 adds the engine-order ADL/backstop
+  auction semantics with an unchanged body shape, and v7/v6 snapshots load.
+  Terminal orders, conditionals and bridge transfers are capped at 100,000
+  each; `seen_fills` is a 262,144-event ring plus a cursor skip, and pending
+  outbox records are indexed per target for claims.
+- **Wire schema v8 / snapshot v8:** versioned postcard commands/responses. It is
+  not the spot ledger's schema and the two services roll independently. Wire v8
+  appends `StartLiquidationAuction` after the existing variants (old log entries
+  keep their indices); snapshot v8 keeps the v7 body and adds the auction
+  semantics, so v7 snapshots load unchanged. v7 added terminal-order/
+  conditional/bridge retention and the persisted `terminal_watermark`; v6 adds
+  the collateral-bridge transfer table
+  and backing observations; v5 added
   conditional TP/SL orders, bounded decisions, target status, router bindings
   and cross-cell postings; v4 added amend intents/confirmations and pending
   amend state; v3 added replicated outbox leases; v2 added funding
@@ -75,9 +91,12 @@ entry lands with #46g. **Perpetual is the next build priority.**
   cursor and fill dedupe.
 - **Position/risk core (introduced in schema v2):** per-position isolated margin, entry and
   realized PnL, liquidation price from the maintenance-margin tier, a separate
-  long/short per-instrument liquidation index ordered by price, liquidation
+  long/short per-instrument liquidation ladder ordered by price, liquidation
   candidates nearest the mark, incremental open-interest/position counts, and
-  insurance-pool registration.
+  insurance-pool registration. A derived `(user, instrument)` index serves
+  per-user reads without scanning the cell, and the liquidation ladder updates
+  in place when a proportional close keeps the same price (the same pattern as
+  a partially filled maker in the engine book).
 - **Funding:** a price-weighted cumulative funding index per instrument and
   bounded, resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`
   commands. Sweeps advance a deterministic user cursor in chunks, are
@@ -107,14 +126,22 @@ entry lands with #46g. **Perpetual is the next build priority.**
   `EndFundingSweep`. A restart resumes from `last_chunk + 1`; a payer is capped
   at margin and the funding-account shortfall is covered by the insurance/ADL
   waterfall at `EndFundingSweep`.
-- **Liquidation/insurance/ADL (#46f):** `StartLiquidation` validates the mark
-  epoch, position sequence, health and volume, computes the bankruptcy price
-  and creates one reduce-only IOC order at the mark price band edge plus its
-  submit outbox record. The fill settles the position at the bankruptcy price;
-  the actual-vs-bankruptcy delta goes to the grouped insurance pool, then
+- **Liquidation/insurance/ADL (#46f):** `StartLiquidationAuction` (used by
+  `perp-liquidator`) validates the mark epoch, position sequence, health and
+  volume, caps the IOC to the position size minus the user's working reduce-only
+  volume, computes the bankruptcy price and creates one reduce-only IOC order at
+  the mark band edge. Before that IOC it creates engine-order ADL counterparties
+  at the bankruptcy price (derived side/rank index, updated incrementally and
+  rebuilt only on load or a >1% checkpoint move) and an insurance-vault
+  backstop order owned by `BACKSTOP_USER` for any residual. The counterparty
+  foregone profit absorbs the deficit, so a matched auction settles at current
+  equity without an insurance draw. `perp-liquidator` sweeps unfilled auction
+  orders after `--risk-order-ttl-ms` through the `risk_orders` read. The simple
+  `StartLiquidation` command keeps the pre-auction path; when the auction cannot
+  fill, the actual-vs-settlement delta goes to the grouped insurance pool, then
   profitable positions ranked by leveraged PnL (ADL margin clawback), then a
-  pro-rata socialized loss. `FundInsurance` seeds a pool from the external
-  boundary. See [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
+  pro-rata socialized loss. `FundInsurance` seeds a pool; `perp-cli backstop`
+  reads the vault. See [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
 - **Ingest recovery:** an unbound lifecycle event (cancel/rest/reject/expire/
   trigger) is ignored and advances the cursor; a fill for an unbound sequence
   still waits for the bind grace and then closes the target. This prevents a
@@ -131,8 +158,10 @@ entry lands with #46g. **Perpetual is the next build priority.**
   `TriggerSource::Last` is refused: last-price stops stay in the engine. The
   v1 perp intent path rejects stop-shaped engine orders until the ingestor can
   bind stop-child sequences. Reduce-only placements, amends and triggers
-  reserve sibling open volume, and a fill that would flip a reduce-only
-  position is rejected; the runtime active-liquidation index keeps a mass-crash
+  reserve sibling open volume through a derived `(user, instrument, side)`
+  index (O(1), rebuilt on load), and a fill that would flip a reduce-only
+  position is rejected before the order is mutated; the runtime
+  active-liquidation index keeps a mass-crash
   scan O(1) per decision. The `conditional`, `conditionals`, `triggerable` and
   `decision` JSON reads render 128-bit ids as strings, so BFF-generated ids
   never overflow serde_json.
@@ -158,16 +187,25 @@ entry lands with #46g. **Perpetual is the next build priority.**
   order, order-by-sequence, instrument, positions, mark, conditional/decision
   reads, trigger/cancel conditional, bindings, cross-cell postings and bridge
   transfer/backing helpers) is used by the order-system BFF for
-  `perpLedgerAddr` targets.
+  `perpLedgerAddr` targets. It is leader-aware: a `leader-addr` redirect is
+  followed and cached, `connect_lazy_uris` provides member fallback, and the
+  last applied sequence travels as `min_seq` so a lagging follower cannot serve
+  stale state. `tests/perp_ha.rs` kills the elected leader of a three-voter
+  cluster and proves reads, writes, `ClaimOutbox` and `SubmitBatch` continue
+  through the new leader.
 - **Dispatcher:** `perp-dispatcher` claims a bounded pending submit/cancel/amend
   page through the replicated `ClaimOutbox` lease, groups records by engine
   target, coalesces each target group into one engine `Batch` (up to 128
   requests), and commits the resulting binds/rejects/cancels in one ledger
-  `Batch`. An accepted amend leaves confirmation to the ingestor so a fill that
-  precedes the `Amended` event still applies the old terms. The lease
-  is renewed by its owner and reclaimable after expiry, so dispatcher replicas
-  cannot both own a record before a leader change/restart. The deterministic
-  `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make a retry safe.
+  `Batch`. While idle it waits on the ledger's applied-sequence watch
+  (`AwaitPending`, `--await-pending-ms`, default 1000, 0 = off) and only writes
+  `ClaimOutbox` when a preview page is non-empty; an older ledger without the
+  RPC falls back to the fixed poll. An accepted amend leaves confirmation to
+  the ingestor so a fill that precedes the `Amended` event still applies the
+  old terms. The lease is renewed by its owner and reclaimable after expiry, so
+  dispatcher replicas cannot both own a record before a leader change/restart.
+  The deterministic `perp-intent:<id>`/`perp-cancel:<id>:<seq>` keys make a
+  retry safe.
 - **Ingestor:** `perp-ingestor` consumes the engine event log through the gRPC
   `MatchEngineApi.Events` RPC, converts `MatchEvent` pages to `ApplyPerpEvents`
   and persists the cursor. It confirms a pending amend when the replicated
@@ -226,6 +264,10 @@ page-aligned, and at most one posting per cell per engine event is applied
 
 ## Run
 
+For a running laptop demo that includes the spot ledger, engines, BFF, terminal and the spot/perp
+simulators, see
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+
 Perp ledger:
 
 ```sh
@@ -250,12 +292,14 @@ cargo run --bin perp-funding -- \
 
 cargo run --bin perp-liquidator -- \
   --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
-  --instrument 1 --target-health 1.25 --budget 16
+  --instrument 1 --target-health 1.25 --budget 16 \
+  --risk-order-ttl-ms 60000 --risk-sweep-ms 5000
 ```
 
-`perp-cli` now exposes `funding`, `funding-settle`, `liquidations`, `liquidate`,
-`insurance`, `fund-insurance`, `target-status`, `open-target` and
-`order-by-sequence` for admin/read/demo use. `open-target` clears a replicated
+`perp-cli` now exposes `funding`, `funding-settle`, `liquidations`,
+`liquidate` (with `--auction`), `risk-orders`, `backstop`, `insurance`,
+`fund-insurance`, `target-status`, `open-target` and `order-by-sequence` for
+admin/read/demo use. `open-target` clears a replicated
 close-only gate after the ingestor has been fixed/restarted.
 
 Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
@@ -413,6 +457,8 @@ insurance:<pool>
 instrument_risk:<instrument>
 risk:<user>:<instrument>[:<mark>]
 liquidations:<instrument>:<mark>:<limit>
+risk_orders:<instrument>:<limit>
+backstop:<asset>
 conditional:<order_id>
 decision:<decision_id>
 triggerable:<instrument>:<mark>:<limit>
@@ -433,9 +479,11 @@ outbox:<limit>
 
 ```sh
 cargo test
+cargo test --test perp_ha            # 3-voter leader kill + leader-aware client
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench --bench positions
+PERP_SLO_CHECK=1 cargo bench --bench positions -- --check
 ```
 
 The end-to-end tests cover two paths: the gRPC state-machine path (configure,
@@ -457,21 +505,22 @@ hashing and lease renew/expiry/target-filter behavior.
 
 `cargo bench --bench positions` builds 1,000,000 canonical positions and reports
 the derived-index restore, canonical state hash, bounded/wide liquidation
-queries, a 10,000-position funding chunk and fill apply p50/p99. On the
-development host the fill apply path measured p50 0.75 µs / p99 1.13 µs, the
-10k funding chunk 5.18 ms, the 1M-position index rebuild 301 ms and a 128-byte
-position record (~122 MiB raw for 1M positions before index overhead).
+queries, a 10,000-position funding chunk, fill apply p50/p99 and a 100,000-position
+mass-crash drill. On the development host the fill apply path measured p50
+0.67 µs / p99 0.75 µs; the mixed 100k drill accepted 50,000 auction decisions
+plus 50,000 engine ADL decisions in ~0.24-0.29 s (p99 ~12-18 µs) and the all-long drill
+accepted 100,000 decisions (no ADL counterparties) in ~0.25 s (p99 ~6 µs). `PERP_SLO_CHECK=1 ... -- --check`
+enforces the published p99 ≤ 50 µs and drain ≤ 2 s limits; override with
+`PERP_SLO_DECISION_P99_US`/`PERP_SLO_DRAIN_MS`.
 
 The 1,000-target debug test measured 9.4 ms setup, 0.9 ms claim+bind, 1.0 ms
 per-target cursor fan-out and 32 ms state-hash+reload on the development host.
 
 ## Next slices (priority order)
 
-1. **Risk hardening** — engine-order ADL, auctioned liquidation/backstop vault,
-   the 100k mass-crash drill and a published liquidation latency SLO. Position
-   reservations, band sweeps, the 10k drill and the active-liquidation index are
-   landed; the waterfall and evidence are in
-   [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
-2. **Perp product depth** — user-range shard routing, a multi-voter
-   leader-aware drill and portfolio-margin exploration (#46g). Conditional
-   entry/TP-SL, the risk panels and public risk fields are landed.
+1. **Perp product depth** — user-range shard routing, per-cell liquidation/read
+   budgets and portfolio-margin exploration (#46g). The leader-aware client and
+   three-voter leader-kill drill are landed; conditional entry/TP-SL, the risk
+   panels and public risk fields are landed.
+2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and
+   insurance/socialized-loss governance remain later policy slices.

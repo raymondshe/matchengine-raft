@@ -23,6 +23,10 @@ struct Opt {
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
+    /// Idle wait for a claimable outbox page in milliseconds. 0 falls back to
+    /// the fixed poll; the server caps one wait at 5,000 ms.
+    #[arg(long, default_value_t = 1_000)]
+    await_pending_ms: u64,
     /// Replicated lease owner id. Defaults to a hostname/pid hash.
     #[arg(long)]
     worker_id: Option<u64>,
@@ -92,12 +96,14 @@ async fn main() -> anyhow::Result<()> {
         dispatcher = dispatcher.with_lease(worker, opt.lease_ms);
     }
     dispatcher = dispatcher.with_cell(opt.cell);
+    dispatcher = dispatcher.with_await_pending(Duration::from_millis(opt.await_pending_ms));
     println!(
-        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms worker={} lease={}ms cell={}",
+        "perp dispatcher: ledger={} targets={} page_limit={} poll={}ms await_pending={}ms worker={} lease={}ms cell={}",
         opt.ledger_addr,
         opt.engines.len(),
         opt.page_limit,
         opt.poll_ms,
+        dispatcher.await_pending().as_millis(),
         dispatcher.worker(),
         opt.lease_ms,
         opt.cell
@@ -109,14 +115,18 @@ async fn main() -> anyhow::Result<()> {
         .await;
     let stats = dispatcher.stats();
     println!(
-        "perp dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={}",
+        "perp dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",
         stats.scanned,
         stats.submitted,
         stats.cancelled,
         stats.amended,
         stats.rejected,
         stats.failures,
-        stats.batches
+        stats.batches,
+        stats.await_waits,
+        stats.await_ready,
+        stats.await_timeouts,
+        stats.await_errors
     );
     Ok(())
 }

@@ -147,8 +147,11 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   D21 sequence→cell router and the fill→position vertical slice are landed; the next order is
   `#46c` (index/mark + live trigger worker) → `#46f` (liquidation/ADL; funding sweep core is in
   `#46d`) → `#46g` (perp UI/control plane/evidence).
-- The perpetual ledger foundation is `perp_ledger/` (separate crate, OpenRaft 0.10.2, own wire and
-  snapshot v6). **v13 is an apply-semantics fix:** a full close now releases the entire margin
+- The perpetual ledger foundation is `perp_ledger/` (separate crate, OpenRaft 0.10.2, own wire v8
+  and snapshot v8). Snapshot v7 added terminal-order/conditional/bridge retention and the
+  persisted watermark; v8 adds the engine-order ADL/backstop auction semantics, the body shape is
+  unchanged and v7 snapshots still load. v6 snapshots load and prune terminal history on open.
+  **The full-close v13 fix:** a full close releases the entire margin
   claim; the old proportional `margin * close_qty / old_abs` release could truncate and leave
   unclaimed dust in the user's `held` bucket (the snapshot invariant catches it on restart). Do not
   roll a multi-voter perp-ledger group one voter at a time across v12/v13: stop the group or upgrade
@@ -164,11 +167,14 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   a per-instrument trigger index, bounded idempotent `TriggerPerpConditional` decisions with
   `mark_epoch`/`mark`/`position_seq`, target close-only gates, the JSON-safe
   `conditional`/`conditionals`/`triggerable`/`decision` reads), position reservations against concurrent reduce-only
-  orders (placement/amend/trigger plus a fill-side flip guard), mark-checkpoint band sweeps that
+  orders through a derived `(user, instrument, side)` open-volume index (placement/amend do not scan
+  the order map; a fill-side flip guard), mark-checkpoint band sweeps that
   enqueue cancels for out-of-band risk-increasing resting orders but never reduce-only orders,
   and an O(1) runtime active-liquidation index, the #46b collateral bridge
   (durable `BridgeTransfer` table, `perp-bridge` worker/CLI, reserved spot escrow user, namespaced
-  spot external refs, reconciliation and the `bridge_not_backed` risk gate), snapshots/restart, a
+  spot external refs, reconciliation and the `bridge_not_backed` risk gate), snapshots/restart (one
+  state clone per snapshot; `--snapshot-logs` plus `--snapshot-interval-ms`, default 30 min/0 off,
+  and `--max-snapshot-bytes`, default 256 MiB), a
   gRPC API/binary (`perp-ledger`), the `perp-dispatcher` sole engine writer, the `perp-ingestor`
   ordered fill ingestor, and `perp-mark` (the #46c index/mark publisher and live mark-trigger
   worker). `perp-mark` aggregates live Binance/OKX/Bybit/Gate.io quotes (or a normalized
@@ -198,17 +204,35 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index
   and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep` (resume from
   `last_chunk+1`; a margin-capped payer shortfall is covered at End); `perp-liquidator` pages
-  `GetLiquidatable`, sizes a partial-first close and submits `StartLiquidation` with a
+  `GetLiquidatable`, sizes a partial-first close and submits `StartLiquidationAuction` with a
   deterministic `decision_id`/`mark_epoch`/`position_seq`. The ledger validates the decision,
-  computes the bankruptcy price and creates one reduce-only IOC order at the mark band edge plus
-  its outbox record; a fill settles at bankruptcy and runs the grouped insurance pool → ADL
-  (profitable-position margin clawback ranked by leveraged PnL) → pro-rata socialized-loss
-  waterfall. `FundInsurance` seeds a pool. Wire is **v7** (snapshot stays v6); the BFF and
-  dispatcher/ingestor are unchanged as the sole write path. The demo starts both workers and the
-  smoke settles a funding epoch; `liquidation_pipeline_closes_at_the_bankruptcy_waterfall` covers
-  open → funding → mark drop → liquidation → ADL on the real dispatcher/ingestor. The 10k
-  mass-crash drill is in `cargo bench --bench positions`; engine-order ADL, a backstop/auction and
-  the 100k drill remain deferred in `docs/LIQUIDATION_AND_FUNDING.md` and `TODO.md` #46f. The dispatcher claims
+  caps the IOC to the position size minus the user's working reduce-only volume, computes the
+  bankruptcy price and creates the order at the mark band edge plus its outbox record. The
+  auction path also creates engine-order ADL counterparties at the bankruptcy price from a
+  derived `(instrument, side)` rank index, then an insurance-vault backstop order owned by
+  `BACKSTOP_USER` for any residual, in outbox order before the liquidation IOC. The counterparty
+  foregone profit absorbs the deficit, so a matched auction settles at current equity without an
+  insurance draw; `perp-liquidator` sweeps unfilled auction orders after `--risk-order-ttl-ms`
+  (default 60 s) using the `risk_orders` read and `CancelPerpIntent`. `perp-cli` exposes
+  `liquidate --auction`, `risk-orders` and `backstop`. The simple `StartLiquidation` remains the
+  compatibility/test path. A fill still settles at the position's current equity (the decision
+  bankruptcy adjusted for any funding or margin change before the fill); an unfilled auction falls
+  back to the grouped insurance pool → ADL margin clawback (users without an active ADL order) →
+  pro-rata socialized-loss waterfall. `FundInsurance` seeds a pool. Wire is **v8**, snapshot is
+  **v8** (v7/v6 snapshots load and prune terminal history); upgrade every perp voter together or
+  stop the group for the consensus-affecting auction change; the dispatcher/ingestor/bridge/mark/
+  funding/liquidator workers and the BFF client also move to wire v8. `PerpLedgerClient` is
+  leader-aware: it follows and caches `leader-addr`, falls back across a member set
+  (`connect_lazy_uris`), and sends the last applied sequence as `min_seq`; `tests/perp_ha.rs`
+  kills the elected leader of a three-voter cluster and proves reads, writes, `ClaimOutbox` and
+  `SubmitBatch` continue through the new leader. The BFF and dispatcher/ingestor remain
+  the sole write path. The demo starts both workers and the smoke settles a funding epoch;
+  `liquidation_pipeline_closes_at_the_bankruptcy_waterfall` and
+  `liquidation_auction_pairs_engine_adl_before_the_book` cover the fallback and the engine ADL
+  path on the real dispatcher/ingestor. `cargo bench --bench positions` is the 100k-position
+  mass-crash drill; `PERP_SLO_CHECK=1 cargo bench --bench positions -- --check` enforces the
+  published per-decision p99 ≤ 50 µs and 100k drain ≤ 2 s SLO. See
+  `docs/LIQUIDATION_AND_FUNDING.md` and `TODO.md` #46f. The dispatcher claims
   replicated per-outbox leases (`ClaimOutbox`), groups
   a page by engine target, coalesces each target into one engine `Batch` and one ledger `Batch`,
   records its owner `cell` on every bind, and renews/reclaims leases; an accepted amend is confirmed
@@ -224,10 +248,16 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `perpMarkAddr`; `MVP_SMOKE=1`
   runs the full spot→bridge→order→position→withdraw flow and exits. `perp-cli` configures
   the demo instrument and reads accounts/positions. See `docs/PERPETUAL_MVP.md`.
-  `scripts/perp-sim.py` is the host-side order-flow simulator: it keeps a
+  `scripts/demo-local-mvp.sh` is the no-Kubernetes single-node spot+perp stack: one spot
+  symbol and one perp symbol, single-voter ledgers and engines, optional market data and
+  terminal; `--smoke` runs `scripts/local-stack-smoke.py`. Ports and the walkthrough are in
+  `docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack`.
+  `scripts/spot-sim.py` is the spot order-flow simulator: a post-only ladder at a
+  fixed `--price` reference plus alternating market buys/sells (spot cannot go
+  short); `scripts/perp-sim.py` is the perpetual counterpart: it keeps a
   two-sided maker ladder around the live mark (`--levels`/`--step`) and sends
-  market orders from a taker user to create positions; `--dry-run --once`
-  previews it.
+  market orders from a taker user to create positions. `--dry-run --once`
+  previews either; both are documented in the RUNBOOK bare-metal demo.
   `target_scale.rs` covers 1,000 targets and `tests/perp_router.rs` covers a two-cell split,
   duplicate-posting skip, amend re-binding and unbound/expired-cursor close-only; `perp_bridge.rs`
   proves the spot escrow round trip, crash recovery after each spot leg, duplicate-safe completion

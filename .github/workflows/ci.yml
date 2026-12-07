@@ -38,6 +38,8 @@ jobs:
         run: cargo clippy --manifest-path perp_ledger/Cargo.toml --all-targets -- -D warnings
       - name: Perp-ledger test
         run: cargo test --manifest-path perp_ledger/Cargo.toml --locked
+      - name: Perp-ledger 100k SLO drill
+        run: PERP_SLO_CHECK=1 PERP_SLO_DECISION_P99_US=100 PERP_SLO_DRAIN_MS=10000 cargo bench --locked --manifest-path perp_ledger/Cargo.toml --bench positions -- --check
       - name: Market-data format
         run: cargo fmt --manifest-path market_data_system/Cargo.toml -- --check
       - name: Market-data clippy

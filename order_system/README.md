@@ -59,6 +59,10 @@ engines; an explicit `DEMO_PAIR_DATA_DIR` is reused rather than wiped.
 
 Open <http://127.0.0.1:24400/demo/>.
 
+For the complete laptop spot+perp stack (both ledgers, engines, market data, terminal and the
+spot/perp simulators), see
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+
 For a Spot-only desk, start and initialize one engine first:
 
 ```shell

@@ -121,14 +121,18 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         if (!cancelled) setConnDetail("could not load /md/info");
       }
     })();
-    const timer = setInterval(() => {
+    const pollReady = () => {
       fetch("/md/ready")
         .then((response) => (response.ok ? response.json() : null))
         .then((parsed: MdReady | null) => {
           if (!cancelled) setReady(parsed);
         })
         .catch(() => undefined);
-    }, 2000);
+    };
+    // Seed the readiness chip immediately; the first interval tick used to
+    // leave it at "waiting" for two seconds after a page load.
+    pollReady();
+    const timer = setInterval(pollReady, 2000);
     return () => {
       cancelled = true;
       clearInterval(timer);

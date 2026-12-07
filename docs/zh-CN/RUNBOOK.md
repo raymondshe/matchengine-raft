@@ -2,6 +2,9 @@
 
 > 下方的引擎命令在 `match_engine/` 下执行，或在仓库根目录使用
 > `--manifest-path match_engine/Cargo.toml`。编排脚本在仓库根目录运行；独立项目使用各自的 manifest。
+>
+> 单机现货+永续演示、模拟器与资源占用见英文 Runbook 的
+> [Bare-metal single-node demo](../RUNBOOK.md#bare-metal-single-node-demo-no-orbstack)。
 
 ## OrbStack：从零搭建完整系统
 

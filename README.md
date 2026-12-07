@@ -61,7 +61,7 @@ black boxes, no hidden state and no guessing about what the engine did.
 | 🧾 **Clients and APIs** | Leader-aware Rust client, `/events` cursors, batch writes, local-lease reads with `ReadIndex` fallback, and per-node write admission. | [API](./docs/API.md) · [Match results](./docs/MATCH_RESULTS.md) |
 | 🖥️ **Trading surface** | A stateless order-system BFF and a pure React/TS terminal for spot and isolated perpetuals — the book is market-data-fed and the browser never calls engine `/write`. | [Terminal](#-trading-terminal) · [Order desk](./order_system/README.md) |
 | 🧾 **Assets** | A Raft-replicated, in-memory double-entry ledger with holds, a claim/lease dispatcher as the sole engine writer, coalesced `Submit` batching (one Raft entry per queued batch) and exact postcard wire format — the database is designed as an async projection, not the order-path authority. | [Ledger](#-asset-ledger) · [Design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) |
-| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger, BFF target routing and the dispatcher→engine→ingestor→position path are in place; the #46b collateral bridge, #46d margin/risk core, #46e leases/coalescing/amend, mark-based TP/SL decisions and the D21 sequence→cell router are landed. The V1 MVP (wallet bridge, demo desk and positions) is runnable; the live mark-trigger worker, funding/liquidation/ADL, full PnL/funding UI and control-plane CRD remain. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
+| 🚧 **Perpetual** | **The next build priority.** A separate perp ledger, BFF target routing and the dispatcher→engine→ingestor→position path are in place; the #46b collateral bridge, #46d margin/risk core, #46e leases/coalescing/amend, mark-based TP/SL decisions and the D21 sequence→cell router are landed. The V1 MVP (wallet bridge, demo desk and positions) is runnable; the live mark-trigger worker, funding/liquidation/ADL with the engine-order ADL/backstop auction, the full risk UI, the PerpLedgerService CRD, the 100k drill and the latency SLO are landed. Cross-margin/dynamic curves, user-range routing and deeper HA/scale remain. | [Perp ledger](./perp_ledger/README.md) · [Design](./docs/PERPETUAL_DESIGN.md) |
 | ☸️ **Operations** | Embedded console, probes, metrics, replay tools, CRD-driven fleet control, one-pod-at-a-time rolls, verified backups and a ready observability stack. | [Kubernetes](#-kubernetes-control-plane) · [Observability](#-observability-ui) |
 
 ## 🚧 Next priority: perpetual markets
@@ -76,16 +76,21 @@ The spot stack is implemented and exercised end to end. **The next priority is t
 ingestor, collateral bridge and demo desk together:
 
 ```sh
-./scripts/demo-perp-mvp.sh          # http://127.0.0.1:24500/demo/
-MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # self-test and exit
+./scripts/demo-perp-mvp.sh          # perp-only, http://127.0.0.1:24500/demo/
+MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # perp self-test and exit
+
+# Full spot + perp, single-node bare metal (no OrbStack/Kubernetes):
+./scripts/demo-local-mvp.sh          # http://127.0.0.1:24900/demo/
+./scripts/demo-local-mvp.sh --smoke  # spot+perp self-test and exit
 ```
 
-See [`docs/PERPETUAL_MVP.md`](docs/PERPETUAL_MVP.md) for the ports, manual
-deposit→trade→withdraw flow and current scope.
+See [`docs/RUNBOOK.md`](docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack) for the
+single-node ports, resource profile and walkthrough, and
+[`docs/PERPETUAL_MVP.md`](docs/PERPETUAL_MVP.md) for the perp-only flow.
 
 The foundation is already checked in:
 
-- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v6, USDT collateral,
+- `perp_ledger/` — a separate OpenRaft group with its own wire/snapshot v8, USDT collateral,
   perp order intents/outbox, ordered engine-event apply, mark checkpoints, the replicated bridge
   transfer table and gRPC API. The #46d position/margin core tracks isolated margin, PnL,
   liquidation prices, a per-instrument risk index, bounded funding sweeps and open interest; #46e
@@ -135,7 +140,7 @@ See [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md),
 ├── market_data_system/    # WebSocket market-data service + historical bar writer/query
 ├── order_system/          # demo order desk and BFF
 ├── ledger/                # Raft-replicated in-memory asset ledger (OpenRaft 0.10)
-├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v6, margin/risk, TP/SL, D21, bridge)
+├── perp_ledger/           # separate Raft perpetual ledger (wire/snapshot v8, margin/risk/ADL-auction, TP/SL, D21, bridge)
 ├── trading_terminal/      # React/TS terminal + nginx proxy (no Rust, own build)
 ├── docs/                  # cross-project design, API, runbook, diagrams and performance notes
 ├── scripts/               # cluster, lab and demo orchestration
@@ -256,8 +261,13 @@ contract.
 
 ## 🚀 Quick start
 
+The fastest way to see the whole system is the laptop demo: one script starts the spot and
+perpetual ledgers, engines, BFF, market data and terminal, and the simulators keep both books
+moving.
+
 | Goal | Start here |
 |---|---|
+| **⭐ Try the laptop exchange with live spot/perp books** | **[Bare-metal demo, simulators and footprint](docs/RUNBOOK.md#spot-and-perpetual-simulators)** |
 | Inspect a single engine and its HTTP API | [Run the engine](#run-the-engine) below |
 | Exercise replication, membership and recovery | [Start a local cluster](#start-a-local-cluster) below |
 | See order entry and market data together | [Run the demos](#run-the-demos) below |
@@ -290,8 +300,21 @@ membership changes, failure drills and recovery.
 
 ```shell
 ./scripts/demo-pair.sh             # two engines + order desk
+./scripts/demo-local-mvp.sh --terminal  # single-node spot+perp stack + terminal
 ./scripts/market-data-system.sh    # two engines + market-data WebSocket service
 ```
+
+To fill the laptop stack's books without clicking, keep `demo-local-mvp.sh` running and start one
+or both simulators in another terminal:
+
+```shell
+python3 scripts/spot-sim.py --bff http://127.0.0.1:24900 --target btcusdt
+python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
+  --mark-url http://127.0.0.1:24980/ready
+```
+
+See [the simulator and resource-footprint guide](docs/RUNBOOK.md#spot-and-perpetual-simulators)
+for the ladder, position and `ps`/`top` options.
 
 ## 🧾 Demo components
 
@@ -404,8 +427,11 @@ reopening closed bars; the header reports the seeded count (`HISTORY 500` below)
 Perpetual targets switch the header to `PERP`/isolated and add leverage,
 base-volume limit/market orders, a reduce-only toggle, a ledger-backed
 collateral wallet (deposit/withdraw) and a **Positions** tab. The local V1
-stack is [`scripts/demo-perp-mvp.sh`](./scripts/demo-perp-mvp.sh); see
-[`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md).
+stack is [`scripts/demo-perp-mvp.sh`](./scripts/demo-perp-mvp.sh); the
+single-node spot+perp stack is
+[`scripts/demo-local-mvp.sh`](./scripts/demo-local-mvp.sh); see
+[`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md) and
+[`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack).
 
 ![Spot trading terminal with order book, trade tape and chart](./docs/trading-terminal-spot.png)
 
@@ -488,6 +514,14 @@ Headline numbers from the reference machine (Apple M4, Rust 1.93.1, release benc
 rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback voters with WAL fsync
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
+
+**Laptop footprint.** The complete 12-process Rust path — two engines, two ledgers, BFF,
+market-data service and workers — measured about **257 MiB RSS** in the debug demo with both
+simulators trading, and about **153 MiB** in release with market data and no terminal. `top`
+sampled the busy matching and ingestion processes at 1–2% CPU each. The Vite dev server is a
+separate ~130 MiB development process; production serves the built terminal as static files from
+nginx. Reproduce the snapshot with `ps`/`top` in the
+[bare-metal runbook](./docs/RUNBOOK.md#resource-footprint-on-a-laptop).
 
 **Ledger-only order entry (2026-12-04, OrbStack lab).** Placement no longer pays one WAL fsync per
 order: the ledger API coalesces every `Submit` that queued behind the in-flight write into one

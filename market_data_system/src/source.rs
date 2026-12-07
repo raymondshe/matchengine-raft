@@ -344,6 +344,7 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
 
     let mut reader = BufReader::new(file);
     let mut line = String::new();
+    let mut pending = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line).await {
@@ -361,6 +362,7 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
                         if tx.send(Err(error)).await.is_err() {
                             return ReadOutcome::Closed;
                         }
+                        pending.clear();
                         *position = 0;
                         return ReadOutcome::Reopen;
                     }
@@ -372,17 +374,33 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
                         if tx.send(Err(error)).await.is_err() {
                             return ReadOutcome::Closed;
                         }
+                        pending.clear();
                         return ReadOutcome::Reopen;
                     }
                 }
             }
             Ok(bytes) => {
                 *position = position.saturating_add(bytes as u64);
-                let trimmed = line.trim_end();
+                // A following read can catch the writer between the payload
+                // and its newline. Keep the fragment and merge it with the
+                // remainder instead of feeding a torn line to the decoder,
+                // which would mark the symbol stale and require a resync.
+                if !line.ends_with('\n') {
+                    pending.push_str(&line);
+                    continue;
+                }
+                let trimmed = if pending.is_empty() {
+                    line.trim_end()
+                } else {
+                    pending.push_str(&line);
+                    pending.trim_end()
+                };
                 if trimmed.is_empty() {
+                    pending.clear();
                     continue;
                 }
                 let item = decode_jsonl_line(trimmed).map_err(SourceError::into_io_error);
+                pending.clear();
                 if tx.send(item).await.is_err() {
                     return ReadOutcome::Closed;
                 }
@@ -393,6 +411,7 @@ async fn open_and_read(path: &PathBuf, position: &mut u64, tx: &mpsc::Sender<Ite
                 if tx.send(Err(error)).await.is_err() {
                     return ReadOutcome::Closed;
                 }
+                pending.clear();
                 return ReadOutcome::Reopen;
             }
         }
@@ -425,6 +444,78 @@ mod tests {
         assert_eq!(SourceErrorKind::Decode, error.kind());
         assert_eq!("jsonl", error.source());
         assert_eq!(None, error.symbol_id());
+    }
+
+    #[tokio::test]
+    async fn partial_jsonl_line_waits_for_the_newline() {
+        use std::io::Write;
+        use std::time::SystemTime;
+        use std::time::UNIX_EPOCH;
+
+        use futures_util::StreamExt;
+        use matchengine_raft::market_data::MessageBody;
+        use matchengine_raft::market_data::STREAM_STATUS;
+        use matchengine_raft::market_data::StatusRecord;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "matchengine-jsonl-partial-{}-{nanos}",
+            std::process::id()
+        ));
+        let message = MarketMessage {
+            stream: STREAM_STATUS,
+            flags: 0,
+            market_seq: 1,
+            sub_seq: 0,
+            log_index: 2,
+            ordinal: 0,
+            epoch: 1,
+            leader_id: 1,
+            ts_ms: 1_001,
+            symbol_id: 1,
+            body: MessageBody::Status(StatusRecord {
+                last_log_index: 2,
+                last_ordinal: 0,
+                last_market_seq: 1,
+                last_sub_seq: 0,
+                applied_index: 2,
+                book_sequence: 1,
+                pending_stops: 0,
+            }),
+        };
+        let expected = message.clone();
+        let mut record = serde_json::to_value(&message).unwrap();
+        record["node_id"] = serde_json::json!(1);
+        let line = serde_json::to_string(&record).unwrap();
+        let split = line.len() / 2;
+        std::fs::write(&path, &line[..split]).unwrap();
+
+        let mut source = jsonl_source(path.clone());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), source.next())
+                .await
+                .is_err(),
+            "a torn JSONL line must not be decoded as a frame"
+        );
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&line.as_bytes()[split..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        file.flush().unwrap();
+
+        let item = tokio::time::timeout(Duration::from_secs(2), source.next())
+            .await
+            .expect("source timed out")
+            .expect("source ended")
+            .expect("source error");
+        assert_eq!(expected, item);
+        std::fs::remove_file(path).ok();
     }
 
     #[tokio::test]

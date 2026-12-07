@@ -124,6 +124,22 @@ enum Command {
         mark_epoch: u64,
         #[arg(long)]
         mark: String,
+        /// Pair the liquidation with engine-order ADL and an insurance-vault
+        /// backstop at the bankruptcy price.
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        auction: bool,
+    },
+    /// Print non-terminal ADL/backstop auction orders for one instrument.
+    RiskOrders {
+        #[arg(long, default_value_t = 1)]
+        instrument: u32,
+        #[arg(long, default_value_t = 256)]
+        limit: usize,
+    },
+    /// Print the backstop-vault account and positions.
+    Backstop {
+        #[arg(long)]
+        asset: String,
     },
     /// Print one grouped insurance pool as JSON.
     Insurance {
@@ -299,21 +315,46 @@ async fn main() -> Result<()> {
             volume,
             mark_epoch,
             mark,
+            auction,
         } => {
-            let response = client
-                .start_liquidation(
-                    decision_id,
-                    user,
-                    instrument,
-                    position_seq,
-                    parse_fixed(&volume)?,
-                    mark_epoch,
-                    parse_fixed(&mark)?,
-                    "perp-cli",
-                    "admin",
-                )
-                .await?;
+            let response = if auction {
+                client
+                    .start_liquidation_auction(
+                        decision_id,
+                        user,
+                        instrument,
+                        position_seq,
+                        parse_fixed(&volume)?,
+                        mark_epoch,
+                        parse_fixed(&mark)?,
+                        "perp-cli",
+                        "admin",
+                    )
+                    .await?
+            } else {
+                client
+                    .start_liquidation(
+                        decision_id,
+                        user,
+                        instrument,
+                        position_seq,
+                        parse_fixed(&volume)?,
+                        mark_epoch,
+                        parse_fixed(&mark)?,
+                        "perp-cli",
+                        "admin",
+                    )
+                    .await?
+            };
             println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::RiskOrders { instrument, limit } => {
+            let orders = client.risk_orders(instrument, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&orders)?);
+        }
+        Command::Backstop { asset } => {
+            let view = client.backstop(parse_asset(&asset)).await?;
+            println!("{}", serde_json::to_string_pretty(&view)?);
         }
         Command::Insurance { pool } => {
             let insurance = client.insurance(pool).await?;

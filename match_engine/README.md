@@ -53,7 +53,9 @@ Membership commands, quorum sizing and the `min_voters` rules are in
 
 The runbook covers manual startup, membership changes, failure drills and recovery
 ([`docs/RUNBOOK.md`](../docs/RUNBOOK.md)). The OrbStack Linux lab is documented in
-[`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md).
+[`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md). For a complete laptop exchange (spot + perp,
+BFF, market data, terminal and simulators), start with
+[the bare-metal demo](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
 
 ## ⚙️ Engine configuration
 

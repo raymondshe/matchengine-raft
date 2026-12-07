@@ -13,9 +13,11 @@ targets in one process (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), returns
 perp intents and exposes perp account/positions/risk in `/demo/api/state`; the inline perp write is
 only the `orderEntry: "inline"` migration fallback. Mark-based TP/SL decisions, the D21 sequence→cell
 router and the #46b collateral bridge (`perp-bridge` with a durable transfer table and
-reconciliation gate) are landed; the live mark-trigger worker (with the #46c mark service),
-liquidation execution/ADL, the funding schedule and premium computation and the control-plane perp
-CRD remain. The V1 MVP launcher is `scripts/demo-perp-mvp.sh` (see
+reconciliation gate) are landed; the live mark-trigger worker (#46c), the funding producer and
+liquidation/insurance/ADL with the engine-order ADL and bankruptcy-price backstop auction (#46f) are
+also implemented, including the 100k drill and published latency SLO. The control-plane
+`PerpLedgerService` CRD is implemented. Cross-margin/portfolio shortfall, dynamic premium curves, user-range
+routing and deeper multi-voter scale drills remain. The V1 MVP launcher is `scripts/demo-perp-mvp.sh` (see
 [`PERPETUAL_MVP.md`](./PERPETUAL_MVP.md)); it runs the whole stack and drives
 spot→bridge→trade→position→withdraw end to end. **D1 is decided
 (2026-12-05): a separate perp ledger**
@@ -512,6 +514,11 @@ must cover both open orders and the current position. This is decision **D10**.
   instrument: group correlated symbols, seed new listings, and keep per-pool caps/drawdown
   triggers. This is how Binance/Bybit keep broad symbol lists viable (dYdX uses per-isolated-market
   funds for high-risk listings); per-instrument funds would be too thin for a correlated crash.
+  **Implemented v1 auction (2026-12-07):** `StartLiquidationAuction` pairs the liquidation IOC with
+  reduce-only engine ADL orders at the bankruptcy price and an insurance-vault backstop order for
+  the residual; the counterparties' foregone profit absorbs the deficit. The insurance/margin
+  clawback/socialized-loss waterfall remains the unfilled-auction fallback. See
+  [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
 
 #### 6.4.1 Mark transport and WAL budget
 
@@ -620,10 +627,11 @@ risk decisions are.** The WAL cost is proportional to decisions/executions, not 
 
 #### 6.4.3 Liquidation worker: lifecycle, ownership and failure handling
 
-**Status.** The full-workflow MVP is implemented (#46f): `perp-liquidator`/`StartLiquidation`,
-bankruptcy-price settlement, the grouped insurance pool, ADL margin clawback and a pro-rata
-socialized loss. D6 is the Binance-index MVP mark and D8 is the MVP waterfall recorded in §10.
-Deferred hardening is listed in `docs/LIQUIDATION_AND_FUNDING.md` and `TODO.md`.
+**Status.** The full workflow is implemented (#46f): `perp-liquidator`/`StartLiquidationAuction`,
+bankruptcy-price settlement, the grouped insurance pool, engine-order ADL, the insurance-vault
+backstop, the margin-clawback/socialized-loss fallback, the 100k drill and the published latency
+SLO. D6 is the Binance-index MVP mark and D8 is the waterfall recorded in §10. Cross-margin and
+dynamic curves remain later policy slices.
 
 **Responsibility boundary.** The liquidation worker is a **proposer**, not the position owner. It
 reads the live mark and a bounded page of ledger risk state, decides whether a position should be
@@ -693,11 +701,11 @@ state outside a ledger command.
 **Partial-first sizing and the waterfall.** The first target is the smallest lot that restores
 health above maintenance plus a configurable buffer, capped by available depth, the per-cell
 budget, the price band and the instrument's maximum order size. The target volume is a policy
-input, not a fixed fraction of the position. Bankruptcy price is computed before the order; a
-surplus goes to the grouped insurance pool and a deficit is charged to that pool. If the pool cannot
-cover the deficit, the D8 ADL/socialized-loss fallback runs with its own `decision_id`. Liquidation
-fees are posted to the same grouped pool, never to a per-instrument silo. Partial-first is the
-default; a full liquidation is an escalation, not the first action.
+input, not a fixed fraction of the position. Bankruptcy price is computed before the order. The
+engine ADL/backstop auction pairs the liquidation IOC at the bankruptcy price; a surplus goes to the
+grouped insurance pool, and an unfilled auction falls back to the pool, margin clawback and
+socialized loss. Liquidation fees are posted to the same grouped pool, never to a per-instrument
+silo. Partial-first is the default; a full liquidation is an escalation, not the first action.
 
 **Concurrency, idempotency and failover.**
 
@@ -741,7 +749,8 @@ default; a full liquidation is an escalation, not the first action.
 reason and evidence; raw mark ticks stay in market data, not the perp WAL. The acceptance drill
 must cover a stale mark, a worker/leader kill mid-decision, duplicate decisions, a partial fill
 followed by a crash, an engine leader change, no liquidity/price-band rejection, insurance
-depletion/ADL, and a mass crash with 10k–100k liquidatable positions. The replay must reproduce the
+depletion/ADL, and a mass crash with 10k–100k liquidatable positions (the 100k auction/ADL drill is
+in `cargo bench --bench positions` with a published SLO). The replay must reproduce the
 same decision and clearing state hash without re-deriving the decision from a live mark.
 
 **Non-goals.** The worker does not own positions, does not run per-mark ticks through Raft, does not
@@ -1012,8 +1021,8 @@ New perp wire commands:
 - `TriggerPerpConditional { decision_id, order_id, trigger_kind, position_seq, mark_epoch, mark,
   reason, evidence }` (mark-price take-profit/stop-loss; the ledger logs the trigger decision,
   then the outbox places or cancels the order; `trigger_kind` is `TakeProfit` or `StopLoss`)
-- `AdlDecision { decision_id, instrument, mark_epoch, mark, ranking_epoch, targets }` (later)
-- `TransferInsuranceFund` / `AdlFill` (later)
+- `StartLiquidationAuction { decision_id, user, instrument, position_seq, volume, mark_epoch, mark, reason, evidence }` (implemented; pairs the liquidation IOC with engine ADL and the insurance backstop)
+- `AdlDecision`/`AdlFill` and insurance-fund transfer governance (later)
 - `SetRiskLimits { instrument, margin_tiers, max_position, max_order, price_band_bps,
   funding_notional }` (a subset of `InstrumentSpec`; validated pre-Raft)
 - `CreditPerpCollateral { transfer_id, user, amount }` /
@@ -1024,14 +1033,14 @@ Read APIs: `GetInstrument`, `GetPosition(user, instrument)`, `GetPositions(user)
 not a state transition) or raw positions for the risk service, `GetAdlRank(user, instrument)`,
 `GetFunding(instrument)`,
 `GetLiquidationPrice`, `GetMarkCheckpoint(instrument)` (last checkpoint, not a live feed),
-`GetInsurancePool(pool)`, `GetLiquidatable(instrument, mark, cursor, limit)` (bounded page for the
+`GetInsurancePool(pool)`, `GetRiskOrders(instrument, limit)`, `GetBackstop(asset)`, `GetLiquidatable(instrument, mark, cursor, limit)` (bounded page for the
 risk worker), `GetTriggerable(instrument, mark, cursor, limit)` (bounded page of conditional orders
 whose trigger is crossed), `GetDecision(decision_id)`, `GetConditionalOrder(order_id)`,
 `GetTargetStatus(target)`, `GetBindings(after, limit)`, `GetPosting(target, log_index, ordinal)`,
 `GetTransfer(transfer_id)`.
 
 Only commands that make a **mark-based state transition** carry a mark. In v1 those are
-`StartLiquidation`, `TriggerPerpConditional` and `AdlDecision` (with `position_seq`/`order_seq`,
+`StartLiquidation`, `StartLiquidationAuction`, `TriggerPerpConditional` (with `position_seq`/`order_seq`,
 `mark_epoch` and `mark`); funding carries its price-weighted index. `PlacePerpIntent` and
 `ApplyPerpEvents` carry **no mark**. `apply` never reads an untracked
 live mark, so every voter applies the same sequence. `SetMarkCheckpoint` is an optional coarse
@@ -1280,7 +1289,7 @@ silent choices.
 | **D5** | Contract shape | Linear base-quantity; linear contracts; inverse | **Linear base-quantity v1**; multiplier/inverse later | Engine notional, margin, fees |
 | **D6** | Index/mark price | Source set, aggregation, mark formula, stale/deviation fallback | **DECIDED 2026-12-06 (MVP): copy the Binance USD-M `indexPrice` as the mark for the instrument, with a freshness/health guard.** Halt new risk and liquidation decisions on a stale/unavailable mark; price bands apply to orders, not to the mark; mark-based TP/SL stays a logged `TriggerPerpConditional`. The three-reference median (basis EMA, funding-time basis, contract reference) remains implemented as the production path and is the source for independent-oracle evidence. Deferred: licensed/multi-site index sources, source-failover drills and a median-vs-Binance comparison at scale. | Margin, PnL, liquidation, funding |
 | **D7** | Funding | Interval, premium formula, cap/interest, settlement timing | **8h default, 1/2/4h optional with `8/N` normalization; premium clamped; cumulative index + periodic cash settlement; mark-price notional default, index available and explicit, never mixed** | PnL, funding account, UI |
-| **D8** | Liquidation and shortfall | Mark vs last; partial vs full; insurance fund; ADL/clawback | **DECIDED 2026-12-06 (MVP): mark-price liquidation, incremental partial-first then full, bankruptcy-price settlement, fee/surplus/shortfall through a grouped insurance pool, ADL as a margin clawback from profitable positions ranked by leveraged PnL, and a pro-rata socialized-loss fallback across open margins.** Fundamental scenarios: single partial then full close, worse-than-bankruptcy fill absorbed by the pool, insurance depletion followed by ADL, and a balanced post-liquidation book. Deferred: engine-order ADL, backstop vault, cross-margin shortfall, 10k–100k mass drill, auctioned liquidation and insurance governance. | Risk engine, launch approval |
+| **D8** | Liquidation and shortfall | Mark vs last; partial vs full; insurance fund; ADL/clawback | **DECIDED 2026-12-06 (MVP): mark-price liquidation, incremental partial-first then full, bankruptcy-price settlement, fee/surplus/shortfall through a grouped insurance pool, engine-order ADL plus an insurance-vault backstop auction at the bankruptcy price (2026-12-07), a margin-clawback fallback for unfilled auctions, and a pro-rata socialized-loss fallback across open margins.** Fundamental scenarios: single partial then full close, worse-than-bankruptcy fill absorbed by the pool, insurance depletion followed by ADL/backstop, and a balanced post-liquidation book. Deferred: cross-margin/portfolio shortfall, dynamic curves and insurance governance. | Risk engine, launch approval |
 | **D9** | Leverage/risk limits | Max leverage, margin tiers, OI/position caps, price bands | **Notional-tiered 1–50x initial (business decision), 0.5–5% MMR, OI/position caps, mark-relative price bands, fill-time re-check** | Contract spec, pre-trade risk |
 | **D10** | Reduce-only enforcement | Risk-layer reservation; engine order flag/matcher enforcement | **Risk-layer reservation v1**; revisit if races are material | Order semantics, engine changes |
 | **D11** | Perp-ledger ordering/sharding | One perp cell; user-range cells; per-symbol cells | **DECIDED 2026-12-05: user-range cells aligned with the spot/order-system shards; engine per symbol; cross-cell fills use clearing accounts** | Scaling, cross margin |
@@ -1304,9 +1313,11 @@ The user-facing MVP verifies the architecture end to end, not the full productio
 - **D6:** the published mark is the Binance USD-M index price. The mark service keeps the
   three-reference median implementation and live multi-venue adapters for the production path;
   the MVP records the single-source choice and its lab limitation explicitly.
-- **D8:** mark-price partial-first liquidation with bankruptcy-price settlement, grouped insurance
-  pool absorption, profitable-position ADL clawback ranked by leveraged PnL, then a pro-rata
-  socialized loss. Order-based ADL, the backstop vault and the 10k–100k drill stay in `TODO.md`.
+- **D8:** mark-price partial-first liquidation with bankruptcy-price settlement, grouped
+  insurance pool absorption, engine-order ADL plus an insurance-vault backstop auction at the
+  bankruptcy price, then the margin-clawback and pro-rata socialized-loss fallback. The 100k drill
+  and latency SLO are in `docs/LIQUIDATION_AND_FUNDING.md`; cross-margin and dynamic curves remain
+  later policy slices.
 
 ### The next decisions to schedule
 

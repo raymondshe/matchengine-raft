@@ -1820,6 +1820,17 @@ pub struct PerpLedgerServiceSpec {
     /// production default keeps the WAL durable.
     #[serde(default = "default_true")]
     pub wal_sync: bool,
+    /// Snapshot after this many applied logs.
+    #[serde(default = "default_perp_snapshot_logs")]
+    pub snapshot_logs: u64,
+    /// Ask Raft for a snapshot on this interval when new entries were applied.
+    /// 0 disables the timer; the log-count policy still applies.
+    #[serde(default = "default_perp_snapshot_interval_ms")]
+    pub snapshot_interval_ms: u64,
+    /// Maximum received snapshot body in bytes. Raise it for a 1M-position
+    /// cell; the default is 256 MiB.
+    #[serde(default = "default_perp_max_snapshot_bytes")]
+    pub max_snapshot_bytes: u64,
     /// Perp markets served by this cell. Each market references a
     /// `TradingSymbol` and an engine target id.
     #[serde(default)]
@@ -1842,8 +1853,8 @@ pub struct PerpLedgerRelease {
 impl Default for PerpLedgerRelease {
     fn default() -> Self {
         Self {
-            wire_version: 7,
-            snapshot_version: 6,
+            wire_version: 8,
+            snapshot_version: 8,
         }
     }
 }
@@ -1962,6 +1973,18 @@ pub struct PerpLedgerServiceStatus {
 
 fn default_perp_ledger_replicas() -> u16 {
     1
+}
+
+fn default_perp_snapshot_logs() -> u64 {
+    100_000
+}
+
+fn default_perp_snapshot_interval_ms() -> u64 {
+    30 * 60 * 1000
+}
+
+fn default_perp_max_snapshot_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 
 fn default_perp_ledger_api_port() -> u16 {

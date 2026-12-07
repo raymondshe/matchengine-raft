@@ -244,8 +244,12 @@ publication；JSONL sink 仍可用于调试。
 
 ## 🚀 快速开始
 
+最快的方式是在笔记本上运行完整交易所：一个脚本启动现货/永续账本、引擎、BFF、行情和终端，
+模拟器保持两边盘口持续成交。
+
 | 目标 | 从哪里开始 |
 |---|---|
+| **⭐ 在笔记本上体验现货+永续完整交易（实时盘口）** | **[裸机单节点演示、模拟器与资源占用](docs/RUNBOOK.md#spot-and-perpetual-simulators)** |
 | 检查单节点引擎及其 HTTP API | 下方[运行引擎](#运行引擎) |
 | 验证复制、成员变更与恢复 | 下方[启动本地集群](#启动本地集群) |
 | 一起查看下单与行情 | 下方[运行演示](#运行演示) |
@@ -277,8 +281,20 @@ Rust 1.89+（edition 2024）。构建脚本自带 `protoc`，无需系统安装�
 
 ```shell
 ./scripts/demo-pair.sh             # 两个引擎 + 下单系统
+./scripts/demo-local-mvp.sh --terminal  # 单节点现货+永续，带交易终端
 ./scripts/market-data-system.sh    # 两个引擎 + 行情 WebSocket 服务
 ```
+
+保持单节点栈运行，在另一个终端启动模拟器即可自动造市和成交：
+
+```shell
+python3 scripts/spot-sim.py --bff http://127.0.0.1:24900 --target btcusdt
+python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
+  --mark-url http://127.0.0.1:24980/ready
+```
+
+盘口阶梯、持仓参数和 `ps`/`top` 资源占用示例见
+[模拟器与资源占用指南](docs/RUNBOOK.md#spot-and-perpetual-simulators)。
 
 ## 🧾 演示组件
 

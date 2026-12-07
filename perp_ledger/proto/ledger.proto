@@ -26,7 +26,7 @@ service LedgerApi {
   // the applied-sequence watch, then return the pending page. Read-only.
   rpc AwaitPending(AwaitPendingRequest) returns (OutboxResponse);
   // Leader-only replicated claim for dispatcher replicas. The lease is stored
-  // in the ledger state (snapshot v6).
+  // in the ledger state (snapshot v6 and later).
   rpc ClaimOutbox(OutboxClaimRequest) returns (OutboxResponse);
   // Bootstrap and membership administration. These are leader-routed and must
   // be reachable only from the operator/admin network.

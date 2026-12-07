@@ -268,6 +268,10 @@ remains a throughput optimization.
 
 ## Run
 
+For the complete laptop exchange (engines, both ledgers, BFF, market data, terminal and
+simulators), see
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+
 From this directory:
 
 ```shell

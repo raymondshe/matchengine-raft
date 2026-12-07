@@ -77,7 +77,9 @@ use pb::ledger_raft_service_server::LedgerRaftServiceServer;
 pub const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SNAPSHOT_CHUNK_SIZE: usize = 256 * 1024;
 const SNAPSHOT_CHUNK_SIZE_MAX: usize = 8 * 1024 * 1024;
-const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// Default cap on one received snapshot body. The perp ledger can raise this
+/// with `--max-snapshot-bytes` for a 1M-position cell.
+pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 const STREAM_APPEND_CHANNEL_SIZE: usize = 64;
 const HTTP2_STREAM_WINDOW: u32 = 1024 * 1024;
 const HTTP2_CONNECTION_WINDOW: u32 = 4 * 1024 * 1024;
@@ -565,11 +567,15 @@ fn map_status(
 
 pub struct LedgerRaftGrpcService {
     raft: LedgerRaft,
+    max_snapshot_bytes: usize,
 }
 
 impl LedgerRaftGrpcService {
-    pub fn new(raft: LedgerRaft) -> Self {
-        Self { raft }
+    pub fn new(raft: LedgerRaft, max_snapshot_bytes: usize) -> Self {
+        Self {
+            raft,
+            max_snapshot_bytes,
+        }
     }
 }
 
@@ -708,7 +714,7 @@ impl LedgerRaftService for LedgerRaftGrpcService {
             if chunk.offset as usize != body.len() {
                 return Err(Status::invalid_argument("snapshot offset mismatch"));
             }
-            if body.len() + chunk.data.len() > MAX_SNAPSHOT_BYTES {
+            if body.len() + chunk.data.len() > self.max_snapshot_bytes {
                 return Err(Status::resource_exhausted("snapshot exceeds limit"));
             }
             if vote_bytes.is_none() && !chunk.vote.is_empty() {
@@ -780,10 +786,19 @@ impl RaftServerHandle {
 
 /// Binds and serves the ledger Raft gRPC transport.
 pub async fn spawn_server(raft: LedgerRaft, addr: SocketAddr) -> io::Result<RaftServerHandle> {
+    spawn_server_with_snapshot_limit(raft, addr, MAX_SNAPSHOT_BYTES).await
+}
+
+/// Serves the Raft transport with an explicit received-snapshot cap.
+pub async fn spawn_server_with_snapshot_limit(
+    raft: LedgerRaft,
+    addr: SocketAddr,
+    max_snapshot_bytes: usize,
+) -> io::Result<RaftServerHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let service = LedgerRaftGrpcService::new(raft);
+    let service = LedgerRaftGrpcService::new(raft, max_snapshot_bytes.max(1));
 
     let join = tokio::spawn(async move {
         Server::builder()

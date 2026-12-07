@@ -63,6 +63,13 @@ struct Opt {
     /// Maximum fraction of the position in one proposal (0.05–1.0).
     #[arg(long, default_value = "1.0")]
     max_fraction: String,
+    /// Cancel ADL/backstop auction orders that have rested this long. 0
+    /// disables the sweep.
+    #[arg(long, default_value_t = 60_000)]
+    risk_order_ttl_ms: u64,
+    /// Cadence for the stale risk-order sweep.
+    #[arg(long, default_value_t = 5_000)]
+    risk_sweep_ms: u64,
     /// Log proposals without submitting them.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     dry_run: bool,
@@ -113,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut last_attempt: HashMap<(u32, u64), u64> = HashMap::new();
+    let mut risk_first_seen: HashMap<String, u64> = HashMap::new();
+    let mut last_risk_sweep = 0u64;
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -221,7 +230,7 @@ async fn main() -> anyhow::Result<()> {
                     last_attempt.insert(key, now);
                 }
                 match client
-                    .start_liquidation(
+                    .start_liquidation_auction(
                         decision_id,
                         risk.user,
                         spec.instrument_id,
@@ -286,6 +295,66 @@ async fn main() -> anyhow::Result<()> {
                     epoch = view.epoch,
                     "liquidation scan complete"
                 );
+            }
+        }
+        if opt.risk_order_ttl_ms > 0 && now.saturating_sub(last_risk_sweep) >= opt.risk_sweep_ms {
+            last_risk_sweep = now;
+            sweep_stale_risk_orders(
+                &client,
+                &instruments,
+                &mut risk_first_seen,
+                now,
+                opt.risk_order_ttl_ms,
+            )
+            .await;
+        }
+    }
+}
+
+async fn sweep_stale_risk_orders(
+    client: &PerpLedgerClient,
+    instruments: &[InstrumentSpec],
+    first_seen: &mut HashMap<String, u64>,
+    now: u64,
+    ttl_ms: u64,
+) {
+    let horizon = ttl_ms.saturating_mul(4).max(60_000);
+    first_seen.retain(|_, at| now.saturating_sub(*at) < horizon);
+    for spec in instruments {
+        let orders = match client.risk_orders(spec.instrument_id, 256).await {
+            Ok(orders) => orders,
+            Err(error) => {
+                warn!(instrument = spec.instrument_id, %error, "risk-order sweep failed");
+                continue;
+            }
+        };
+        for order in orders {
+            let Ok(order_id) = order.id.parse::<u128>() else {
+                warn!(instrument = spec.instrument_id, id = %order.id, "invalid auction order id");
+                continue;
+            };
+            let first = *first_seen.entry(order.id.clone()).or_insert(now);
+            if now.saturating_sub(first) < ttl_ms {
+                continue;
+            }
+            match client.cancel_intent(order_id).await {
+                Ok(response) => {
+                    first_seen.remove(&order.id);
+                    info!(
+                        instrument = spec.instrument_id,
+                        order = %order.id,
+                        state = ?response.outcome,
+                        "cancelled stale auction order"
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        instrument = spec.instrument_id,
+                        order = %order.id,
+                        %error,
+                        "stale auction cancel failed"
+                    );
+                }
             }
         }
     }

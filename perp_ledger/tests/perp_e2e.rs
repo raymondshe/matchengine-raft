@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -16,6 +17,8 @@ use matchengine_perp_ledger::api::pb::OutboxClaimRequest;
 use matchengine_perp_ledger::api::pb::ReadRequest;
 use matchengine_perp_ledger::api::pb::SubmitRequest;
 use matchengine_perp_ledger::api::pb::ledger_api_client::LedgerApiClient;
+use matchengine_perp_ledger::client::PerpLedgerClient;
+use matchengine_perp_ledger::dispatch::PerpDispatcher;
 use matchengine_perp_ledger::network::NoopNetworkFactory;
 use matchengine_perp_ledger::types::InstrumentSpec;
 use matchengine_perp_ledger::types::MarginTier;
@@ -23,6 +26,7 @@ use matchengine_perp_ledger::types::MarkPoint;
 use matchengine_perp_ledger::types::OrderSide;
 use matchengine_perp_ledger::types::PerpEvent;
 use matchengine_perp_ledger::types::PerpEventKind;
+use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_perp_ledger::wire;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
@@ -477,6 +481,79 @@ async fn bootstrap_configures_instruments_idempotently() {
     )
     .await
     .expect("bootstrap should be idempotent");
+
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_dispatcher_awaits_without_replicating_claims() {
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::ConfigureInstrument { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    let ledger =
+        PerpLedgerClient::connect_lazy_uri(&format!("http://{}", harness.api.addr)).unwrap();
+    let mut dispatcher =
+        PerpDispatcher::new(ledger, HashMap::new(), 128, Duration::from_millis(10))
+            .unwrap()
+            .with_lease(42, 10_000)
+            .with_await_pending(Duration::from_millis(150));
+
+    // Three idle waits complete without a replicated claim.
+    let idle_seq = harness.state_machine.seq().await;
+    for _ in 0..3 {
+        dispatcher.tick().await;
+    }
+    assert_eq!(
+        harness.state_machine.seq().await,
+        idle_seq,
+        "an idle dispatcher must not write ClaimOutbox"
+    );
+    assert_eq!(dispatcher.stats().scanned, 0);
+    assert_eq!(dispatcher.stats().await_waits, 3);
+    assert_eq!(dispatcher.stats().await_timeouts, 3);
+    assert_eq!(dispatcher.stats().await_ready, 0);
+
+    // A new intent wakes the watch; the dispatcher claims exactly one entry
+    // and consumes the preview page.
+    assert!(matches!(
+        submit(&mut client, place(100, 7, OrderSide::Buy, 101))
+            .await
+            .outcome,
+        PerpOutcome::Intent { .. }
+    ));
+    let placed_seq = harness.state_machine.seq().await;
+    dispatcher.tick().await;
+    assert_eq!(
+        harness.state_machine.seq().await,
+        placed_seq + 1,
+        "the claim should add one replicated entry"
+    );
+    assert_eq!(dispatcher.stats().scanned, 1);
+    assert_eq!(dispatcher.stats().await_ready, 1);
 
     harness.api.shutdown().await;
     harness.raft.shutdown().await.unwrap();

@@ -1094,6 +1094,22 @@ pub enum PerpCommand {
         asset: AssetId,
         amount: Fixed,
     },
+    /// Start an auctioned liquidation: the ledger pairs the reduce-only IOC
+    /// with profitable engine ADL counterparties and an insurance-vault
+    /// backstop at the bankruptcy price. The simple `StartLiquidation` path
+    /// keeps the pre-auction behavior for compatibility and tests. Appended
+    /// last so existing postcard variant indices stay stable.
+    StartLiquidationAuction {
+        decision_id: DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: String,
+        evidence: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1311,6 +1327,42 @@ pub struct OrderView {
     pub amend: Option<OutboxState>,
 }
 
+/// JSON-safe view of an engine-order ADL/backstop auction order. Order and
+/// decision ids are serialized as strings because they exceed `serde_json`'s
+/// u64 number range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskOrderView {
+    pub id: String,
+    pub user: UserId,
+    pub instrument: InstrumentId,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    pub reduce_only: bool,
+    pub state: String,
+    pub engine_sequence: Option<u64>,
+    pub decision_id: Option<String>,
+}
+
+impl From<OrderIntent> for RiskOrderView {
+    fn from(order: OrderIntent) -> Self {
+        Self {
+            id: order.id.to_string(),
+            user: order.user,
+            instrument: order.instrument,
+            side: order.side,
+            price: order.price,
+            volume: order.volume,
+            filled_volume: order.filled_volume,
+            reduce_only: order.reduce_only,
+            state: order.state.as_str().to_string(),
+            engine_sequence: order.engine_sequence,
+            decision_id: order.decision_id.map(|id| id.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PositionView {
     pub position: Position,
@@ -1456,6 +1508,16 @@ impl std::fmt::Display for PerpCommand {
             } => write!(
                 f,
                 "start_liquidation({decision_id},{user},{instrument},{volume})"
+            ),
+            Self::StartLiquidationAuction {
+                decision_id,
+                user,
+                instrument,
+                volume,
+                ..
+            } => write!(
+                f,
+                "start_liquidation_auction({decision_id},{user},{instrument},{volume})"
             ),
             Self::FundInsurance {
                 transfer_id,

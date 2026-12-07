@@ -1,16 +1,26 @@
-//! Minimal perp-ledger gRPC client.
+//! Leader-aware perp-ledger gRPC client.
 //!
 //! Writes are versioned postcard commands; the small read surface is the
-//! `Read` JSON key API plus the typed `GetAccount`/`GetOrder` RPCs. This is the
-//! BFF-facing client; a leader-aware dispatcher client can grow from it later.
+//! `Read` JSON key API plus the typed `GetAccount`/`GetOrder` RPCs. Writes
+//! follow a follower's `leader-addr` redirect and cache the leader; a dead
+//! cached leader falls back to the configured member set. Reads carry the last
+//! applied sequence as `min_seq` so a lagging follower redirects instead of
+//! serving stale state.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tokio::sync::RwLock;
+use tonic::Code;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
 use crate::api::pb::AccountRequest;
+use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::CursorRequest;
 use crate::api::pb::OrderRequest;
 use crate::api::pb::OutboxRequest;
@@ -95,43 +105,198 @@ pub fn client_key(user: UserId, target: TargetId, client_order_id: &str) -> u128
     u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("16-byte hash")).max(1)
 }
 
-/// Lazy perp-ledger client. The first RPC opens the channel.
+struct LeaderClient {
+    client: LedgerApiClient<Channel>,
+}
+
+/// Leader-aware perp-ledger client. Writes follow a follower's `not leader`
+/// hint and cache the leader; a dead cached leader falls back to the configured
+/// member set. Local reads carry the last applied sequence as a
+/// read-your-writes barrier, so a lagging follower redirects to the leader
+/// instead of serving stale state.
 #[derive(Clone)]
 pub struct PerpLedgerClient {
-    inner: LedgerApiClient<Channel>,
+    members: Arc<Vec<LedgerApiClient<Channel>>>,
+    next_member: Arc<AtomicUsize>,
+    leader: Arc<RwLock<Option<LeaderClient>>>,
+    last_seq: Arc<AtomicU64>,
 }
 
 impl PerpLedgerClient {
+    /// Connects lazily to one member (a Service DNS name or a voter address).
     pub fn connect_lazy_uri(uri: &str) -> Result<Self, ClientError> {
-        let uri = uri.trim();
-        let uri = if uri.contains("://") {
-            uri.to_string()
-        } else {
-            format!("http://{uri}")
-        };
-        let endpoint = Endpoint::from_shared(uri)
-            .map_err(|error| ClientError::Transport(error.to_string()))?
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
-            .tcp_nodelay(true)
-            .connect_lazy();
+        Self::connect_lazy_uris(&[uri.to_string()])
+    }
+
+    /// Connects lazily to a set of voters. Writes and leader-only reads use the
+    /// redirect hint; a transport failure advances to the next member.
+    pub fn connect_lazy_uris(uris: &[String]) -> Result<Self, ClientError> {
+        if uris.is_empty() {
+            return Err(ClientError::Transport(
+                "at least one perp ledger member is required".to_string(),
+            ));
+        }
+        let members = uris
+            .iter()
+            .map(|uri| {
+                let endpoint = endpoint(uri)?.timeout(Duration::from_secs(5));
+                Ok(api_client(endpoint.connect_lazy()))
+            })
+            .collect::<Result<Vec<_>, ClientError>>()?;
         Ok(Self {
-            inner: LedgerApiClient::new(endpoint)
-                .max_decoding_message_size(MAX_MESSAGE_SIZE)
-                .max_encoding_message_size(MAX_MESSAGE_SIZE),
+            members: Arc::new(members),
+            next_member: Arc::new(AtomicUsize::new(0)),
+            leader: Arc::new(RwLock::new(None)),
+            last_seq: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Highest applied sequence observed by this client. Read requests send it
+    /// as `min_seq` so a follower cannot serve state older than a write this
+    /// client already saw.
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq.load(Ordering::Acquire)
+    }
+
+    fn note_seq(&self, seq: u64) {
+        self.last_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    fn note_response(&self, response: &PerpResponse) {
+        self.note_seq(response.seq);
+    }
+
+    fn next_seed(&self) -> LedgerApiClient<Channel> {
+        let index = self.next_member.fetch_add(1, Ordering::Relaxed) % self.members.len();
+        self.members[index].clone()
+    }
+
+    async fn cached_leader(&self) -> Option<LedgerApiClient<Channel>> {
+        self.leader
+            .read()
+            .await
+            .as_ref()
+            .map(|entry| entry.client.clone())
+    }
+
+    async fn clear_leader(&self) {
+        *self.leader.write().await = None;
+    }
+
+    fn is_not_leader(status: &tonic::Status) -> bool {
+        status.code() == Code::FailedPrecondition && Self::leader_hint(status).1.is_some()
+    }
+
+    fn is_transport(status: &tonic::Status) -> bool {
+        matches!(
+            status.code(),
+            Code::Unavailable | Code::Cancelled | Code::Unknown | Code::DeadlineExceeded
+        )
+    }
+
+    /// Returns the `(leader-id, leader-addr)` metadata from a redirect.
+    pub fn leader_hint(status: &tonic::Status) -> (Option<u64>, Option<String>) {
+        let id = status
+            .metadata()
+            .get("leader-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok());
+        let addr = status
+            .metadata()
+            .get("leader-addr")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        (id, addr)
+    }
+
+    async fn redirect_leader(
+        &self,
+        status: tonic::Status,
+    ) -> Result<LedgerApiClient<Channel>, ClientError> {
+        if Self::is_not_leader(&status)
+            && let Some(addr) = Self::leader_hint(&status).1
+        {
+            let endpoint = endpoint(&addr)?.timeout(Duration::from_secs(5));
+            let client = api_client(endpoint.connect_lazy());
+            *self.leader.write().await = Some(LeaderClient {
+                client: client.clone(),
+            });
+            return Ok(client);
+        }
+        if Self::is_transport(&status) {
+            self.clear_leader().await;
+            return Ok(self.next_seed());
+        }
+        Err(ClientError::Status(status))
+    }
+
+    /// Runs one request against the cached leader or the member set, following
+    /// one redirect/transport fallback. Used by both writes and reads.
+    async fn with_leader<T, F, Fut>(&self, mut call: F) -> Result<T, ClientError>
+    where
+        F: FnMut(LedgerApiClient<Channel>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, tonic::Status>>,
+    {
+        if let Some(client) = self.cached_leader().await {
+            match call(client).await {
+                Ok(value) => return Ok(value),
+                Err(status) => {
+                    let follow = status.code() == Code::FailedPrecondition;
+                    self.clear_leader().await;
+                    if follow && Self::is_not_leader(&status) {
+                        let leader = self.redirect_leader(status).await?;
+                        return call(leader).await.map_err(ClientError::Status);
+                    }
+                    if !follow && !Self::is_transport(&status) {
+                        return Err(ClientError::Status(status));
+                    }
+                }
+            }
+        }
+
+        let mut last_error = None;
+        for _ in 0..self.members.len() {
+            let client = self.next_seed();
+            match call(client).await {
+                Ok(value) => return Ok(value),
+                Err(status) => {
+                    if Self::is_not_leader(&status) {
+                        let leader = self.redirect_leader(status).await?;
+                        return call(leader).await.map_err(ClientError::Status);
+                    }
+                    if status.code() == Code::FailedPrecondition {
+                        // A follower can briefly report "not leader" before it
+                        // has observed the new leader. Try the next member.
+                        last_error = Some(ClientError::Status(status));
+                        continue;
+                    }
+                    if !Self::is_transport(&status) {
+                        return Err(ClientError::Status(status));
+                    }
+                    last_error = Some(ClientError::Status(status));
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ClientError::Transport("perp ledger member set is empty".to_string())
+        }))
     }
 
     pub async fn submit(&self, command: &PerpCommand) -> Result<PerpResponse, ClientError> {
         let mut buffer = Vec::with_capacity(64);
         encode_command(command, &mut buffer)?;
         let response = self
-            .inner
-            .clone()
-            .submit(SubmitRequest { command: buffer })
+            .with_leader(|mut client| {
+                let request = SubmitRequest {
+                    command: buffer.clone(),
+                };
+                async move { client.submit(request).await }
+            })
             .await?
             .into_inner();
-        decode_response(&response.response).map_err(ClientError::Wire)
+        let response = decode_response(&response.response).map_err(ClientError::Wire)?;
+        self.note_response(&response);
+        Ok(response)
     }
 
     pub async fn credit_collateral(
@@ -177,11 +342,15 @@ impl PerpLedgerClient {
             payloads.push(buffer);
         }
         let response = self
-            .inner
-            .clone()
-            .submit_batch(SubmitBatchRequest { commands: payloads })
+            .with_leader(|mut client| {
+                let request = SubmitBatchRequest {
+                    commands: payloads.clone(),
+                };
+                async move { client.submit_batch(request).await }
+            })
             .await?
             .into_inner();
+        self.note_seq(response.seq);
         response
             .responses
             .iter()
@@ -191,28 +360,32 @@ impl PerpLedgerClient {
 
     pub async fn account(&self, user: UserId, asset: u32) -> Result<AccountView, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .get_account(AccountRequest {
-                user,
-                asset,
-                min_seq: 0,
+            .with_leader(|mut client| {
+                let request = AccountRequest {
+                    user,
+                    asset,
+                    min_seq: self.last_seq(),
+                };
+                async move { client.get_account(request).await }
             })
             .await?
             .into_inner();
-        decode_value(&response.payload).map_err(ClientError::Wire)
+        let view: AccountView = decode_value(&response.payload).map_err(ClientError::Wire)?;
+        self.note_seq(view.seq);
+        Ok(view)
     }
 
     pub async fn order(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
         let mut bytes = Vec::with_capacity(16);
         crate::wire::encode_value(&order_id, &mut bytes)?;
         let response = self
-            .inner
-            .clone()
-            .get_order(OrderRequest {
-                order_id: bytes,
-                min_seq: 0,
-                leader_only: false,
+            .with_leader(|mut client| {
+                let request = OrderRequest {
+                    order_id: bytes.clone(),
+                    min_seq: self.last_seq(),
+                    leader_only: false,
+                };
+                async move { client.get_order(request).await }
             })
             .await?
             .into_inner();
@@ -225,13 +398,14 @@ impl PerpLedgerClient {
         sequence: u64,
     ) -> Result<Option<OrderView>, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .get_order_by_sequence(SequenceRequest {
-                target,
-                sequence,
-                min_seq: 0,
-                leader_only: false,
+            .with_leader(|mut client| {
+                let request = SequenceRequest {
+                    target,
+                    sequence,
+                    min_seq: self.last_seq(),
+                    leader_only: false,
+                };
+                async move { client.get_order_by_sequence(request).await }
             })
             .await?
             .into_inner();
@@ -240,14 +414,45 @@ impl PerpLedgerClient {
 
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .pending_outbox(OutboxRequest {
-                limit: limit.clamp(1, 4096) as u32,
-                min_seq: 0,
+            .with_leader(|mut client| {
+                let request = OutboxRequest {
+                    limit: limit.clamp(1, 4096) as u32,
+                    min_seq: self.last_seq(),
+                };
+                async move { client.pending_outbox(request).await }
             })
             .await?
             .into_inner();
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Waits up to `wait_ms` for a claimable outbox page. This is a local
+    /// read (the server watches its applied sequence), so an idle dispatcher
+    /// can wait without committing a replicated `ClaimOutbox`.
+    pub async fn await_pending(
+        &self,
+        worker: u64,
+        now_ms: u64,
+        wait_ms: u64,
+        limit: u32,
+        targets: &[TargetId],
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = AwaitPendingRequest {
+                    worker,
+                    now_ms,
+                    limit,
+                    targets: targets.to_vec(),
+                    wait_ms,
+                    min_seq: self.last_seq(),
+                };
+                async move { client.await_pending(request).await }
+            })
+            .await?
+            .into_inner();
+        self.note_seq(response.seq);
         decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
@@ -257,12 +462,13 @@ impl PerpLedgerClient {
         engine_id: u64,
     ) -> Result<Option<EventId>, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .get_cursor(CursorRequest {
-                target,
-                engine: engine_id,
-                min_seq: 0,
+            .with_leader(|mut client| {
+                let request = CursorRequest {
+                    target,
+                    engine: engine_id,
+                    min_seq: self.last_seq(),
+                };
+                async move { client.get_cursor(request).await }
             })
             .await?
             .into_inner();
@@ -271,14 +477,16 @@ impl PerpLedgerClient {
 
     pub async fn read_json(&self, key: &str) -> Result<serde_json::Value, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .read(ReadRequest {
-                key: key.to_string(),
-                min_seq: 0,
+            .with_leader(|mut client| {
+                let request = ReadRequest {
+                    key: key.to_string(),
+                    min_seq: self.last_seq(),
+                };
+                async move { client.read(request).await }
             })
             .await?
             .into_inner();
+        self.note_seq(response.seq);
         serde_json::from_slice(&response.payload)
             .map_err(|error| ClientError::Decode(error.to_string()))
     }
@@ -376,6 +584,21 @@ impl PerpLedgerClient {
         serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
     }
 
+    pub async fn risk_orders(
+        &self,
+        instrument: InstrumentId,
+        limit: usize,
+    ) -> Result<Vec<crate::types::RiskOrderView>, ClientError> {
+        let value = self
+            .read_json(&format!("risk_orders:{instrument}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    pub async fn backstop(&self, asset: u32) -> Result<serde_json::Value, ClientError> {
+        self.read_json(&format!("backstop:{asset}")).await
+    }
+
     pub async fn funding(
         &self,
         instrument: InstrumentId,
@@ -424,17 +647,19 @@ impl PerpLedgerClient {
         targets: &[TargetId],
     ) -> Result<Vec<OutboxRecord>, ClientError> {
         let response = self
-            .inner
-            .clone()
-            .claim_outbox(crate::api::pb::OutboxClaimRequest {
-                worker,
-                now_ms,
-                lease_ms,
-                limit,
-                targets: targets.to_vec(),
+            .with_leader(|mut client| {
+                let request = crate::api::pb::OutboxClaimRequest {
+                    worker,
+                    now_ms,
+                    lease_ms,
+                    limit,
+                    targets: targets.to_vec(),
+                };
+                async move { client.claim_outbox(request).await }
             })
             .await?
             .into_inner();
+        self.note_seq(response.seq);
         decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
@@ -704,6 +929,7 @@ impl PerpLedgerClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_liquidation(
         &self,
         decision_id: crate::types::DecisionId,
@@ -716,7 +942,7 @@ impl PerpLedgerClient {
         reason: &str,
         evidence: &str,
     ) -> Result<PerpResponse, ClientError> {
-        self.submit(&PerpCommand::StartLiquidation {
+        self.start_liquidation_with(
             decision_id,
             user,
             instrument,
@@ -724,10 +950,82 @@ impl PerpLedgerClient {
             volume,
             mark_epoch,
             mark,
-            reason: reason.to_string(),
-            evidence: evidence.to_string(),
-        })
+            reason,
+            evidence,
+            false,
+        )
         .await
+    }
+
+    /// Submit an auctioned liquidation (engine-order ADL + insurance backstop).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_liquidation_auction(
+        &self,
+        decision_id: crate::types::DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+    ) -> Result<PerpResponse, ClientError> {
+        self.start_liquidation_with(
+            decision_id,
+            user,
+            instrument,
+            position_seq,
+            volume,
+            mark_epoch,
+            mark,
+            reason,
+            evidence,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_liquidation_with(
+        &self,
+        decision_id: crate::types::DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+        auction: bool,
+    ) -> Result<PerpResponse, ClientError> {
+        let command = if auction {
+            PerpCommand::StartLiquidationAuction {
+                decision_id,
+                user,
+                instrument,
+                position_seq,
+                volume,
+                mark_epoch,
+                mark,
+                reason: reason.to_string(),
+                evidence: evidence.to_string(),
+            }
+        } else {
+            PerpCommand::StartLiquidation {
+                decision_id,
+                user,
+                instrument,
+                position_seq,
+                volume,
+                mark_epoch,
+                mark,
+                reason: reason.to_string(),
+                evidence: evidence.to_string(),
+            }
+        };
+        self.submit(&command).await
     }
 
     pub async fn fund_insurance(
@@ -877,5 +1175,53 @@ impl PerpLedgerClient {
             funding_epoch,
         })
         .await
+    }
+}
+
+fn endpoint(uri: &str) -> Result<Endpoint, ClientError> {
+    let uri = uri.trim();
+    let uri = if uri.contains("://") {
+        uri.to_string()
+    } else {
+        format!("http://{uri}")
+    };
+    Ok(Endpoint::from_shared(uri)
+        .map_err(|error| ClientError::Transport(error.to_string()))?
+        .connect_timeout(Duration::from_secs(2))
+        .tcp_nodelay(true))
+}
+
+fn api_client(channel: Channel) -> LedgerApiClient<Channel> {
+    LedgerApiClient::new(channel)
+        .max_decoding_message_size(MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_MESSAGE_SIZE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leader_hint_reads_redirect_metadata() {
+        let mut status = tonic::Status::failed_precondition("not leader");
+        status
+            .metadata_mut()
+            .insert("leader-id", "7".parse().unwrap());
+        status
+            .metadata_mut()
+            .insert("leader-addr", "127.0.0.1:27107".parse().unwrap());
+        assert_eq!(
+            PerpLedgerClient::leader_hint(&status),
+            (Some(7), Some("127.0.0.1:27107".to_string()))
+        );
+        assert!(PerpLedgerClient::is_not_leader(&status));
+        assert!(PerpLedgerClient::is_transport(&tonic::Status::unavailable(
+            "transport"
+        )));
+    }
+
+    #[test]
+    fn empty_member_set_is_rejected() {
+        assert!(PerpLedgerClient::connect_lazy_uris(&[]).is_err());
     }
 }

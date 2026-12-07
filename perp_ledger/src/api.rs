@@ -446,6 +446,26 @@ impl LedgerApi for LedgerApiService {
                         .await
                 )
             }
+            ["risk_orders", instrument, limit] => {
+                let instrument = instrument
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid instrument"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                serde_json::json!(self.state_machine.risk_orders(instrument, limit).await)
+            }
+            ["backstop", asset] => {
+                let asset = asset
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!({
+                    "user": crate::state::BACKSTOP_USER,
+                    "account": self.state_machine.account_view(crate::state::BACKSTOP_USER, asset).await,
+                    "positions": self.state_machine.positions_view(crate::state::BACKSTOP_USER).await,
+                })
+            }
             ["conditional", order_id] => {
                 let order_id = order_id
                     .parse::<crate::types::OrderId>()

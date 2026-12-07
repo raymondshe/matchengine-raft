@@ -804,6 +804,13 @@ fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
                 "instancePrefix is required",
             );
         }
+        if service.spec.max_snapshot_bytes == 0 {
+            report.error(
+                "perp_ledger_service_snapshot_cap",
+                object,
+                "maxSnapshotBytes must be positive; the default is 256 MiB",
+            );
+        }
         if service.spec.storage.size.trim().is_empty() {
             report.error(
                 "perp_ledger_service_storage",

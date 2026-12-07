@@ -90,11 +90,11 @@ Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 Bare-metal 3-node ledger-vs-engine Raft comparison: `docs/RAFT_3NODE_COMPARISON.md`.
 Perpetual/position-management design: `docs/PERPETUAL_DESIGN.md` (#46); D1 is decided
 (separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range sharding and D18 is
-the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. #46f waits for
-D4/D6/D8.
+the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. D4/D6/D8 are
+recorded at MVP scope and #46f is complete.
 
 **Perpetual baseline (2026-12-06).** The perpetual layer is now the **top build priority**. The
-foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v6):
+foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v7):
 instruments, USDT collateral accounts/holds, idempotent bridge credit/debit, perp intents/outbox,
 ordered `ApplyPerpEvents`, mark checkpoints, snapshots and gRPC. The #46d position/margin core is
 landed: isolated position margin moved from order holds, entry/realized/unrealized PnL, partial
@@ -110,13 +110,13 @@ replicated outbox leases, per-target engine-batch coalescing, a multi-target ing
 amend, mark-based TP/SL decisions, the D21 sequence→cell router/cross-cell postings, the collateral
 bridge worker and 1,000-target claim/bind/cursor evidence. The live mark-trigger worker lands with
 the #46c mark service, which is now landed.
-Funding, liquidation, insurance and ADL now have a full-workflow MVP (#46f); the deferred
-hardening scenarios are listed below. D4/D6/D8 are recorded at MVP scope, D2 is isolated v1, D20
-remains a recorded recommendation and D21 is implemented.
+Funding, liquidation, insurance and ADL now have a full workflow (#46f), including engine-order
+ADL, the bankruptcy-price backstop auction, the 100k drill and a published latency SLO. D4/D6/D8
+are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D21 is implemented.
 
 **Working order.** The platform is the base. Perpetual markets remain the strategic product path,
 but the V1 perp slice is now landed: this round closes the near-done platform work first, then the
-integrity/storage follow-ups, then the remaining perp HA/ADL. Perpetual pieces still outrank
+integrity/storage follow-ups, then the remaining perp HA/product depth. Perpetual pieces still outrank
 not-started platform work when they are on the next vertical slice. The full piece backlog is
 below the table; after each round, promote the next pieces and re-rank. Parent IDs stay stable
 (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece closes.
@@ -137,51 +137,41 @@ gates: they stay in the queue but do not count as progress in this lab.
 
 ## Ranked queue (authoritative)
 
-**Implementation-status audit (2026-12-07).** #46c is code-complete for V1; only the external
-multi-vantage oracle evidence is lab-limited. #14b, #14c and #39d are done and leave the queue.
-#14a's CSP half is done under #14c, leaving correlation IDs. #46f and #46g are no longer MVP
-gaps: their remaining work is HA/backstop/scale. #43a is done (100k terminal cap + snapshot v7
-watermark) and #45c is done (engine/ledger reconciliation). The queue below therefore closes
-near-done work first, then the integrity/storage follow-ups, then the remaining perp HA/ADL and
-security work.
-A 2026-12-07 perp-services performance audit (1M-position bench + idle-dispatcher probe) added
-**#46h-#46p**. #46h, #46j and #46k are small P0 wins; #46i is the large retention/state-version
-piece that gates the 1M-position claim; #46l-#46p cover the read path, dispatcher reads, worker
-batching, status/SIGTERM and router scale. #41e and #39e are done and leave the queue.
-P0 auth/TLS (#1a-e) remains the top production gate but is not lab-ranked because it is the
+**Implementation-status audit (2026-12-07).** The queue contains only open work; completed pieces
+were moved to History by the 2026-12-07 cleanup. The latest batch closed #14b, #14c, #37a, #37e,
+#37f, #39a, #39d, #39e, #41b, #41e, #41f, #41g, #43a, #45c, #45e, #45f, #45g, #46b–#46e and
+#46h–#46k and #46f. #46c is code-complete for V1 (external multi-vantage oracle evidence remains
+lab-limited); #46g retains its product-depth/scale slice. The 2026-12-07 perp
+services audit added #46l–#46p for the remaining read/dispatcher/worker/status/router work.
+P0 auth/TLS (#1a–#1e) remains the top production gate but is not lab-ranked because it is the
 largest item and only partly reproducible on one host.
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
-| 1 | #14a | #14 | P1 | Security | Correlation IDs (CSP already landed) | open (CSP done) | yes | Add a request/correlation id at the manager edge, propagate it into logs/audit/responses and cover it with a probe. The CSP/nonce and cross-origin guard are done under #14c. |
+| 1 | #14a | #14 | P1 | Security | Correlation IDs | open | yes | Add a request/correlation id at the manager edge, propagate it into logs/audit/responses and cover it with a probe. The CSP/nonce and cross-origin guard are in History (#14c). |
 | 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the matrix nightly. |
 | 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and has no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
-| 4 | #46h | #46 | P0 | Perp/Perf | Placement/amend must not scan all order intents | open (measured) | yes | Every `PlacePerpIntent`/`AmendPerpIntent` scans `orders` via `reserved_reduce_volume` (`perp_ledger/src/state.rs:1435`, `:2173`, `:3824`); the comparable 1M-entry scan measures 10.5 ms. Add the reduce-only open-volume index and skip the scan for risk-increasing orders. |
-| 5 | #46k | #46 | P0 | Perp/Perf | No replicated `ClaimOutbox` while idle | open (measured) | yes | An empty-cell probe committed 139 entries in 5 s (~28/s), i.e. a 100k-log snapshot about hourly. Wire `AwaitPending` into the perp client/dispatcher and claim only when a page is ready. |
-| 6 | #46j | #46 | P0 | Perp/Perf | Single-clone snapshot with cap/time policy | open (measured) | yes | `build_snapshot_inner` clones the full state under the apply lock and then clones it again (`perp_ledger/src/store/state_machine.rs:358-379`): 180 ms clone, ~197 ms canonical encode, 425 ms restart at 1M positions. Move the state into the task, then add the cap/time policy. |
-| 7 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
-| 8 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (V1 product done) | partial | V1 ticket/wallet/positions/conditionals/risk UI and the PerpLedgerService roll are landed. Remaining: leader-aware client, 3-voter leader-kill drill, user-range routing, deeper scale/chaos. |
-| 9 | #46i | #46 | P0 | Perp/Perf/State | Terminal retention + bounded `seen_fills` + claimable outbox index | open (measured) | yes | Only decisions/bindings are capped; orders/outbox/client keys/conditionals/transfers and per-event `seen_fills` grow forever, and `claim_outbox` scans/sorts all records (`state.rs:192-194`, `:793-800`, `:4139`). Needs perp snapshot v7 and a joint voter upgrade. |
-| 10 | #46f | #46 | P1 | Perp/Risk | Engine-order ADL, backstop/auction, 100k drill, latency SLO | in progress (MVP + hardening) | partial | Funding/liquidation/insurance/ADL MVP, reservations, band sweeps, 10k drill and O(1) liquidation index are landed. Remaining: engine-order ADL, auctioned/backstop liquidation, 100k drill, cross-margin shortfall, dynamic curves, SLO. |
-| 11 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; do it after #43a/#41e bound the retained state. |
-| 12 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
-| 13 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
-| 14 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Finish the default-deny matrix so an unlisted namespace cannot reach the services; pair with #7b. |
+| 4 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
+| 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA drill done) | partial | Leader-aware `PerpLedgerClient` (redirect hints, member fallback, read-your-writes `min_seq`) and the 3-voter leader-kill test are landed. Remaining: user-range shard routing, per-cell liquidation/read budgets, deeper scale/chaos and compliance. |
+| 6 | #46l | #46 | P1 | Perp/Perf | Per-user reads and BFF poll amplification | open (measured) | yes | `positions_view` is already indexed; add per-user conditional/transfer indexes, one additive `GetUserState` RPC, a poll cache and remove the duplicate positions fetch. Done when 100 pollers at 1M add <5% apply-lock time. |
+| 7 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; #43a/#41e (History) have bounded the retained state, so this is the next large-state slice. |
+| 8 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
+| 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
+| 10 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Finish the default-deny matrix so an unlisted namespace cannot reach the services; pair with #7b. |
 
 After this closure batch, the next lab-verifiable pieces are **#20b, #20c, #13a,
 #18a, #45d, #43b, #18b**, then the measured ledger follow-ups **#37b, #37c, #43c-#43e**.
-The perp audit follow-ups **#46l-#46p** (read path, dispatcher reads, worker batching,
-status/SIGTERM, router scale) come after the P0 batch; **#46i** gates the 1M-position claim and
-needs a perp state-version window. #41a still gates large-state runs. #46d and #46e are done;
-#46c is V1-done, #46f is MVP+hardening, and #46g is V1-done with the HA/leader-kill slice
-remaining. The external-oracle multi-vantage evidence for #46c stays a lab-limited production
-gate. Re-rank after each round; the full backlog is below.
+The perp audit follow-ups **#46m-#46p** (dispatcher reads, worker batching, status/SIGTERM,
+router scale) come after the P0 batch; #46l is now ranked. #41a still gates large-state runs.
+#46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1,
+and #46g is V1-done with leader-aware/leader-kill HA landed and user-range routing/scale remaining. The
+external-oracle multi-vantage evidence for #46c stays a lab-limited production gate.
+Re-rank after each round; the full backlog is below.
 
 **Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #45d/#38a/#40a (P1), #8 (P1
 multi-node NATS), #9/#10 (blocked on external storage and a second host) and #2 (P2 TDengine
 acceptance) keep their severity but cannot be fully verified on the single-host lab. The other
-`partial`/`no` rows stay in the backlog with their Lab flag. #45c and #43a moved into the ranked
-queue because they are lab-verifiable and now precede the large perp hardening slices.
+`partial`/`no` rows stay in the backlog with their Lab flag.
 
 ### Unsplit backlog (already round-sized)
 
@@ -214,7 +204,7 @@ queue because they are lab-verifiable and now precede the large perp hardening s
 
 Large parents are split into pieces that can close in one working round. The ranked table remains
 the portfolio and priority view; these pieces are the execution units, and a parent closes when
-every piece closes. `#45c` is the next integrity gate. Pieces whose completion needs
+every piece closes. `#45d` is the next integrity gate. Pieces whose completion needs
 evidence the single-host lab cannot fully produce are production gates even though they remain
 listed here as execution units. Items left whole are single investigations/verifications or P3
 optional umbrellas.
@@ -227,192 +217,47 @@ optional umbrellas.
 - **#1e (open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
 
 **#45 — retention boundaries and recovery (P1)**
-- **#45c (done 2026-12-07)** — Engine/ledger reconciliation report: `ledger-cli reconcile --target <t> --engine <addr>` reads the engine's open orders/stops and the ledger's `ListOrders` projection, then reports orphan engine orders/stops, missing engine orders/stops, term/owner differences, hold mismatches and unbound intents. The JSON report is deterministic and exits `1` unless clean. Tests cover a clean book, every seeded mismatch, owner/stop-kind differences and the follower redirect. Live OrbStack check on target 12 returned `clean: true` at `ledger_seq 98653` with zero engine/ledger orders.
 - **#45d (open)** — Ledger backup/verify/restore drill: snapshot trigger/export or PVC snapshot, checksum, restore into a scratch cell, compare accounts/orders/cursors. Done when a restore matches the source state hash.
-- **#45e (done)** — Crash/eviction matrix: submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync; see `docs/LEDGER_RECOVERY_MATRIX.md`.
-- **#45f (done)** — Fleet archive coverage and continuity: six per-target archives (`event-archives.yaml`), cursor/line-growth Prometheus metrics and alerts. Live: all six report `lag_events 0` / `retention_gap 0`; a gbpusd pod restart resumed from the saved cursor and advanced 302 more events without a gap.
-- **#45g (done 2026-12-06)** — Amend confirm/ingest ordering: `ConfirmAmend` is now idempotent (the ingestor and dispatcher may both confirm one amend) and an `Amended` event only confirms a *matching* pending amend. If the dispatcher/BFF already confirmed that amend or a later one, the event is treated as already applied; an engine identity change is still bound. A rapid amend burst therefore advances the cursor without `amend_mismatch` or a close-only gate. Tests cover rapid same-sequence reductions, a newer confirmed reprice with a delayed bind, and duplicate confirm; target close-only is asserted false and the cursor advances.
-
-**2026-12-06 — #46f funding + liquidation/insurance/ADL MVP.** Added `perp-funding` (venue-rate
-funding with `8/N` normalization and a bounded resumable sweep) and `perp-liquidator` (mark-price
-partial-first proposals with deterministic decision ids). The ledger now accepts `StartLiquidation`
-(validated mark epoch/position sequence/health/volume, bankruptcy price, reduce-only IOC order and
-outbox in one apply) and `FundInsurance`; a liquidation fill settles at bankruptcy and runs the
-grouped insurance → ADL (profitable margin clawback ranked by leveraged PnL) → pro-rata socialized
-loss waterfall. Funding sweeps cover a margin-capped payer shortfall from the same waterfall at
-End. The demo starts both workers and the smoke settles a funding epoch; the risk pipeline test
-covers open → funding → mark drop → liquidation → ADL through the real dispatcher/ingestor. Wire is
-v7, snapshot stays v6.
-
-**2026-12-06 — #46c index/mark service and pre-trade gate.** Added
-`perp_ledger/src/mark.rs` (three-reference mark, source quorum/outlier/staleness/deviation guards,
-exact exchange parsers, deterministic trigger pass) and `perp-mark` (live Binance/OKX/Bybit or
-file/mock source, `/v1/mark/{instrument}`, coarse checkpoint, live `TriggerPerpConditional`
-worker). The BFF now reads `perpMarkAddr` and rejects risk-increasing perp placements on an
-unhealthy/stale mark or an out-of-band limit price before the ledger or engine write; reduce-only
-orders skip the gate. The mark stays off-ledger and normal placements/fills write no mark. The
-control-plane `OrderSystemTarget` carries the new field, the OrbStack perp manifest adds the
-`perp-btcusdt-mark` Deployment/Service, and `docs/MARK_PRICE.md` records the formula, worked
-example and evidence.
-
-**2026-12-07 — perp hardening and conditional product path.** The mark trigger worker now
-reads JSON-safe `triggerable`/`decision` views, so a BFF-generated 128-bit conditional id no
-longer makes the read handler panic and the live TP/SL pass runs every tick. Position reservations
-block concurrent reduce-only over-close, a fill-side guard rejects a flip, a mark checkpoint
-sweeps out-of-band risk-increasing resting orders (never reduce-only), and an O(1) active
-liquidation index makes the 10k mass-crash drill practical. The BFF exposes conditional
-placement/list/cancel and `account_risk`; the terminal adds a conditional ticket, TP/SL editor,
-conditional tab and wallet funding/insurance/OI/margin-ratio/ADL panels; the public mark stream
-carries `openInterest`/`insuranceBalance`/`fundingEpoch`.
-
-**2026-12-07 — manager CSP and cross-origin mutation guard (#14c).** The embedded GUI now
-renders a fresh `script-src` nonce and a strict CSP plus `nosniff`/`DENY`/`no-referrer`/
-`Permissions-Policy` headers. Manager mutations require an `Origin` matching `Host` (or no
-browser fetch metadata for CLI/probe clients); cross-site requests get `403`. The last inline
-`onclick` was replaced with a delegated listener. Tests cover the nonce/CSP body, the absence of
-inline handlers, and same-origin/cross-origin/CLI mutations.
-
-**2026-12-07 — `/events` long-poll admission (#14b).** Added a separate per-node
-`AdmissionControl` for `/events` long-polls (`--max-inflight-event-waits`, env
-`MATCHENGINE_MAX_INFLIGHT_EVENT_WAITS`, default 1024, 0 disables). Excess waiters get `429`;
-non-waiting pages never take a slot. `GET /events/admission` reports limit/in-flight/peak/
-admitted/rejected. The cluster test uses a one-slot node, proves the second waiter is rejected,
-a normal page still succeeds, and the admitted wait finishes.
-
-**2026-12-07 — terminal-order retention cap (#43a).** The spot ledger now retains at most
-100,000 terminal orders. Terminal transitions feed a runtime `(updated_seq, order_id)` index;
-when it exceeds the cap by a 1,000-order slack batch, the oldest terminal orders are removed and
-their client-key, sequence and outbox bindings are dropped. The persisted `terminal_watermark`
-records the highest pruned sequence. Snapshot **v7** adds that field (v6/v5/v4 still load; a v6
-load prunes), `/metrics` exposes terminal count/watermark, and `state::tests` plus the v6 decoder
-test cover pruning, restart and migration. A retry after the retention window is a new intent;
-in-window retries still return the retained terminal order. Rolled `matchengine-ledger:arm64-v41`
-across the three-voter OrbStack cell; all voters are Ready and the leader's `current.snap` reports
-version 7 (`ledger_terminal_orders=48,847`, watermark 0 at that point).
-
-**2026-12-07 — engine/ledger reconciliation (#45c).** Added the read-only `ListOrders` RPC
-(a compact `ReconcileOrder` projection with hold remaining), `ledger-cli reconcile --target
-<t> --engine <addr>`, and a pure deterministic `ledger::reconcile` report. It compares engine
-`orderbook_orders`/`orderbook_stops` with non-terminal intents by engine sequence, reporting
-orphan engine orders/stops, missing engine orders/stops, side/price/volume/stop/owner differences,
-hold mismatches and unbound intents; the CLI exits `1` when not clean. Tests cover a clean book,
-all seeded mismatch classes, deterministic JSON, the state projection and the follower redirect.
-The CLI reads the engine over the trusted gRPC API (port + 1000), so it also works inside a ledger
-pod whose NetworkPolicy admits engine gRPC but not engine HTTP. Live OrbStack check on target 12
-returned a clean report at `ledger_seq 98653`. Also fixed the ingestor standby busy-spin: a replica
-without the per-target Lease now sleeps for `idle_wait_ms` instead of returning immediately, which
-was burning ~430m CPU per standby pod; after rolling `arm64-v44` all six HPAs settled at one
-replica and ~1-4m CPU.
-
-**2026-12-07 — live perp mark and host-proxy egress.** `perp-mark` now selects live venues
-with `--venues` (`binance`, `okx`, `bybit`, `gate`) and routes Binance/OKX/Bybit through
-`--proxy`; Gate.io uses a direct client so it remains a fallback. The OrbStack perp manifest runs
-`--live --venues binance,gate --proxy http://host.docker.internal:11003`, with a small host relay
-bridging QuickQ's loopback proxy. The mark moved from the constant 60k mock to live ~46–47k with
-sources `[binance, gate]`; funding, checkpoints and the BFF gate follow. The demo book was repriced
-to 47k (user 2 crossed the spread once), and the terminal chart now autoscales to include the mark
-line and trims mark/index to two decimals. The liquidator gained `--retry-ms` (default 60s) after
-the live mark exposed a leftover mass-drill position at 52k: without book liquidity its IOC
-retried every second and produced ~565 decisions. The worker now runs `arm64-v11` with a 60s
-retry (one submission, then skips) and remains a live reminder that a backstop/auction is #46f work.
-
-**2026-12-07 — perpetual order-flow simulator.** Added `scripts/perp-sim.py`, a host-side
-BFF client that reads the live mark from `/md/ready` (or `/v1/mark/1`), keeps a two-sided maker
-ladder around it and sends market orders from a taker user. Prices are quantized to 0.01 and stay
-inside the 5% band; the taker opens to `--max-position` then closes in `--size` steps, so the
-terminal shows a moving book with depth, a trade tape and maker/taker positions. It tops up perp
-collateral from spot via the BFF wallet transfer and cancels stale maker orders at startup. The
-first live run used two quotes; the depth run uses eight levels per side (16 resting orders) and
-refills only the filled top level.
-
-**2026-12-07 — mark/index fan-out over NATS and public price history.** `perp-mark` now publishes
-the latest `MarkView` on `<prefix>.mark.<instrument>` (`--nats-url` + `--nats-subject-prefix`) on
-every tick; the HTTP `/v1/mark/{instrument}` API remains the synchronous fallback for the BFF,
-funding and liquidation workers. `market_data_system` subscribes with `--mark-nats` (HTTP `--mark-url` after three quiet poll intervals, then a `healthy=false` stale frame when neither
-transport is available), keeps the Binance `markPriceUpdate` `p`/`i` shape and the
-subscribe-time snapshot, and projects `/fapi/v1/premiumIndex`,
-`/fapi/v1/indexPriceKlines` (Binance `pair` parameter) and `/fapi/v1/markPriceKlines` (Binance `symbol`
-parameter). With `--history`, healthy ticks are
-written to the additive TDengine `price_ticks` super table (`mark`, `idx`, tag `symbol`) and
-aggregated at read time. The CRD `MarketDataMarkSource` gains `natsSubject`; a NATS-only source
-renders `--mark-nats` and no HTTP fallback. Tests cover the payload shape, REST projection,
-renderer args/policy, and exact 18-decimal OHLC from TDengine (skipped unless `TDENGINE_URL`).
-Live OrbStack check (2026-12-07): the shared terminal's `/md/ws` emitted `markPriceUpdate`
-`p=47306.6`, `i=47329.65`, `P=47329.65`; `/md/fapi/v1/premiumIndex` returned the same mark/index;
-`/fapi/v1/indexPriceKlines?pair=BTCUSDT` and `/fapi/v1/markPriceKlines` served bars from
-`price_ticks`, which recorded about one healthy tick per second.
-
-**2026-12-07 — full-close margin dust.** A live ledger rollout exposed an exact invariant failure on
-restart: a full close set the position margin to zero but released the proportional
-`margin * close_qty / old_abs`, whose intermediate truncation can be one or more raw units smaller
-than the claim. The remainder stayed in the user's `held` bucket with no hold or position margin to
-claim it. `apply_fill_to_order` now releases the whole `margin_after_funding` when `new_size` is
-zero, and `full_close_releases_the_entire_position_margin` reproduces the 18-decimal case. The lab
-snapshot was repaired offline (the dust was added back to the open position margins) before the
-fixed image rolled. This changes the state produced by a full-close entry, so it is not a
-mixed-version-safe roll: upgrade every perp-ledger voter together (or stop the group first).
-
-**2026-12-07 — quarantined outbox bulk cleanup (#41e).** Terminal orders were already capped at
-100,000 by #43a, but a quarantined `Unknown` intent is non-terminal and held its full `OrderIntent`
-and hold forever; the only cleanup was a per-order console cancel or a cell wipe. The leader console
-now exposes `POST /console/api/ledger/prune-quarantined` (plus the **Prune** button in the ledger
-GUI): after the operator explicitly sets `engineAbsent: true`, it scans up to `maxOrders` (1..=10,000)
-unbound Submit quarantines, rejects them in batches of 128 via the existing `RejectOrder` command,
-releases their holds, and lets the terminal retention cap prune the rejected intents. The response
-returns `rejected`, `remainingUnbound`, `remainingBound` and `terminalOrders` so a script can loop
-until zero. Bound Submit/Cancel/Amend quarantines still require per-order rebind/cancel because the
-engine may hold the order. `/metrics` adds `ledger_outbox_quarantined_unbound` and
-`ledger_outbox_quarantined_bound`; `tests/status.rs` covers the refusal without `engineAbsent`, the
-bulk rejection, hold release and the rejected order view, and `state::tests` covers the terminal
-retry window. No wire or snapshot change: the action uses existing commands and state.
-
-**2026-12-07 — same-host follower redirect (#39e).** The ledger's Raft membership stores Raft
-addresses while the API/status listeners use separate ports. A follower redirect previously put
-the serving node's uniform API port on the leader's host, so a bare-metal 3-node cluster with API
-7100/7101/7102 and Raft 7200/7201/7202 redirected back to itself (`not leader`). Both ledgers now
-derive the leader API port as `raft_port - --api-port-offset`, defaulting to the local
-`raft - api` difference (1 Kubernetes 7101→7100, 100 for bare-metal 7200→7100; explicit 0 keeps the
-uniform fallback). The spot ledger console also derives the leader status port as
-`raft_port + --status-port-offset`, defaulting to the local status/Raft difference (1 Kubernetes,
-100 bare-metal 7200→7300).
-`cluster::same_host_follower_redirect_uses_per_node_api_ports` starts the same-host 3-voter layout,
-checks the raw redirect metadata names the leader's own API port, and proves `LedgerClient` follows
-it and commits. With offset 0 the test fails by advertising the follower's port. No wire or snapshot
-change; Kubernetes keeps the defaults.
+- Completed #45a–#45c and #45e–#45g are in History.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g → #46h-#46k (performance P0) →
-#46l-#46p (worker/read/ops)**. #46b, #46c, #46d and #46e are
-landed; #46f's full-workflow MVP is landed with a hardening backlog; #46c's external-oracle
-evidence is lab-limited.
-- **#46a (in progress, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
-- **#46b (done 2026-12-06)** — Perp ledger foundation and collateral bridge: `perp_ledger/` (wire/snapshot v6) implements instruments, USDT collateral accounts/holds, idempotent `CreditCollateral`/`DebitCollateral`, perp intents/outbox, ordered `ApplyPerpEvents`, the #46d position/margin core, mark checkpoints, snapshots/restart and e2e tests. The bridge half is landed: a durable replicated `BridgeTransfer` table (direction, stage, reason, timestamps), `perp-bridge` worker/CLI, reserved spot escrow user, spot `Withdraw`/`Deposit` two-step legs using a namespaced external ref (high bit), idempotent crash recovery, spot-escrow vs perp-liability reconciliation, pending/failed/stuck reporting, and a replicated backing gate that rejects new non-reduce-only risk with `bridge_not_backed`. Evidence: `perp_bridge.rs` proves spot→perp→spot exactly-once, crash after each spot leg, duplicate-safe completion, failed over-sized withdrawal, snapshot/restart and the under-backed risk gate. The spot ledger image/wire/snapshot is untouched.
-- **#46c (done 2026-12-06)** — Instrument/target registry plus index/mark-price service: replicated `InstrumentSpec`, perp target mapping, multi-source index aggregation, a three-reference mark median (basis EMA, funding-time basis, contract reference) with a deviation/staleness guard, 1–3 s live cadence, price bands on orders and one worker per instrument shard. `perp_ledger/src/mark.rs` owns the aggregation, exact Binance/OKX/Bybit/Gate.io payload parsers, source quorum/outlier/freshness filters, the exact worked example and the deterministic trigger pass; `perp-mark` publishes `GET /v1/mark/{instrument}`, fetches live venues (`--live --venues ...`; Binance/OKX/Bybit optionally through `--proxy`, Gate.io direct), accepts a normalized file or the lab mock, writes the optional coarse `SetMarkCheckpoint` (`--checkpoint-ms`, 0 = off) and runs the live `TriggerPerpConditional` loop (`--trigger`) with `mark_epoch`/`mark`/`position_seq`. The BFF target `perpMarkAddr` rejects an unreachable/unpublished mark (503 `perp_mark_unavailable`), an unhealthy mark (`perp_mark_unhealthy`), a stale mark (`perp_mark_stale`) or an out-of-band limit price (400 `perp_price_band`) before the ledger reservation or engine write; reduce-only orders and cancels skip the gate so de-risking stays possible. Evidence: `mark::tests` (outlier/quorum/staleness/funding leg/exact 18-decimal worked example/exchange fixtures), `perp_flow::tests` (all four rejections), the BFF e2e (`perp_target_mismatch`, ledger mark still `None` after a normal placement), the pipeline `trigger_once` TP path, and a live `perp-mark --probe --live` sample from the configured venues. The mark stays **off-ledger**: normal placements/fills carry no mark, only risk/trigger decisions and the coarse checkpoint do. External-oracle evidence remains lab-limited (one network vantage point).
-- **#46d (done 2026-12-06)** — Position/margin core: isolated margin moves from the order hold into the position and is released proportionally on partial close; entry/realized/unrealized PnL, full-close/flip, liquidation price from the maintenance tier, a separate long/short per-instrument liquidation index with nearest-first candidates, price-weighted cumulative funding (`BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`, deterministic user cursor, `chunk_id` idempotence, stale-epoch rejection, delta-only accrual, funding account), grouped insurance-pool registration and incremental open interest/position counts. Evidence: deterministic replay reproduces the state hash; `cargo bench --bench positions` on 1M positions measured 301 ms derived-index restore, 0.75 µs fill-apply p50 / 1.13 µs p99, 5.18 ms per 10k-position funding chunk and a 128-byte position record (~122 MiB raw per 1M). Remaining follow-ups belong to #46f (bankruptcy price, ADL execution, insurance depletion).
+Build order: **#46g HA → #46l-#46p (worker/read/ops)**. #46b–#46f and #46h–#46k are
+landed (History); #46g keeps the HA/product-depth slice, and #46c's external-oracle evidence
+remains lab-limited.
+- **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
 - **Later margin phases (TODO)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
   are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
-- **#46e (done)** — Perp order path and fill ingestion: `PlacePerpIntent`/cancel/amend, pre-trade margin, bind/reject, `perp-dispatcher` as sole engine writer, `perp-ingestor` applying ordered fills, the BFF ledger-only default, replicated outbox leases (`ClaimOutbox`, snapshot v3), per-target engine-batch coalescing (one engine `Batch` + one ledger `Batch` per target page), rejected-cancel lifecycle handling, `PerpIngestorSet` (one process for many targets), `PlacePerpConditional`/`CancelPerpConditional` with the `TriggerPerpConditional` decision log (snapshot/wire v5), and the D21 sequence→cell router with cross-cell postings. An accepted amend is confirmed by the ingestor's replicated `Amended` event, so a fill ordered before that event still applies old terms. The pipeline test runs place→fill→position, amend→engine→ingestor→confirm and a mark-triggered TP/SL through the dispatcher; a two-target/two-engine test runs one process for both; `perp_router.rs` splits a cross-cell fill, skips duplicate postings and moves unbound targets close-only. `target_scale.rs` claims/binds 1,000 targets and advances 1,000 cursors. The live mark-trigger worker runs with the #46c mark service.
-- **#46f (MVP done 2026-12-06; hardening open)** — Funding and liquidation MVP. Funding: `perp-funding` computes `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`; a restart resumes from `last_chunk + 1`, a payer is capped at margin and the funding-account shortfall is covered by the insurance/ADL waterfall at End. Liquidation: `perp-liquidator` reads the live mark, pages `GetLiquidatable`, sizes a partial-first close (`q * (1 - equity/(target*MM))`) and submits `StartLiquidation` with a deterministic `decision_id` and exact `mark_epoch`/`position_seq`. The ledger validates the decision, computes the bankruptcy price and creates one reduce-only IOC order at the mark band edge plus its outbox record; the dispatcher remains the sole engine writer. The fill settles at bankruptcy; the actual-vs-bankruptcy delta goes to the grouped insurance pool, then profitable positions ranked by leveraged PnL (ADL margin clawback), then a pro-rata socialized loss. `FundInsurance` seeds a pool. Evidence: funding/liquidation math tests, state tests (idempotency/conflicts, stale mark/sequence, bankruptcy surplus/deficit, insurance depletion → ADL, funding shortfall), the live `perp_pipeline::liquidation_pipeline_closes_at_the_bankruptcy_waterfall` (open → funding → mark drop → liquidation → ADL → not close-only), `MVP_SMOKE=1` (limit+market+funding+reduce-only close) and the OrbStack drill (funding epochs 1–5; mark 60000→54000; users 101/107 liquidated at a 52000 bid; user 102 ADL; insurance balanced; BFF price-band rejection at 60000 and acceptance at 54000). Hardening landed: position reservations against concurrent reduce-only orders (plus a fill-side flip guard), mark-checkpoint band sweeps that cancel resting risk-increasing orders but never reduce-only orders, an O(1) active-liquidation index, and a 10k-position mass-crash drill in `cargo bench --bench positions` (4,096 candidates scanned in ~0.42 ms; decisions p50 0.33 µs / p99 0.71 µs). Deferred hardening: engine-order ADL, auctioned liquidation/backstop vault, the 100k drill, cross-margin shortfall, dynamic premium/interest curves and a published liquidation latency SLO. See [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
-- **#46g (in progress, BFF + UI)** — BFF/UI, market data, control plane and evidence. The BFF now carries spot and perp targets in one process: `perpLedgerAddr`/`perpInstrument`/`perpTarget`, a `perp_ledger::client::PerpLedgerClient`, perp place/bind/reject/cancel/amend, conditional placement/list/cancel (`PlacePerpConditional`), perp account/positions/mark/risk in `/demo/api/state` and USDT collateral in `/demo/api/assets`, plus an end-to-end test against a real perp ledger and engine. The React terminal adds a conditional ticket (limit + mark trigger), a TP/SL position editor, a conditional-orders tab with cancel, and wallet funding/insurance/OI/margin-ratio/ADL-rank panels; the public mark stream now carries `openInterest`, `insuranceBalance` and `fundingEpoch`. The `PerpLedgerService` CRD rolled a live perp ledger and its dispatcher/ingestor/bridge from v5 to v9 through the operator, and the OrbStack smoke passes. Remaining: leader-aware multi-voter client and a perp leader-kill drill, user-range shard routing, portfolio-margin gap/D19, deeper scale/chaos drills and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll independently.
 
-**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice.
-- **#46h (P0, measured — quick win)** — Placement/amend must not scan the order book. `PlacePerpIntent` and `AmendPerpIntent` call `reserved_reduce_volume` unconditionally (`perp_ledger/src/state.rs:1435`, `:2173`), which iterates every `OrderIntent` (`:3824-3845`). Terminal orders are retained, so each placement is O(lifetime orders) under the apply mutex; the comparable 1M-entry `positions_view` scan measured **10.5 ms**. Fix: maintain per-`(user, instrument, side)` reduce-only open volume (updated on place/amend/fill/terminal), consult it only for reduce-only orders and skip the scan entirely for risk-increasing ones. Done when a 1M-order state benches placement/amend independent of total order count and the property/replay tests cross-check the reservation.
-- **#46i (P0, measured — state version)** — Bound perp retention and dedupe. Only decisions (65,536) and bindings (1M) are capped (`state.rs:192-194`); orders, outbox records, client keys, conditionals, seen fills and bridge transfers grow forever. `terminate_order` marks outbox records `Done` but never removes them (`:2469-2473`, `mark_outbox:4087`), `seen_fills` is inserted for every applied event (`:2067`, `:2601`, `:2661`) and sorted into every snapshot (`:4139`), and `claim_outbox` collects/sorts the whole outbox before truncating (`:793-800`). Consequences: unbounded snapshot growth (the 1M-position fixture is already 122.1 MiB against the 256 MiB install cap, `perp_ledger/src/network/grpc.rs:80`), O(lifetime) claims and O(all conditionals/transfers) reads. Fix: terminal watermarks/TTL per map (the #43a spot pattern), a bounded `seen_fills` ring/watermark and a per-target claimable outbox index. Done when a 1M-fill/1M-order soak keeps snapshot bytes, claim time and restart time bounded; bump perp snapshot to v7, load/prune old cells on upgrade, and upgrade every perp voter together (no spot change).
-- **#46j (P0, measured — quick win)** — Stop cloning the full state twice per snapshot. `build_snapshot_inner` clones `PerpState` under the apply lock and then deep-clones it again before `spawn_blocking` (`perp_ledger/src/store/state_machine.rs:358-379`). At 1M positions the clone measured **180 ms**, canonical encode ~197 ms and restart rebuild ~425 ms; the second clone doubles CPU and peak memory. `LogsSinceLast(100_000)` with no timer (`perp_ledger/src/bin/perp-ledger.rs:53,106`) means load-driven snapshots stall apply ~180 ms each, and #46k makes that happen hourly even when idle. Fix: move the state into the blocking task (single clone), add a byte/time snapshot policy and a configurable cap, then COW/incremental pages if needed. Done when a snapshot under write load holds the apply lock under a published bound and a 1M-position snapshot fits the configured cap.
-- **#46k (P0, measured — quick win)** — No replicated `ClaimOutbox` while idle. The perp dispatcher claims every 25 ms and `ClaimOutbox` is a Raft write (`perp_ledger/src/dispatch.rs:279-343`, `perp_ledger/src/api.rs:710-730`); a 5-second empty-cell probe measured **139 replicated entries (~28/s)**, which is 100k entries ≈ one full snapshot per hour. `AwaitPending` exists (`api.rs:660-700`) but the perp client/dispatcher never use it (the spot dispatcher does, `ledger/src/dispatch.rs:521`). Fix: add `PerpLedgerClient::await_pending`, wait while idle and claim only when a claimable page exists (`--poll-ms` fallback for an older ledger), and optionally make empty claims non-replicated. Done when an idle cell commits zero entries for 5 minutes and placement still dispatches within the current latency budget.
-- **#46l (P1, measured)** — Per-user reads and BFF poll amplification. `positions_view` filters the whole position map (`10.5 ms` at 1M, `state.rs:452-464`), `conditionals` filters all conditionals (`:533`), and the BFF fetches 256 global transfers then filters per user (`order_system/src/perp_flow.rs:563-577`). `perp_view` makes five serial ledger RPCs plus an engine `symbol_config` read per poll (`order_system/src/state.rs:584-604`), and the terminal polls five endpoints every 1 s including `state` (positions) **and** `/perp/positions` (positions again) (`trading_terminal/src/hooks/useDesk.ts:56,138-141`). At 1M positions this is ~20-30 ms of apply-lock time per user per second. Fix: per-user position/conditional/transfer indexes, one `GetUserState` RPC (additive; no command-wire change), a per-user cache for the poll interval and dropping the duplicate positions fetch. Done when 100 pollers on the 1M fixture add <5% apply-lock time and `/demo/api/wallet/transfers` returns the user's newest rows.
-- **#46m (P1, measured)** — Dispatcher latency: batch reads, parallelize targets. `prepare` awaits one `GetOrder` per record before any engine write (`dispatch.rs:324-345`), so a 128-record page costs 128 serial RTTs on top of the 25 ms poll, and target groups dispatch sequentially so one slow engine stalls the rest (`:338-342`). Reads use `min_seq: 0` from a possibly lagging follower. Fix: a `GetOrders` batch RPC (or return the intent in the claim response), `min_seq = claim.seq`/leader read, and bounded-concurrent target groups. Done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others.
+- **Cross-margin and dynamic curves (later policy)** — #46f's engine-order ADL,
+  bankruptcy-price backstop auction, 100k drill and latency SLO are complete
+  (History). Cross-margin/portfolio shortfall, socialized-loss governance and
+  dynamic premium/interest curves remain later policy slices; do not add them to
+  the v1 wire/snapshot. See
+  [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
+- **#46g (open — leader-aware/HA drill done)** — Perp product/HA. The V1 BFF/terminal/control-plane
+  slice (spot+perp targets, perp ticket/wallet/positions/conditionals/risk panels, public mark
+  stream, `PerpLedgerService` roll, OrbStack smoke and the three-voter leader-kill test) is in
+  History, including the leader-aware `PerpLedgerClient` and its member fallback/read barrier.
+  Remaining: user-range shard
+  routing, per-cell liquidation/read budgets, the portfolio-margin gap (D19), deeper scale/chaos
+  and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp
+  leader kill, and the spot ledger can roll independently.
+
+**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice. The first four audit rows (#46h–#46k) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
+
+- **#46l (P1, measured)** — Per-user reads and BFF poll amplification. `positions_view` now uses the derived `(user, instrument)` BTree index (`10.5 ms` → ~3 µs at 1M; `src/state.rs`); `conditionals` still filters all conditionals (`:533`), and the BFF fetches 256 global transfers then filters per user (`order_system/src/perp_flow.rs:563-577`). `perp_view` makes five serial ledger RPCs plus an engine `symbol_config` read per poll (`order_system/src/state.rs:584-604`), and the terminal polls five endpoints every 1 s including `state` (positions) **and** `/perp/positions` (positions again) (`trading_terminal/src/hooks/useDesk.ts:56,138-141`). Fix: per-user conditional/transfer indexes, one `GetUserState` RPC (additive; no command-wire change), a per-user cache for the poll interval and dropping the duplicate positions fetch. Done when 100 pollers on the 1M fixture add <5% apply-lock time and `/demo/api/wallet/transfers` returns the user's newest rows.
+- **#46m (P1, measured)** — Dispatcher latency: batch reads, parallelize targets. `prepare` awaits one `GetOrder` per record before any engine write (`dispatch.rs:324-345`), so a 128-record page costs 128 serial RTTs on top of the 25 ms poll, and target groups dispatch sequentially so one slow engine stalls the rest (`:338-342`). Reads now carry the client's last applied sequence, but a `GetOrder` per record and sequential target groups remain. Fix: a `GetOrders` batch RPC (or return the intent in the claim response) and bounded-concurrent target groups. Done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others.
 - **#46n (P1, measured)** — Worker batching and cadence. Funding defaults to 500 positions per chunk (`perp_ledger/src/bin/perp-funding.rs:54`), i.e. 2,000 entries per 1M-position epoch, although 10k measured 7.6 ms; the liquidator proposes 32 decisions/s with one write each (`perp_ledger/src/bin/perp-liquidator.rs:50-54`, apply p50 0.5 µs); the mark trigger does two RPCs plus one write per conditional (`perp_ledger/src/mark.rs:416-455`); and the mark loop shares observation, trigger, checkpoint and publish (`perp_ledger/src/bin/perp-mark.rs:255-355`). Fix: default funding chunk 10k, submit liquidation/trigger decisions in existing `PerpCommand::Batch` entries (no wire change), page the mark band sweep and split the mark publisher from the trigger/checkpoint task. Done when the 100k liquidation drill drains inside the target window and the mark stays fresh through a 256-conditional burst.
 - **#46o (P1)** — Perp status/metrics, probes and shutdown. The ledger serves only gRPC (`perp_ledger/src/bin/perp-ledger.rs:120-130`): no `/health`, `/ready` or `/metrics`; probes are `tcpSocket` (`k8s_control_plane/src/render.rs:4243-4255`), and the `SUBMIT_*`/`AWAIT_PENDING_*` counters are incremented but never exposed. All perp binaries handle only `ctrl_c` (SIGINT) and run as PID 1, so every stop waits the 30 s grace (`render.rs:4197`). BFF reads use `min_seq: 0`. Fix: a `--status-addr` HTTP listener (health/ready/metrics plus the existing counters, outbox/apply/snapshot/worker/mark gauges), HTTP probes, SIGTERM drain with WAL flush and read barriers. Done when a wedged or leaderless node fails readiness, a roll terminates in <2 s and the audit metrics are on the dashboard.
 - **#46p (P2)** — Router/ingestor scale. Multi-target ingest uses `join_all` over 256-target chunks (`perp_ledger/src/ingest.rs:442-445`), so one target in its 5 s unbound grace stalls the chunk; the router clamps pages to 64 (`:707`), refreshes bindings for every cell every tick, keeps bindings in an unbounded map and applies cells sequentially (`:908`); `apply_events` clones the page on every retry. Fix: an `Arc` page, isolate stalled targets, raise the router page target, bound/prune router bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat and a stalled target does not close the others.
 
 **#43 — ledger scale and storage (P1)**
-- **#43a (done 2026-12-07)** — Terminal-order retention cap: the spot ledger retains at most 100,000 terminal orders, prunes the oldest in batches of up to 1,000, and drops the pruned client-key/sequence/outbox bindings. Snapshot **v7** adds the persisted `terminal_watermark`; v6/v5/v4 snapshots still load and a v6 load prunes an oversized terminal set. Metrics expose `ledger_terminal_orders`/`ledger_terminal_watermark`. Restart preserves the pruned state and watermark; a retry after the retention window can create a new intent.
 - **#43b (open)** — Allocation-bounded console and read paths for large books. Done when a large-book console read has a fixed allocation cap.
 - **#43c (open)** — Storage-engine decision spike: RocksDB state machine versus TiKV/TiDB system of record. Done when a design/benchmark note records a go/no-go.
 - **#43d (open)** — 1M-account/hold restart and soak benchmark. Done when p50/p99, memory and recovery time are recorded.
 - **#43e (open)** — User-range partitioning and shadow-cell migration plan. Done when a cutover/rollback drill is documented and exercised.
+- Completed #43a (terminal retention) is in History.
 
 **#38 — PostgreSQL projection and reconciliation (P1)**
 - **#38a (open)** — Schema/migrations plus projector batch and checkpoint. Done when committed ledger batches project exactly once.
@@ -427,20 +272,16 @@ evidence is lab-limited.
 - **#40c (open)** — Dual-control adjustments and hash-chained audit. Done when the chain verifies and a single-actor adjustment is refused.
 
 **#37 — order-system/clearing hardening (P1)**
-- **#37a (done)** — Durable/replicated outbox claim lease. `ClaimOutbox` is now a Raft write; leases are in snapshot v6 and survive leader change/restart until expiry.
 - **#37b (open)** — Per-target clearing lease and HPA. Done when two replicas share a target safely and scale without duplicate engine calls.
 - **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
 - **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on the current ledger/BFF images (the v31 reference is stale).
-- **#37e (done)** — Engine-write ownership decision: `docs/ENGINE_WRITE_OWNERSHIP.md` chooses the ledger-outbox single writer with a BFF enqueue-and-wait/202 handoff; the inline BFF mutation path is migration-only.
-- **#37f (done)** — Ledger-only order entry: the BFF defaults to `PlaceIntent`/`CancelIntent`/`AmendIntent` for targets with `ledgerAddr`, waits for the dispatcher bind/terminal state or returns `202`, and the dispatcher is the sole engine writer. `--order-entry inline` is the migration fallback. It also exposes a borrowed Binance-style unsigned `/api/v3/*` subset mapped onto the same path. Acceptance: `order_system/src/ledger_order_entry_test.rs`.
 - **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
+- Completed #37a/#37e/#37f are in History.
 
 **#39 — ledger Raft/Kubernetes hardening (P1)**
-- **#39a (done)** — Per-target ingestor lease/HPA: Kubernetes `coordination.k8s.io/v1` Lease per target (`<cell>-ingestor-<target>`), operator-rendered ServiceAccount/Role/RoleBinding, and one HPA per target (min 1, max 3, CPU 70) that owns the Deployment scale. Live: six Leases/HPAs; a 2-replica gbpusd target had one holder and one paused standby, and deleting the holder moved the Lease to the standby.
 - **#39b (open)** — Clearing-tier HPA. Done when the stateless clearing tier scales on CPU without changing settlement semantics.
 - **#39c (blocked on #38)** — Database-failover drill. Done when a projector DB failover preserves the checkpoint.
-- **#39d (done 2026-12-07)** — Raft `read_index`/lease read-policy decision: `read_e2e` measured `read_index` at 6,419 reads/s (152/259 µs p50/p99) versus `local_lease` at 12,564 reads/s (78/97 µs) for leader reads, and follower reads at 5,856 vs 22,365 reads/s; the binary defaults to `local_lease` with `read_index` as the documented clock-drift fallback. See `docs/PERFORMANCE.md`.
-- **#39e (done 2026-12-07)** — Same-host follower→leader redirect. Follower redirects now derive the leader API port from the leader's Raft address using `--api-port-offset`, which defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7101 → API 7100; 100 for same-host Raft 7200/7201/7202 → API 7100/7101/7102; explicit 0 keeps the uniform API-port fallback). The console derives the leader status port as `raft_port + --status-port-offset`, defaulting to the local status/Raft difference (1 Kubernetes, 100 same-host). Both ledgers carry the API rule; the spot ledger also has the console status rule. `cluster::same_host_follower_redirect_uses_per_node_api_ports` starts 3 voters on Raft 25500-25502/API 25400-25402, asserts the raw follower redirect advertises the leader's own API port, and proves `LedgerClient` follows it to commit. Verified the test fails with offset 0 (it advertises the follower's port). No wire/snapshot change; Kubernetes needs no new flags.
+- Completed #39a/#39d/#39e are in History.
 
 **#13 — Profile A feed hardening (P1)**
 - **#13a (open)** — Aeron image-registration race. Done when concurrent registration is deterministic in the lab.
@@ -456,12 +297,9 @@ evidence is lab-limited.
 
 **#41 — ledger performance (P2)**
 - **#41a (open, measured)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Batch apply clones the full state per page, so a 445k-order/363k-outbox state allocates ~1 GB per engine event page, pins both CPU workers and the apply lock, and starves the status listener. A reset (fresh cell) was the only cleanup after the 2026-12-04 burst. Done when batch apply no longer clones the full state and a large-state soak keeps apply lock hold time bounded.
-- **#41b (done, measured — 2026-12-05)** — Batch placement and execution. Server-side coalescing (wire 6 `Batch`) packs concurrent `Submit`s into entries; the new `SubmitBatch` RPC accepts 1..=128 commands, rejects empty/oversized/nested/over-weight batches at the edge, and returns one response per command in order as one Raft entry. `LedgerClient::submit_batch_shared` follows the leader redirect; the BFF `/demo/api/orders/batch` now reserves every ticket with one RPC, `/demo/api/orders/cancel/batch` records all cancels in one batch entry, and partial-failure cleanup uses a batched `reject_intents`. Dispatcher-side coalescing remains behind `--batch-max N` (default 1 = off; `dispatcherBatchMax` renders it): a claimed page is one engine `Batch` and one ledger `Batch`. Tests: `tests/submit_batch.rs` (one RPC/entry, per-caller responses, edge rejection), `tests/client_redirect.rs` (batch redirect/cache), `tests/dispatch_batch.rs`, and the ledger-only BFF acceptance test covers batch place/cancel. Bare-metal 3-voter every-append: 3,594 intents/s at C=64/batch=1, 7,524 at C=1/batch=64, 28,816 at C=8/batch=64, 91,545 at C=32/batch=64, **155,144** at C=32/batch=128 (p99 45.9 ms), **159,190** at C=64/batch=64, and 160,679 at C=128/batch=128. `FinishOrders` was not added: the existing `Batch` already keeps the execution page in one entry, and a new command variant would bump the ledger wire for only a sub-command-count reduction. Done criteria met: one Raft entry per batch on placement and execution.
 - **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
-- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`; run it on a fresh cell (or after #41a/#41e) so the per-page state clone does not dominate the result.
-- **#41e (done 2026-12-07)** — Terminal/quarantined record pruning. Terminal orders remain capped at 100,000 by #43a. Quarantined `Unknown` intents are non-terminal and previously held their full order and hold forever; the leader console `prune-quarantined` action (`engineAbsent: true`) now bulk-rejects unbound Submit quarantines in 128-command `RejectOrder` batches, releases the holds and lets the terminal cap prune them; the response reports `rejected`/`remainingUnbound`/`remainingBound`/`terminalOrders`. Bound Submit/Cancel/Amend quarantines still need per-order rebind/cancel because the engine may hold the order. `ledger_outbox_quarantined_unbound`/`_bound` expose progress. No manual cell wipe and no wire/snapshot change; `tests/status.rs` and `state::tests` cover it.
-- **#41f (done, measured — 2026-12-05)** — WAL group commit via `client_write_many`. `SubmitBatcher` (`ledger/src/submit.rs`) drains up to 128 queued commands into each `Batch` entry, then up to `LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8, env-tunable 1..=64) entries into one `Raft::client_write_many` call. OpenRaft appends the payloads at consecutive log indexes in payload order and the writer dequeues FIFO, so log order stays the submission order; no BFF/ingestor ordering change. One call is in flight: the WAL holds its disk lock across append and fsync, and a second call was slower at every concurrency tested (C=64 2,495 vs 3,525; C=256 9,258 vs 13,507; C=512 21,398 vs 26,842); a 1 ms `api_batch_linger_ms` with eight calls was also slower. Bare-metal 3-voter every-append results: C=512 **26.5-27.7k intents/s** (1.84x the `entries_per_write=1` control at 15.1k; p50 18.1 vs 33.4 ms), C=1,024 **34.2k/s**, C=2,048 46.8k/s, while C=64 (3,428 median vs 3,556 old) and C=256 (13.3k vs 13.6k) stayed within host noise. `tests/submit_batch.rs` proves concurrent per-caller responses and payload-order application, and the `submit::tests` planner test proves FIFO grouping into multiple entries. `/metrics` adds `ledger_submit_writes`, `ledger_submit_max_entries` and `ledger_submit_max_write_commands`. The #41b `SubmitBatch` follow-up removed the one-command-per-RPC limit (155k intents/s at C=32/batch=128); the remaining apply/encode cost belongs to #41c/#41a.
-- **#41g (done, measured — 2026-12-05)** — Long-poll/read latency for the ledger pipeline. `LedgerStateMachine` publishes its applied sequence on a `watch`; `AwaitPending` anchors an optional `min_seq` once and waits for a claimable outbox page; the dispatcher uses `--await-pending-ms` (default 1000, 0 = off) while idle and falls back to `--poll-ms` on an old ledger. The ingestor's first retry is now 10 ms (was 100 ms), and `--persistent-event-stream true` keeps one `StreamEvents` stream (re-anchored every 10 s; default remains one page per stream). In-process end-to-end (one ledger voter + one engine voter + dispatcher + ingestor, every-append ledger fsync): placement p50/p99 fell from ~41-43/47 ms to ~17-22/23-27 ms with the watch; fill p99 fell from ~62-72 ms to ~42-46 ms, while fill p50 is noisy (~37-42 ms vs ~41-49 ms) because it includes the taker claim, engine write, bind and `ApplyEngineEvents` fsync. The persistent stream alone was neutral at low event rate, so it stays opt-in. See `docs/LEDGER_PIPELINE_LATENCY.md`. No wire change; old ledgers fall back to polling.
+- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`; run it on a fresh cell (or after #41a) so the per-page state clone does not dominate the result.
+- Completed #41b/#41e/#41f/#41g are in History.
 
 **#7 — supply-chain and namespace hardening (P1)**
 - **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
@@ -469,9 +307,7 @@ evidence is lab-limited.
 - **#7c (open)** — Namespace-scoped bridge/backup RBAC. Done when bridge/backup tokens cannot read unrelated namespaces.
 
 **#14 — defence in depth (P1)**
-- **#14a (open; CSP done under #14c)** — Correlation IDs at the manager edge (request id in logs, audit and response headers) and end-to-end traceability. The CSP/nonce and cross-origin mutation guard are landed.
-- **#14b (done 2026-12-07)** — `/events` long-poll admission: a separate `AdmissionControl` limit (`--max-inflight-event-waits`, default 1024) returns `429` for excess waiters, normal pages are never gated, and `GET /events/admission` reports the counters. Tested on a one-slot node.
-- **#14c (done 2026-12-07)** — manager browser hardening: the GUI response carries a per-request script nonce and a strict CSP (`default-src 'self'`, `frame-ancestors 'none'`, `object-src 'none'`), and the manager rejects cross-origin browser mutations (`Origin`/`Sec-Fetch-Site`) with `403` while leaving non-browser clients alone. There are no manager redirects; console-proxy auth remains part of #1/#14a.
+- **#14a (open)** — Correlation IDs at the manager edge (request id in logs, audit and response headers) and end-to-end traceability. The CSP/nonce, cross-origin mutation guard and `/events` long-poll admission are in History (#14b/#14c).
 
 **#20 — incompatible-upgrade drill (P1)**
 - **#20a (open)** — Automation for backup/drain/stop/apply/restart/verify/re-enable. Done when one command runs the sequence.
@@ -486,12 +322,11 @@ and mixed-evidence sequence, not a replacement for it. Completed #3/#6/#16/#5/#4
 ledger foundation are recorded in History.
 
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
-2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny. CSP/nonce, the cross-origin mutation guard and `/events` long-poll admission are done (#14b/#14c); correlation IDs remain #14a.
+2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny; correlation IDs remain #14a.
 3. **#45 integrity boundaries + #37 hardening** — finish #45d (the ledger backup/restore drill);
-   #45c engine/ledger reconciliation, #45e and #45f are done; set `MATCHENGINE_HTTP_WRITES=0`;
-   add the live 202-timeout and `Σ user + clearing = 0` probes; and back off the ingestor's initial
-   `EventsStatus`. Then #38–#40 (PostgreSQL projection, Raft workload, authorization); #43's
-   terminal-order retention/1M soak is the next storage slice; #41–#42 cover apply performance and
+   set `MATCHENGINE_HTTP_WRITES=0`; add the live 202-timeout and `Σ user + clearing = 0` probes;
+   and back off the ingestor's initial `EventsStatus`. Then #38–#40 (PostgreSQL projection, Raft
+   workload, authorization); #43's remaining storage slices (#43b–#43e) and #41a follow; #42 covers
    read-offload measurement. The user-range cell (D7) is the scale-out follow-up after one cell's
    throughput is measured.
 4. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
@@ -517,7 +352,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 - **Observability (#15):** the lab stack is intentionally off to save memory requests; restore it
   before starting observability work or relying on alerts/dashboards.
 - **Market-data plan (#22, #23, #33, #34, #18):** the reference path is live. U9's depth
-  contiguity and sparse first-fill bars are done (#22, 2026-12-01); multi-instance parity and the
+  contiguity and sparse first-fill bars are in History (#22, 2026-12-01); multi-instance parity and the
   `/metrics` runbook are #23; Aeron publication lifecycle is #33; bar `q`/wire v8 is deferred in
   #34 because the service derives kline `q` itself; the Linux pinned fan-out run left open by U15
   is in #18. The feed still has no bar timer, so a quiet market publishes no kline until a fill.
@@ -535,6 +370,254 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   and quarantine/readiness fixes are in the 2026-12-04 entries there.
 
 ## History
+
+- **2026-12-07 — roadmap cleanup and top-10 re-rank.** Moved every completed row/piece out of
+  the active roadmap into History: #14b/#14c, #37a/#37e/#37f, #39a/#39d/#39e,
+  #41b/#41e/#41f/#41g, #43a, #45c/#45e/#45f/#45g, #46b–#46e and #46h–#46k. The ranked queue
+  held ten rows at that point (#14a, #11, #7a, #37d, #46g, #46f, #41a, #7b, #20a, #7c);
+  #46f was completed later the same day and left the queue; #46l was promoted into the vacancy.
+  The remaining #46m–#46p audit follow-ups stay under the #46 breakdown until promoted.
+
+- **2026-12-07 — engine-order ADL, bankruptcy-price auction, 100k drill and latency SLO (#46f).**
+  `perp-liquidator` now submits `StartLiquidationAuction`. The ledger validates the same
+  mark/sequence/health/volume contract, then creates reduce-only engine ADL counterparties at the
+  bankruptcy price from a derived `(instrument, position side)` leveraged-PnL index before the
+  liquidation IOC; any residual is paired with an insurance-vault backstop order owned by
+  `BACKSTOP_USER`. The counterparty foregone profit absorbs the deficit, so a matched auction
+  settles at current equity with no insurance draw. The liquidator sweeps unfilled auction orders
+  through `risk_orders` + `CancelPerpIntent` after `--risk-order-ttl-ms` (default 60 s), and
+  `perp-cli` exposes `liquidate --auction`, `risk-orders` and `backstop`. The simple
+  `StartLiquidation` path remains the compatibility/test fallback. Perp wire/snapshot are **v8**;
+  v7 snapshots load and every voter plus the dispatcher/ingestor/workers/BFF must upgrade together. Evidence:
+  `liquidation_auction_pairs_engine_adl_before_the_book` runs the full dispatcher/ingestor path;
+  `state::tests` cover long/short ADL pairing, backstop funding/cancel and the vault fill. The
+  100k drill accepts 50,000 mixed auction decisions plus 50,000 ADL orders in ~0.24-0.29 s
+  (p99 ~12-18 µs), or 100,000 all-long decisions with no counterparties in ~0.25 s (p99 ~6 µs); `PERP_SLO_CHECK=1 cargo bench
+  --bench positions -- --check` enforces p99 ≤ 50 µs and drain ≤ 2 s.
+
+- **2026-12-07 — perp leader-aware client and three-voter leader-kill test (#46g slice).**
+  `PerpLedgerClient` now caches a follower's `leader-addr` redirect, falls back across a member
+  set (`connect_lazy_uris`), and sends the last applied sequence as `min_seq` so a lagging follower
+  redirects instead of serving stale state. `tests/perp_ha.rs` starts three voters, kills the
+  elected leader, and proves account reads, writes, `ClaimOutbox` and `SubmitBatch` continue
+  through the new leader. A follower can briefly report `not leader` without leader metadata; the
+  member loop retries the next voter.
+
+- **2026-12-07 — bounded perp retention, dedupe and claims (#46i).** Terminal orders, conditionals
+  and bridge transfers are capped at 100,000 each. Pruning an order removes its client key,
+  engine-sequence binding, outbox records/leases and any shared triggered conditional; the highest
+  pruned sequence is persisted as the snapshot **v7** `terminal_watermark`. v6 snapshots load
+  through an explicit canonical shape and are pruned on open, so every perp voter must be upgraded
+  together (the spot ledger is untouched). `seen_fills` is now a 262,144-event insertion ring plus a
+  per-target cursor skip, and a derived per-target pending-outbox index serves claim/preview pages
+  without collecting or sorting the whole outbox. Evidence: the new `benches/retention.rs` retains
+  100k of 1M terminal orders (watermark 900k) and 262,144 of 1M seen fills, encoding 11.4 MiB;
+  the retained reload is 26 ms while the 1M-cell upgrade load/trim is 0.85 s; a 100k pending backlog
+  claims 128 records in 23.8 µs versus a 2.53 ms legacy scan/sort. `state::tests` cover the caps,
+  client-key reuse after the window, the seen-fill ring and the v6 migration.
+
+- **2026-12-07 — single-clone snapshots with time/cap policy (#46j).** `build_snapshot_inner` cloned
+  the whole `PerpState` under the apply lock and then cloned it again before the blocking encoder;
+  the second clone doubled snapshot CPU and peak memory. The state now moves into the encoder
+  directly. The perp-ledger binary adds a periodic snapshot timer (`--snapshot-interval-ms`, default
+  30 minutes, 0 disables; it skips nodes with no newly applied entries) and a configurable
+  received-snapshot cap (`--max-snapshot-bytes`, default 256 MiB), exposed as
+  `PerpLedgerService.spec.snapshotIntervalMs`/`maxSnapshotBytes` and passed to every voter. The
+  1M-position bench now reports a 66 ms single clone (apply-lock hold), 190 ms canonical encode and a
+  49.6 MiB body against the 256 MiB cap; a live 200 ms-interval probe wrote `snapshot/current.snap`
+  after one applied instrument. The first clone remains the lock bound; COW/incremental snapshots are
+  the next step if a lower stall is required. No wire/snapshot schema change.
+
+- **2026-12-07 — idle dispatcher `AwaitPending` (#46k).** The perp dispatcher previously committed a
+  replicated `ClaimOutbox` every 25 ms poll, even with an empty outbox (139 entries in a 5-second
+  probe, roughly one snapshot per hour at 100k logs). `PerpLedgerClient::await_pending` now exposes
+  the ledger's applied-sequence watch, and `PerpDispatcher` waits for a non-empty claimable preview
+  before committing the lease (`--await-pending-ms`, default 1000, 0 disables; the server caps one
+  wait at 5 s). An older ledger without the RPC disables the watch and falls back to the fixed poll.
+  The dispatcher reports `await_waits`/`await_ready`/`await_timeouts`/`await_errors` at shutdown.
+  Evidence: the same 5-second live probe now commits **0** entries (`await_waits=5`,
+  `await_timeouts=4`), and `perp_e2e::idle_dispatcher_awaits_without_replicating_claims` runs three
+  idle waits with an unchanged sequence, then places one intent and observes the watch wake the
+  dispatcher and claim exactly one entry. No wire or snapshot change.
+
+- **2026-12-07 — reduce-only reservation index (#46h).** Placement and amend previously called
+  `reserved_reduce_volume`, which scanned every `OrderIntent` under the apply lock; because terminal
+  orders are retained, the cost grew with lifetime orders (a comparable 1M-entry scan measures
+  ~10.5 ms). The ledger now maintains a derived `reduce_reserved` map keyed by
+  `(user, instrument, side)` over non-terminal reduce-only open volume. It is updated on place,
+  conditional trigger, confirmed amend, fill and terminal, rebuilt on snapshot load and never
+  serialized. Risk-increasing orders skip the reservation check entirely; reduce-only orders get an
+  O(1) lookup with the amended order excluded. A rejected reduce-only fill is now validated before
+  the order is mutated, so it cannot consume filled volume or change the reservation.
+  `benches/reservations.rs` loads 1M orders and measures ~0.3 µs for a new reduce-only place and
+  ~0.2 µs for an amend (200k: ~0.2/0.1 µs), i.e. no linear growth; `state::tests` cross-checks the index
+  against the old scan after place/amend/fill/cancel/trigger and covers the atomic reject plus a late
+  amend confirm after a full fill. No wire or snapshot change.
+
+- **2026-12-07 — quarantined outbox bulk cleanup (#41e).** Terminal orders were already capped at
+  100,000 by #43a, but a quarantined `Unknown` intent is non-terminal and held its full `OrderIntent`
+  and hold forever; the only cleanup was a per-order console cancel or a cell wipe. The leader console
+  now exposes `POST /console/api/ledger/prune-quarantined` (plus the **Prune** button in the ledger
+  GUI): after the operator explicitly sets `engineAbsent: true`, it scans up to `maxOrders` (1..=10,000)
+  unbound Submit quarantines, rejects them in batches of 128 via the existing `RejectOrder` command,
+  releases their holds, and lets the terminal retention cap prune the rejected intents. The response
+  returns `rejected`, `remainingUnbound`, `remainingBound` and `terminalOrders` so a script can loop
+  until zero. Bound Submit/Cancel/Amend quarantines still require per-order rebind/cancel because the
+  engine may hold the order. `/metrics` adds `ledger_outbox_quarantined_unbound` and
+  `ledger_outbox_quarantined_bound`; `tests/status.rs` covers the refusal without `engineAbsent`, the
+  bulk rejection, hold release and the rejected order view, and `state::tests` covers the terminal
+  retry window. No wire or snapshot change: the action uses existing commands and state.
+
+- **2026-12-07 — same-host follower redirect (#39e).** The ledger's Raft membership stores Raft
+  addresses while the API/status listeners use separate ports. A follower redirect previously put
+  the serving node's uniform API port on the leader's host, so a bare-metal 3-node cluster with API
+  7100/7101/7102 and Raft 7200/7201/7202 redirected back to itself (`not leader`). Both ledgers now
+  derive the leader API port as `raft_port - --api-port-offset`, defaulting to the local
+  `raft - api` difference (1 Kubernetes 7101→7100, 100 for bare-metal 7200→7100; explicit 0 keeps the
+  uniform fallback). The spot ledger console also derives the leader status port as
+  `raft_port + --status-port-offset`, defaulting to the local status/Raft difference (1 Kubernetes,
+  100 bare-metal 7200→7300).
+  `cluster::same_host_follower_redirect_uses_per_node_api_ports` starts the same-host 3-voter layout,
+  checks the raw redirect metadata names the leader's own API port, and proves `LedgerClient` follows
+  it and commits. With offset 0 the test fails by advertising the follower's port. No wire or snapshot
+  change; Kubernetes keeps the defaults.
+
+- **2026-12-07 — ledger read-policy, group-commit and pipeline evidence (#39d/#41f/#41g).**
+  `read_e2e` measured `read_index` at 6,419 reads/s (152/259 µs p50/p99) versus `local_lease`
+  at 12,564 reads/s (78/97 µs) for leader reads, and follower reads at 5,856 versus 22,365
+  reads/s; the binary defaults to `local_lease` with `read_index` as the documented clock-drift
+  fallback. WAL group commit (`SubmitBatcher` plus `Raft::client_write_many`, up to 128
+  commands per `Batch` entry and eight entries per write) measured 26.5–27.7k intents/s at
+  C=512, 34.2k/s at C=1,024 and 46.8k/s at C=2,048 with every-append fsync, and `/metrics`
+  exposes `ledger_submit_writes`/`_max_entries`/`_max_write_commands`. The applied-sequence
+  watch cut in-process placement p50/p99 from ~41–43/47 ms to ~17–22/23–27 ms and fill p99
+  from ~62–72 to ~42–46 ms; the first ingestor retry is 10 ms and the persistent event stream
+  stays opt-in. See `docs/LEDGER_PIPELINE_LATENCY.md`.
+
+- **2026-12-07 — engine/ledger reconciliation (#45c).** Added the read-only `ListOrders` RPC
+  (a compact `ReconcileOrder` projection with hold remaining), `ledger-cli reconcile --target
+  <t> --engine <addr>`, and a pure deterministic `ledger::reconcile` report. It compares engine
+  `orderbook_orders`/`orderbook_stops` with non-terminal intents by engine sequence, reporting
+  orphan engine orders/stops, missing engine orders/stops, side/price/volume/stop/owner differences,
+  hold mismatches and unbound intents; the CLI exits `1` when not clean. Tests cover a clean book,
+  all seeded mismatch classes, deterministic JSON, the state projection and the follower redirect.
+  The CLI reads the engine over the trusted gRPC API (port + 1000), so it also works inside a ledger
+  pod whose NetworkPolicy admits engine gRPC but not engine HTTP. Live OrbStack check on target 12
+  returned a clean report at `ledger_seq 98653`. Also fixed the ingestor standby busy-spin: a replica
+  without the per-target Lease now sleeps for `idle_wait_ms` instead of returning immediately, which
+  was burning ~430m CPU per standby pod; after rolling `arm64-v44` all six HPAs settled at one
+  replica and ~1-4m CPU.
+
+- **2026-12-07 — terminal-order retention cap (#43a).** The spot ledger now retains at most
+  100,000 terminal orders. Terminal transitions feed a runtime `(updated_seq, order_id)` index;
+  when it exceeds the cap by a 1,000-order slack batch, the oldest terminal orders are removed and
+  their client-key, sequence and outbox bindings are dropped. The persisted `terminal_watermark`
+  records the highest pruned sequence. Snapshot **v7** adds that field (v6/v5/v4 still load; a v6
+  load prunes), `/metrics` exposes terminal count/watermark, and `state::tests` plus the v6 decoder
+  test cover pruning, restart and migration. A retry after the retention window is a new intent;
+  in-window retries still return the retained terminal order. Rolled `matchengine-ledger:arm64-v41`
+  across the three-voter OrbStack cell; all voters are Ready and the leader's `current.snap` reports
+  version 7 (`ledger_terminal_orders=48,847`, watermark 0 at that point).
+
+- **2026-12-07 — `/events` long-poll admission (#14b).** Added a separate per-node
+  `AdmissionControl` for `/events` long-polls (`--max-inflight-event-waits`, env
+  `MATCHENGINE_MAX_INFLIGHT_EVENT_WAITS`, default 1024, 0 disables). Excess waiters get `429`;
+  non-waiting pages never take a slot. `GET /events/admission` reports limit/in-flight/peak/
+  admitted/rejected. The cluster test uses a one-slot node, proves the second waiter is rejected,
+  a normal page still succeeds, and the admitted wait finishes.
+
+- **2026-12-07 — manager CSP and cross-origin mutation guard (#14c).** The embedded GUI now
+  renders a fresh `script-src` nonce and a strict CSP plus `nosniff`/`DENY`/`no-referrer`/
+  `Permissions-Policy` headers. Manager mutations require an `Origin` matching `Host` (or no
+  browser fetch metadata for CLI/probe clients); cross-site requests get `403`. The last inline
+  `onclick` was replaced with a delegated listener. Tests cover the nonce/CSP body, the absence of
+  inline handlers, and same-origin/cross-origin/CLI mutations.
+
+- **2026-12-07 — perp hardening and conditional product path.** The mark trigger worker now
+  reads JSON-safe `triggerable`/`decision` views, so a BFF-generated 128-bit conditional id no
+  longer makes the read handler panic and the live TP/SL pass runs every tick. Position reservations
+  block concurrent reduce-only over-close, a fill-side guard rejects a flip, a mark checkpoint
+  sweeps out-of-band risk-increasing resting orders (never reduce-only), and an O(1) active
+  liquidation index makes the 10k mass-crash drill practical. The BFF exposes conditional
+  placement/list/cancel and `account_risk`; the terminal adds a conditional ticket, TP/SL editor,
+  conditional tab and wallet funding/insurance/OI/margin-ratio/ADL panels; the public mark stream
+  carries `openInterest`/`insuranceBalance`/`fundingEpoch`.
+
+- **2026-12-07 — live perp mark and host-proxy egress.** `perp-mark` now selects live venues
+  with `--venues` (`binance`, `okx`, `bybit`, `gate`) and routes Binance/OKX/Bybit through
+  `--proxy`; Gate.io uses a direct client so it remains a fallback. The OrbStack perp manifest runs
+  `--live --venues binance,gate --proxy http://host.docker.internal:11003`, with a small host relay
+  bridging QuickQ's loopback proxy. The mark moved from the constant 60k mock to live ~46–47k with
+  sources `[binance, gate]`; funding, checkpoints and the BFF gate follow. The demo book was repriced
+  to 47k (user 2 crossed the spread once), and the terminal chart now autoscales to include the mark
+  line and trims mark/index to two decimals. The liquidator gained `--retry-ms` (default 60s) after
+  the live mark exposed a leftover mass-drill position at 52k: without book liquidity its IOC
+  retried every second and produced ~565 decisions. The worker now runs `arm64-v11` with a 60s
+  retry (one submission, then skips); this was the motivation for the #46f backstop/auction slice.
+
+- **2026-12-07 — mark/index fan-out over NATS and public price history.** `perp-mark` now publishes
+  the latest `MarkView` on `<prefix>.mark.<instrument>` (`--nats-url` + `--nats-subject-prefix`) on
+  every tick; the HTTP `/v1/mark/{instrument}` API remains the synchronous fallback for the BFF,
+  funding and liquidation workers. `market_data_system` subscribes with `--mark-nats` (HTTP `--mark-url` after three quiet poll intervals, then a `healthy=false` stale frame when neither
+  transport is available), keeps the Binance `markPriceUpdate` `p`/`i` shape and the
+  subscribe-time snapshot, and projects `/fapi/v1/premiumIndex`,
+  `/fapi/v1/indexPriceKlines` (Binance `pair` parameter) and `/fapi/v1/markPriceKlines` (Binance `symbol`
+  parameter). With `--history`, healthy ticks are
+  written to the additive TDengine `price_ticks` super table (`mark`, `idx`, tag `symbol`) and
+  aggregated at read time. The CRD `MarketDataMarkSource` gains `natsSubject`; a NATS-only source
+  renders `--mark-nats` and no HTTP fallback. Tests cover the payload shape, REST projection,
+  renderer args/policy, and exact 18-decimal OHLC from TDengine (skipped unless `TDENGINE_URL`).
+  Live OrbStack check (2026-12-07): the shared terminal's `/md/ws` emitted `markPriceUpdate`
+  `p=47306.6`, `i=47329.65`, `P=47329.65`; `/md/fapi/v1/premiumIndex` returned the same mark/index;
+  `/fapi/v1/indexPriceKlines?pair=BTCUSDT` and `/fapi/v1/markPriceKlines` served bars from
+  `price_ticks`, which recorded about one healthy tick per second.
+
+- **2026-12-07 — perpetual order-flow simulator.** Added `scripts/perp-sim.py`, a host-side
+  BFF client that reads the live mark from `/md/ready` (or `/v1/mark/1`), keeps a two-sided maker
+  ladder around it and sends market orders from a taker user. Prices are quantized to 0.01 and stay
+  inside the 5% band; the taker opens to `--max-position` then closes in `--size` steps, so the
+  terminal shows a moving book with depth, a trade tape and maker/taker positions. It tops up perp
+  collateral from spot via the BFF wallet transfer and cancels stale maker orders at startup. The
+  first live run used two quotes; the depth run uses eight levels per side (16 resting orders) and
+  refills only the filled top level.
+
+- **2026-12-07 — full-close margin dust.** A live ledger rollout exposed an exact invariant failure on
+  restart: a full close set the position margin to zero but released the proportional
+  `margin * close_qty / old_abs`, whose intermediate truncation can be one or more raw units smaller
+  than the claim. The remainder stayed in the user's `held` bucket with no hold or position margin to
+  claim it. `apply_fill_to_order` now releases the whole `margin_after_funding` when `new_size` is
+  zero, and `full_close_releases_the_entire_position_margin` reproduces the 18-decimal case. The lab
+  snapshot was repaired offline (the dust was added back to the open position margins) before the
+  fixed image rolled. This changes the state produced by a full-close entry, so it is not a
+  mixed-version-safe roll: upgrade every perp-ledger voter together (or stop the group first).
+
+- **2026-12-06 — #46c index/mark service and pre-trade gate.** Added
+  `perp_ledger/src/mark.rs` (three-reference mark, source quorum/outlier/staleness/deviation guards,
+  exact exchange parsers, deterministic trigger pass) and `perp-mark` (live Binance/OKX/Bybit or
+  file/mock source, `/v1/mark/{instrument}`, coarse checkpoint, live `TriggerPerpConditional`
+  worker). The BFF now reads `perpMarkAddr` and rejects risk-increasing perp placements on an
+  unhealthy/stale mark or an out-of-band limit price before the ledger or engine write; reduce-only
+  orders skip the gate. The mark stays off-ledger and normal placements/fills write no mark. The
+  control-plane `OrderSystemTarget` carries the new field, the OrbStack perp manifest adds the
+  `perp-btcusdt-mark` Deployment/Service, and `docs/MARK_PRICE.md` records the formula, worked
+  example and evidence.
+
+- **2026-12-06 — #46f funding + liquidation/insurance/ADL MVP.** Added `perp-funding` (venue-rate
+  funding with `8/N` normalization and a bounded resumable sweep) and `perp-liquidator` (mark-price
+  partial-first proposals with deterministic decision ids). The ledger now accepts `StartLiquidation`
+  (validated mark epoch/position sequence/health/volume, bankruptcy price, reduce-only IOC order and
+  outbox in one apply) and `FundInsurance`; a liquidation fill settles at current equity (the
+  decision-time bankruptcy adjusted for funding/margin changes before the fill) and runs the
+  grouped insurance → ADL (profitable margin clawback ranked by leveraged PnL) → pro-rata socialized
+  loss waterfall. Funding sweeps cover a margin-capped payer shortfall from the same waterfall at
+  End. The demo starts both workers and the smoke settles a funding epoch; the risk pipeline test
+  covers open → funding → mark drop → liquidation → ADL through the real dispatcher/ingestor. Wire is
+  v7, snapshot is v7 (v6 snapshots load and prune terminal history). Evidence: funding/liquidation
+  math tests, state tests (idempotency/conflicts, stale mark/sequence, bankruptcy surplus/deficit,
+  insurance depletion → ADL, funding shortfall), the live pipeline waterfall test, `MVP_SMOKE=1`
+  (limit+market+funding+reduce-only close) and the OrbStack drill (funding epochs 1–5; mark
+  60000→54000; users 101/107 liquidated at a 52000 bid; user 102 ADL; insurance balanced; BFF
+  price-band rejection at 60000 and acceptance at 54000).
 
 - **2026-12-05 — perp dispatcher/ingestor vertical slice.** `perp-dispatcher` is now the sole
   engine writer for perp intents; `perp-ingestor` consumes the engine event log and applies ordered

@@ -190,12 +190,33 @@ impl RiskIndex {
 /// Bounded retention for mark-decision audit records. Old decisions are
 /// evicted from the read surface; replay determinism does not depend on them.
 pub const MAX_DECISIONS: usize = 65_536;
+/// Bounded terminal-order retention (the #43a spot pattern).
+pub const MAX_TERMINAL_ORDERS: usize = 100_000;
+/// Bounded terminal conditional/TP-SL records.
+pub const MAX_TERMINAL_CONDITIONALS: usize = 100_000;
+/// Bounded terminal collateral-bridge transfer history.
+pub const MAX_TERMINAL_BRIDGE_TRANSFERS: usize = 100_000;
 /// Bounded replicated sequence→cell binding log used by the D21 router.
 pub const MAX_BINDINGS: usize = 1_000_000;
+/// Bounded event-id dedupe window. The engine cursor skips pages older than
+/// the last applied event; the ring only needs to cover same-page/overlap
+/// retries, so this is far smaller than the lifetime fill count.
+pub const MAX_SEEN_FILLS: usize = 262_144;
 /// Maximum bytes for a decision reason or evidence string.
 pub const MAX_DECISION_TEXT: usize = 512;
 /// Liquidation orders live above the BFF's small client order-id range.
 const LIQUIDATION_ORDER_BASE: u128 = 1 << 64;
+/// Engine-order ADL orders created for a liquidation auction.
+const ADL_ORDER_BASE: u128 = 1 << 65;
+/// Insurance-vault backstop orders created for a liquidation auction.
+const BACKSTOP_ORDER_BASE: u128 = 1 << 66;
+/// Reserved synthetic user that owns backstop-vault positions. It is excluded
+/// from liquidation, ADL and socialized-loss scans; its margin is held by the
+/// grouped insurance pool.
+pub const BACKSTOP_USER: UserId = u64::MAX - 1;
+/// A checkpoint mark that moves more than this fraction of the indexed mark
+/// rebuilds the ADL ranking; smaller ticks only re-check live profitability.
+const ADL_INDEX_REBUILD_BPS: i128 = 100;
 
 /// Deterministic funding-shortfall decision id.
 fn funding_shortfall_decision_id(instrument: InstrumentId, epoch: u64) -> DecisionId {
@@ -308,6 +329,110 @@ pub struct CanonicalState {
     /// (snapshot v6).
     pub bridge_transfers: Vec<(TransferId, BridgeTransfer)>,
     pub bridge_backing: Vec<(AssetId, BridgeBacking)>,
+    /// Highest `updated_seq` removed by terminal-order retention (snapshot
+    /// v7). A v6 snapshot loads with 0 and is pruned on open.
+    pub terminal_watermark: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CanonicalStateV6 {
+    pub accounts: Vec<(AccountKey, Buckets)>,
+    pub holds: Vec<(HoldId, Hold)>,
+    pub instruments: Vec<(InstrumentId, InstrumentSpec)>,
+    pub positions: Vec<((UserId, InstrumentId), Position)>,
+    pub orders: Vec<(OrderId, OrderIntent)>,
+    pub client_keys: Vec<((UserId, ClientKey), OrderId)>,
+    pub sequence_orders: Vec<((TargetId, u64), OrderId)>,
+    pub outbox: Vec<((OrderId, OutboxKind), OutboxRecord)>,
+    pub seen_transfers: Vec<(TransferId, TransferRecord)>,
+    pub seen_fills: Vec<FillKey>,
+    pub engine_cursors: Vec<((TargetId, u64), EventId)>,
+    pub mark_checkpoint: Vec<(InstrumentId, MarkPoint)>,
+    pub funding: Vec<(InstrumentId, FundingState)>,
+    pub funding_sweeps: Vec<((InstrumentId, u64), FundingSweep)>,
+    pub insurance_pools: Vec<(u32, InsuranceFund)>,
+    pub mark_epoch: u64,
+    pub outbox_seq: u64,
+    pub seq: u64,
+    pub outbox_leases: Vec<((OrderId, OutboxKind), OutboxLease)>,
+    pub conditionals: Vec<(OrderId, ConditionalOrder)>,
+    pub conditional_client_keys: Vec<((UserId, ClientKey), OrderId)>,
+    pub decisions: Vec<DecisionRecord>,
+    pub target_status: Vec<(TargetId, TargetStatus)>,
+    pub bindings: Vec<RouterBinding>,
+    pub router_seq: u64,
+    pub bridge_transfers: Vec<(TransferId, BridgeTransfer)>,
+    pub bridge_backing: Vec<(AssetId, BridgeBacking)>,
+}
+
+impl From<CanonicalStateV6> for CanonicalState {
+    fn from(state: CanonicalStateV6) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            instruments: state.instruments,
+            positions: state.positions,
+            orders: state.orders,
+            client_keys: state.client_keys,
+            sequence_orders: state.sequence_orders,
+            outbox: state.outbox,
+            seen_transfers: state.seen_transfers,
+            seen_fills: state.seen_fills,
+            engine_cursors: state.engine_cursors,
+            mark_checkpoint: state.mark_checkpoint,
+            funding: state.funding,
+            funding_sweeps: state.funding_sweeps,
+            insurance_pools: state.insurance_pools,
+            mark_epoch: state.mark_epoch,
+            outbox_seq: state.outbox_seq,
+            seq: state.seq,
+            outbox_leases: state.outbox_leases,
+            conditionals: state.conditionals,
+            conditional_client_keys: state.conditional_client_keys,
+            decisions: state.decisions,
+            target_status: state.target_status,
+            bindings: state.bindings,
+            router_seq: state.router_seq,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+            terminal_watermark: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<CanonicalState> for CanonicalStateV6 {
+    fn from(state: CanonicalState) -> Self {
+        Self {
+            accounts: state.accounts,
+            holds: state.holds,
+            instruments: state.instruments,
+            positions: state.positions,
+            orders: state.orders,
+            client_keys: state.client_keys,
+            sequence_orders: state.sequence_orders,
+            outbox: state.outbox,
+            seen_transfers: state.seen_transfers,
+            seen_fills: state.seen_fills,
+            engine_cursors: state.engine_cursors,
+            mark_checkpoint: state.mark_checkpoint,
+            funding: state.funding,
+            funding_sweeps: state.funding_sweeps,
+            insurance_pools: state.insurance_pools,
+            mark_epoch: state.mark_epoch,
+            outbox_seq: state.outbox_seq,
+            seq: state.seq,
+            outbox_leases: state.outbox_leases,
+            conditionals: state.conditionals,
+            conditional_client_keys: state.conditional_client_keys,
+            decisions: state.decisions,
+            target_status: state.target_status,
+            bindings: state.bindings,
+            router_seq: state.router_seq,
+            bridge_transfers: state.bridge_transfers,
+            bridge_backing: state.bridge_backing,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,6 +441,15 @@ pub struct PerpState {
     holds: FxHashMap<HoldId, Hold>,
     instruments: FxHashMap<InstrumentId, InstrumentSpec>,
     positions: FxHashMap<(UserId, InstrumentId), Position>,
+    /// Open volume promised to non-terminal reduce-only orders, keyed by
+    /// `(user, instrument, side)`. Derived from `orders`, rebuilt on load and
+    /// updated on place/amend/fill/terminal so placement and amend never scan
+    /// the order map.
+    reduce_reserved: FxHashMap<(UserId, InstrumentId, OrderSide), Fixed>,
+    /// Derived `(user, instrument)` index for per-user position reads. Mirrors
+    /// the matching engine's derived indexes: it is rebuilt from `positions`
+    /// on snapshot load and never serialized.
+    user_positions: BTreeSet<(UserId, InstrumentId)>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
     conditionals: FxHashMap<OrderId, ConditionalOrder>,
@@ -337,9 +471,23 @@ pub struct PerpState {
     /// Last reconciliation observation per collateral asset.
     bridge_backing: FxHashMap<AssetId, BridgeBacking>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
+    /// Pending outbox records by target, ordered by sequence. Derived from
+    /// `outbox`; rebuilt on load and updated on push/terminal so a claim does
+    /// not sort the whole lifetime outbox.
+    outbox_pending: FxHashMap<TargetId, BTreeSet<(u64, OrderId, OutboxKind)>>,
     outbox_leases: FxHashMap<(OrderId, OutboxKind), OutboxLease>,
+    /// Runtime index of retained terminal orders, oldest first.
+    terminal_orders: BTreeSet<(u64, OrderId)>,
+    /// Runtime index of retained terminal conditionals.
+    terminal_conditionals: BTreeSet<(u64, OrderId)>,
+    /// Runtime index of retained terminal bridge transfers.
+    terminal_bridge_transfers: BTreeSet<(u64, TransferId)>,
+    /// Highest `updated_seq` pruned from the terminal-order window.
+    terminal_watermark: u64,
     seen_transfers: FxHashMap<TransferId, TransferRecord>,
     seen_fills: FxHashSet<FillKey>,
+    /// Insertion order for the bounded `seen_fills` ring. Derived on load.
+    seen_fill_order: VecDeque<FillKey>,
     engine_cursors: FxHashMap<(TargetId, u64), EventId>,
     mark_checkpoint: FxHashMap<InstrumentId, MarkPoint>,
     funding: FxHashMap<InstrumentId, FundingState>,
@@ -353,6 +501,16 @@ pub struct PerpState {
     /// duplicate checks during a mass-crash scan. Rebuilt from the order and
     /// decision logs on restart; not part of the snapshot.
     active_liquidations: FxHashMap<(UserId, InstrumentId), OrderId>,
+    /// One active ADL/backstop order per position, rebuilt from the order and
+    /// decision logs. ADL orders are reduce-only closes for profitable
+    /// counterparties; the backstop order is owned by `BACKSTOP_USER`.
+    active_adls: FxHashMap<(UserId, InstrumentId), OrderId>,
+    /// Profitable positions by side and leveraged PnL rank, used to pair an
+    /// engine-order ADL counterparty without scanning the position map.
+    /// Derived, rebuilt lazily when the mark or a position changes.
+    adl_index: FxHashMap<(InstrumentId, OrderSide), BTreeSet<(Fixed, UserId)>>,
+    adl_index_mark: FxHashMap<InstrumentId, Fixed>,
+    adl_index_dirty: FxHashSet<InstrumentId>,
     mark_epoch: u64,
     outbox_seq: u64,
     seq: u64,
@@ -450,17 +608,17 @@ impl PerpState {
     }
 
     pub fn positions_view(&self, user: UserId) -> Vec<PositionView> {
-        let mut positions: Vec<_> = self
-            .positions
-            .iter()
-            .filter(|((owner, _), _)| *owner == user)
-            .map(|((_, instrument), position)| PositionView {
-                position: *position,
-                mark: self.mark_checkpoint.get(instrument).copied(),
+        self.user_positions
+            .range((user, InstrumentId::MIN)..=(user, InstrumentId::MAX))
+            .filter_map(|(_, instrument)| {
+                self.positions
+                    .get(&(user, *instrument))
+                    .map(|position| PositionView {
+                        position: *position,
+                        mark: self.mark_checkpoint.get(instrument).copied(),
+                    })
             })
-            .collect();
-        positions.sort_by_key(|view| view.position.instrument);
-        positions
+            .collect()
     }
 
     pub fn mark_view(&self, instrument: InstrumentId) -> Option<MarkPoint> {
@@ -724,15 +882,7 @@ impl PerpState {
     }
 
     pub fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
-        let mut records: Vec<_> = self
-            .outbox
-            .values()
-            .filter(|record| record.state == OutboxState::Pending)
-            .copied()
-            .collect();
-        records.sort_by_key(|record| record.seq);
-        records.truncate(limit);
-        records
+        self.pending_outbox_page(None, limit, &[])
     }
 
     /// Read-only preview of the records `claim_outbox` would take for this
@@ -745,15 +895,83 @@ impl PerpState {
         limit: usize,
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
-        let mut records = self
-            .outbox
-            .values()
-            .copied()
-            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
-            .collect::<Vec<_>>();
+        self.pending_outbox_page(Some((worker, now_ms)), limit, targets)
+    }
+
+    /// One bounded page from the per-target pending index. The old path
+    /// collected and sorted every outbox record; the index only visits
+    /// pending records and stops after `limit` per target before the final
+    /// global sequence sort.
+    fn pending_outbox_page(
+        &self,
+        claim: Option<(u64, u64)>,
+        limit: usize,
+        targets: &[TargetId],
+    ) -> Vec<OutboxRecord> {
+        let limit = limit.clamp(1, 4096);
+        let mut target_ids: Vec<TargetId> = if targets.is_empty() {
+            self.outbox_pending.keys().copied().collect()
+        } else {
+            targets.to_vec()
+        };
+        target_ids.sort_unstable();
+        target_ids.dedup();
+        let mut records = Vec::with_capacity(limit);
+        for target in target_ids {
+            let Some(pending) = self.outbox_pending.get(&target) else {
+                continue;
+            };
+            let mut taken = 0usize;
+            for (_, order_id, kind) in pending {
+                let Some(record) = self.outbox.get(&(*order_id, *kind)) else {
+                    continue;
+                };
+                if record.state != OutboxState::Pending {
+                    continue;
+                }
+                if let Some((worker, now_ms)) = claim
+                    && !self.record_claimable(record, worker, now_ms, targets)
+                {
+                    continue;
+                }
+                records.push(*record);
+                taken += 1;
+                if taken >= limit {
+                    break;
+                }
+            }
+        }
         records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
         records.truncate(limit);
         records
+    }
+
+    fn outbox_target(&self, order_id: OrderId) -> Option<TargetId> {
+        let order = self.orders.get(&order_id)?;
+        self.instruments
+            .get(&order.instrument)
+            .map(|spec| spec.target)
+    }
+
+    fn index_outbox_record(
+        &mut self,
+        order_id: OrderId,
+        kind: OutboxKind,
+        seq: u64,
+        state: OutboxState,
+    ) {
+        let Some(target) = self.outbox_target(order_id) else {
+            return;
+        };
+        let key = (seq, order_id, kind);
+        if state == OutboxState::Pending {
+            self.outbox_pending.entry(target).or_default().insert(key);
+        } else if let Some(pending) = self.outbox_pending.get_mut(&target) {
+            pending.remove(&key);
+            if pending.is_empty() {
+                self.outbox_pending.remove(&target);
+            }
+        }
     }
 
     fn record_claimable(
@@ -790,14 +1008,7 @@ impl PerpState {
         targets: &[TargetId],
     ) -> Vec<OutboxRecord> {
         let expires_at_ms = now_ms.saturating_add(lease_ms);
-        let mut records = self
-            .outbox
-            .values()
-            .copied()
-            .filter(|record| self.record_claimable(record, worker, now_ms, targets))
-            .collect::<Vec<_>>();
-        records.sort_unstable_by_key(|record| (record.seq, record.order_id, record.kind));
-        records.truncate(limit);
+        let records = self.pending_outbox_page(Some((worker, now_ms)), limit, targets);
         for record in &records {
             self.outbox_leases.insert(
                 (record.order_id, record.kind),
@@ -1096,6 +1307,28 @@ impl PerpState {
                 evidence,
                 seq,
             ),
+            PerpCommand::StartLiquidationAuction {
+                decision_id,
+                user,
+                instrument,
+                position_seq,
+                volume,
+                mark_epoch,
+                mark,
+                reason,
+                evidence,
+            } => self.start_liquidation_auction(
+                *decision_id,
+                *user,
+                *instrument,
+                *position_seq,
+                *volume,
+                *mark_epoch,
+                *mark,
+                reason,
+                evidence,
+                seq,
+            ),
             PerpCommand::FundInsurance {
                 transfer_id,
                 pool,
@@ -1269,6 +1502,7 @@ impl PerpState {
         };
         if terminal {
             self.bridge_pending.remove(&(created_ms, transfer_id));
+            self.record_terminal_bridge_transfer(transfer_id);
         }
         Ok(PerpOutcome::BridgeTransfer {
             transfer_id,
@@ -1308,6 +1542,7 @@ impl PerpState {
             (transfer.created_ms, transfer.direction)
         };
         self.bridge_pending.remove(&(created_ms, transfer_id));
+        self.record_terminal_bridge_transfer(transfer_id);
         Ok(PerpOutcome::BridgeTransfer {
             transfer_id,
             direction,
@@ -1432,7 +1667,11 @@ impl PerpState {
             .positions
             .get(&(user, instrument))
             .map_or(Fixed::ZERO, |position| position.size);
-        let reserved = self.reserved_reduce_volume(user, instrument, side, order_id);
+        let reserved = if reduce_only {
+            self.reserved_reduce_volume(user, instrument, side, order_id)
+        } else {
+            Fixed::ZERO
+        };
         if reduce_only
             && (current == Fixed::ZERO
                 || current.raw().signum() == side.sign()
@@ -1486,6 +1725,9 @@ impl PerpState {
         };
         self.orders.insert(order_id, order);
         self.client_keys.insert((user, client_key), order_id);
+        if reduce_only {
+            self.adjust_reduce_reserved(user, instrument, side, volume);
+        }
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
         let view = self.account_view(user, spec.quote_asset);
         Ok(PerpOutcome::Intent {
@@ -1681,6 +1923,7 @@ impl PerpState {
         conditional.state = ConditionalState::Cancelled;
         conditional.updated_seq = seq;
         self.conditionals.insert(order_id, conditional);
+        self.record_terminal_conditional(order_id);
         let view = self.account_view(user, hold_asset);
         Ok(PerpOutcome::Conditional {
             order_id,
@@ -1839,6 +2082,14 @@ impl PerpState {
             updated_seq: seq,
         };
         self.orders.insert(order_id, order);
+        if conditional.reduce_only {
+            self.adjust_reduce_reserved(
+                conditional.user,
+                conditional.instrument,
+                conditional.side,
+                conditional.volume,
+            );
+        }
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
         self.remove_conditional_index(&conditional);
         conditional.state = ConditionalState::Triggered;
@@ -1847,6 +2098,7 @@ impl PerpState {
         let user = conditional.user;
         let hold_asset = conditional.hold_asset;
         self.conditionals.insert(order_id, conditional);
+        self.record_terminal_conditional(order_id);
         self.push_decision(DecisionRecord {
             decision_id,
             order_id,
@@ -1922,9 +2174,43 @@ impl PerpState {
         let decision_id = record.decision_id;
         self.decisions.insert(decision_id, record);
         self.decision_queue.push_back(decision_id);
-        while self.decision_queue.len() > MAX_DECISIONS {
-            if let Some(evicted) = self.decision_queue.pop_front() {
-                self.decisions.remove(&evicted);
+        self.prune_decisions_to(MAX_DECISIONS);
+    }
+
+    /// Evicts the oldest decisions until the queue is at most `cap`, but never
+    /// evicts a decision whose order can still fill: a liquidation fill reads
+    /// the decision's settlement terms from this map. If every decision is
+    /// pinned, the queue may stay above the cap until those orders terminate;
+    /// that is bounded by the open liquidation/conditional orders.
+    fn prune_decisions_to(&mut self, cap: usize) {
+        // Pinned decisions (an order can still fill) cannot be evicted. A
+        // mass liquidation can leave tens of thousands of them at the head;
+        // scan only a bounded slice per push so one new decision cannot turn
+        // retention into an O(open-decisions) walk.
+        const MAX_SCAN: usize = 128;
+        while self.decision_queue.len() > cap {
+            let mut scanned = 0;
+            let mut evicted = false;
+            while scanned < MAX_SCAN && scanned < self.decision_queue.len() {
+                let Some(candidate) = self.decision_queue.pop_front() else {
+                    break;
+                };
+                let pinned = self.decisions.get(&candidate).is_some_and(|decision| {
+                    self.orders
+                        .get(&decision.order_id)
+                        .is_some_and(|order| !order.state.is_terminal())
+                });
+                if pinned {
+                    self.decision_queue.push_back(candidate);
+                    scanned += 1;
+                } else {
+                    self.decisions.remove(&candidate);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
             }
         }
     }
@@ -1947,9 +2233,12 @@ impl PerpState {
             return Err(PerpErrorCode::InvalidOrder);
         }
         let mut skipped = 0u32;
+        let existing_cursor = self.engine_cursors.get(&(target, engine_id)).copied();
         for posting in postings {
             let key = (target, posting.event_id.log_index, posting.event_id.ordinal);
-            if self.seen_fills.contains(&key) {
+            if self.seen_fills.contains(&key)
+                || existing_cursor.is_some_and(|cursor| posting.event_id <= cursor)
+            {
                 skipped += 1;
                 continue;
             }
@@ -1980,7 +2269,9 @@ impl PerpState {
         let mut last = self.engine_cursors.get(&(target, engine_id)).copied();
         for posting in postings {
             let key = (target, posting.event_id.log_index, posting.event_id.ordinal);
-            if self.seen_fills.contains(&key) {
+            if self.seen_fills.contains(&key)
+                || last.is_some_and(|cursor| posting.event_id <= cursor)
+            {
                 continue;
             }
             applied += 1;
@@ -2064,7 +2355,7 @@ impl PerpState {
                     }
                 }
             }
-            self.seen_fills.insert(key);
+            self.record_seen_fill(key);
             last = Some(posting.event_id);
         }
         let final_cursor = last.map_or(cursor, |last| last.max(cursor));
@@ -2169,8 +2460,11 @@ impl PerpState {
             .positions
             .get(&(order.user, order.instrument))
             .map_or(Fixed::ZERO, |position| position.size);
-        let reserved =
-            self.reserved_reduce_volume(order.user, order.instrument, order.side, order.id);
+        let reserved = if order.reduce_only {
+            self.reserved_reduce_volume(order.user, order.instrument, order.side, order.id)
+        } else {
+            Fixed::ZERO
+        };
         if order.reduce_only
             && (current == Fixed::ZERO
                 || current.raw().signum() == order.side.sign()
@@ -2235,17 +2529,7 @@ impl PerpState {
         order.updated_seq = seq;
         let user = order.user;
         let asset = order.hold_asset;
-        self.outbox_leases.remove(&(order_id, OutboxKind::Amend));
-        self.outbox.insert(
-            (order_id, OutboxKind::Amend),
-            OutboxRecord {
-                order_id,
-                kind: OutboxKind::Amend,
-                state: OutboxState::Pending,
-                attempts: 0,
-                seq,
-            },
-        );
+        self.push_outbox(order_id, OutboxKind::Amend, OutboxState::Pending, seq);
         let view = self.account_view(user, asset);
         Ok(PerpOutcome::Applied {
             available: view.available,
@@ -2258,6 +2542,10 @@ impl PerpState {
             .orders
             .get(&order_id)
             .ok_or(PerpErrorCode::UnknownOrder)?;
+        let old_open = order.open_volume();
+        let update_reservation = order.reduce_only && !order.state.is_terminal();
+        let instrument = order.instrument;
+        let side = order.side;
         let Some(pending) = order.pending_amend else {
             self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
             let view = self.account_view(order.user, order.hold_asset);
@@ -2291,6 +2579,9 @@ impl PerpState {
             order.updated_seq = seq;
             (order.user, order.hold_asset)
         };
+        if update_reservation {
+            self.adjust_reduce_reserved(user, instrument, side, pending.new_volume - old_open);
+        }
         self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
         let view = self.account_view(user, asset);
         Ok(PerpOutcome::Applied {
@@ -2453,6 +2744,14 @@ impl PerpState {
             return Err(PerpErrorCode::InvalidOrder);
         }
         self.release_hold(&order);
+        if order.reduce_only {
+            self.adjust_reduce_reserved(
+                order.user,
+                order.instrument,
+                order.side,
+                Fixed::from_raw(-order.open_volume().raw()),
+            );
+        }
         if let Some(sequence) = order.engine_sequence {
             let target = self
                 .instruments
@@ -2478,6 +2777,21 @@ impl PerpState {
             self.active_liquidations
                 .remove(&(order.user, order.instrument));
         }
+        if self.active_adls.get(&(order.user, order.instrument)) == Some(&order_id) {
+            self.active_adls.remove(&(order.user, order.instrument));
+            if order.decision_id.is_some_and(|decision_id| {
+                self.decisions
+                    .get(&decision_id)
+                    .is_some_and(|decision| decision.trigger_kind == TriggerKind::Adl)
+            }) && let Some(position) =
+                self.positions.get(&(order.user, order.instrument)).copied()
+            {
+                // A canceled ADL order leaves a still-profitable position;
+                // put it back into the auction index for the next scan.
+                self.refresh_adl_position(order.instrument, order.user, position, position);
+            }
+        }
+        self.record_terminal_order(order_id);
         let view = self.account_view(order.user, order.hold_asset);
         Ok(PerpOutcome::Applied {
             available: view.available,
@@ -2494,10 +2808,13 @@ impl PerpState {
     ) -> Result<PerpOutcome, PerpErrorCode> {
         // Validate the page before mutating anything. A page is one Raft entry;
         // a partial apply would leave the cursor ambiguous.
+        let existing_cursor = self.engine_cursors.get(&(target, _engine_id)).copied();
         let mut skipped = 0u32;
         for event in events {
             let key = (target, event.event_id.log_index, event.event_id.ordinal);
-            if self.seen_fills.contains(&key) {
+            if self.seen_fills.contains(&key)
+                || existing_cursor.is_some_and(|cursor| event.event_id <= cursor)
+            {
                 skipped += 1;
                 continue;
             }
@@ -2549,7 +2866,9 @@ impl PerpState {
         let mut cursor = self.engine_cursors.get(&(target, _engine_id)).copied();
         for event in events {
             let key = (target, event.event_id.log_index, event.event_id.ordinal);
-            if self.seen_fills.contains(&key) {
+            if self.seen_fills.contains(&key)
+                || cursor.is_some_and(|cursor| event.event_id <= cursor)
+            {
                 continue;
             }
             applied += 1;
@@ -2598,7 +2917,7 @@ impl PerpState {
                     let Some(&order_id) = self.sequence_orders.get(&(target, event.order_sequence))
                     else {
                         // Unbound rejection: no postings, advance the cursor.
-                        self.seen_fills.insert(key);
+                        self.record_seen_fill(key);
                         cursor = Some(event.event_id);
                         continue;
                     };
@@ -2658,7 +2977,7 @@ impl PerpState {
                     }
                 }
             }
-            self.seen_fills.insert(key);
+            self.record_seen_fill(key);
             cursor = Some(event.event_id);
         }
         if let Some(cursor) = cursor {
@@ -2687,6 +3006,25 @@ impl PerpState {
         fee: Fixed,
         seq: u64,
     ) -> Result<(), PerpErrorCode> {
+        // Validate the reduce-only position guard before touching the order:
+        // a rejected fill must not consume filled volume, change the order
+        // state, or decrement the reservation index.
+        let snapshot = *self
+            .orders
+            .get(&order_id)
+            .ok_or(PerpErrorCode::UnknownOrder)?;
+        let old = self
+            .positions
+            .get(&(snapshot.user, snapshot.instrument))
+            .copied()
+            .unwrap_or_else(|| Position::empty(snapshot.user, snapshot.instrument));
+        if snapshot.reduce_only
+            && (old.size == Fixed::ZERO
+                || old.size.raw().signum() == snapshot.side.sign()
+                || volume > old.size.abs())
+        {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
         let (
             user,
             instrument,
@@ -2729,28 +3067,18 @@ impl PerpState {
             )
         };
 
+        if reduce_only {
+            self.adjust_reduce_reserved(user, instrument, side, Fixed::from_raw(-volume.raw()));
+        }
         let spec = self
             .instruments
             .get(&instrument)
             .cloned()
             .ok_or(PerpErrorCode::UnknownInstrument)?;
-        let old = self
-            .positions
-            .get(&(user, instrument))
-            .copied()
-            .unwrap_or_else(|| Position::empty(user, instrument));
         // A reduce-only fill must never flip the position. Placement reserves
         // sibling reduce-only volume, but a normal opposite fill or a missing
-        // reservation after failover can still shrink the position first.
-        // Reject the event rather than opening unintended exposure; the
-        // ingestor's target gate makes the divergence explicit.
-        if reduce_only
-            && (old.size == Fixed::ZERO
-                || old.size.raw().signum() == side.sign()
-                || volume > old.size.abs())
-        {
-            return Err(PerpErrorCode::InvalidOrder);
-        }
+        // reservation after failover can still shrink the position first;
+        // that case was rejected above before the order was mutated.
         let old_abs = old.size.abs();
         let signed = Fixed::from_raw(volume.raw() * side.sign());
         let close_qty = if old.size != Fixed::ZERO && (old.size.raw() > 0) != (signed.raw() > 0) {
@@ -2777,9 +3105,6 @@ impl PerpState {
             .and_then(|decision_id| self.decisions.get(&decision_id))
             .filter(|decision| decision.trigger_kind == TriggerKind::Liquidate)
             .cloned();
-        let settlement_price = liquidation
-            .as_ref()
-            .map_or(price, |decision| decision.trigger_price);
         let pnl_at = |close_price: Fixed| {
             if close_qty > Fixed::ZERO {
                 if old.size.raw() > 0 {
@@ -2792,11 +3117,6 @@ impl PerpState {
             }
         };
         let actual_realized = pnl_at(price);
-        let realized = if settlement_price > Fixed::ZERO {
-            pnl_at(settlement_price)
-        } else {
-            actual_realized
-        };
         let entry_price = if new_size == Fixed::ZERO {
             Fixed::ZERO
         } else if close_qty == old_abs && open_qty > Fixed::ZERO {
@@ -2824,6 +3144,16 @@ impl PerpState {
         } else {
             Fixed::ZERO
         };
+        // A liquidation closes the position at its current equity: the
+        // released margin is exactly the equity at the current bankruptcy
+        // price, including funding settled between the decision and the fill.
+        // Reusing the decision's stored trigger_price here would charge the
+        // trader again for funding or margin changes after the decision.
+        let realized = if liquidation.is_some() {
+            -released_margin
+        } else {
+            actual_realized
+        };
         let margin_target = if open_qty > Fixed::ZERO {
             let denom = Fixed::from_units(i128::from(leverage.max(1)));
             price * open_qty / denom
@@ -2835,6 +3165,7 @@ impl PerpState {
             new_margin = Fixed::ZERO;
         }
 
+        let had_position = self.positions.contains_key(&(user, instrument));
         {
             let position = self
                 .positions
@@ -2852,6 +3183,9 @@ impl PerpState {
                 PositionState::Open
             };
         }
+        if !had_position {
+            self.user_positions.insert((user, instrument));
+        }
 
         if released_margin > Fixed::ZERO {
             self.release_position_margin(user, quote_asset, released_margin);
@@ -2859,9 +3193,7 @@ impl PerpState {
         if realized != Fixed::ZERO {
             self.settle_pnl(user, quote_asset, realized);
         }
-        if liquidation.is_some()
-            && let Some(decision_id) = decision_id
-        {
+        if let Some(decision) = liquidation.as_ref() {
             self.settle_liquidation_delta(
                 instrument,
                 quote_asset,
@@ -2869,8 +3201,9 @@ impl PerpState {
                 realized,
                 price,
                 close_qty,
-                decision_id,
+                decision.decision_id,
                 order_id,
+                decision.mark,
                 seq,
             );
         }
@@ -2895,21 +3228,14 @@ impl PerpState {
             position.liquidation_price = liq;
         }
 
-        if old.size != Fixed::ZERO
-            && old.liquidation_price > Fixed::ZERO
-            && let Some(index) = self.risk_index.get_mut(&instrument)
-        {
-            index.remove(old.liquidation_price, old.size, user);
-            if index.is_empty() {
-                self.risk_index.remove(&instrument);
-            }
-        }
-        if new_size != Fixed::ZERO && liq > Fixed::ZERO {
-            self.risk_index
-                .entry(instrument)
-                .or_default()
-                .insert(liq, new_size, user);
-        }
+        self.update_risk_index(
+            instrument,
+            user,
+            old.liquidation_price,
+            old.size,
+            liq,
+            new_size,
+        );
 
         let old_abs_i = old_abs;
         let new_abs_i = new_abs;
@@ -2953,8 +3279,55 @@ impl PerpState {
                 self.active_liquidations
                     .remove(&(order.user, order.instrument));
             }
+            if self.active_adls.get(&(order.user, order.instrument)) == Some(&order_id) {
+                self.active_adls.remove(&(order.user, order.instrument));
+            }
         }
+        if order_full {
+            self.record_terminal_order(order_id);
+        }
+        let new_position = self
+            .positions
+            .get(&(user, instrument))
+            .copied()
+            .unwrap_or_else(|| Position::empty(user, instrument));
+        self.refresh_adl_position(instrument, user, old, new_position);
         Ok(())
+    }
+
+    /// Updates the per-instrument liquidation ladder only when the key
+    /// actually changes. A proportional partial close keeps the same
+    /// liquidation price, so an in-place "touch" avoids the remove+insert pair
+    /// (the same idea as updating a partially filled maker in the book).
+    fn update_risk_index(
+        &mut self,
+        instrument: InstrumentId,
+        user: UserId,
+        old_price: Fixed,
+        old_size: Fixed,
+        new_price: Fixed,
+        new_size: Fixed,
+    ) {
+        let old_indexed = old_size != Fixed::ZERO && old_price > Fixed::ZERO;
+        let new_indexed = new_size != Fixed::ZERO && new_price > Fixed::ZERO;
+        let unchanged = old_indexed == new_indexed
+            && (!old_indexed
+                || (old_size.raw().signum() == new_size.raw().signum() && old_price == new_price));
+        if unchanged {
+            return;
+        }
+        if old_indexed && let Some(index) = self.risk_index.get_mut(&instrument) {
+            index.remove(old_price, old_size, user);
+            if index.is_empty() {
+                self.risk_index.remove(&instrument);
+            }
+        }
+        if new_indexed {
+            self.risk_index
+                .entry(instrument)
+                .or_default()
+                .insert(new_price, new_size, user);
+        }
     }
 
     fn release_hold_amount(&mut self, hold_id: HoldId, amount: Fixed) -> Result<(), PerpErrorCode> {
@@ -3148,6 +3521,9 @@ impl PerpState {
             if longs.len() >= limit {
                 break;
             }
+            if user == BACKSTOP_USER {
+                continue;
+            }
             if let Some(risk) = self.position_risk(user, instrument, mark) {
                 longs.push(risk);
             }
@@ -3156,6 +3532,9 @@ impl PerpState {
         for (&(_price, user), ()) in index.shorts.range(..=(mark, UserId::MAX)).rev() {
             if shorts.len() >= limit {
                 break;
+            }
+            if user == BACKSTOP_USER {
+                continue;
             }
             if let Some(risk) = self.position_risk(user, instrument, mark) {
                 shorts.push(risk);
@@ -3314,23 +3693,22 @@ impl PerpState {
             };
             let accrued = position.size * (index - position.funding_index);
             if accrued != Fixed::ZERO {
-                if position.liquidation_price > Fixed::ZERO
-                    && let Some(risk) = self.risk_index.get_mut(&instrument)
-                {
-                    risk.remove(position.liquidation_price, position.size, *user);
-                }
                 let margin = self.settle_funding_margin(*user, instrument, index, accrued);
                 let liquidation =
                     liquidation_price(position.entry_price, position.size, margin, &spec);
                 if let Some(updated) = self.positions.get_mut(&(*user, instrument)) {
                     updated.liquidation_price = liquidation;
                 }
-                if liquidation > Fixed::ZERO {
-                    self.risk_index.entry(instrument).or_default().insert(
-                        liquidation,
-                        position.size,
-                        *user,
-                    );
+                self.update_risk_index(
+                    instrument,
+                    *user,
+                    position.liquidation_price,
+                    position.size,
+                    liquidation,
+                    position.size,
+                );
+                if let Some(new_position) = self.positions.get(&(*user, instrument)).copied() {
+                    self.refresh_adl_position(instrument, *user, position, new_position);
                 }
                 sweep.settled += 1;
             }
@@ -3394,6 +3772,251 @@ impl PerpState {
         })
     }
 
+    /// Create one engine-order ADL counterparty at the bankruptcy price.
+    /// The order rests at `price`, is reduce-only for the profitable
+    /// counterparty, and is crossed by the liquidation IOC that follows it in
+    /// the outbox. It is never booked as a margin clawback; the counterparty's
+    /// foregone profit at the bankruptcy price absorbs the deficit.
+    #[allow(clippy::too_many_arguments)]
+    fn create_adl_order(
+        &mut self,
+        liquidation_decision: DecisionId,
+        liquidated_user: UserId,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        spec: &InstrumentSpec,
+        mark_epoch: u64,
+        mark: Fixed,
+        seq: u64,
+    ) -> Option<OrderId> {
+        if user == liquidated_user
+            || user == BACKSTOP_USER
+            || price <= Fixed::ZERO
+            || volume <= Fixed::ZERO
+        {
+            return None;
+        }
+        let position = *self.positions.get(&(user, instrument))?;
+        if !position.is_open() || position.size.raw().signum() == side.sign() {
+            return None;
+        }
+        let decision_id = adl_decision_id(liquidation_decision, user);
+        let order_id = ADL_ORDER_BASE | decision_id;
+        if self.orders.contains_key(&order_id) {
+            return None;
+        }
+        let engine_side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        let mut engine_order = Order::new(engine_side, price, volume, 0);
+        engine_order.live = OrderType::Limit;
+        engine_order.tif = TimeInForce::Gtc;
+        engine_order.symbol_id = spec.symbol_id;
+        engine_order.owner_id = Some(user);
+        engine_order.id = order_id as u64;
+        engine_order.maker_fee_rate = Fixed::ZERO;
+        engine_order.taker_fee_rate = Fixed::ZERO;
+        let intent = OrderIntent {
+            id: order_id,
+            client_key: order_id,
+            user,
+            instrument,
+            side,
+            price,
+            volume,
+            filled_volume: Fixed::ZERO,
+            reduce_only: true,
+            leverage: 1,
+            hold_id: order_id,
+            hold_asset: spec.quote_asset,
+            hold_amount: Fixed::ZERO,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: None,
+            engine_sequence: None,
+            cell: 0,
+            decision_id: Some(decision_id),
+            engine_order,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.orders.insert(order_id, intent);
+        self.adjust_reduce_reserved(user, instrument, side, volume);
+        self.active_adls.insert((user, instrument), order_id);
+        self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
+        self.push_decision(DecisionRecord {
+            decision_id,
+            order_id,
+            user,
+            instrument,
+            trigger_kind: TriggerKind::Adl,
+            trigger_price: price,
+            position_seq: position.updated_seq,
+            mark_epoch,
+            mark,
+            reason: "engine_adl".to_string(),
+            evidence: "bankruptcy_price_auction".to_string(),
+            created_seq: seq,
+        });
+        Some(order_id)
+    }
+
+    /// Create one insurance-vault backstop order at the bankruptcy price. The
+    /// order is a normal resting limit order owned by `BACKSTOP_USER`; the
+    /// grouped pool funds its initial margin and the liquidation IOC crosses
+    /// it after the user ADL orders. A partial/failed backstop is swept by the
+    /// risk worker.
+    #[allow(clippy::too_many_arguments)]
+    fn create_backstop_order(
+        &mut self,
+        liquidation_decision: DecisionId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        price: Fixed,
+        volume: Fixed,
+        spec: &InstrumentSpec,
+        mark_epoch: u64,
+        mark: Fixed,
+        seq: u64,
+    ) -> Option<OrderId> {
+        if price <= Fixed::ZERO || volume <= Fixed::ZERO {
+            return None;
+        }
+        let order_id = BACKSTOP_ORDER_BASE | liquidation_decision;
+        if self.orders.contains_key(&order_id)
+            || self.active_adls.contains_key(&(BACKSTOP_USER, instrument))
+        {
+            return None;
+        }
+        let pool = spec.insurance_pool;
+        let account = self
+            .accounts
+            .get(&AccountKey::insurance(pool, spec.quote_asset))
+            .map_or(Fixed::ZERO, |buckets| buckets.available);
+        let fund = self
+            .insurance_pools
+            .get(&pool)
+            .map_or(Fixed::ZERO, |fund| fund.balance);
+        let available = account.min(fund).max(Fixed::ZERO);
+        if available <= Fixed::ZERO {
+            return None;
+        }
+        let leverage = spec.max_leverage.max(1);
+        // Reserve enough for the initial margin plus the immediate mark loss
+        // the vault would carry if it took the position at the bankruptcy
+        // price. This keeps the backstop from being underfunded at the mark.
+        let margin_per_unit = spec.initial_margin(price, leverage)?;
+        let loss_per_unit = (price - mark).abs();
+        let required_per_unit = margin_per_unit + loss_per_unit;
+        if required_per_unit <= Fixed::ZERO {
+            return None;
+        }
+        let max_volume = Self::floor_to_step(available / required_per_unit, spec.qty_step);
+        let mut volume = Self::floor_to_step(volume.min(max_volume), spec.qty_step);
+        let mut margin = spec.initial_margin(price * volume, leverage)?;
+        // `initial_margin` rounds and applies the tier; shrink by one step and
+        // recompute if the rounded margin no longer fits the vault.
+        let mut attempts = 0;
+        while margin > available && volume > spec.qty_step && attempts < 8 {
+            volume = Self::floor_to_step(volume - spec.qty_step, spec.qty_step);
+            margin = spec.initial_margin(price * volume, leverage)?;
+            attempts += 1;
+        }
+        if volume <= Fixed::ZERO || margin <= Fixed::ZERO || margin > available {
+            return None;
+        }
+        let funded = self.take_insurance_for_backstop(pool, spec.quote_asset, margin);
+        if funded < margin {
+            if funded > Fixed::ZERO {
+                self.accounts
+                    .entry(AccountKey::insurance(pool, spec.quote_asset))
+                    .or_default()
+                    .available += funded;
+                if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+                    fund.balance += funded;
+                }
+                self.user_available(BACKSTOP_USER, spec.quote_asset)
+                    .available -= funded;
+            }
+            return None;
+        }
+        self.user_available(BACKSTOP_USER, spec.quote_asset)
+            .available -= funded;
+        self.user_held(BACKSTOP_USER, spec.quote_asset).held += funded;
+        self.holds.insert(
+            order_id,
+            Hold {
+                id: order_id,
+                user: BACKSTOP_USER,
+                asset: spec.quote_asset,
+                remaining: funded,
+                order_id: Some(order_id),
+            },
+        );
+        let engine_side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        let mut engine_order = Order::new(engine_side, price, volume, 0);
+        engine_order.live = OrderType::Limit;
+        engine_order.tif = TimeInForce::Gtc;
+        engine_order.symbol_id = spec.symbol_id;
+        engine_order.owner_id = Some(BACKSTOP_USER);
+        engine_order.id = order_id as u64;
+        engine_order.maker_fee_rate = Fixed::ZERO;
+        engine_order.taker_fee_rate = Fixed::ZERO;
+        let decision_id = adl_decision_id(liquidation_decision, BACKSTOP_USER);
+        let intent = OrderIntent {
+            id: order_id,
+            client_key: order_id,
+            user: BACKSTOP_USER,
+            instrument,
+            side,
+            price,
+            volume,
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            leverage,
+            hold_id: order_id,
+            hold_asset: spec.quote_asset,
+            hold_amount: funded,
+            state: OrderState::PendingSubmit,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: None,
+            engine_sequence: None,
+            cell: 0,
+            decision_id: Some(decision_id),
+            engine_order,
+            created_seq: seq,
+            updated_seq: seq,
+        };
+        self.orders.insert(order_id, intent);
+        self.active_adls
+            .insert((BACKSTOP_USER, instrument), order_id);
+        self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
+        self.push_decision(DecisionRecord {
+            decision_id,
+            order_id,
+            user: BACKSTOP_USER,
+            instrument,
+            trigger_kind: TriggerKind::Adl,
+            trigger_price: price,
+            position_seq: 0,
+            mark_epoch,
+            mark,
+            reason: "backstop".to_string(),
+            evidence: "insurance_vault".to_string(),
+            created_seq: seq,
+        });
+        Some(order_id)
+    }
+
     /// Start a mark-price liquidation. Validation uses the supplied mark and
     /// position sequence; the ledger never re-evaluates the decision against a
     /// later mark. The reduce-only market order and its outbox record are
@@ -3412,7 +4035,67 @@ impl PerpState {
         evidence: &str,
         seq: u64,
     ) -> Result<PerpOutcome, PerpErrorCode> {
+        self.start_liquidation_inner(
+            decision_id,
+            user,
+            instrument,
+            position_seq,
+            volume,
+            mark_epoch,
+            mark,
+            reason,
+            evidence,
+            seq,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_liquidation_auction(
+        &mut self,
+        decision_id: DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+        seq: u64,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
+        self.start_liquidation_inner(
+            decision_id,
+            user,
+            instrument,
+            position_seq,
+            volume,
+            mark_epoch,
+            mark,
+            reason,
+            evidence,
+            seq,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_liquidation_inner(
+        &mut self,
+        decision_id: DecisionId,
+        user: UserId,
+        instrument: InstrumentId,
+        position_seq: u64,
+        volume: Fixed,
+        mark_epoch: u64,
+        mark: Fixed,
+        reason: &str,
+        evidence: &str,
+        seq: u64,
+        auction: bool,
+    ) -> Result<PerpOutcome, PerpErrorCode> {
         if decision_id == 0
+            || user == BACKSTOP_USER
             || mark <= Fixed::ZERO
             || mark_epoch == 0
             || volume <= Fixed::ZERO
@@ -3485,10 +4168,6 @@ impl PerpState {
         if risk.health > Fixed::from_units(1) && !crossed {
             return Err(PerpErrorCode::NoLiquidationNeeded);
         }
-        if volume > position.size.abs() || volume > spec.max_order {
-            return Err(PerpErrorCode::InvalidOrder);
-        }
-        let bankruptcy_price = self.bankruptcy_price(&position, &spec);
         let order_id = LIQUIDATION_ORDER_BASE | decision_id;
         if self.orders.contains_key(&order_id) {
             return Err(PerpErrorCode::DecisionConflict);
@@ -3498,6 +4177,144 @@ impl PerpState {
         } else {
             OrderSide::Buy
         };
+        // Leave room for the user's own working reduce-only orders: a
+        // liquidation IOC that overlaps them can fill both legs, and the
+        // second fill would hit the reduce-only guard and close the target.
+        // Cap to the unreserved size; when that is zero, let those orders
+        // resolve and retry instead of creating an over-close.
+        if volume > position.size.abs() {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let reserved = self.reserved_reduce_volume(user, instrument, side, order_id);
+        let unreserved = position.size.abs().saturating_sub(reserved);
+        let mut volume = volume;
+        if volume > unreserved {
+            volume = unreserved;
+        }
+        volume = Self::floor_to_step(volume, spec.qty_step);
+        if volume <= Fixed::ZERO {
+            return Err(PerpErrorCode::DecisionConflict);
+        }
+        if volume > spec.max_order {
+            return Err(PerpErrorCode::InvalidOrder);
+        }
+        let bankruptcy_price = self.bankruptcy_price(&position, &spec);
+        // Bankrupt-price auction: pair the liquidation IOC with profitable
+        // counterparties at the bankruptcy price before it reaches the book.
+        // Their foregone profit absorbs the deficit, so the normal fill
+        // settles at current equity without a waterfall draw. The insurance
+        // vault supplies a backstop order for any residual.
+        let mut remaining = volume;
+        if auction && bankruptcy_price > Fixed::ZERO {
+            let adl_side = if side == OrderSide::Sell {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            // Engine orders must be tick-aligned. Round the auction price in
+            // favor of the liquidated user (a small surplus goes to the pool,
+            // never a deficit).
+            let auction_price = if adl_side == OrderSide::Buy {
+                Self::ceil_to_step(bankruptcy_price, spec.price_tick)
+            } else {
+                Self::floor_to_step(bankruptcy_price, spec.price_tick)
+            };
+            let index_mark = self
+                .mark_checkpoint
+                .get(&instrument)
+                .map_or(mark, |point| point.mark);
+            self.ensure_adl_index(instrument, index_mark);
+            let index_exact = self.adl_index_mark.get(&instrument) == Some(&mark);
+            let mut selected: Vec<(Fixed, UserId, Fixed)> = Vec::new();
+            // The index is keyed by the counterparty's position side, which is
+            // the same as the liquidation order side.
+            if let Some(candidates) = self.adl_index.get(&(instrument, side)) {
+                for (rank, candidate) in candidates.iter().rev() {
+                    if remaining <= Fixed::ZERO {
+                        break;
+                    }
+                    if *candidate == user
+                        || *candidate == BACKSTOP_USER
+                        || self.active_adls.contains_key(&(*candidate, instrument))
+                        || self
+                            .active_liquidations
+                            .contains_key(&(*candidate, instrument))
+                    {
+                        continue;
+                    }
+                    let Some(candidate_position) = self.positions.get(&(*candidate, instrument))
+                    else {
+                        continue;
+                    };
+                    if !candidate_position.is_open()
+                        || candidate_position.size.raw().signum() == adl_side.sign()
+                    {
+                        continue;
+                    }
+                    // The index rank may be from a coarse mark; only pair a
+                    // counterparty that is still profitable at this live mark.
+                    // When the index was built at this exact mark, the entry
+                    // already proves profitability.
+                    if !index_exact
+                        && self
+                            .position_risk(*candidate, instrument, mark)
+                            .is_none_or(|risk| {
+                                risk.unrealized_pnl <= Fixed::ZERO || risk.margin <= Fixed::ZERO
+                            })
+                    {
+                        continue;
+                    }
+                    let reserved = self
+                        .reduce_reserved
+                        .get(&(*candidate, instrument, adl_side))
+                        .copied()
+                        .unwrap_or_default();
+                    let available = Self::floor_to_step(
+                        candidate_position.size.abs().saturating_sub(reserved),
+                        spec.qty_step,
+                    );
+                    let take = remaining.min(available);
+                    if take <= Fixed::ZERO {
+                        continue;
+                    }
+                    selected.push((*rank, *candidate, take));
+                    remaining -= take;
+                }
+            }
+            if let Some(candidates) = self.adl_index.get_mut(&(instrument, side)) {
+                for (rank, candidate, _) in &selected {
+                    candidates.remove(&(*rank, *candidate));
+                }
+            }
+            for (_, candidate, take) in selected {
+                let _ = self.create_adl_order(
+                    decision_id,
+                    user,
+                    candidate,
+                    instrument,
+                    adl_side,
+                    auction_price,
+                    take,
+                    &spec,
+                    mark_epoch,
+                    mark,
+                    seq,
+                );
+            }
+            if remaining > Fixed::ZERO {
+                let _ = self.create_backstop_order(
+                    decision_id,
+                    instrument,
+                    adl_side,
+                    auction_price,
+                    remaining,
+                    &spec,
+                    mark_epoch,
+                    mark,
+                    seq,
+                );
+            }
+        }
         let engine_side = match side {
             OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
             OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
@@ -3507,10 +4324,15 @@ impl PerpState {
         // keeps the liquidation inside the same band as ordinary orders.
         let band = Fixed::from_units(10_000);
         let bps = Fixed::from_units(i128::from(spec.price_band_bps.max(1)));
-        let price = if side == OrderSide::Sell {
+        let raw_price = if side == OrderSide::Sell {
             mark * (band - bps) / band
         } else {
             mark * (band + bps) / band
+        };
+        let price = if side == OrderSide::Sell {
+            Self::floor_to_step(raw_price, spec.price_tick).max(spec.price_tick)
+        } else {
+            Self::ceil_to_step(raw_price, spec.price_tick)
         };
         let mut engine_order = Order::new(engine_side, price, volume, 0);
         engine_order.live = OrderType::Limit;
@@ -3546,6 +4368,7 @@ impl PerpState {
             updated_seq: seq,
         };
         self.orders.insert(order_id, intent);
+        self.adjust_reduce_reserved(user, instrument, side, volume);
         self.active_liquidations
             .insert((user, instrument), order_id);
         self.push_outbox(order_id, OutboxKind::Submit, OutboxState::Pending, seq);
@@ -3706,6 +4529,9 @@ impl PerpState {
                 *position_instrument == instrument && position.is_open()
             })
             .filter_map(|((user, _), _)| {
+                if *user == BACKSTOP_USER || self.active_adls.contains_key(&(*user, instrument)) {
+                    return None;
+                }
                 let risk = self.position_risk(*user, instrument, mark)?;
                 (risk.unrealized_pnl > Fixed::ZERO && risk.margin > Fixed::ZERO)
                     .then_some((*user, risk.adl_rank))
@@ -3753,6 +4579,9 @@ impl PerpState {
                 *position_instrument == instrument && position.is_open()
             })
             .map(|((user, _), _)| *user)
+            .filter(|user| {
+                *user != BACKSTOP_USER && !self.active_adls.contains_key(&(*user, instrument))
+            })
             .collect();
         users.sort_unstable();
         let total_notional: Fixed = users.iter().fold(Fixed::ZERO, |sum, user| {
@@ -3821,7 +4650,63 @@ impl PerpState {
     /// This is a linear scan over open orders. The number of reduce-only
     /// orders per instrument is small; a per-position index is a later scale
     /// optimization, not a correctness requirement.
+    /// Maintains the reduce-only open-volume index. `delta` is signed: a
+    /// placement/confirmed increase is positive, a fill/terminal decrease is
+    /// negative.
+    fn adjust_reduce_reserved(
+        &mut self,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        delta: Fixed,
+    ) {
+        if delta == Fixed::ZERO {
+            return;
+        }
+        let key = (user, instrument, side);
+        let value = self.reduce_reserved.entry(key).or_insert(Fixed::ZERO);
+        *value += delta;
+        if *value <= Fixed::ZERO {
+            self.reduce_reserved.remove(&key);
+        }
+    }
+
     fn reserved_reduce_volume(
+        &self,
+        user: UserId,
+        instrument: InstrumentId,
+        side: OrderSide,
+        exclude: OrderId,
+    ) -> Fixed {
+        let total = self
+            .reduce_reserved
+            .get(&(user, instrument, side))
+            .copied()
+            .unwrap_or(Fixed::ZERO);
+        // An amend excludes the order being changed, which is still counted in
+        // the index until the new terms are confirmed.
+        let excluded = self
+            .orders
+            .get(&exclude)
+            .filter(|order| {
+                order.reduce_only
+                    && order.user == user
+                    && order.instrument == instrument
+                    && order.side == side
+                    && !order.state.is_terminal()
+            })
+            .map_or(Fixed::ZERO, |order| order.open_volume());
+        if total > excluded {
+            total - excluded
+        } else {
+            Fixed::ZERO
+        }
+    }
+
+    /// Reference implementation used by tests to cross-check the maintained
+    /// index after every operation.
+    #[cfg(test)]
+    fn reserved_reduce_volume_scan(
         &self,
         user: UserId,
         instrument: InstrumentId,
@@ -3871,11 +4756,6 @@ impl PerpState {
             return;
         };
         let old_liq = position.liquidation_price;
-        if old_liq > Fixed::ZERO
-            && let Some(index) = self.risk_index.get_mut(&instrument)
-        {
-            index.remove(old_liq, position.size, user);
-        }
         let new_margin = (position.margin - take).max(Fixed::ZERO);
         let margin = position.margin.min(take);
         self.user_held(user, quote).held -= margin;
@@ -3885,17 +4765,17 @@ impl PerpState {
             updated.liquidation_price = liq;
             updated.updated_seq = seq;
         }
-        if liq > Fixed::ZERO {
-            self.risk_index
-                .entry(instrument)
-                .or_default()
-                .insert(liq, position.size, user);
+        self.update_risk_index(instrument, user, old_liq, position.size, liq, position.size);
+        if let Some(new_position) = self.positions.get(&(user, instrument)).copied() {
+            self.refresh_adl_position(instrument, user, position, new_position);
         }
     }
 
     /// Apply the difference between the liquidation's actual fill PnL and the
-    /// bankruptcy-price settlement. A surplus goes to the insurance pool; a
-    /// shortfall is absorbed by the pool/ADL/socialized loss.
+    /// current-equity settlement. A surplus goes to the insurance pool; a
+    /// shortfall is absorbed by the pool/ADL/socialized loss. The decision's
+    /// mark (not the fill price) anchors ADL ranking and the socialized-loss
+    /// notional so a narrow or gapping fill cannot change the risk snapshot.
     #[allow(clippy::too_many_arguments)]
     fn settle_liquidation_delta(
         &mut self,
@@ -3907,6 +4787,7 @@ impl PerpState {
         close_volume: Fixed,
         decision_id: DecisionId,
         order_id: OrderId,
+        mark: Fixed,
         seq: u64,
     ) {
         let Some(spec) = self.instruments.get(&instrument).cloned() else {
@@ -3932,7 +4813,7 @@ impl PerpState {
                 instrument,
                 quote,
                 -delta,
-                price,
+                mark,
                 AccountKey::clearing(quote),
                 decision_id,
                 order_id,
@@ -3966,6 +4847,16 @@ impl PerpState {
         // possible during a fast move. The dispatcher performs the engine
         // cancel and the ingestor confirms it, exactly like an API cancel.
         for (instrument, mark) in marks {
+            if mark.mark > Fixed::ZERO
+                && let Some(indexed) = self.adl_index_mark.get(instrument).copied()
+                && indexed > Fixed::ZERO
+            {
+                let deviation =
+                    (mark.mark - indexed).abs().raw().saturating_mul(10_000) / indexed.raw();
+                if deviation > ADL_INDEX_REBUILD_BPS {
+                    self.mark_adl_dirty(*instrument);
+                }
+            }
             let Some(spec) = self.instruments.get(instrument).cloned() else {
                 continue;
             };
@@ -3977,6 +4868,7 @@ impl PerpState {
                 .values()
                 .filter(|order| {
                     order.instrument == *instrument
+                        && order.user != BACKSTOP_USER
                         && !order.reduce_only
                         && !order.state.is_terminal()
                         && order.engine_sequence.is_some()
@@ -3999,10 +4891,73 @@ impl PerpState {
         let Some(hold) = self.holds.remove(&order.hold_id) else {
             return;
         };
-        if hold.remaining > Fixed::ZERO {
-            self.user_available(order.user, order.hold_asset).available += hold.remaining;
-            self.user_held(order.user, order.hold_asset).held -= hold.remaining;
+        if hold.remaining <= Fixed::ZERO {
+            return;
         }
+        if order.user == BACKSTOP_USER
+            && let Some(spec) = self.instruments.get(&order.instrument)
+        {
+            // A canceled/expired backstop returns its unused margin to the
+            // grouped insurance vault instead of leaving it stranded in the
+            // synthetic backstop account.
+            let pool = spec.insurance_pool;
+            self.accounts
+                .entry(AccountKey::insurance(pool, order.hold_asset))
+                .or_default()
+                .available += hold.remaining;
+            if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+                fund.balance += hold.remaining;
+            }
+            self.user_held(order.user, order.hold_asset).held -= hold.remaining;
+            return;
+        }
+        self.user_available(order.user, order.hold_asset).available += hold.remaining;
+        self.user_held(order.user, order.hold_asset).held -= hold.remaining;
+    }
+
+    /// Move `amount` from the grouped insurance vault to the synthetic
+    /// backstop account. The vault's account and read balance move together.
+    fn take_insurance_for_backstop(&mut self, pool: u32, asset: AssetId, amount: Fixed) -> Fixed {
+        if amount <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        let account = self
+            .accounts
+            .get(&AccountKey::insurance(pool, asset))
+            .map_or(Fixed::ZERO, |buckets| buckets.available);
+        let fund = self
+            .insurance_pools
+            .get(&pool)
+            .map_or(Fixed::ZERO, |fund| fund.balance);
+        let take = amount.min(account).min(fund).max(Fixed::ZERO);
+        if take <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        self.accounts
+            .entry(AccountKey::insurance(pool, asset))
+            .or_default()
+            .available -= take;
+        if let Some(fund) = self.insurance_pools.get_mut(&pool) {
+            fund.balance -= take;
+        }
+        self.user_available(BACKSTOP_USER, asset).available += take;
+        take
+    }
+
+    fn floor_to_step(volume: Fixed, step: Fixed) -> Fixed {
+        if volume <= Fixed::ZERO || step <= Fixed::ZERO {
+            return Fixed::ZERO;
+        }
+        let steps = volume.raw() / step.raw();
+        Fixed::from_raw(steps.saturating_mul(step.raw()))
+    }
+
+    fn ceil_to_step(volume: Fixed, step: Fixed) -> Fixed {
+        if volume <= Fixed::ZERO || step <= Fixed::ZERO {
+            return volume;
+        }
+        let steps = (volume.raw() + step.raw() - 1) / step.raw();
+        Fixed::from_raw(steps.saturating_mul(step.raw()))
     }
 
     /// Settle funding against the position's isolated margin. A positive
@@ -4069,9 +5024,28 @@ impl PerpState {
             .available -= pnl;
     }
 
+    fn record_seen_fill(&mut self, key: FillKey) {
+        self.record_seen_fill_to(key, MAX_SEEN_FILLS);
+    }
+
+    fn record_seen_fill_to(&mut self, key: FillKey, limit: usize) {
+        if self.seen_fills.insert(key) {
+            self.seen_fill_order.push_back(key);
+            while self.seen_fill_order.len() > limit {
+                if let Some(old) = self.seen_fill_order.pop_front() {
+                    self.seen_fills.remove(&old);
+                }
+            }
+        }
+    }
+
     fn push_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState, seq: u64) {
         self.outbox_leases.remove(&(order_id, kind));
-        self.outbox_seq = self.outbox_seq.saturating_add(1);
+        if let Some(previous) = self.outbox.remove(&(order_id, kind)) {
+            self.index_outbox_record(order_id, kind, previous.seq, OutboxState::Done);
+        }
+        self.outbox_seq = self.outbox_seq.saturating_add(1).max(seq);
+        let record_seq = self.outbox_seq;
         self.outbox.insert(
             (order_id, kind),
             OutboxRecord {
@@ -4079,14 +5053,21 @@ impl PerpState {
                 kind,
                 state,
                 attempts: 0,
-                seq: self.outbox_seq.max(seq),
+                seq: record_seq,
             },
         );
+        self.index_outbox_record(order_id, kind, record_seq, state);
     }
 
     fn mark_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState) {
-        if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
+        let seq = if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
             record.state = state;
+            Some(record.seq)
+        } else {
+            None
+        };
+        if let Some(seq) = seq {
+            self.index_outbox_record(order_id, kind, seq, state);
         }
         if state != OutboxState::Pending {
             self.outbox_leases.remove(&(order_id, kind));
@@ -4218,6 +5199,7 @@ impl PerpState {
             router_seq: self.router_seq,
             bridge_transfers,
             bridge_backing,
+            terminal_watermark: self.terminal_watermark,
         }
     }
 
@@ -4236,11 +5218,22 @@ impl PerpState {
             bindings.insert((binding.target, binding.engine_sequence), binding);
             binding_log.push_back(binding);
         }
+        let mut canonical_seen = state.seen_fills;
+        canonical_seen.sort_unstable();
+        let skip = canonical_seen.len().saturating_sub(MAX_SEEN_FILLS);
+        let mut seen_fills = FxHashSet::default();
+        let mut seen_fill_order = VecDeque::new();
+        for key in canonical_seen.into_iter().skip(skip) {
+            seen_fills.insert(key);
+            seen_fill_order.push_back(key);
+        }
         let mut state = Self {
             accounts: state.accounts.into_iter().collect(),
             holds: state.holds.into_iter().collect(),
             instruments: state.instruments.into_iter().collect(),
             positions: state.positions.into_iter().collect(),
+            reduce_reserved: FxHashMap::default(),
+            user_positions: BTreeSet::new(),
             orders: state.orders.into_iter().collect(),
             client_keys: state.client_keys.into_iter().collect(),
             conditionals: state.conditionals.into_iter().collect(),
@@ -4257,9 +5250,15 @@ impl PerpState {
             bridge_pending: BTreeSet::new(),
             bridge_backing: state.bridge_backing.into_iter().collect(),
             outbox: state.outbox.into_iter().collect(),
+            outbox_pending: FxHashMap::default(),
             outbox_leases: state.outbox_leases.into_iter().collect(),
+            terminal_orders: BTreeSet::new(),
+            terminal_conditionals: BTreeSet::new(),
+            terminal_bridge_transfers: BTreeSet::new(),
+            terminal_watermark: state.terminal_watermark,
             seen_transfers: state.seen_transfers.into_iter().collect(),
-            seen_fills: state.seen_fills.into_iter().collect(),
+            seen_fills,
+            seen_fill_order,
             engine_cursors: state.engine_cursors.into_iter().collect(),
             mark_checkpoint: state.mark_checkpoint.into_iter().collect(),
             funding: state.funding.into_iter().collect(),
@@ -4270,12 +5269,185 @@ impl PerpState {
             instrument_positions: FxHashMap::default(),
             risk_index: FxHashMap::default(),
             active_liquidations: FxHashMap::default(),
+            active_adls: FxHashMap::default(),
+            adl_index: FxHashMap::default(),
+            adl_index_mark: FxHashMap::default(),
+            adl_index_dirty: FxHashSet::default(),
             mark_epoch: state.mark_epoch,
             outbox_seq: state.outbox_seq,
             seq: state.seq,
         };
+        // A v6 snapshot has no watermark and may retain every terminal record;
+        // cap it before building the runtime indexes.
+        state.trim_terminal_on_load();
         state.rebuild_derived();
         state
+    }
+
+    fn trim_terminal_on_load(&mut self) {
+        self.terminal_orders = self
+            .orders
+            .iter()
+            .filter(|(_, order)| order.state.is_terminal())
+            .map(|(id, order)| (order.updated_seq, *id))
+            .collect();
+        self.prune_terminal_orders();
+        self.terminal_conditionals = self
+            .conditionals
+            .iter()
+            .filter(|(_, conditional)| conditional.state != ConditionalState::Pending)
+            .map(|(id, conditional)| (conditional.updated_seq, *id))
+            .collect();
+        self.prune_terminal_conditionals();
+        self.terminal_bridge_transfers = self
+            .bridge_transfers
+            .values()
+            .filter(|transfer| transfer.state.is_terminal())
+            .map(|transfer| (transfer.updated_seq, transfer.transfer_id))
+            .collect();
+        self.prune_terminal_bridge_transfers();
+    }
+
+    fn record_terminal_order(&mut self, order_id: OrderId) {
+        let Some(order) = self.orders.get(&order_id) else {
+            return;
+        };
+        if !order.state.is_terminal() {
+            return;
+        }
+        self.terminal_orders.insert((order.updated_seq, order_id));
+        self.prune_terminal_orders();
+    }
+
+    fn prune_terminal_orders(&mut self) {
+        self.prune_terminal_orders_to(MAX_TERMINAL_ORDERS);
+    }
+
+    fn prune_terminal_orders_to(&mut self, limit: usize) {
+        while self.terminal_orders.len() > limit {
+            let Some((seq, order_id)) = self.terminal_orders.pop_first() else {
+                break;
+            };
+            self.terminal_watermark = self.terminal_watermark.max(seq);
+            self.remove_order(order_id);
+        }
+    }
+
+    fn remove_order(&mut self, order_id: OrderId) {
+        let Some(order) = self.orders.get(&order_id).copied() else {
+            return;
+        };
+        for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
+            if let Some(record) = self.outbox.remove(&(order_id, kind)) {
+                self.index_outbox_record(order_id, kind, record.seq, OutboxState::Done);
+            }
+            self.outbox_leases.remove(&(order_id, kind));
+        }
+        self.orders.remove(&order_id);
+        self.terminal_orders.remove(&(order.updated_seq, order_id));
+        if self.client_keys.get(&(order.user, order.client_key)) == Some(&order_id) {
+            self.client_keys.remove(&(order.user, order.client_key));
+        }
+        if let Some(sequence) = order.engine_sequence {
+            let target = self
+                .instruments
+                .get(&order.instrument)
+                .map_or(order.instrument as TargetId, |spec| spec.target);
+            if self.sequence_orders.get(&(target, sequence)) == Some(&order_id) {
+                self.sequence_orders.remove(&(target, sequence));
+            }
+        }
+        if self
+            .active_liquidations
+            .get(&(order.user, order.instrument))
+            == Some(&order_id)
+        {
+            self.active_liquidations
+                .remove(&(order.user, order.instrument));
+        }
+        if self.active_adls.get(&(order.user, order.instrument)) == Some(&order_id) {
+            self.active_adls.remove(&(order.user, order.instrument));
+        }
+        if self.conditionals.contains_key(&order_id) {
+            self.remove_conditional(order_id);
+        }
+    }
+
+    fn record_terminal_conditional(&mut self, order_id: OrderId) {
+        let Some(conditional) = self.conditionals.get(&order_id) else {
+            return;
+        };
+        if conditional.state == ConditionalState::Pending {
+            return;
+        }
+        self.terminal_conditionals
+            .insert((conditional.updated_seq, order_id));
+        self.prune_terminal_conditionals();
+    }
+
+    fn prune_terminal_conditionals(&mut self) {
+        self.prune_terminal_conditionals_to(MAX_TERMINAL_CONDITIONALS);
+    }
+
+    fn prune_terminal_conditionals_to(&mut self, limit: usize) {
+        while self.terminal_conditionals.len() > limit {
+            let Some((_, order_id)) = self.terminal_conditionals.pop_first() else {
+                break;
+            };
+            self.remove_conditional(order_id);
+        }
+    }
+
+    fn remove_conditional(&mut self, order_id: OrderId) {
+        let Some(conditional) = self.conditionals.remove(&order_id) else {
+            return;
+        };
+        self.terminal_conditionals
+            .remove(&(conditional.updated_seq, order_id));
+        if self
+            .conditional_client_keys
+            .get(&(conditional.user, conditional.client_key))
+            == Some(&order_id)
+        {
+            self.conditional_client_keys
+                .remove(&(conditional.user, conditional.client_key));
+        }
+        self.remove_conditional_index(&conditional);
+    }
+
+    fn record_terminal_bridge_transfer(&mut self, transfer_id: TransferId) {
+        let Some(transfer) = self.bridge_transfers.get(&transfer_id) else {
+            return;
+        };
+        if !transfer.state.is_terminal() {
+            return;
+        }
+        self.terminal_bridge_transfers
+            .insert((transfer.updated_seq, transfer_id));
+        self.prune_terminal_bridge_transfers();
+    }
+
+    fn prune_terminal_bridge_transfers(&mut self) {
+        self.prune_terminal_bridge_transfers_to(MAX_TERMINAL_BRIDGE_TRANSFERS);
+    }
+
+    fn prune_terminal_bridge_transfers_to(&mut self, limit: usize) {
+        while self.terminal_bridge_transfers.len() > limit {
+            let Some((_, transfer_id)) = self.terminal_bridge_transfers.pop_first() else {
+                break;
+            };
+            self.remove_bridge_transfer(transfer_id);
+        }
+    }
+
+    fn remove_bridge_transfer(&mut self, transfer_id: TransferId) {
+        let Some(transfer) = self.bridge_transfers.remove(&transfer_id) else {
+            return;
+        };
+        self.bridge_pending
+            .remove(&(transfer.created_ms, transfer_id));
+        self.terminal_bridge_transfers
+            .remove(&(transfer.updated_seq, transfer_id));
     }
 
     fn rebuild_derived(&mut self) {
@@ -4289,21 +5461,43 @@ impl PerpState {
         self.open_interest.clear();
         self.position_counts.clear();
         self.instrument_positions.clear();
+        self.user_positions.clear();
+        self.reduce_reserved.clear();
+        self.outbox_pending.clear();
         self.risk_index.clear();
         self.conditional_index.clear();
         self.active_liquidations.clear();
+        self.active_adls.clear();
+        self.adl_index.clear();
+        self.adl_index_mark.clear();
+        self.adl_index_dirty.clear();
+        for instrument in self.instruments.keys() {
+            self.adl_index_dirty.insert(*instrument);
+        }
         for order in self.orders.values() {
             if order.state.is_terminal() {
                 continue;
             }
+            if order.reduce_only {
+                *self
+                    .reduce_reserved
+                    .entry((order.user, order.instrument, order.side))
+                    .or_default() += order.open_volume();
+            }
             if let Some(decision_id) = order.decision_id
-                && self
-                    .decisions
-                    .get(&decision_id)
-                    .is_some_and(|decision| decision.trigger_kind == TriggerKind::Liquidate)
+                && let Some(decision) = self.decisions.get(&decision_id)
             {
-                self.active_liquidations
-                    .insert((order.user, order.instrument), order.id);
+                match decision.trigger_kind {
+                    TriggerKind::Liquidate => {
+                        self.active_liquidations
+                            .insert((order.user, order.instrument), order.id);
+                    }
+                    TriggerKind::Adl => {
+                        self.active_adls
+                            .insert((order.user, order.instrument), order.id);
+                    }
+                    TriggerKind::TakeProfit | TriggerKind::StopLoss => {}
+                }
             }
         }
         for conditional in self.conditionals.values() {
@@ -4315,6 +5509,7 @@ impl PerpState {
             }
         }
         for ((user, instrument), position) in &self.positions {
+            self.user_positions.insert((*user, *instrument));
             if position.size == Fixed::ZERO {
                 continue;
             }
@@ -4332,6 +5527,140 @@ impl PerpState {
                 );
             }
         }
+        for ((order_id, kind), record) in &self.outbox {
+            if record.state == OutboxState::Pending
+                && let Some(target) = self.outbox_target(*order_id)
+            {
+                self.outbox_pending
+                    .entry(target)
+                    .or_default()
+                    .insert((record.seq, *order_id, *kind));
+            }
+        }
+    }
+
+    fn mark_adl_dirty(&mut self, instrument: InstrumentId) {
+        self.adl_index_dirty.insert(instrument);
+    }
+
+    /// Rebuild the profitable-position index for one mark when a position,
+    /// funding settlement or mark changed. The index is derived and never
+    /// serialized; a lazy first use after restart pays one O(positions) pass.
+    fn ensure_adl_index(&mut self, instrument: InstrumentId, mark: Fixed) {
+        // The index is ranked at a coarse mark (the last checkpoint, or the
+        // first auction mark when there is none). A fresh live mark does not
+        // rebuild it; selection re-checks profitability at the live mark. This
+        // keeps a per-second mark tick from turning every auction into an
+        // O(positions) scan.
+        if self.adl_index_mark.contains_key(&instrument)
+            && !self.adl_index_dirty.contains(&instrument)
+            && self.adl_index.contains_key(&(instrument, OrderSide::Buy))
+            && self.adl_index.contains_key(&(instrument, OrderSide::Sell))
+        {
+            return;
+        }
+        let mut longs = BTreeSet::new();
+        let mut shorts = BTreeSet::new();
+        for ((user, position_instrument), position) in &self.positions {
+            if *position_instrument != instrument || !position.is_open() || *user == BACKSTOP_USER {
+                continue;
+            }
+            let Some(risk) = self.position_risk(*user, instrument, mark) else {
+                continue;
+            };
+            if risk.unrealized_pnl > Fixed::ZERO
+                && risk.margin > Fixed::ZERO
+                && risk.adl_rank > Fixed::ZERO
+            {
+                if position.size.raw() > 0 {
+                    longs.insert((risk.adl_rank, *user));
+                } else {
+                    shorts.insert((risk.adl_rank, *user));
+                }
+            }
+        }
+        self.adl_index.insert((instrument, OrderSide::Buy), longs);
+        self.adl_index.insert((instrument, OrderSide::Sell), shorts);
+        self.adl_index_mark.insert(instrument, mark);
+        self.adl_index_dirty.remove(&instrument);
+    }
+
+    fn adl_entry(&self, position: &Position, mark: Fixed) -> Option<(OrderSide, Fixed)> {
+        if !position.is_open() || position.user == BACKSTOP_USER || position.margin <= Fixed::ZERO {
+            return None;
+        }
+        let unrealized = if position.size.raw() > 0 {
+            (mark - position.entry_price) * position.size
+        } else {
+            (position.entry_price - mark) * position.size.abs()
+        };
+        if unrealized <= Fixed::ZERO {
+            return None;
+        }
+        let side = if position.size.raw() > 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        Some((side, unrealized / position.margin))
+    }
+
+    /// Keep the ADL index accurate after a position/margin change without a
+    /// full rebuild. If the index is not warm or the mark changed, leave it
+    /// dirty for the next auction to rebuild once.
+    fn refresh_adl_position(
+        &mut self,
+        instrument: InstrumentId,
+        user: UserId,
+        old: Position,
+        new: Position,
+    ) {
+        let Some(&mark) = self.adl_index_mark.get(&instrument) else {
+            return;
+        };
+        if self.adl_index_dirty.contains(&instrument) {
+            return;
+        }
+        let old_entry = self.adl_entry(&old, mark);
+        let new_entry = self.adl_entry(&new, mark);
+        if let Some((side, rank)) = old_entry
+            && let Some(set) = self.adl_index.get_mut(&(instrument, side))
+        {
+            set.remove(&(rank, user));
+        }
+        if let Some((side, rank)) = new_entry
+            && let Some(set) = self.adl_index.get_mut(&(instrument, side))
+        {
+            set.insert((rank, user));
+        }
+    }
+
+    /// Non-terminal engine-order ADL/backstop orders for the risk worker's
+    /// stale-order sweep.
+    pub fn risk_orders(&self, instrument: InstrumentId, limit: usize) -> Vec<OrderIntent> {
+        let mut rows: Vec<OrderIntent> = self
+            .orders
+            .values()
+            .filter(|order| order.instrument == instrument && !order.state.is_terminal())
+            .filter(|order| {
+                order.decision_id.is_some_and(|decision_id| {
+                    self.decisions
+                        .get(&decision_id)
+                        .is_some_and(|decision| decision.trigger_kind == TriggerKind::Adl)
+                })
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|order| order.id);
+        rows.truncate(limit.clamp(1, 4096));
+        rows
+    }
+
+    /// Warm the derived ADL index for one mark. A worker can call this after a
+    /// restart so its first liquidation does not pay the O(positions) rebuild.
+    pub fn warm_adl_index(&mut self, instrument: InstrumentId, mark: Fixed) {
+        self.mark_adl_dirty(instrument);
+        self.ensure_adl_index(instrument, mark);
     }
 
     pub fn state_hash(&self) -> [u8; 32] {
@@ -4554,3105 +5883,4 @@ fn liquidation_price(entry: Fixed, size: Fixed, margin: Fixed, spec: &Instrument
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::MarginTier;
-    use crate::types::MarkPoint;
-    use crate::types::PostingRole;
-
-    fn spec() -> InstrumentSpec {
-        InstrumentSpec {
-            instrument_id: 1,
-            target: 1,
-            symbol_id: 1,
-            base_asset: 1,
-            quote_asset: 2,
-            settlement_asset: 2,
-            price_tick: Fixed::from_units(1),
-            qty_step: Fixed::from_units(1),
-            max_leverage: 20,
-            margin_tiers: vec![MarginTier {
-                max_notional: Fixed::from_units(1_000_000),
-                max_leverage: 20,
-                maintenance_margin_rate: Fixed::from_units(1) / Fixed::from_units(100),
-            }],
-            funding_interval_ms: 8 * 60 * 60 * 1000,
-            funding_notional: crate::types::FundingNotional::Mark,
-            funding_rate_cap: Fixed::from_units(1) / Fixed::from_units(100),
-            interest_rate: Fixed::ZERO,
-            liquidation_fee_rate: Fixed::ZERO,
-            maker_fee_rate: Fixed::ZERO,
-            taker_fee_rate: Fixed::ZERO,
-            max_position: Fixed::from_units(1_000),
-            max_order: Fixed::from_units(1_000),
-            price_band_bps: 500,
-            insurance_pool: 1,
-            max_mark_age_ms: 5_000,
-            max_mark_deviation_bps: 500,
-        }
-    }
-
-    fn engine_order(
-        side: OrderSide,
-        price: Fixed,
-        volume: Fixed,
-    ) -> matchengine_raft::order_book::Order {
-        let mut order = matchengine_raft::order_book::Order::new(
-            match side {
-                OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
-                OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
-            },
-            price,
-            volume,
-            0,
-        );
-        order.symbol_id = 1;
-        order
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn place(
-        order_id: OrderId,
-        user: UserId,
-        side: OrderSide,
-        price: u64,
-        volume: u64,
-        leverage: u32,
-        reduce_only: bool,
-        hold_id: HoldId,
-        hold_amount: u64,
-    ) -> PerpCommand {
-        let price = Fixed::from_units(i128::from(price));
-        let volume = Fixed::from_units(i128::from(volume));
-        PerpCommand::PlacePerpIntent {
-            order_id,
-            client_key: order_id,
-            user,
-            instrument: 1,
-            side,
-            price,
-            volume,
-            leverage,
-            reduce_only,
-            hold_id,
-            hold_amount: Fixed::from_units(i128::from(hold_amount)),
-            engine_order: engine_order(side, price, volume),
-        }
-    }
-
-    fn bind(order_id: OrderId, engine_sequence: u64) -> PerpCommand {
-        PerpCommand::BindPerpOrder {
-            order_id,
-            engine_id: 1,
-            engine_sequence,
-            cell: 0,
-        }
-    }
-
-    fn fill(
-        log_index: u64,
-        order_sequence: u64,
-        counterparty_sequence: u64,
-        side: OrderSide,
-        price: u64,
-        volume: u64,
-    ) -> PerpEvent {
-        PerpEvent {
-            event_id: EventId {
-                log_index,
-                ordinal: 0,
-            },
-            kind: PerpEventKind::Fill,
-            order_sequence,
-            counterparty_sequence: Some(counterparty_sequence),
-            previous_sequence: None,
-            side,
-            price: Fixed::from_units(i128::from(price)),
-            volume: Fixed::from_units(i128::from(volume)),
-            notional: Fixed::from_units(i128::from(price) * i128::from(volume)),
-            taker_fee: Fixed::ZERO,
-            maker_fee: Fixed::ZERO,
-        }
-    }
-
-    fn two_user_state() -> PerpState {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        for (index, user) in [7u64, 8u64].into_iter().enumerate() {
-            assert!(
-                state
-                    .apply(&PerpCommand::CreditCollateral {
-                        transfer_id: index as u128 + 1,
-                        user,
-                        asset: 2,
-                        amount: Fixed::from_units(1_000),
-                    })
-                    .is_ok()
-            );
-        }
-        state
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn conditional(
-        order_id: OrderId,
-        user: UserId,
-        side: OrderSide,
-        price: u64,
-        volume: u64,
-        leverage: u32,
-        reduce_only: bool,
-        trigger_kind: TriggerKind,
-        trigger_price: u64,
-        trigger_source: TriggerSource,
-    ) -> PerpCommand {
-        let price = Fixed::from_units(i128::from(price));
-        let volume = Fixed::from_units(i128::from(volume));
-        PerpCommand::PlacePerpConditional {
-            order_id,
-            client_key: order_id,
-            user,
-            instrument: 1,
-            side,
-            price,
-            volume,
-            leverage,
-            reduce_only,
-            trigger_kind,
-            trigger_price: Fixed::from_units(i128::from(trigger_price)),
-            trigger_source,
-            engine_order: engine_order(side, price, volume),
-        }
-    }
-
-    #[test]
-    fn place_rejects_mismatched_or_unsupported_engine_orders() {
-        let mut state = two_user_state();
-
-        let mut mismatched = place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10);
-        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut mismatched {
-            engine_order.price = Fixed::from_units(101);
-        }
-        assert!(matches!(
-            state.apply(&mismatched).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-
-        let mut stop = place(11, 7, OrderSide::Buy, 100, 1, 10, false, 13, 10);
-        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut stop {
-            engine_order.stop_price = Fixed::from_units(99);
-        }
-        assert!(matches!(
-            state.apply(&stop).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-
-        let mut quote = place(12, 7, OrderSide::Buy, 100, 1, 10, false, 14, 10);
-        if let PerpCommand::PlacePerpIntent { engine_order, .. } = &mut quote {
-            engine_order.volume_unit = matchengine_raft::order_book::VolumeUnit::Quote;
-        }
-        assert!(matches!(
-            state.apply(&quote).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-    }
-
-    #[test]
-    fn market_intents_use_a_reference_price_but_the_engine_order_has_none() {
-        let mut state = two_user_state();
-        let mut order = engine_order(OrderSide::Buy, Fixed::from_units(100), Fixed::from_units(1));
-        order.live = matchengine_raft::order_book::OrderType::Market;
-        order.price = Fixed::ZERO;
-        let market = PerpCommand::PlacePerpIntent {
-            order_id: 30,
-            client_key: 30,
-            user: 7,
-            instrument: 1,
-            side: OrderSide::Buy,
-            price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            leverage: 10,
-            reduce_only: false,
-            hold_id: 30,
-            hold_amount: Fixed::from_units(10),
-            engine_order: order,
-        };
-        assert!(matches!(
-            state.apply(&market).outcome,
-            PerpOutcome::Intent {
-                order_id: 30,
-                state: OrderState::PendingSubmit,
-                ..
-            }
-        ));
-
-        let mut priced_market = order;
-        priced_market.price = Fixed::from_units(100);
-        let rejected = PerpCommand::PlacePerpIntent {
-            order_id: 31,
-            client_key: 31,
-            user: 7,
-            instrument: 1,
-            side: OrderSide::Buy,
-            price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            leverage: 10,
-            reduce_only: false,
-            hold_id: 31,
-            hold_amount: Fixed::from_units(10),
-            engine_order: priced_market,
-        };
-        assert!(matches!(
-            state.apply(&rejected).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-    }
-
-    #[test]
-    fn close_only_blocks_risk_increasing_amends_but_allows_reductions() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::SetTargetStatus {
-                    target: 1,
-                    close_only: true,
-                    reason: "test close-only".to_string(),
-                })
-                .is_ok()
-        );
-
-        let increased = state.apply(&PerpCommand::AmendPerpIntent {
-            order_id: 10,
-            new_price: Fixed::from_units(101),
-            new_volume: Fixed::from_units(3),
-            new_hold_amount: Fixed::from_units(31),
-        });
-        assert!(matches!(
-            increased.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TargetClosed
-            }
-        ));
-
-        let reduced = state.apply(&PerpCommand::AmendPerpIntent {
-            order_id: 10,
-            new_price: Fixed::from_units(99),
-            new_volume: Fixed::from_units(1),
-            new_hold_amount: Fixed::from_units(10),
-        });
-        assert!(matches!(reduced.outcome, PerpOutcome::Applied { .. }));
-        assert_eq!(
-            state.order(10).unwrap().pending_amend.unwrap().new_volume,
-            Fixed::from_units(1)
-        );
-    }
-
-    #[test]
-    fn bridge_transfers_follow_direction_states_and_gate_new_risk() {
-        let mut state = two_user_state();
-        let begin = PerpCommand::BeginBridgeTransfer {
-            transfer_id: 1,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(100),
-            direction: BridgeDirection::Deposit,
-            now_ms: 1_000,
-        };
-        assert!(matches!(
-            state.apply(&begin).outcome,
-            PerpOutcome::BridgeTransfer {
-                state: BridgeState::Pending,
-                ..
-            }
-        ));
-        assert!(matches!(
-            state.apply(&begin).outcome,
-            PerpOutcome::BridgeTransfer {
-                state: BridgeState::Pending,
-                ..
-            }
-        ));
-        let invalid = PerpCommand::BeginBridgeTransfer {
-            transfer_id: crate::types::BRIDGE_REF_NAMESPACE,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(1),
-            direction: BridgeDirection::Deposit,
-            now_ms: 1_500,
-        };
-        assert!(matches!(
-            state.apply(&invalid).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-        let conflict = PerpCommand::BeginBridgeTransfer {
-            transfer_id: 1,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(1),
-            direction: BridgeDirection::Deposit,
-            now_ms: 2_000,
-        };
-        assert!(matches!(
-            state.apply(&conflict).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TransferConflict
-            }
-        ));
-
-        let deposit = |to| PerpCommand::AdvanceBridgeTransfer {
-            transfer_id: 1,
-            to,
-            now_ms: 1_100,
-        };
-        // Skipping the source leg is rejected.
-        assert!(matches!(
-            state
-                .apply(&deposit(BridgeState::SpotDestinationApplied))
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidBridgeTransition
-            }
-        ));
-        assert!(
-            state
-                .apply(&deposit(BridgeState::SpotSourceApplied))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&deposit(BridgeState::SpotDestinationApplied))
-                .is_ok()
-        );
-        assert!(state.apply(&deposit(BridgeState::Complete)).is_ok());
-        assert_eq!(state.bridge_stats().complete, 1);
-        assert_eq!(state.bridge_stats().pending, 0);
-
-        // A withdrawal starts with the perp leg.
-        assert!(
-            state
-                .apply(&PerpCommand::BeginBridgeTransfer {
-                    transfer_id: 2,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(40),
-                    direction: BridgeDirection::Withdraw,
-                    now_ms: 2_000,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::AdvanceBridgeTransfer {
-                    transfer_id: 2,
-                    to: BridgeState::PerpApplied,
-                    now_ms: 2_100,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::FailBridgeTransfer {
-                    transfer_id: 2,
-                    reason: "test".to_string(),
-                    now_ms: 2_200,
-                })
-                .is_ok()
-        );
-        assert_eq!(state.bridge_stats().failed, 1);
-
-        // The gate blocks a new non-reduce-only placement when the escrow does
-        // not cover perp liabilities, and clears when reconciliation says it is
-        // backed.
-        assert_eq!(state.bridge_liability(2), Fixed::from_units(2_000));
-        assert!(
-            state
-                .apply(&PerpCommand::SetBridgeBacking {
-                    asset: 2,
-                    spot_escrow: Fixed::from_units(1_000),
-                    liability: Fixed::from_units(2_000),
-                    reason: "under".to_string(),
-                    now_ms: 3_000,
-                })
-                .is_ok()
-        );
-        assert!(matches!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::BridgeNotBacked
-            }
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::SetBridgeBacking {
-                    asset: 2,
-                    spot_escrow: Fixed::from_units(2_000),
-                    liability: Fixed::from_units(2_000),
-                    reason: "backed".to_string(),
-                    now_ms: 3_100,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn close_only_keeps_idempotent_retries_and_allows_reduce_only_conditionals() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::SetTargetStatus {
-                    target: 1,
-                    close_only: true,
-                    reason: "test close-only".to_string(),
-                })
-                .is_ok()
-        );
-
-        // A retry of the already-accepted placement resolves to the existing
-        // intent instead of failing the close-only gate.
-        let retry = state.apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10));
-        assert!(matches!(
-            retry.outcome,
-            PerpOutcome::Intent { order_id: 10, .. }
-        ));
-
-        // A genuinely new non-reduce-only placement is still gated.
-        let rejected = state.apply(&place(11, 7, OrderSide::Buy, 99, 1, 10, false, 13, 10));
-        assert!(matches!(
-            rejected.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TargetClosed
-            }
-        ));
-
-        // A protective reduce-only conditional adds no risk and is allowed.
-        let protective = state.apply(&conditional(
-            20,
-            7,
-            OrderSide::Sell,
-            110,
-            1,
-            10,
-            true,
-            TriggerKind::TakeProfit,
-            111,
-            TriggerSource::Mark,
-        ));
-        assert!(matches!(
-            protective.outcome,
-            PerpOutcome::Conditional { order_id: 20, .. }
-        ));
-
-        // An entry conditional still adds risk and stays gated.
-        let entry = state.apply(&conditional(
-            21,
-            7,
-            OrderSide::Buy,
-            100,
-            1,
-            10,
-            false,
-            TriggerKind::StopLoss,
-            90,
-            TriggerSource::Mark,
-        ));
-        assert!(matches!(
-            entry.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TargetClosed
-            }
-        ));
-    }
-
-    #[test]
-    fn cross_cell_postings_apply_one_side_and_skip_duplicates() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        let event_id = EventId {
-            log_index: 9,
-            ordinal: 1,
-        };
-        let posting = PerpPosting {
-            event_id,
-            kind: PerpEventKind::Fill,
-            order_sequence: 1,
-            counterparty_sequence: None,
-            previous_sequence: None,
-            side: OrderSide::Buy,
-            price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            notional: Fixed::from_units(100),
-            fee: Fixed::ZERO,
-            role: PostingRole::Taker,
-        };
-        let response = state.apply(&PerpCommand::ApplyPerpPostings {
-            target: 1,
-            engine_id: 1,
-            cursor: event_id,
-            postings: vec![posting],
-        });
-        assert!(matches!(
-            response.outcome,
-            PerpOutcome::PostingsIngested { applied: 1, .. }
-        ));
-        assert_eq!(
-            state.order_view(10).unwrap().order.filled_volume,
-            Fixed::from_units(1)
-        );
-        assert_eq!(
-            state.position_view(7, 1).unwrap().position.size,
-            Fixed::from_units(1)
-        );
-
-        let response = state.apply(&PerpCommand::ApplyPerpPostings {
-            target: 1,
-            engine_id: 1,
-            cursor: event_id,
-            postings: vec![posting],
-        });
-        assert!(matches!(
-            response.outcome,
-            PerpOutcome::PostingsIngested { skipped: 1, .. }
-        ));
-        assert_eq!(
-            state.order_view(10).unwrap().order.filled_volume,
-            Fixed::from_units(1)
-        );
-        assert!(state.posting_applied(1, 9, 1));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn maker_posting_uses_the_opposite_side() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        let posting = PerpPosting {
-            event_id: EventId {
-                log_index: 10,
-                ordinal: 0,
-            },
-            kind: PerpEventKind::Fill,
-            order_sequence: 2,
-            counterparty_sequence: Some(1),
-            previous_sequence: None,
-            side: OrderSide::Buy,
-            price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            notional: Fixed::from_units(100),
-            fee: Fixed::ZERO,
-            role: PostingRole::Maker,
-        };
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpPostings {
-                    target: 1,
-                    engine_id: 1,
-                    cursor: EventId {
-                        log_index: 10,
-                        ordinal: 0
-                    },
-                    postings: vec![posting],
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state.position_view(8, 1).unwrap().position.size,
-            Fixed::from_units(-1)
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn conditional_trigger_logs_a_decision_and_reuses_the_hold() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&conditional(
-                    100,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    false,
-                    TriggerKind::TakeProfit,
-                    110,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(990));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        assert_eq!(state.stats().conditional_orders, 1);
-        assert!(
-            state
-                .triggerable(1, Fixed::from_units(109), None, 10)
-                .is_empty()
-        );
-        assert_eq!(
-            state.triggerable(1, Fixed::from_units(110), None, 10).len(),
-            1
-        );
-
-        let response = state.apply(&PerpCommand::TriggerPerpConditional {
-            decision_id: 500,
-            order_id: 100,
-            trigger_kind: TriggerKind::TakeProfit,
-            position_seq: 0,
-            mark_epoch: 1,
-            mark: Fixed::from_units(111),
-            reason: "mark crossed take-profit".to_string(),
-            evidence: "oracle-a=111".to_string(),
-        });
-        assert!(matches!(response.outcome, PerpOutcome::Triggered { .. }));
-        assert_eq!(state.stats().decisions, 1);
-        assert_eq!(state.available(7, 2), Fixed::from_units(990));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        let order = state.order_view(100).expect("triggered order");
-        assert_eq!(order.order.state, OrderState::PendingSubmit);
-        assert_eq!(order.order.decision_id, Some(500));
-        let decision = state.decision(500).expect("decision");
-        assert_eq!(decision.mark, Fixed::from_units(111));
-        assert_eq!(decision.position_seq, 0);
-        assert!(
-            state
-                .pending_outbox(10)
-                .iter()
-                .any(|record| record.order_id == 100 && record.kind == OutboxKind::Submit)
-        );
-
-        // The same decision retried is idempotent; a different one conflicts.
-        assert!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 500,
-                    order_id: 100,
-                    trigger_kind: TriggerKind::TakeProfit,
-                    position_seq: 0,
-                    mark_epoch: 1,
-                    mark: Fixed::from_units(111),
-                    reason: "retry".to_string(),
-                    evidence: "retry".to_string(),
-                })
-                .is_ok()
-        );
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 501,
-                    order_id: 100,
-                    trigger_kind: TriggerKind::TakeProfit,
-                    position_seq: 0,
-                    mark_epoch: 1,
-                    mark: Fixed::from_units(111),
-                    reason: "duplicate".to_string(),
-                    evidence: "duplicate".to_string(),
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::DecisionConflict
-            }
-        ));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn conditional_cancel_releases_the_hold_and_stale_marks_are_rejected() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&conditional(
-                    200,
-                    7,
-                    OrderSide::Buy,
-                    100,
-                    1,
-                    10,
-                    false,
-                    TriggerKind::TakeProfit,
-                    90,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        assert!(
-            state
-                .apply(&PerpCommand::CancelPerpConditional { order_id: 200 })
-                .is_ok()
-        );
-        assert_eq!(state.held(7, 2), Fixed::ZERO);
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        assert_eq!(
-            state.conditional(200).unwrap().state,
-            ConditionalState::Cancelled
-        );
-        assert!(
-            state
-                .triggerable(1, Fixed::from_units(80), None, 10)
-                .is_empty()
-        );
-
-        assert!(
-            state
-                .apply(&PerpCommand::SetMarkCheckpoint {
-                    epoch: 5,
-                    marks: vec![(
-                        1,
-                        MarkPoint {
-                            index: Fixed::from_units(100),
-                            mark: Fixed::from_units(100),
-                            timestamp_ms: 1,
-                        },
-                    )],
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&conditional(
-                    210,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    false,
-                    TriggerKind::TakeProfit,
-                    110,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 600,
-                    order_id: 210,
-                    trigger_kind: TriggerKind::TakeProfit,
-                    position_seq: 0,
-                    mark_epoch: 4,
-                    mark: Fixed::from_units(111),
-                    reason: "stale".to_string(),
-                    evidence: "stale".to_string(),
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StaleMark
-            }
-        ));
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 601,
-                    order_id: 210,
-                    trigger_kind: TriggerKind::TakeProfit,
-                    position_seq: 0,
-                    mark_epoch: 5,
-                    mark: Fixed::from_units(100),
-                    reason: "not crossed".to_string(),
-                    evidence: "not crossed".to_string(),
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TriggerNotCrossed
-            }
-        ));
-        assert!(matches!(
-            state
-                .apply(&conditional(
-                    220,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    false,
-                    TriggerKind::StopLoss,
-                    90,
-                    TriggerSource::Last,
-                ))
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TriggerSourceUnsupported
-            }
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 602,
-                    order_id: 210,
-                    trigger_kind: TriggerKind::TakeProfit,
-                    position_seq: 0,
-                    mark_epoch: 5,
-                    mark: Fixed::from_units(111),
-                    reason: "mark crossed".to_string(),
-                    evidence: "oracle-a=111".to_string(),
-                })
-                .is_ok()
-        );
-        assert_eq!(state.decision(602).unwrap().mark_epoch, 5);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn reduce_only_trigger_requires_the_current_position_sequence() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-                })
-                .is_ok()
-        );
-        let position_seq = state.position_view(7, 1).unwrap().position.updated_seq;
-        assert!(
-            state
-                .apply(&conditional(
-                    300,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    true,
-                    TriggerKind::StopLoss,
-                    90,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 700,
-                    order_id: 300,
-                    trigger_kind: TriggerKind::StopLoss,
-                    position_seq: position_seq + 1,
-                    mark_epoch: 1,
-                    mark: Fixed::from_units(89),
-                    reason: "stale position".to_string(),
-                    evidence: "test".to_string(),
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StalePosition
-            }
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 701,
-                    order_id: 300,
-                    trigger_kind: TriggerKind::StopLoss,
-                    position_seq,
-                    mark_epoch: 1,
-                    mark: Fixed::from_units(89),
-                    reason: "stop-loss".to_string(),
-                    evidence: "oracle-a=89".to_string(),
-                })
-                .is_ok()
-        );
-        let order = state.order_view(300).expect("reduce-only order");
-        assert!(order.order.reduce_only);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn reduce_only_fill_cannot_flip_the_position() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-                })
-                .is_ok()
-        );
-        // A full-size reduce-only order rests, then a normal sell flips the
-        // position before the reduce-only fill. The ledger must reject the
-        // stale reduce-only fill instead of opening unintended exposure.
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 30, 1))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(
-            state
-                .apply(&place(31, 7, OrderSide::Sell, 100, 2, 10, false, 31, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(31, 4)).is_ok());
-        assert!(
-            state
-                .apply(&place(33, 8, OrderSide::Buy, 100, 2, 10, false, 33, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(33, 5)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 4, 5, OrderSide::Sell, 100, 2)],
-                })
-                .is_ok()
-        );
-        assert!(state.position_view(7, 1).unwrap().position.size < Fixed::ZERO);
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(3, 3, 5, OrderSide::Sell, 100, 1)],
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-    }
-
-    #[test]
-    fn mark_checkpoint_sweeps_out_of_band_risk_but_not_reduce_only_orders() {
-        let mut state = two_user_state();
-        let checkpoint = |epoch: u64, mark: u64| PerpCommand::SetMarkCheckpoint {
-            epoch,
-            marks: vec![(
-                1,
-                MarkPoint {
-                    index: Fixed::from_units(i128::from(mark)),
-                    mark: Fixed::from_units(i128::from(mark)),
-                    timestamp_ms: 1,
-                },
-            )],
-        };
-        assert!(state.apply(&checkpoint(1, 100)).is_ok());
-        // Open a one-unit long.
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-                })
-                .is_ok()
-        );
-        // One new-risk buy and one reduce-only sell, both at 100.
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Buy, 100, 1, 10, false, 30, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(
-            state
-                .apply(&place(31, 7, OrderSide::Sell, 100, 1, 10, true, 31, 1))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(31, 4)).is_ok());
-        // A 20% mark move (100 -> 80) is beyond the 5% band.
-        assert!(state.apply(&checkpoint(2, 80)).is_ok());
-        assert!(state.order_view(30).unwrap().order.cancel_pending);
-        assert!(
-            state
-                .outbox
-                .get(&(30, OutboxKind::Cancel))
-                .is_some_and(|record| record.state == OutboxState::Pending)
-        );
-        assert!(!state.order_view(31).unwrap().order.cancel_pending);
-        assert!(!state.outbox.contains_key(&(31, OutboxKind::Cancel)));
-    }
-
-    #[test]
-    fn conditionals_are_listed_per_user_newest_first() {
-        let mut state = two_user_state();
-        for (id, user) in [(100, 7), (101, 7), (102, 8)] {
-            assert!(
-                state
-                    .apply(&conditional(
-                        id,
-                        user,
-                        OrderSide::Buy,
-                        100,
-                        1,
-                        10,
-                        false,
-                        TriggerKind::StopLoss,
-                        101,
-                        TriggerSource::Mark,
-                    ))
-                    .is_ok()
-            );
-        }
-        let rows = state.conditionals(7, 16);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].id, 101);
-        assert_eq!(rows[1].id, 100);
-        assert!(rows.iter().all(|row| row.user == 7));
-        assert_eq!(state.conditionals(7, 1).len(), 1);
-        assert_eq!(state.conditionals(8, 16)[0].id, 102);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn reduce_only_reservations_block_concurrent_over_close() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 2, 10, false, 22, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
-                })
-                .is_ok()
-        );
-        // Two one-unit reduce-only orders fit the two-unit long.
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 30, 1))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(31, 7, OrderSide::Sell, 100, 1, 10, true, 31, 1))
-                .is_ok()
-        );
-        // A third would over-close and is rejected while the first two rest.
-        assert!(matches!(
-            state
-                .apply(&place(32, 7, OrderSide::Sell, 100, 1, 10, true, 32, 1))
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-        // TP and SL conditionals may coexist before either fires.
-        assert!(
-            state
-                .apply(&conditional(
-                    40,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    true,
-                    TriggerKind::StopLoss,
-                    90,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&conditional(
-                    41,
-                    7,
-                    OrderSide::Sell,
-                    100,
-                    1,
-                    10,
-                    true,
-                    TriggerKind::TakeProfit,
-                    110,
-                    TriggerSource::Mark,
-                ))
-                .is_ok()
-        );
-        // The two resting orders already reserve the whole position, so the
-        // stop cannot also trigger.
-        let position_seq = state.position_view(7, 1).unwrap().position.updated_seq;
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::TriggerPerpConditional {
-                    decision_id: 700,
-                    order_id: 40,
-                    trigger_kind: TriggerKind::StopLoss,
-                    position_seq,
-                    mark_epoch: 1,
-                    mark: Fixed::from_units(89),
-                    reason: "stop".to_string(),
-                    evidence: "test".to_string(),
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StalePosition
-            }
-        ));
-        state.validate().unwrap();
-    }
-
-    fn position(user: UserId, size: i128, entry: i128, margin: i128, liq: i128) -> Position {
-        Position {
-            user,
-            instrument: 1,
-            size: Fixed::from_units(size),
-            entry_price: Fixed::from_units(entry),
-            margin: Fixed::from_units(margin),
-            realized_pnl: Fixed::ZERO,
-            funding_index: Fixed::ZERO,
-            liquidation_price: Fixed::from_units(liq),
-            state: PositionState::Open,
-            opened_seq: 1,
-            updated_seq: 1,
-        }
-    }
-
-    fn canonical(
-        positions: Vec<Position>,
-        mut accounts: Vec<(AccountKey, Buckets)>,
-    ) -> CanonicalState {
-        let mut external_margin = Fixed::ZERO;
-        for position in &positions {
-            if position.margin <= Fixed::ZERO {
-                continue;
-            }
-            accounts.push((
-                AccountKey::user(position.user, 2, Bucket::Held),
-                Buckets {
-                    available: Fixed::ZERO,
-                    held: position.margin,
-                },
-            ));
-            external_margin += position.margin;
-        }
-        if external_margin > Fixed::ZERO {
-            let external = AccountKey::external(2);
-            if let Some((_, buckets)) = accounts.iter_mut().find(|(key, _)| *key == external) {
-                buckets.available -= external_margin;
-            } else {
-                accounts.push((
-                    external,
-                    Buckets {
-                        available: -external_margin,
-                        held: Fixed::ZERO,
-                    },
-                ));
-            }
-        }
-        CanonicalState {
-            accounts,
-            holds: Vec::new(),
-            instruments: vec![(1, spec())],
-            positions: positions
-                .into_iter()
-                .map(|position| ((position.user, 1), position))
-                .collect(),
-            orders: Vec::new(),
-            client_keys: Vec::new(),
-            sequence_orders: Vec::new(),
-            outbox: Vec::new(),
-            seen_transfers: Vec::new(),
-            seen_fills: Vec::new(),
-            engine_cursors: Vec::new(),
-            mark_checkpoint: Vec::new(),
-            funding: vec![(
-                1,
-                FundingState::new(spec().funding_interval_ms, spec().funding_rate_cap),
-            )],
-            funding_sweeps: Vec::new(),
-            insurance_pools: vec![(
-                1,
-                InsuranceFund {
-                    pool: 1,
-                    balance: Fixed::ZERO,
-                },
-            )],
-            mark_epoch: 0,
-            outbox_seq: 0,
-            seq: 0,
-            outbox_leases: Vec::new(),
-            conditionals: Vec::new(),
-            conditional_client_keys: Vec::new(),
-            decisions: Vec::new(),
-            target_status: Vec::new(),
-            bindings: Vec::new(),
-            router_seq: 0,
-            bridge_transfers: Vec::new(),
-            bridge_backing: Vec::new(),
-        }
-    }
-
-    fn credit_accounts(users: &[UserId], amount: i128) -> Vec<(AccountKey, Buckets)> {
-        let mut accounts = Vec::new();
-        for user in users {
-            accounts.push((
-                AccountKey::user(*user, 2, Bucket::Available),
-                Buckets {
-                    available: Fixed::from_units(amount),
-                    held: Fixed::ZERO,
-                },
-            ));
-        }
-        accounts.push((
-            AccountKey::external(2),
-            Buckets {
-                available: Fixed::from_units(-amount * users.len() as i128),
-                held: Fixed::ZERO,
-            },
-        ));
-        accounts
-    }
-
-    #[test]
-    fn collateral_transfers_are_idempotent_and_conflict_aware() {
-        let mut state = PerpState::default();
-        let credit = PerpCommand::CreditCollateral {
-            transfer_id: 1,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(1_000),
-        };
-        assert!(state.apply(&credit).is_ok());
-        assert!(state.apply(&credit).is_ok());
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-
-        let conflict = PerpCommand::CreditCollateral {
-            transfer_id: 1,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(1),
-        };
-        assert!(matches!(
-            state.apply(&conflict).outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::TransferConflict
-            }
-        ));
-
-        let debit = PerpCommand::DebitCollateral {
-            transfer_id: 2,
-            user: 7,
-            asset: 2,
-            amount: Fixed::from_units(100),
-        };
-        assert!(state.apply(&debit).is_ok());
-        assert!(state.apply(&debit).is_ok());
-        assert_eq!(state.available(7, 2), Fixed::from_units(900));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn batch_applies_each_command_with_its_own_response() {
-        let mut state = PerpState::default();
-        let response = state.apply(&PerpCommand::Batch {
-            commands: vec![
-                PerpCommand::CreditCollateral {
-                    transfer_id: 1,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(100),
-                },
-                PerpCommand::CreditCollateral {
-                    transfer_id: 2,
-                    user: 8,
-                    asset: 2,
-                    amount: Fixed::from_units(200),
-                },
-            ],
-        });
-        assert_eq!(response.batch.len(), 2);
-        assert!(response.batch.iter().all(PerpResponse::is_ok));
-        assert_eq!(state.available(7, 2), Fixed::from_units(100));
-        assert_eq!(state.available(8, 2), Fixed::from_units(200));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn intent_hold_is_reserved_and_released_on_reject() {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::CreditCollateral {
-                    transfer_id: 1,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(1_000),
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::PlacePerpIntent {
-                    order_id: 10,
-                    client_key: 11,
-                    user: 7,
-                    instrument: 1,
-                    side: OrderSide::Buy,
-                    price: Fixed::from_units(100),
-                    volume: Fixed::from_units(1),
-                    leverage: 10,
-                    reduce_only: false,
-                    hold_id: 12,
-                    hold_amount: Fixed::from_units(10),
-                    engine_order: engine_order(
-                        OrderSide::Buy,
-                        Fixed::from_units(100),
-                        Fixed::from_units(1),
-                    ),
-                })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(990));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        assert!(
-            state
-                .apply(&PerpCommand::RejectPerpOrder { order_id: 10 })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        assert_eq!(state.held(7, 2), Fixed::ZERO);
-        state.validate().unwrap();
-    }
-
-    fn amended_event(
-        log_index: u64,
-        previous_sequence: u64,
-        order_sequence: u64,
-        price: i64,
-        volume: i64,
-    ) -> PerpEvent {
-        PerpEvent {
-            event_id: EventId {
-                log_index,
-                ordinal: 0,
-            },
-            kind: PerpEventKind::Amended,
-            order_sequence,
-            counterparty_sequence: None,
-            previous_sequence: Some(previous_sequence),
-            side: OrderSide::Buy,
-            price: Fixed::from_units(i128::from(price)),
-            volume: Fixed::from_units(i128::from(volume)),
-            notional: Fixed::ZERO,
-            taker_fee: Fixed::ZERO,
-            maker_fee: Fixed::ZERO,
-        }
-    }
-
-    #[test]
-    fn amend_reserves_delta_and_confirms_new_terms() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(100, 1)).is_ok());
-
-        assert!(
-            state
-                .apply(&PerpCommand::AmendPerpIntent {
-                    order_id: 100,
-                    new_price: Fixed::from_units(101),
-                    new_volume: Fixed::from_units(2),
-                    new_hold_amount: Fixed::from_units(21),
-                })
-                .is_ok()
-        );
-        let pending = state.order(100).unwrap();
-        assert!(pending.pending_amend.is_some());
-        assert_eq!(pending.state, OrderState::Open);
-        assert_eq!(state.available(7, 2), Fixed::from_units(979));
-        assert_eq!(state.held(7, 2), Fixed::from_units(21));
-        assert_eq!(
-            state.order_view(100).unwrap().amend,
-            Some(OutboxState::Pending)
-        );
-        // The dispatcher closes the engine-write outbox record but leaves the
-        // terms pending for the ingestor's replicated Amended event.
-        assert!(
-            state
-                .apply(&PerpCommand::AckAmendDispatch { order_id: 100 })
-                .is_ok()
-        );
-        assert!(state.order(100).unwrap().pending_amend.is_some());
-        assert_eq!(
-            state.order_view(100).unwrap().amend,
-            Some(OutboxState::Done)
-        );
-        state.validate().unwrap();
-
-        assert!(
-            state
-                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
-                .is_ok()
-        );
-        let amended = state.order(100).unwrap();
-        assert_eq!(amended.price, Fixed::from_units(101));
-        assert_eq!(amended.volume, Fixed::from_units(2));
-        assert_eq!(amended.hold_amount, Fixed::from_units(21));
-        assert!(amended.pending_amend.is_none());
-        assert_eq!(
-            state.order_view(100).unwrap().amend,
-            Some(OutboxState::Done)
-        );
-        // Duplicate confirmation is idempotent.
-        assert!(
-            state
-                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(979));
-        assert_eq!(state.held(7, 2), Fixed::from_units(21));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn amend_release_waits_for_confirm_and_reject_restores_the_delta() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(100, 1)).is_ok());
-
-        assert!(
-            state
-                .apply(&PerpCommand::AmendPerpIntent {
-                    order_id: 100,
-                    new_price: Fixed::from_units(100),
-                    new_volume: Fixed::from_units(1),
-                    new_hold_amount: Fixed::from_units(10),
-                })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(980));
-        assert_eq!(state.held(7, 2), Fixed::from_units(20));
-        assert!(
-            state
-                .apply(&PerpCommand::ConfirmAmend { order_id: 100 })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(990));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        assert_eq!(state.order(100).unwrap().volume, Fixed::from_units(1));
-
-        // An increase reserves immediately; a rejection releases the delta.
-        assert!(
-            state
-                .apply(&PerpCommand::AmendPerpIntent {
-                    order_id: 100,
-                    new_price: Fixed::from_units(100),
-                    new_volume: Fixed::from_units(2),
-                    new_hold_amount: Fixed::from_units(20),
-                })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(980));
-        assert_eq!(state.held(7, 2), Fixed::from_units(20));
-        assert!(
-            state
-                .apply(&PerpCommand::RejectAmend { order_id: 100 })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(990));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        let restored = state.order(100).unwrap();
-        assert_eq!(restored.volume, Fixed::from_units(1));
-        assert_eq!(restored.hold_amount, Fixed::from_units(10));
-        assert!(restored.pending_amend.is_none());
-        assert_eq!(
-            state.order_view(100).unwrap().amend,
-            Some(OutboxState::Dead)
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn amended_event_confirms_pending_terms_and_moves_the_sequence() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(100, 7, OrderSide::Buy, 100, 2, 10, false, 101, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(100, 1)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::AmendPerpIntent {
-                    order_id: 100,
-                    new_price: Fixed::from_units(101),
-                    new_volume: Fixed::from_units(2),
-                    new_hold_amount: Fixed::from_units(21),
-                })
-                .is_ok()
-        );
-
-        let event = amended_event(1, 1, 2, 101, 2);
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![event],
-                })
-                .is_ok()
-        );
-        let order = state.order(100).unwrap();
-        assert_eq!(order.price, Fixed::from_units(101));
-        assert_eq!(order.volume, Fixed::from_units(2));
-        assert_eq!(order.engine_sequence, Some(2));
-        assert!(order.pending_amend.is_none());
-        assert_eq!(
-            state.order_view(100).unwrap().amend,
-            Some(OutboxState::Done)
-        );
-        assert!(state.order_by_sequence(1, 1).is_none());
-        assert_eq!(state.order_by_sequence(1, 2).unwrap().order.id, 100);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn rejected_cancel_keeps_the_resting_order_open() {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::CreditCollateral {
-                    transfer_id: 1,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(1_000),
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(100, 1)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::CancelPerpIntent { order_id: 100 })
-                .is_ok()
-        );
-        let rejected = PerpEvent {
-            event_id: EventId {
-                log_index: 1,
-                ordinal: 0,
-            },
-            kind: PerpEventKind::Rejected,
-            order_sequence: 1,
-            counterparty_sequence: None,
-            previous_sequence: None,
-            side: OrderSide::Buy,
-            price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            notional: Fixed::ZERO,
-            taker_fee: Fixed::ZERO,
-            maker_fee: Fixed::ZERO,
-        };
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![rejected],
-                })
-                .is_ok()
-        );
-        let view = state.order_view(100).unwrap();
-        assert_eq!(view.order.state, OrderState::Open);
-        assert!(!view.order.cancel_pending);
-        assert_eq!(view.cancel, Some(OutboxState::Dead));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn outbox_claims_lease_renew_expire_and_filter_by_target() {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::CreditCollateral {
-                    transfer_id: 1,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(1_000),
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(200, 7, OrderSide::Buy, 100, 1, 10, false, 201, 10))
-                .is_ok()
-        );
-        let first = state.claim_outbox(11, 1_000, 100, 10, &[]);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].order_id, 200);
-        assert_eq!(first[0].attempts, 0);
-        let lease = state.outbox_lease(200, OutboxKind::Submit).unwrap();
-        assert_eq!(lease.owner, 11);
-        assert_eq!(lease.expires_at_ms, 1_100);
-        assert_eq!(state.stats().outbox_leases, 1);
-
-        // Another worker cannot take an unexpired lease.
-        assert!(state.claim_outbox(22, 1_050, 100, 10, &[]).is_empty());
-        // The owner renews and sees the claim already recorded.
-        let renewed = state.claim_outbox(11, 1_050, 100, 10, &[]);
-        assert_eq!(renewed.len(), 1);
-        assert_eq!(renewed[0].attempts, 1);
-        // At expiry another worker takes it and sees two prior claims.
-        let expired = state.claim_outbox(22, 1_150, 100, 10, &[]);
-        assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].attempts, 2);
-        assert_eq!(
-            state.outbox_lease(200, OutboxKind::Submit).unwrap().owner,
-            22
-        );
-
-        // A target filter that does not match the instrument yields nothing.
-        assert!(state.claimable_outbox(33, 2_000, 10, &[2]).is_empty());
-        assert_eq!(state.claimable_outbox(33, 2_000, 10, &[1]).len(), 1);
-
-        // Binding finishes the record and releases the lease.
-        assert!(state.apply(&bind(200, 1)).is_ok());
-        assert!(state.outbox_lease(200, OutboxKind::Submit).is_none());
-        assert!(state.claim_outbox(33, 2_000, 100, 10, &[]).is_empty());
-        assert_eq!(state.stats().outbox_leases, 0);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn outbox_lease_survives_a_canonical_round_trip() {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::CreditCollateral {
-                    transfer_id: 1,
-                    user: 7,
-                    asset: 2,
-                    amount: Fixed::from_units(1_000),
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
-                .is_ok()
-        );
-        assert_eq!(state.claim_outbox(11, 1_000, 100, 10, &[]).len(), 1);
-        let hash = state.state_hash();
-        let reloaded = PerpState::from_canonical(state.canonical());
-        assert_eq!(reloaded.state_hash(), hash);
-        assert_eq!(
-            reloaded
-                .outbox_lease(100, OutboxKind::Submit)
-                .unwrap()
-                .owner,
-            11
-        );
-        reloaded.validate().unwrap();
-    }
-
-    #[test]
-    fn margin_lifecycle_moves_hold_to_position_and_releases_on_close() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        let response = state.apply(&PerpCommand::ApplyPerpEvents {
-            target: 1,
-            engine_id: 1,
-            events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-        });
-        assert!(response.is_ok(), "{response:?}");
-
-        for user in [7u64, 8u64] {
-            let view = state.position_view(user, 1).unwrap();
-            assert_eq!(view.position.margin, Fixed::from_units(10));
-            assert_eq!(state.held(user, 2), Fixed::from_units(10));
-            assert_eq!(state.available(user, 2), Fixed::from_units(990));
-        }
-        assert_eq!(state.stats().positions, 2);
-        assert_eq!(
-            state.instrument_risk(1).unwrap().open_interest,
-            Fixed::from_units(2)
-        );
-        let candidates = state.liquidation_candidates(1, Fixed::from_units(80), 10);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].user, 7);
-        assert!(candidates[0].health < Fixed::from_units(1));
-
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 110, 1, 10, true, 32, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(40, 8, OrderSide::Buy, 110, 1, 10, true, 42, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(state.apply(&bind(40, 4)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)],
-                })
-                .is_ok()
-        );
-
-        assert_eq!(
-            state.position_view(7, 1).unwrap().position.size,
-            Fixed::ZERO
-        );
-        assert_eq!(
-            state.position_view(8, 1).unwrap().position.size,
-            Fixed::ZERO
-        );
-        assert_eq!(
-            state.position_view(7, 1).unwrap().position.margin,
-            Fixed::ZERO
-        );
-        assert_eq!(state.held(7, 2), Fixed::ZERO);
-        assert_eq!(state.held(8, 2), Fixed::ZERO);
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_010));
-        assert_eq!(state.available(8, 2), Fixed::from_units(990));
-        assert_eq!(state.stats().positions, 0);
-        assert_eq!(state.instrument_risk(1).unwrap().open_interest, Fixed::ZERO);
-        assert!(
-            state
-                .liquidation_candidates(1, Fixed::from_units(100), 10)
-                .is_empty()
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn partial_close_releases_proportional_margin_and_realizes_pnl() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 2, 10, false, 22, 20))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state.position_view(7, 1).unwrap().position.margin,
-            Fixed::from_units(20)
-        );
-
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 110, 1, 10, true, 32, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(40, 8, OrderSide::Buy, 110, 1, 10, true, 42, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(state.apply(&bind(40, 4)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)],
-                })
-                .is_ok()
-        );
-        let partial = state.position_view(7, 1).unwrap().position;
-        assert_eq!(partial.size, Fixed::from_units(1));
-        assert_eq!(partial.margin, Fixed::from_units(10));
-        assert_eq!(partial.entry_price, Fixed::from_units(100));
-        assert_eq!(partial.realized_pnl, Fixed::from_units(10));
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        assert_eq!(state.held(7, 2), Fixed::from_units(10));
-
-        assert!(
-            state
-                .apply(&place(50, 7, OrderSide::Sell, 90, 1, 10, true, 52, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(60, 8, OrderSide::Buy, 90, 1, 10, true, 62, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(50, 5)).is_ok());
-        assert!(state.apply(&bind(60, 6)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(3, 5, 6, OrderSide::Sell, 90, 1)],
-                })
-                .is_ok()
-        );
-        let closed = state.position_view(7, 1).unwrap().position;
-        assert_eq!(closed.size, Fixed::ZERO);
-        assert_eq!(closed.margin, Fixed::ZERO);
-        assert_eq!(closed.realized_pnl, Fixed::ZERO);
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        assert_eq!(state.held(7, 2), Fixed::ZERO);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn full_close_releases_the_entire_position_margin() {
-        let mut state = two_user_state();
-        let price = Fixed::from_raw(100_000_000_000_000_000_010);
-        let volume = Fixed::from_raw(300_000_000_000_000_000);
-        let hold = Fixed::from_raw(10_100_000_000_000_000_000);
-        let place = |order_id: OrderId,
-                     user: UserId,
-                     side: OrderSide,
-                     reduce_only: bool,
-                     hold_id: HoldId| {
-            PerpCommand::PlacePerpIntent {
-                order_id,
-                client_key: order_id,
-                user,
-                instrument: 1,
-                side,
-                price,
-                volume,
-                leverage: 3,
-                reduce_only,
-                hold_id,
-                hold_amount: hold,
-                engine_order: engine_order(side, price, volume),
-            }
-        };
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, false, 12))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, false, 22))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        let fill =
-            |log_index: u64, order_sequence: u64, counterparty_sequence: u64, side: OrderSide| {
-                PerpEvent {
-                    event_id: EventId {
-                        log_index,
-                        ordinal: 0,
-                    },
-                    kind: PerpEventKind::Fill,
-                    order_sequence,
-                    counterparty_sequence: Some(counterparty_sequence),
-                    previous_sequence: None,
-                    side,
-                    price,
-                    volume,
-                    notional: price * volume,
-                    taker_fee: Fixed::ZERO,
-                    maker_fee: Fixed::ZERO,
-                }
-            };
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy)],
-                })
-                .is_ok()
-        );
-        let opened = state.position_view(7, 1).unwrap().position;
-        assert_eq!(opened.size, volume);
-        // 100.00000000000000001 * 0.3 / 3
-        assert_eq!(opened.margin, Fixed::from_raw(10_000_000_000_000_000_001));
-        state.validate().unwrap();
-
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, true, 32))
-                .is_ok()
-        );
-        assert!(state.apply(&place(40, 8, OrderSide::Buy, true, 42)).is_ok());
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(state.apply(&bind(40, 4)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 3, 4, OrderSide::Sell)],
-                })
-                .is_ok()
-        );
-        let closed = state.position_view(7, 1).unwrap().position;
-        assert_eq!(closed.size, Fixed::ZERO);
-        assert_eq!(closed.margin, Fixed::ZERO);
-        assert_eq!(state.held(7, 2), Fixed::ZERO);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn flip_replaces_entry_margin_and_funding_basis() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    funding_index: Fixed::from_units(2),
-                    timestamp_ms: 1,
-                })
-                .is_ok()
-        );
-
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 110, 2, 10, false, 32, 22))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(40, 8, OrderSide::Buy, 110, 2, 10, false, 42, 22))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(state.apply(&bind(40, 4)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 2)],
-                })
-                .is_ok()
-        );
-
-        let flipped = state.position_view(7, 1).unwrap().position;
-        assert_eq!(flipped.size, Fixed::from_units(-1));
-        assert_eq!(flipped.entry_price, Fixed::from_units(110));
-        assert_eq!(flipped.margin, Fixed::from_units(11));
-        assert_eq!(flipped.realized_pnl, Fixed::from_units(10));
-        assert_eq!(flipped.funding_index, Fixed::from_units(2));
-        // The flip also settles the long's accrued 2.0 funding before it
-        // reopens the short at the current index.
-        assert_eq!(state.available(7, 2), Fixed::from_units(997));
-        assert_eq!(state.held(7, 2), Fixed::from_units(11));
-        assert_eq!(
-            state.instrument_risk(1).unwrap().open_interest,
-            Fixed::from_units(2)
-        );
-        assert_eq!(state.stats().positions, 2);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn price_improvement_tops_up_margin_from_available() {
-        let mut state = two_user_state();
-        // A resting buy at 110 is the maker; a marketable sell at 100 is the
-        // taker. It fills at 110, so the taker needs 11 margin although its
-        // hold was posted for 10.
-        assert!(
-            state
-                .apply(&place(10, 8, OrderSide::Buy, 110, 1, 10, false, 12, 11))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 7, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 2, 1, OrderSide::Sell, 110, 1)],
-                })
-                .is_ok()
-        );
-        let short = state.position_view(7, 1).unwrap().position;
-        assert_eq!(short.size, Fixed::from_units(-1));
-        assert_eq!(short.entry_price, Fixed::from_units(110));
-        assert_eq!(short.margin, Fixed::from_units(11));
-        assert_eq!(state.available(7, 2), Fixed::from_units(989));
-        assert_eq!(state.held(7, 2), Fixed::from_units(11));
-        let long = state.position_view(8, 1).unwrap().position;
-        assert_eq!(long.entry_price, Fixed::from_units(110));
-        assert_eq!(long.margin, Fixed::from_units(11));
-        assert_eq!(state.available(8, 2), Fixed::from_units(989));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn liquidation_index_returns_crossed_positions_nearest_first() {
-        let state = PerpState::from_canonical(canonical(
-            vec![
-                position(1, 1, 100, 10, 95),
-                position(2, 1, 100, 10, 90),
-                position(3, -1, 100, 10, 105),
-                position(4, -1, 100, 10, 110),
-                position(5, 1, 100, 10, 92),
-            ],
-            Vec::new(),
-        ));
-        let users = |mark: u64, limit: usize| -> Vec<UserId> {
-            state
-                .liquidation_candidates(1, Fixed::from_units(i128::from(mark)), limit)
-                .into_iter()
-                .map(|risk| risk.user)
-                .collect()
-        };
-        assert_eq!(users(89, 10), vec![2, 5, 1]);
-        assert_eq!(users(89, 2), vec![2, 5]);
-        assert_eq!(users(91, 10), vec![5, 1]);
-        assert_eq!(users(94, 10), vec![1]);
-        assert_eq!(users(96, 10), Vec::<UserId>::new());
-        assert_eq!(users(106, 10), vec![3]);
-        assert_eq!(users(111, 10), vec![4, 3]);
-        assert_eq!(users(100, 10), Vec::<UserId>::new());
-        assert_eq!(
-            state.instrument_risk(1).unwrap().open_interest,
-            Fixed::from_units(5)
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn funding_sweep_accrues_the_index_in_bounded_idempotent_chunks() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![
-                position(1, 2, 100, 10, 90),
-                position(2, -1, 100, 10, 110),
-                position(3, 3, 100, 10, 90),
-            ],
-            credit_accounts(&[1, 2, 3], 1_000),
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    funding_index: Fixed::from_units(2),
-                    timestamp_ms: 1,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 1,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 2,
-                })
-                .is_ok()
-        );
-        let sweep = state.funding_sweep_view(1, 1).unwrap();
-        assert_eq!(sweep.settled, 2);
-        assert!(!sweep.done);
-        assert_eq!(state.available(1, 2), Fixed::from_units(1_000));
-        assert_eq!(state.available(2, 2), Fixed::from_units(1_000));
-        assert_eq!(
-            state.position_view(1, 1).unwrap().position.margin,
-            Fixed::from_units(6)
-        );
-        assert_eq!(
-            state.position_view(1, 1).unwrap().position.margin,
-            state.held(1, 2)
-        );
-        assert_eq!(
-            state.position_view(2, 1).unwrap().position.margin,
-            Fixed::from_units(12)
-        );
-        assert_eq!(
-            state.position_view(2, 1).unwrap().position.margin,
-            state.held(2, 2)
-        );
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::from_units(2)
-        );
-        // A new epoch is rejected until the current sweep completes.
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 2,
-                    funding_index: Fixed::from_units(3),
-                    timestamp_ms: 2,
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StaleFunding
-            }
-        ));
-
-        // A duplicate chunk id is a no-op.
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 1,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 2,
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state.position_view(1, 1).unwrap().position.margin,
-            Fixed::from_units(6)
-        );
-
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 2,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 2,
-                })
-                .is_ok()
-        );
-        let sweep = state.funding_sweep_view(1, 1).unwrap();
-        assert_eq!(sweep.settled, 3);
-        assert!(sweep.done);
-        assert_eq!(
-            state.position_view(3, 1).unwrap().position.margin,
-            Fixed::from_units(4)
-        );
-        assert_eq!(
-            state.position_view(3, 1).unwrap().position.margin,
-            state.held(3, 2)
-        );
-        for user in [1u64, 2, 3] {
-            assert_eq!(
-                state.position_view(user, 1).unwrap().position.funding_index,
-                Fixed::from_units(2)
-            );
-        }
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::from_units(8)
-        );
-
-        // A later epoch accrues only the delta.
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 2,
-                    funding_index: Fixed::from_units(3),
-                    timestamp_ms: 2,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 2,
-                    chunk_id: 1,
-                    funding_index: Fixed::from_units(3),
-                    max_positions: 10,
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state.position_view(1, 1).unwrap().position.margin,
-            Fixed::from_units(4)
-        );
-        assert_eq!(
-            state.position_view(2, 1).unwrap().position.margin,
-            Fixed::from_units(13)
-        );
-        assert_eq!(
-            state.position_view(3, 1).unwrap().position.margin,
-            Fixed::from_units(1)
-        );
-        assert_eq!(state.available(1, 2), Fixed::from_units(1_000));
-        assert_eq!(state.available(2, 2), Fixed::from_units(1_000));
-        assert_eq!(state.available(3, 2), Fixed::from_units(1_000));
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::from_units(12)
-        );
-        assert_eq!(state.funding_view(1).unwrap().epoch, 2);
-        assert_eq!(state.funding_view(1).unwrap().index, Fixed::from_units(3));
-
-        // Stale epoch and stale funding index are rejected.
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 3,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 2,
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StaleFunding
-            }
-        ));
-        assert!(matches!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 2,
-                    funding_index: Fixed::from_units(4),
-                    timestamp_ms: 3,
-                })
-                .outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StaleFunding
-            }
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::EndFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 2,
-                })
-                .is_ok()
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn canonical_round_trip_restores_funding_marks_and_risk_index() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![position(1, 1, 100, 10, 90), position(2, -1, 100, 10, 110)],
-            Vec::new(),
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::SetMarkCheckpoint {
-                    epoch: 1,
-                    marks: vec![(
-                        1,
-                        MarkPoint {
-                            index: Fixed::from_units(99),
-                            mark: Fixed::from_units(98),
-                            timestamp_ms: 7,
-                        }
-                    )],
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    funding_index: Fixed::from_units(1),
-                    timestamp_ms: 8,
-                })
-                .is_ok()
-        );
-        let hash = state.state_hash();
-        let reloaded = PerpState::from_canonical(state.canonical());
-        assert_eq!(reloaded.state_hash(), hash);
-        assert_eq!(reloaded.mark_view(1).unwrap().mark, Fixed::from_units(98));
-        assert_eq!(
-            reloaded.funding_view(1).unwrap().index,
-            Fixed::from_units(1)
-        );
-        assert_eq!(
-            reloaded.funding_sweep_view(1, 1).unwrap().index,
-            Fixed::from_units(1)
-        );
-        assert_eq!(reloaded.insurance_view(1).unwrap().balance, Fixed::ZERO);
-        let risk = reloaded.instrument_risk(1).unwrap();
-        assert_eq!(risk.open_interest, Fixed::from_units(2));
-        assert_eq!(risk.positions, 2);
-        assert_eq!(risk.mark.unwrap().index, Fixed::from_units(99));
-        assert_eq!(
-            reloaded
-                .liquidation_candidates(1, Fixed::from_units(89), 10)
-                .len(),
-            1
-        );
-        assert_eq!(
-            reloaded
-                .liquidation_candidates(1, Fixed::from_units(111), 10)
-                .len(),
-            1
-        );
-        reloaded.validate().unwrap();
-    }
-
-    #[test]
-    fn closing_between_sweeps_settles_accrued_funding_on_the_closed_quantity() {
-        let mut state = two_user_state();
-        assert!(
-            state
-                .apply(&place(10, 7, OrderSide::Buy, 100, 1, 10, false, 12, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(20, 8, OrderSide::Sell, 100, 1, 10, false, 22, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(10, 1)).is_ok());
-        assert!(state.apply(&bind(20, 2)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    funding_index: Fixed::from_units(2),
-                    timestamp_ms: 1,
-                })
-                .is_ok()
-        );
-        // Close both sides before any chunk settles: the long pays 2 and the
-        // short receives 2 from the funding account.
-        assert!(
-            state
-                .apply(&place(30, 7, OrderSide::Sell, 100, 1, 10, true, 32, 10))
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&place(40, 8, OrderSide::Buy, 100, 1, 10, true, 42, 10))
-                .is_ok()
-        );
-        assert!(state.apply(&bind(30, 3)).is_ok());
-        assert!(state.apply(&bind(40, 4)).is_ok());
-        assert!(
-            state
-                .apply(&PerpCommand::ApplyPerpEvents {
-                    target: 1,
-                    engine_id: 1,
-                    events: vec![fill(2, 3, 4, OrderSide::Sell, 100, 1)],
-                })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(998));
-        assert_eq!(state.available(8, 2), Fixed::from_units(1_002));
-        // Long pays 2 and short receives 2, so the funding account nets to 0.
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::ZERO
-        );
-        let sweep = state.funding_sweep_view(1, 1).unwrap();
-        assert_eq!(sweep.settled, 0);
-        assert!(!sweep.done);
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 1,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 10,
-                })
-                .is_ok()
-        );
-        assert_eq!(state.available(7, 2), Fixed::from_units(998));
-        assert_eq!(state.available(8, 2), Fixed::from_units(1_002));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn insurance_pool_is_registered_once_per_spec_pool() {
-        let mut state = PerpState::default();
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
-                .is_ok()
-        );
-        let mut second = spec();
-        second.instrument_id = 2;
-        assert!(
-            state
-                .apply(&PerpCommand::ConfigureInstrument { spec: second })
-                .is_ok()
-        );
-        assert_eq!(state.stats().insurance_pools, 1);
-        assert_eq!(state.insurance_view(1).unwrap().balance, Fixed::ZERO);
-        assert!(state.insurance_view(9).is_none());
-    }
-
-    #[test]
-    fn deterministic_replay_reproduces_the_state_hash() {
-        let run = || {
-            let mut state = two_user_state();
-            assert!(
-                state
-                    .apply(&place(10, 7, OrderSide::Buy, 100, 2, 10, false, 12, 20))
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(&place(20, 8, OrderSide::Sell, 100, 2, 10, false, 22, 20))
-                    .is_ok()
-            );
-            assert!(state.apply(&bind(10, 1)).is_ok());
-            assert!(state.apply(&bind(20, 2)).is_ok());
-            assert!(
-                state
-                    .apply(&PerpCommand::ApplyPerpEvents {
-                        target: 1,
-                        engine_id: 1,
-                        events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
-                    })
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(&PerpCommand::SetMarkCheckpoint {
-                        epoch: 1,
-                        marks: vec![(
-                            1,
-                            MarkPoint {
-                                index: Fixed::from_units(100),
-                                mark: Fixed::from_units(99),
-                                timestamp_ms: 5,
-                            }
-                        )],
-                    })
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(&PerpCommand::BeginFundingSweep {
-                        instrument: 1,
-                        funding_epoch: 1,
-                        funding_index: Fixed::from_units(1),
-                        timestamp_ms: 6,
-                    })
-                    .is_ok()
-            );
-            assert!(
-                state
-                    .apply(&PerpCommand::SettleFundingChunk {
-                        instrument: 1,
-                        funding_epoch: 1,
-                        chunk_id: 1,
-                        funding_index: Fixed::from_units(1),
-                        max_positions: 1,
-                    })
-                    .is_ok()
-            );
-            state.state_hash()
-        };
-        assert_eq!(run(), run());
-    }
-
-    #[test]
-    fn open_risk_checks_fail_before_a_position_can_exceed_its_cap() {
-        let state = PerpState::from_canonical(canonical(
-            vec![position(7, 8, 100, 80, 90)],
-            credit_accounts(&[7], 1_000),
-        ));
-        let mut small = spec();
-        small.max_position = Fixed::from_units(10);
-        let mut state = {
-            // Rebuild with the tighter cap so the intent check sees it.
-            let mut canonical = state.canonical();
-            canonical.instruments = vec![(1, small)];
-            PerpState::from_canonical(canonical)
-        };
-        let opened = state.apply(&place(10, 7, OrderSide::Buy, 100, 3, 10, false, 12, 30));
-        assert!(matches!(
-            opened.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::PositionLimit
-            }
-        ));
-        let reduce = state.apply(&place(11, 7, OrderSide::Sell, 100, 1, 10, true, 13, 10));
-        assert!(reduce.is_ok(), "{reduce:?}");
-        let oversized_reduce =
-            state.apply(&place(12, 7, OrderSide::Sell, 100, 9, 10, true, 14, 10));
-        assert!(matches!(
-            oversized_reduce.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::InvalidOrder
-            }
-        ));
-        // A flip may exceed the remaining room on the old side as long as the
-        // new position stays within the cap.
-        let flip = state.apply(&place(15, 7, OrderSide::Sell, 100, 10, 10, false, 16, 100));
-        assert!(flip.is_ok(), "{flip:?}");
-    }
-
-    fn liquidation(
-        decision_id: DecisionId,
-        user: UserId,
-        position_seq: u64,
-        volume: u64,
-        mark_epoch: u64,
-        mark: u64,
-    ) -> PerpCommand {
-        PerpCommand::StartLiquidation {
-            decision_id,
-            user,
-            instrument: 1,
-            position_seq,
-            volume: Fixed::from_units(i128::from(volume)),
-            mark_epoch,
-            mark: Fixed::from_units(i128::from(mark)),
-            reason: "test liquidation".to_string(),
-            evidence: "unit".to_string(),
-        }
-    }
-
-    #[test]
-    fn liquidation_decision_is_idempotent_and_creates_one_market_reduce() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![position(7, 10, 100, 10, 90)],
-            credit_accounts(&[7], 1_000),
-        ));
-        let response = state.apply(&liquidation(41, 7, 1, 10, 2, 89));
-        let (order_id, bankruptcy) = match response.outcome {
-            PerpOutcome::Liquidation {
-                order_id,
-                bankruptcy_price,
-                volume,
-                state: OrderState::PendingSubmit,
-                ..
-            } => {
-                assert_eq!(volume, Fixed::from_units(10));
-                (order_id, bankruptcy_price)
-            }
-            other => panic!("unexpected liquidation outcome: {other:?}"),
-        };
-        assert_eq!(bankruptcy, Fixed::from_units(99));
-        let order = state.order(order_id).unwrap();
-        assert!(order.reduce_only);
-        assert_eq!(order.side, OrderSide::Sell);
-        assert_eq!(
-            order.engine_order.live,
-            matchengine_raft::order_book::OrderType::Limit
-        );
-        assert_eq!(order.engine_order.tif, TimeInForce::Ioc);
-        assert!(order.engine_order.price < Fixed::from_units(89));
-        assert_eq!(order.hold_amount, Fixed::ZERO);
-        assert_eq!(
-            state.order_view(order_id).unwrap().submit,
-            OutboxState::Pending
-        );
-
-        // The same decision is idempotent; a second decision for the same open
-        // position conflicts.
-        let retry = state.apply(&liquidation(41, 7, 1, 10, 2, 89));
-        assert!(matches!(
-            retry.outcome,
-            PerpOutcome::Liquidation { order_id: retried, .. } if retried == order_id
-        ));
-        let conflict = state.apply(&liquidation(42, 7, 1, 10, 2, 89));
-        assert!(matches!(
-            conflict.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::DecisionConflict
-            }
-        ));
-        // A stale mark epoch, stale position sequence and a healthy position
-        // are all rejected before a second order can be created.
-        let stale_mark = state.apply(&liquidation(43, 7, 1, 10, 1, 89));
-        assert!(matches!(
-            stale_mark.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StaleMark
-            }
-        ));
-        let stale_seq = state.apply(&liquidation(44, 7, 2, 10, 3, 89));
-        assert!(matches!(
-            stale_seq.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::StalePosition
-            }
-        ));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn partial_liquidation_keeps_the_remainder_and_a_new_sequence_re_decides() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![position(7, 10, 100, 10, 90)],
-            credit_accounts(&[7], 1_000),
-        ));
-        let order_id = match state.apply(&liquidation(70, 7, 1, 5, 1, 89)).outcome {
-            PerpOutcome::Liquidation { order_id, .. } => order_id,
-            other => panic!("unexpected liquidation outcome: {other:?}"),
-        };
-        assert!(
-            state
-                .apply_fill_to_order(
-                    order_id,
-                    Fixed::from_units(100),
-                    Fixed::from_units(5),
-                    Fixed::ZERO,
-                    2,
-                )
-                .is_ok()
-        );
-        let partial = state.position_view(7, 1).unwrap().position;
-        assert_eq!(partial.size, Fixed::from_units(5));
-        assert_eq!(partial.margin, Fixed::from_units(5));
-        let order = state.order_view(order_id).unwrap();
-        assert_eq!(order.order.state, OrderState::Filled);
-        assert_eq!(order.order.filled_volume, Fixed::from_units(5));
-
-        // The first decision fully filled its 5-unit target, so the next scan
-        // uses the new position sequence for the remainder.
-        let next = state.apply(&liquidation(72, 7, 2, 5, 1, 89));
-        assert!(
-            matches!(next.outcome, PerpOutcome::Liquidation { volume, .. } if volume == Fixed::from_units(5)),
-            "{next:?}"
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn liquidation_fill_settles_at_bankruptcy_and_moves_the_delta_to_insurance() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![position(7, 10, 100, 10, 90)],
-            credit_accounts(&[7], 1_000),
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::FundInsurance {
-                    transfer_id: 1,
-                    pool: 1,
-                    asset: 2,
-                    amount: Fixed::from_units(100),
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state.insurance_view(1).unwrap().balance,
-            Fixed::from_units(100)
-        );
-        let order_id = match state.apply(&liquidation(50, 7, 1, 10, 1, 89)).outcome {
-            PerpOutcome::Liquidation { order_id, .. } => order_id,
-            other => panic!("unexpected liquidation outcome: {other:?}"),
-        };
-        assert!(
-            state
-                .apply_fill_to_order(
-                    order_id,
-                    Fixed::from_units(89),
-                    Fixed::from_units(10),
-                    Fixed::ZERO,
-                    2
-                )
-                .is_ok()
-        );
-        let closed = state.position_view(7, 1).unwrap().position;
-        assert_eq!(closed.size, Fixed::ZERO);
-        assert_eq!(closed.margin, Fixed::ZERO);
-        assert_eq!(closed.realized_pnl, Fixed::from_units(-10));
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        // Actual 89 vs bankruptcy 99 loses 100 more; the pool absorbs it.
-        assert_eq!(state.insurance_view(1).unwrap().balance, Fixed::ZERO);
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn a_better_than_bankruptcy_fill_surplus_goes_to_the_pool() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![position(7, 10, 100, 10, 90)],
-            credit_accounts(&[7], 1_000),
-        ));
-        let order_id = match state.apply(&liquidation(51, 7, 1, 10, 1, 89)).outcome {
-            PerpOutcome::Liquidation { order_id, .. } => order_id,
-            other => panic!("unexpected liquidation outcome: {other:?}"),
-        };
-        assert!(
-            state
-                .apply_fill_to_order(
-                    order_id,
-                    Fixed::from_units(101),
-                    Fixed::from_units(10),
-                    Fixed::ZERO,
-                    2
-                )
-                .is_ok()
-        );
-        // User is settled at 99 (net 0); the 20 actual-vs-bankruptcy surplus
-        // is credited to the insurance pool.
-        assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
-        assert_eq!(
-            state.insurance_view(1).unwrap().balance,
-            Fixed::from_units(20)
-        );
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn insurance_depletion_falls_back_to_adl_margin_clawback() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![
-                position(7, 10, 100, 10, 90),
-                position(8, -10, 100, 100, 111),
-            ],
-            credit_accounts(&[7, 8], 1_000),
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::FundInsurance {
-                    transfer_id: 1,
-                    pool: 1,
-                    asset: 2,
-                    amount: Fixed::from_units(40),
-                })
-                .is_ok()
-        );
-        let order_id = match state.apply(&liquidation(52, 7, 1, 10, 1, 89)).outcome {
-            PerpOutcome::Liquidation { order_id, .. } => order_id,
-            other => panic!("unexpected liquidation outcome: {other:?}"),
-        };
-        assert!(
-            state
-                .apply_fill_to_order(
-                    order_id,
-                    Fixed::from_units(89),
-                    Fixed::from_units(10),
-                    Fixed::ZERO,
-                    2
-                )
-                .is_ok()
-        );
-        // The 100 deficit consumes the 40 pool and 60 of the profitable
-        // short's 100 margin.
-        assert_eq!(state.insurance_view(1).unwrap().balance, Fixed::ZERO);
-        assert_eq!(
-            state.position_view(8, 1).unwrap().position.margin,
-            Fixed::from_units(40)
-        );
-        assert_eq!(state.held(8, 2), Fixed::from_units(40));
-        let adl = state
-            .decisions
-            .values()
-            .find(|record| record.trigger_kind == TriggerKind::Adl)
-            .cloned()
-            .expect("ADL decision");
-        assert_eq!(adl.user, 8);
-        assert_eq!(adl.trigger_price, Fixed::from_units(60));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn unbound_lifecycle_events_advance_the_cursor_but_unbound_fills_block() {
-        let mut state = two_user_state();
-        let cancelled = PerpEvent {
-            event_id: EventId {
-                log_index: 40,
-                ordinal: 0,
-            },
-            kind: PerpEventKind::Cancelled,
-            order_sequence: 999,
-            counterparty_sequence: None,
-            previous_sequence: None,
-            side: OrderSide::Buy,
-            price: Fixed::ZERO,
-            volume: Fixed::ZERO,
-            notional: Fixed::ZERO,
-            taker_fee: Fixed::ZERO,
-            maker_fee: Fixed::ZERO,
-        };
-        let response = state.apply(&PerpCommand::ApplyPerpEvents {
-            target: 1,
-            engine_id: 1,
-            events: vec![cancelled],
-        });
-        match response.outcome {
-            PerpOutcome::Ingested {
-                applied, cursor, ..
-            } => {
-                assert_eq!(applied, 1);
-                assert_eq!(
-                    cursor,
-                    EventId {
-                        log_index: 40,
-                        ordinal: 0
-                    }
-                );
-            }
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-
-        let fill = fill(41, 998, 997, OrderSide::Buy, 100, 1);
-        let response = state.apply(&PerpCommand::ApplyPerpEvents {
-            target: 1,
-            engine_id: 1,
-            events: vec![fill],
-        });
-        assert!(matches!(
-            response.outcome,
-            PerpOutcome::Rejected {
-                code: PerpErrorCode::UnknownSequence
-            }
-        ));
-        state.validate().unwrap();
-    }
-
-    #[test]
-    fn funding_shortfall_is_covered_by_adl_at_the_sweep_boundary() {
-        let mut state = PerpState::from_canonical(canonical(
-            vec![
-                position(7, 10, 100, 1, 90),
-                position(8, -10, 100, 1_000, 111),
-            ],
-            credit_accounts(&[7, 8], 1_000),
-        ));
-        assert!(
-            state
-                .apply(&PerpCommand::SetMarkCheckpoint {
-                    epoch: 1,
-                    marks: vec![(
-                        1,
-                        MarkPoint {
-                            index: Fixed::from_units(90),
-                            mark: Fixed::from_units(90),
-                            timestamp_ms: 1,
-                        },
-                    )],
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::BeginFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    funding_index: Fixed::from_units(2),
-                    timestamp_ms: 1,
-                })
-                .is_ok()
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::SettleFundingChunk {
-                    instrument: 1,
-                    funding_epoch: 1,
-                    chunk_id: 1,
-                    funding_index: Fixed::from_units(2),
-                    max_positions: 10,
-                })
-                .is_ok()
-        );
-        // The long can only pay 1 of its 20 owed; the funding account is short
-        // 19 until End covers it from the profitable short's margin.
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::from_units(-19)
-        );
-        assert!(
-            state
-                .apply(&PerpCommand::EndFundingSweep {
-                    instrument: 1,
-                    funding_epoch: 1,
-                })
-                .is_ok()
-        );
-        assert_eq!(
-            state
-                .accounts
-                .get(&AccountKey::funding(2))
-                .map_or(Fixed::ZERO, |buckets| buckets.available),
-            Fixed::ZERO
-        );
-        // Short margin: 1000 + 20 received - 19 ADL = 1001.
-        assert_eq!(
-            state.position_view(8, 1).unwrap().position.margin,
-            Fixed::from_units(1_001)
-        );
-        assert_eq!(state.held(8, 2), Fixed::from_units(1_001));
-        state.validate().unwrap();
-    }
-}
+mod tests;

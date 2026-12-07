@@ -19,8 +19,9 @@ perp-bridge: spot escrow ⇄ perp collateral
 perp-mark:   Binance/OKX/Bybit ⇄ index/mark ⇄ trigger worker ⇄ perp ledger
              (mark ticks stay off-ledger; only checkpoints/decisions write)
 perp-funding: live mark ──cumulative index──► bounded funding sweep
-perp-liquidator: mark crash ──StartLiquidation──► outbox ──► engine
-                 └─ bankruptcy / insurance / ADL waterfall on fill
+perp-liquidator: mark crash ──StartLiquidationAuction──► outbox ──► engine
+                 ├─ engine ADL + insurance backstop at bankruptcy price
+                 └─ waterfall only for an unfilled auction
 ```
 
 The spot ledger is used as custody/escrow only. Perp fills never touch the spot
@@ -53,6 +54,11 @@ in band; `perp-mark --probe --live` exercises the real venues.
 
 Data and logs default to `/tmp/matchengine-perp-mvp`. Override with
 `MVP_DATA_DIR` or the individual `MVP_*` variables in the script.
+
+For the single-node **spot + perpetual** stack (one symbol each, no OrbStack or
+Kubernetes), use `./scripts/demo-local-mvp.sh`; `--smoke` runs
+`scripts/local-stack-smoke.py`. Ports, the spot flow and the resource profile are in
+[`RUNBOOK.md`](./RUNBOOK.md#bare-metal-single-node-demo-no-orbstack).
 
 ### Self-test
 
@@ -227,24 +233,28 @@ Without the browser:
 - Funding: `perp-funding` drives the bounded cumulative-index sweep with 8/N
   normalization; `perp-mark` and the workers keep marks off-ledger.
 - Liquidation: `perp-liquidator` proposes mark-price partial-first decisions;
-  the ledger settles at the bankruptcy price and runs the grouped insurance,
-  ADL (profitable margin clawback) and socialized-loss waterfall. The risk
-  pipeline test opens a 10x long, settles funding, drops the mark and verifies
-  the full dispatcher/ingestor path. In the OrbStack cell, funding settled epochs 1–5 and a
+  the ledger settles at the position's current equity (the decision-time
+  bankruptcy adjusted for any funding before the fill) and runs the grouped
+  insurance, ADL (profitable margin clawback) and socialized-loss waterfall.
+  The risk pipeline test opens a 10x long, settles funding, drops the mark and
+  verifies the full dispatcher/ingestor path. In the OrbStack cell, funding settled epochs 1–5 and a
   mark drop from 60000 to 54000 liquidated users 101/107, with the deficit clawed back from user
   102's profitable short and the insurance pool balanced. See
   [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
 - Wallet and position views in the order desk; `/demo/api/assets`,
   `/demo/api/wallet/transfers` and `/demo/api/perp/positions` for clients.
-- One engine voter and one perp-ledger voter in the lab; the Kubernetes
+- One engine voter and one perp-ledger voter in the lab; the perp ledger has a
+  three-voter leader-kill test, and `PerpLedgerClient` follows the new leader
+  (redirect cache, member fallback and a `min_seq` read barrier). The Kubernetes
   `PerpLedgerService` CRD is implemented. The index/mark service supports live
   Binance/OKX/Bybit fetching, a normalized file and a deterministic mock; the
   lab deployment uses the mock so demo orders stay in band. External-oracle
-  evidence is lab-limited (single network vantage point). Funding and the
-  mark-price liquidation/insurance/ADL MVP are wired and tested; deferred
-  hardening (engine-order ADL, auction/backstop, 10k–100k drill, cross-margin)
-  is in [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md). No
-  TLS/auth. Multi-voter perp cells wait for a leader-aware client; those are V1
+  evidence is lab-limited (single network vantage point). Funding, the
+  mark-price liquidation/insurance/ADL waterfall, engine-order ADL, the
+  bankruptcy-price backstop auction, the 100k drill and the latency SLO are
+  wired and tested; cross-margin/portfolio shortfall and dynamic curves remain
+  later policy slices. See
+  [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md). No TLS/auth. Multi-voter perp cells wait for a leader-aware client; those are V1
   follow-up slices.
 - The launcher uses `--wal-sync false` for the two demo ledgers so the local
   stack starts quickly; use the normal fsync configuration for durability or
@@ -261,13 +271,15 @@ Without the browser:
   the bounded sweep producer.
 - `perp_ledger/src/liquidation.rs` and `src/bin/perp-liquidator.rs` —
   partial-first sizing and the mark-price liquidation proposer.
-- `perp_ledger/src/state.rs` — `StartLiquidation`, bankruptcy settlement,
+- `perp_ledger/src/state.rs` — `StartLiquidationAuction`, engine ADL/backstop, bankruptcy settlement,
   insurance/ADL/socialized-loss waterfall and `FundInsurance`.
 - `perp_ledger/src/bin/perp-cli.rs` — instrument/account/position admin.
 - `order_system/src/state.rs` — `wallet_transfer`, `wallet_transfers` and
   `perp_positions`.
 - `order_system/web/index.html` — collateral wallet and perp positions panel.
-- `scripts/demo-perp-mvp.sh` — full-stack launcher and smoke harness.
+- `scripts/demo-perp-mvp.sh` — full-stack perp launcher and smoke harness.
+- `scripts/demo-local-mvp.sh` — single-node spot+perp launcher (no Kubernetes);
+  `--smoke` runs `scripts/local-stack-smoke.py`.
 
 See also [`MARK_PRICE.md`](./MARK_PRICE.md),
 [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md),

@@ -4164,8 +4164,11 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
         " \\\n  --wal-sync false".to_string()
     };
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
+        snapshot_logs = ctx.service.spec.snapshot_logs,
+        snapshot_interval_ms = ctx.service.spec.snapshot_interval_ms,
+        max_snapshot_bytes = ctx.service.spec.max_snapshot_bytes,
     );
     json!({
         "apiVersion": "apps/v1",

@@ -28,6 +28,7 @@ use tokio::sync::watch;
 
 use crate::PerpTypeConfig;
 use crate::state::CanonicalState;
+use crate::state::CanonicalStateV6;
 use crate::state::PerpState;
 use crate::types::AccountView;
 use crate::types::ConditionalOrder;
@@ -45,15 +46,20 @@ use crate::types::PerpResponse;
 use crate::types::PerpStats;
 use crate::types::PositionRisk;
 use crate::types::PositionView;
+use crate::types::RiskOrderView;
 use crate::types::RouterBinding;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
 
 const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MRPPSNAP";
-/// Perp ledger snapshot schema v6 (collateral bridge transfers/backing). It
-/// is not the spot ledger's v6.
-const SNAPSHOT_VERSION: u32 = 6;
+/// Perp ledger snapshot schema v8 adds the engine-order ADL/backstop auction
+/// semantics. The body shape is unchanged from v7, which still loads; v6
+/// bodies use their explicit canonical shape because postcard has no field
+/// defaults, and the migration prunes terminal history on open.
+const SNAPSHOT_VERSION: u32 = 8;
+const SNAPSHOT_VERSION_V7: u32 = 7;
+const SNAPSHOT_VERSION_V6: u32 = 6;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -84,6 +90,13 @@ pub struct PerpStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(bound = "")]
+struct SnapshotFileV6<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV6,
 }
 
 impl PerpStateMachine {
@@ -257,6 +270,17 @@ impl PerpStateMachine {
             .liquidation_candidates(instrument, mark, limit)
     }
 
+    pub async fn risk_orders(&self, instrument: InstrumentId, limit: usize) -> Vec<RiskOrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .risk_orders(instrument, limit)
+            .into_iter()
+            .map(RiskOrderView::from)
+            .collect()
+    }
+
     pub async fn conditional(&self, order_id: OrderId) -> Option<ConditionalOrder> {
         self.inner.lock().await.state.conditional(order_id)
     }
@@ -369,9 +393,10 @@ impl PerpStateMachine {
 
         let dir = self.dir.clone();
         let write_meta = meta.clone();
-        let write_state = state.clone();
+        // `state` is already the snapshot's private copy; move it into the
+        // blocking encoder instead of cloning the whole ledger a second time.
         let data = tokio::task::spawn_blocking(move || {
-            let bytes = encode_snapshot(&write_meta, &write_state)?;
+            let bytes = encode_snapshot(&write_meta, &state)?;
             write_snapshot(&dir, &bytes)?;
             Ok::<_, io::Error>(Arc::<[u8]>::from(bytes))
         })
@@ -525,9 +550,14 @@ fn encode_snapshot(
 }
 
 fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<PerpState> {
-    let payload: SnapshotFile<C> = postcard::from_bytes(bytes)
+    if let Ok(payload) = postcard::from_bytes::<SnapshotFile<C>>(bytes) {
+        return Ok(PerpState::from_canonical(payload.state));
+    }
+    let payload: SnapshotFileV6<C> = postcard::from_bytes(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(PerpState::from_canonical(payload.state))
+    Ok(PerpState::from_canonical(CanonicalState::from(
+        payload.state,
+    )))
 }
 
 fn write_snapshot(dir: &Path, body: &[u8]) -> io::Result<()> {
@@ -577,7 +607,10 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .try_into()
             .expect("slice length checked"),
     );
-    if version != SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION
+        && version != SNAPSHOT_VERSION_V7
+        && version != SNAPSHOT_VERSION_V6
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported perp snapshot version {version}"),
@@ -598,11 +631,22 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let payload: SnapshotFile<C> = postcard::from_bytes(body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let (meta, canonical) = match version {
+        SNAPSHOT_VERSION | SNAPSHOT_VERSION_V7 => {
+            let payload: SnapshotFile<C> = postcard::from_bytes(body)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            (payload.meta, payload.state)
+        }
+        SNAPSHOT_VERSION_V6 => {
+            let payload: SnapshotFileV6<C> = postcard::from_bytes(body)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            (payload.meta, CanonicalState::from(payload.state))
+        }
+        _ => unreachable!("version checked above"),
+    };
     Ok(Some((
-        payload.meta,
-        PerpState::from_canonical(payload.state),
+        meta,
+        PerpState::from_canonical(canonical),
         Arc::<[u8]>::from(body.to_vec()),
     )))
 }
@@ -688,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_snapshot_round_trips_positions_conditionals_router_and_bridge_state() {
+    fn snapshot_round_trips_positions_conditionals_router_and_bridge_state() {
         let mut state = PerpState::default();
         assert!(
             state
@@ -936,6 +980,112 @@ mod tests {
         bytes[last] ^= 0xff;
         std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
         assert!(read_snapshot::<PerpTypeConfig>(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v6_snapshot_body_loads_through_the_migration() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 1,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        assert!(state.apply(&place(10, 7, OrderSide::Buy, 12)).is_ok());
+        let canonical = state.canonical();
+        let v6: CanonicalStateV6 = canonical.into();
+        let body = postcard::to_allocvec(&SnapshotFileV6::<PerpTypeConfig> {
+            meta: meta(),
+            state: v6,
+        })
+        .unwrap();
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-perp-v6-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crc = crc32fast::hash(&body);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V6.to_le_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+
+        let (_, loaded, _) = read_snapshot::<PerpTypeConfig>(&dir).unwrap().unwrap();
+        assert_eq!(loaded.seq(), state.seq());
+        assert_eq!(loaded.available(7, 2), state.available(7, 2));
+        assert_eq!(
+            loaded.order(10).unwrap().state,
+            crate::types::OrderState::PendingSubmit
+        );
+        assert_eq!(loaded.canonical().terminal_watermark, 0);
+
+        // The install path tries the current v8 body first and then the explicit v6 body.
+        let installed = decode_snapshot::<PerpTypeConfig>(&body).unwrap();
+        assert_eq!(installed.seq(), state.seq());
+        assert_eq!(installed.available(7, 2), state.available(7, 2));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v7_snapshot_body_loads_as_v8() {
+        let mut state = PerpState::default();
+        assert!(
+            state
+                .apply(&PerpCommand::ConfigureInstrument { spec: spec() })
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&PerpCommand::CreditCollateral {
+                    transfer_id: 2,
+                    user: 7,
+                    asset: 2,
+                    amount: Fixed::from_units(1_000),
+                })
+                .is_ok()
+        );
+        let body = postcard::to_allocvec(&SnapshotFile::<PerpTypeConfig> {
+            meta: meta(),
+            state: state.canonical(),
+        })
+        .unwrap();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-perp-v7-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crc = crc32fast::hash(&body);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&SNAPSHOT_VERSION_V7.to_le_bytes());
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&body);
+        std::fs::write(dir.join(SNAPSHOT_FILE), bytes).unwrap();
+        let (_, loaded, _) = read_snapshot::<PerpTypeConfig>(&dir).unwrap().unwrap();
+        assert_eq!(loaded.seq(), state.seq());
+        assert_eq!(loaded.available(7, 2), state.available(7, 2));
+        assert_eq!(loaded.canonical().terminal_watermark, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

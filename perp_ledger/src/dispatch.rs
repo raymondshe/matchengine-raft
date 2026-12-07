@@ -80,6 +80,14 @@ pub struct DispatchStats {
     pub amended: u64,
     pub failures: u64,
     pub batches: u64,
+    /// Idle `AwaitPending` calls (local reads).
+    pub await_waits: u64,
+    /// Waits that returned a claimable preview page.
+    pub await_ready: u64,
+    /// Waits that reached their deadline with no work.
+    pub await_timeouts: u64,
+    /// Waits that failed; an `Unimplemented` also disables the watch.
+    pub await_errors: u64,
 }
 
 pub struct TargetClient {
@@ -214,6 +222,9 @@ pub struct PerpDispatcher {
     targets: HashMap<TargetId, TargetClient>,
     page_limit: usize,
     idle: Duration,
+    /// Idle watch for a claimable page. Zero keeps the fixed `idle` poll and
+    /// commits a replicated claim every tick.
+    await_pending: Duration,
     worker: u64,
     lease_ms: u64,
     /// Owner cell recorded on every bind. One-cell deployments use zero.
@@ -237,6 +248,7 @@ impl PerpDispatcher {
             targets: clients,
             page_limit: page_limit.clamp(1, 4096),
             idle,
+            await_pending: Duration::from_millis(1_000),
             worker: default_worker_id(),
             lease_ms: DEFAULT_LEASE_MS,
             cell: 0,
@@ -250,6 +262,17 @@ impl PerpDispatcher {
         self.worker = worker.max(1);
         self.lease_ms = lease_ms.clamp(1_000, 300_000);
         self
+    }
+
+    /// Enables the idle `AwaitPending` watch. Zero restores the fixed poll;
+    /// the server caps a single wait at 5 s.
+    pub fn with_await_pending(mut self, wait: Duration) -> Self {
+        self.await_pending = wait.min(Duration::from_millis(5_000));
+        self
+    }
+
+    pub fn await_pending(&self) -> Duration {
+        self.await_pending
     }
 
     pub fn worker(&self) -> u64 {
@@ -278,18 +301,7 @@ impl PerpDispatcher {
 
     pub async fn tick(&mut self) {
         let target_filter: Vec<TargetId> = self.targets.keys().copied().collect();
-        let now = unix_ms();
-        let records = match self
-            .ledger
-            .claim_outbox(
-                self.worker,
-                now,
-                self.lease_ms,
-                self.page_limit as u32,
-                &target_filter,
-            )
-            .await
-        {
+        let records = match self.claimable_page(&target_filter).await {
             Ok(records) => records,
             Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
                 // Older perp ledgers expose only the pending page. Keep the
@@ -340,6 +352,54 @@ impl PerpDispatcher {
                 self.dispatch_group(target, chunk).await;
             }
         }
+    }
+
+    /// Waits for a claimable page before committing the replicated lease.
+    /// An idle dispatcher therefore performs local `AwaitPending` reads only;
+    /// it writes `ClaimOutbox` only when the preview page is non-empty.
+    async fn claimable_page(
+        &mut self,
+        targets: &[TargetId],
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        if !self.await_pending.is_zero() {
+            let wait_ms = self.await_pending.as_millis().min(5_000) as u64;
+            self.stats.await_waits += 1;
+            match self
+                .ledger
+                .await_pending(
+                    self.worker,
+                    unix_ms(),
+                    wait_ms,
+                    self.page_limit as u32,
+                    targets,
+                )
+                .await
+            {
+                Ok(records) if records.is_empty() => {
+                    self.stats.await_timeouts += 1;
+                    return Ok(Vec::new());
+                }
+                Ok(_) => self.stats.await_ready += 1,
+                Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                    self.stats.await_errors += 1;
+                    self.await_pending = Duration::ZERO;
+                    warn!("perp ledger has no AwaitPending RPC; falling back to idle polling");
+                }
+                Err(error) => {
+                    self.stats.await_errors += 1;
+                    return Err(error);
+                }
+            }
+        }
+        self.ledger
+            .claim_outbox(
+                self.worker,
+                unix_ms(),
+                self.lease_ms,
+                self.page_limit as u32,
+                targets,
+            )
+            .await
     }
 
     async fn prepare(&self, record: OutboxRecord) -> Result<Option<Prepared>, DispatchError> {
