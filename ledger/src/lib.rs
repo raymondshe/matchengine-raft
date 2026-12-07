@@ -15,6 +15,7 @@ pub mod dispatch;
 pub mod ingest;
 pub mod lease;
 pub mod network;
+pub mod reconcile;
 pub mod state;
 pub mod status;
 pub mod store;

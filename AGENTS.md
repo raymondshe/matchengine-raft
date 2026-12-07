@@ -65,10 +65,13 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   also compares each ledger cursor with the engine's retained window every
   `--retention-interval-ms` and closes a stale target even when the ingestor is stopped. The
   ingestor ignores a stale rejection for a terminal order
-  and keeps a live order open when the engine rejects a cancel/amend. `ledger-cli` is the
-  boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `close-target`, `open-target`,
-  `resync`, `init`, `add-learner`, `change-membership`, `transfer-leader`, and
-  `account --min-seq`). `resync --archive <events_bridge.jsonl>` replays the durable archive from
+  and keeps a live order open when the engine rejects a cancel/amend. A replica that does not own
+  the per-target Lease sleeps for `--idle-wait-ms` before rechecking instead of busy-looping.
+  `ledger-cli` is the boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `reconcile`,
+  `close-target`, `open-target`, `resync`, `init`, `add-learner`, `change-membership`,
+  `transfer-leader`, and `account --min-seq`). `reconcile` compares engine open orders/stops with
+  non-terminal ledger intents/holds and exits non-zero on an orphan, stale intent, term/owner or
+  hold mismatch. `resync --archive <events_bridge.jsonl>` replays the durable archive from
   the replicated cursor (or `--after log_index:ordinal`), dedupes lines and validates every event
   through the live-ingestor conversion. The archive sidecar image is
   `match_engine/docker/events_bridge.Dockerfile`; `k8s_control_plane/deploy/event-archives.yaml`

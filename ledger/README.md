@@ -187,6 +187,14 @@ the postings, so a crash cannot advance the cursor without settling the page.
   archive from the replicated cursor (or `--after log_index:ordinal`), skips duplicate lines and
   validates every event through the live-ingestor conversion. Use `--dry-run` first; the target
   remains close-only until an operator opens it after reconciliation.
+- `ledger-cli reconcile --target <t> --engine <http-addr> --engine-id <e>` compares the
+  engine's `orderbook_orders`/`orderbook_stops` with the ledger's non-terminal intents and
+  holds. It reports orphan engine orders/stops, stale intents, term/owner differences and
+  hold mismatches, prints a deterministic JSON `ReconcileReport`, and exits `1` when the book
+  is not clean. The data comes from the new read-only `ListOrders` RPC (a compact
+  `ReconcileOrder` projection; the wire envelope is unchanged) and the engine gRPC `Read` RPC
+  at `--engine` HTTP port + 1000, so it also works from a ledger pod whose NetworkPolicy admits
+  engine gRPC but not engine HTTP.
 - Leader-aware `LedgerClient`: writes follow a follower's `ForwardToLeader` hint, re-dial the
   leader's API address and cache it. The API server maps the leader's Raft host to the cell's
   uniform API port, so a multi-voter API Service works without a leader-only selector. Reads can

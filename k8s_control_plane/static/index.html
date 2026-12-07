@@ -132,7 +132,9 @@
   }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent-dim); }
-  button.primary { background: var(--accent-dim); border-color: var(--accent); color: #eafffd; }
+  button.primary, a.primary { background: var(--accent-dim); border-color: var(--accent); color: #eafffd; }
+  a.primary { border: 1px solid var(--accent); border-radius: 7px; padding: 7px 11px; font: 12px/1.2 var(--mono); text-decoration: none; }
+  a.primary:hover { border-color: var(--accent); filter: brightness(1.08); }
   button.danger { border-color: #5c2a2e; color: var(--warn); }
   label.field { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
   .plan-summary { color: var(--muted); margin-bottom: 12px; font-family: var(--mono); font-size: 12px; }
@@ -533,6 +535,7 @@
     <div class="headline">
       <h2>Trading terminal</h2>
       <span class="sub">stateless React SPA behind nginx</span>
+      <a id="tradingTerminalOpen" class="primary" href="#" target="_blank" rel="noreferrer" title="Open the trading terminal" hidden>open terminal ↗</a>
       <button id="tradingTerminalRefresh" title="Reload the trading terminal list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="tradingTerminalCards" style="margin-bottom:14px"></div>
@@ -1959,6 +1962,7 @@ async function loadTradingTerminals() {
     renderTradingTerminals();
   } catch (error) {
     $("tradingTerminalRows").innerHTML = `<div class="issue warning">cannot load trading terminals: ${esc(error.message)}</div>`;
+    syncTradingTerminalOpen();
   } finally {
     tradingTerminalLoading = false;
   }
@@ -1971,7 +1975,33 @@ function tradingTerminalWebuiUrl(spec) {
   return `${scheme}://${ingress}/`;
 }
 
+// Prefer a TradingTerminal CR's ingress; otherwise derive the shared
+// terminal host from the console host (`console.<domain>` -> `terminal.<domain>`).
+function tradingTerminalFallbackUrl() {
+  const host = location.hostname;
+  if (!host.startsWith("console.")) return "";
+  return `${location.protocol}//terminal.${host.slice("console.".length)}/`;
+}
+
+function syncTradingTerminalOpen() {
+  const terminal = tradingTerminalItems.find((row) => row.url || tradingTerminalWebuiUrl(row.spec || {}));
+  const url = terminal
+    ? terminal.url || tradingTerminalWebuiUrl(terminal.spec || {})
+    : tradingTerminalFallbackUrl();
+  const link = $("tradingTerminalOpen");
+  if (!link) return;
+  if (url) {
+    link.href = url;
+    link.hidden = false;
+    link.title = terminal ? `Open ${terminal.name}` : "Open the shared trading terminal";
+  } else {
+    link.hidden = true;
+    link.removeAttribute("href");
+  }
+}
+
 function renderTradingTerminals() {
+  syncTradingTerminalOpen();
   const ready = tradingTerminalItems.filter((terminal) => (terminal.status?.phase || "") === "Ready").length;
   const replicas = tradingTerminalItems.reduce((count, terminal) =>
     count + Number(terminal.status?.readyReplicas ?? 0), 0);

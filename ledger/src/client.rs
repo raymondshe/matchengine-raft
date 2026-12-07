@@ -17,6 +17,7 @@ use crate::api::pb::AwaitPendingRequest;
 use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
 use crate::api::pb::InitRequest;
+use crate::api::pb::ListOrdersRequest;
 use crate::api::pb::Member;
 use crate::api::pb::OrderRequest;
 use crate::api::pb::OutboxClaimRequest;
@@ -568,6 +569,33 @@ impl LedgerClient {
                 decode_value(&response.into_inner().payload).map_err(ClientError::Wire)
             }
         }
+    }
+
+    /// Compact order projection for reconciliation. The returned sequence is
+    /// the applied ledger watermark at read time.
+    pub async fn list_orders(
+        &mut self,
+        target: crate::types::TargetId,
+        include_terminal: bool,
+        limit: u32,
+        min_seq: u64,
+    ) -> Result<(Vec<crate::types::ReconcileOrder>, u64), ClientError> {
+        let request = ListOrdersRequest {
+            target,
+            include_terminal,
+            limit,
+            min_seq: min_seq.max(self.last_seq()),
+        };
+        let mut client = self.read_client().await;
+        let response = match client.list_orders(request).await {
+            Ok(response) => response,
+            Err(status) => self.read_leader(status).await?.list_orders(request).await?,
+        }
+        .into_inner();
+        let orders: Vec<crate::types::ReconcileOrder> =
+            decode_value(&response.payload).map_err(ClientError::Wire)?;
+        self.note_seq(response.seq);
+        Ok((orders, response.seq))
     }
 
     pub async fn pending_outbox(&mut self, limit: u32) -> Result<Vec<OutboxRecord>, ClientError> {

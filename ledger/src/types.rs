@@ -176,6 +176,35 @@ impl OrderIntent {
     }
 }
 
+/// Compact order projection for engine/ledger reconciliation. It intentionally
+/// omits the full engine payload; the report only needs identity, terms and the
+/// current hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileOrder {
+    pub id: OrderId,
+    pub target: TargetId,
+    pub user: UserId,
+    pub side: OrderSide,
+    pub price: Fixed,
+    pub volume: Fixed,
+    pub filled_volume: Fixed,
+    pub hold_id: HoldId,
+    pub hold_amount: Fixed,
+    pub hold_remaining: Fixed,
+    pub stop_price: Fixed,
+    pub state: OrderState,
+    pub engine_id: Option<u64>,
+    pub engine_sequence: Option<u64>,
+    pub created_seq: u64,
+    pub updated_seq: u64,
+}
+
+impl ReconcileOrder {
+    pub fn open_volume(&self) -> Fixed {
+        Fixed::from_raw(self.volume.raw() - self.filled_volume.raw())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OutboxKind {
     Submit,

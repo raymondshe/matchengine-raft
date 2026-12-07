@@ -14,8 +14,10 @@ use matchengine_ledger::api::pb::ChangeMembershipRequest;
 use matchengine_ledger::api::pb::CursorRequest;
 use matchengine_ledger::api::pb::CursorResponse;
 use matchengine_ledger::api::pb::InitRequest;
+use matchengine_ledger::api::pb::ListOrdersRequest;
 use matchengine_ledger::api::pb::OrderRequest;
 use matchengine_ledger::api::pb::OrderResponse;
+use matchengine_ledger::api::pb::OrdersResponse;
 use matchengine_ledger::api::pb::OutboxClaimRequest;
 use matchengine_ledger::api::pb::OutboxRequest;
 use matchengine_ledger::api::pb::OutboxResponse;
@@ -96,6 +98,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<SequenceRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn list_orders(
+        &self,
+        _request: Request<ListOrdersRequest>,
+    ) -> Result<Response<OrdersResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -239,6 +248,20 @@ impl LedgerApi for Leader {
         _request: Request<SequenceRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
         Err(Status::unimplemented("get_order_by_sequence"))
+    }
+
+    async fn list_orders(
+        &self,
+        _request: Request<ListOrdersRequest>,
+    ) -> Result<Response<OrdersResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Vec::<matchengine_ledger::types::ReconcileOrder>::new(),
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(OrdersResponse { payload, seq: 7 }))
     }
 
     async fn get_cursor(
@@ -469,6 +492,32 @@ async fn leader_only_order_read_follows_the_redirect() {
         .unwrap();
     let view = client.order_shared_leader(7).await.unwrap();
     assert!(view.is_none());
+    assert_eq!(1, leader_hits.load(Ordering::SeqCst));
+
+    leader_task.abort();
+    follower_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_orders_follows_the_leader_redirect() {
+    let leader_hits = Arc::new(AtomicU32::new(0));
+    let (leader_addr, leader_task) = serve(Leader {
+        hits: leader_hits.clone(),
+        account_hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+    let (follower_addr, follower_task) = serve(Follower {
+        leader: leader_addr.to_string(),
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+    .await;
+
+    let mut client = LedgerClient::connect_uri(&follower_addr.to_string())
+        .await
+        .unwrap();
+    let (orders, seq) = client.list_orders(1, false, 0, 0).await.unwrap();
+    assert!(orders.is_empty());
+    assert_eq!(7, seq);
     assert_eq!(1, leader_hits.load(Ordering::SeqCst));
 
     leader_task.abort();

@@ -198,6 +198,20 @@ impl LedgerStateMachine {
             .engine_cursor(target, engine_id)
     }
 
+    /// Compact order projection for reconciliation.
+    pub async fn reconcile_orders(
+        &self,
+        target: crate::types::TargetId,
+        include_terminal: bool,
+        limit: usize,
+    ) -> Vec<crate::types::ReconcileOrder> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .reconcile_orders(target, include_terminal, limit)
+    }
+
     /// Pending outbox records in dispatch order.
     pub async fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
         self.inner.lock().await.state.pending_outbox(limit)

@@ -141,8 +141,9 @@ gates: they stay in the queue but do not count as progress in this lab.
 multi-vantage oracle evidence is lab-limited. #14b, #14c and #39d are done and leave the queue.
 #14a's CSP half is done under #14c, leaving correlation IDs. #46f and #46g are no longer MVP
 gaps: their remaining work is HA/backstop/scale. #43a is done (100k terminal cap + snapshot v7
-watermark). The queue below therefore closes near-done work first, then the integrity/storage
-follow-ups, then the remaining perp HA/ADL and security work.
+watermark) and #45c is done (engine/ledger reconciliation). The queue below therefore closes
+near-done work first, then the integrity/storage follow-ups, then the remaining perp HA/ADL and
+security work.
 P0 auth/TLS (#1a-e) remains the top production gate but is not lab-ranked because it is the
 largest item and only partly reproducible on one host.
 
@@ -151,17 +152,17 @@ largest item and only partly reproducible on one host.
 | 1 | #14a | #14 | P1 | Security | Correlation IDs (CSP already landed) | open (CSP done) | yes | Add a request/correlation id at the manager edge, propagate it into logs/audit/responses and cover it with a probe. The CSP/nonce and cross-origin guard are done under #14c. |
 | 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the matrix nightly. |
 | 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and has no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
-| 4 | #45c | #45 | P1 | Integrity | Engine/ledger reconciliation report | open | yes | Compare engine open orders/stops with ledger non-terminal intents and holds; seeded mismatch must produce a deterministic diff and a clean book none. This is the next integrity gate. |
-| 5 | #41e | #41 | P2 | Perf | Terminal/quarantined record pruning or tombstones | open | yes | Continues #43a; closed/quarantined records still cannot be pruned without a manual cell wipe. |
-| 6 | #39e | #39 | P1 | Correctness | Same-host follower→leader redirect | open (measured) | yes | `api_addr_from_raft` reuses the serving node's API port, so a bare-metal follower redirect points at itself. Small measured fix in both ledgers. |
-| 7 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
-| 8 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (V1 product done) | partial | V1 ticket/wallet/positions/conditionals/risk UI and the PerpLedgerService roll are landed. Remaining: leader-aware client, 3-voter leader-kill drill, user-range routing, deeper scale/chaos. |
-| 9 | #46f | #46 | P1 | Perp/Risk | Engine-order ADL, backstop/auction, 100k drill, latency SLO | in progress (MVP + hardening) | partial | Funding/liquidation/insurance/ADL MVP, reservations, band sweeps, 10k drill and O(1) liquidation index are landed. Remaining: engine-order ADL, auctioned/backstop liquidation, 100k drill, cross-margin shortfall, dynamic curves, SLO. |
-| 10 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; do it after #43a/#41e bound the retained state. |
-| 11 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
-| 12 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
+| 4 | #41e | #41 | P2 | Perf | Terminal/quarantined record pruning or tombstones | open | yes | Continues #43a; closed/quarantined records still cannot be pruned without a manual cell wipe. |
+| 5 | #39e | #39 | P1 | Correctness | Same-host follower→leader redirect | open (measured) | yes | `api_addr_from_raft` reuses the serving node's API port, so a bare-metal follower redirect points at itself. Small measured fix in both ledgers. |
+| 6 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
+| 7 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (V1 product done) | partial | V1 ticket/wallet/positions/conditionals/risk UI and the PerpLedgerService roll are landed. Remaining: leader-aware client, 3-voter leader-kill drill, user-range routing, deeper scale/chaos. |
+| 8 | #46f | #46 | P1 | Perp/Risk | Engine-order ADL, backstop/auction, 100k drill, latency SLO | in progress (MVP + hardening) | partial | Funding/liquidation/insurance/ADL MVP, reservations, band sweeps, 10k drill and O(1) liquidation index are landed. Remaining: engine-order ADL, auctioned/backstop liquidation, 100k drill, cross-margin shortfall, dynamic curves, SLO. |
+| 9 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; do it after #43a/#41e bound the retained state. |
+| 10 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
+| 11 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
+| 12 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Finish the default-deny matrix so an unlisted namespace cannot reach the services; pair with #7b. |
 
-After this closure batch, the next lab-verifiable pieces are **#7c, #20b, #20c, #13a,
+After this closure batch, the next lab-verifiable pieces are **#20b, #20c, #13a,
 #18a, #45d, #43b, #18b**, then the measured ledger follow-ups **#37b, #37c, #43c-#43e**. #41a/#41e
 still gate large-state runs. #46d and #46e are done; #46c is V1-done, #46f is MVP+hardening, and
 #46g is V1-done with the HA/leader-kill slice remaining. The external-oracle multi-vantage
@@ -218,7 +219,7 @@ optional umbrellas.
 - **#1e (open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
 
 **#45 — retention boundaries and recovery (P1)**
-- **#45c (open)** — Engine/ledger reconciliation report: compare engine open orders/stops with ledger non-terminal intents and holds; report orphan engine orders, stale intents and hold/volume mismatches. Done when a seeded mismatch produces a deterministic diff and a clean book produces none.
+- **#45c (done 2026-12-07)** — Engine/ledger reconciliation report: `ledger-cli reconcile --target <t> --engine <addr>` reads the engine's open orders/stops and the ledger's `ListOrders` projection, then reports orphan engine orders/stops, missing engine orders/stops, term/owner differences, hold mismatches and unbound intents. The JSON report is deterministic and exits `1` unless clean. Tests cover a clean book, every seeded mismatch, owner/stop-kind differences and the follower redirect. Live OrbStack check on target 12 returned `clean: true` at `ledger_seq 98653` with zero engine/ledger orders.
 - **#45d (open)** — Ledger backup/verify/restore drill: snapshot trigger/export or PVC snapshot, checksum, restore into a scratch cell, compare accounts/orders/cursors. Done when a restore matches the source state hash.
 - **#45e (done)** — Crash/eviction matrix: submission/event eviction, ledger restart during close-only/quarantine, dispatcher crash between engine write and bind, and archive resync; see `docs/LEDGER_RECOVERY_MATRIX.md`.
 - **#45f (done)** — Fleet archive coverage and continuity: six per-target archives (`event-archives.yaml`), cursor/line-growth Prometheus metrics and alerts. Live: all six report `lag_events 0` / `retention_gap 0`; a gbpusd pod restart resumed from the saved cursor and advanced 302 more events without a gap.
@@ -280,6 +281,20 @@ test cover pruning, restart and migration. A retry after the retention window is
 in-window retries still return the retained terminal order. Rolled `matchengine-ledger:arm64-v41`
 across the three-voter OrbStack cell; all voters are Ready and the leader's `current.snap` reports
 version 7 (`ledger_terminal_orders=48,847`, watermark 0 at that point).
+
+**2026-12-07 — engine/ledger reconciliation (#45c).** Added the read-only `ListOrders` RPC
+(a compact `ReconcileOrder` projection with hold remaining), `ledger-cli reconcile --target
+<t> --engine <addr>`, and a pure deterministic `ledger::reconcile` report. It compares engine
+`orderbook_orders`/`orderbook_stops` with non-terminal intents by engine sequence, reporting
+orphan engine orders/stops, missing engine orders/stops, side/price/volume/stop/owner differences,
+hold mismatches and unbound intents; the CLI exits `1` when not clean. Tests cover a clean book,
+all seeded mismatch classes, deterministic JSON, the state projection and the follower redirect.
+The CLI reads the engine over the trusted gRPC API (port + 1000), so it also works inside a ledger
+pod whose NetworkPolicy admits engine gRPC but not engine HTTP. Live OrbStack check on target 12
+returned a clean report at `ledger_seq 98653`. Also fixed the ingestor standby busy-spin: a replica
+without the per-target Lease now sleeps for `idle_wait_ms` instead of returning immediately, which
+was burning ~430m CPU per standby pod; after rolling `arm64-v44` all six HPAs settled at one
+replica and ~1-4m CPU.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46b, #46c, #46d and #46e are
@@ -376,9 +391,9 @@ ledger foundation are recorded in History.
 
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
 2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny. CSP/nonce, the cross-origin mutation guard and `/events` long-poll admission are done (#14b/#14c); correlation IDs remain #14a.
-3. **#45 integrity boundaries + #37 hardening** — finish #45c/#45d (engine/ledger reconciliation and
-   the ledger backup/restore drill), then #45e/#45f; set `MATCHENGINE_HTTP_WRITES=0`; add the live
-   202-timeout and `Σ user + clearing = 0` probes; and back off the ingestor's initial
+3. **#45 integrity boundaries + #37 hardening** — finish #45d (the ledger backup/restore drill);
+   #45c engine/ledger reconciliation, #45e and #45f are done; set `MATCHENGINE_HTTP_WRITES=0`;
+   add the live 202-timeout and `Σ user + clearing = 0` probes; and back off the ingestor's initial
    `EventsStatus`. Then #38–#40 (PostgreSQL projection, Raft workload, authorization); #43's
    terminal-order retention/1M soak is the next storage slice; #41–#42 cover apply performance and
    read-offload measurement. The user-range cell (D7) is the scale-out follow-up after one cell's

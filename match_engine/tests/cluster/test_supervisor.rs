@@ -16,15 +16,25 @@ fn shifted(port: u16) -> u16 {
         .expect("supervisor test port exceeds 65535")
 }
 
-fn test_addr(base: u16) -> String {
-    format!("127.0.0.1:{}", shifted(base))
+fn free_addrs(count: usize) -> Vec<String> {
+    let listeners: Vec<std::net::TcpListener> = (0..count)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("reserve supervisor port"))
+        .collect();
+    let addrs = listeners
+        .iter()
+        .map(|listener| {
+            listener
+                .local_addr()
+                .expect("supervisor port address")
+                .to_string()
+        })
+        .collect();
+    drop(listeners);
+    addrs
 }
 
 fn free_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve supervisor port");
-    let addr = listener.local_addr().expect("supervisor port address");
-    drop(listener);
-    addr.to_string()
+    free_addrs(1).remove(0)
 }
 
 fn supervisor_logs(dir: &std::path::Path) -> String {
@@ -212,7 +222,7 @@ async fn changing_market_data_restarts_only_the_affected_child() {
     let config = dir.join("processes.json");
     let engine = script(&dir);
     write_processes(&config, &[("alpha", 39191), ("beta", 39192)]);
-    let addr = test_addr(39190);
+    let addr = free_addr();
 
     let mut supervisor = start_supervisor(&dir, &config, &engine, &addr, &[]).await;
     let client = Client::builder()
@@ -227,7 +237,8 @@ async fn changing_market_data_restarts_only_the_affected_child() {
             crate::common::wait_secs(10)
         )
         .await,
-        "children did not start"
+        "children did not start\n{}",
+        supervisor_logs(&dir)
     );
     assert!(
         wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
@@ -424,7 +435,7 @@ async fn wait_for_restart(
 
 #[tokio::test]
 async fn max_processes_rejects_excess_children() {
-    let addr = test_addr(39091);
+    let addr = free_addr();
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");
@@ -476,7 +487,7 @@ async fn max_processes_rejects_excess_children() {
 
 #[tokio::test]
 async fn crashed_child_restarts_with_a_backoff_count() {
-    let addr = test_addr(39092);
+    let addr = free_addr();
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");
@@ -537,8 +548,9 @@ async fn crashed_child_restarts_with_a_backoff_count() {
 
 #[tokio::test]
 async fn startup_stops_orphans_from_a_killed_supervisor() {
-    let first_addr = test_addr(39093);
-    let second_addr = test_addr(39094);
+    let addrs = free_addrs(2);
+    let first_addr = addrs[0].clone();
+    let second_addr = addrs[1].clone();
     let dir = temp_dir();
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("processes.json");

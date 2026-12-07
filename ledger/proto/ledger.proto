@@ -17,6 +17,9 @@ service LedgerApi {
   rpc GetAccount(AccountRequest) returns (AccountResponse);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
+  // Compact non-terminal (or all) order projection for reconciliation. Bodies
+  // are a versioned postcard `Vec<ReconcileOrder>`.
+  rpc ListOrders(ListOrdersRequest) returns (OrdersResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
   rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
   // Wait for a claimable pending outbox record (or the wait deadline) using
@@ -77,6 +80,23 @@ message OrderRequest {
 message OrderResponse {
   // Versioned postcard `Option<OrderView>`; absent when the order is unknown.
   bytes payload = 1;
+}
+
+message ListOrdersRequest {
+  // 0 means every target.
+  uint64 target = 1;
+  bool include_terminal = 2;
+  // 0 uses the server cap (100,000).
+  uint32 limit = 3;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 4;
+}
+
+message OrdersResponse {
+  // Versioned postcard `Vec<ReconcileOrder>`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
 }
 
 message OutboxRequest {

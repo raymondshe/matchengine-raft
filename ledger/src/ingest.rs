@@ -606,7 +606,9 @@ where
         if !self.ledger.owns_lease() {
             // A standby replica waits for the Kubernetes Lease. It must not
             // read pages or submit cursor writes while another worker owns the
-            // target.
+            // target. Sleep here: returning immediately makes `run_until`
+            // busy-spin a core on every standby replica.
+            sleep(Duration::from_millis(self.config.idle_wait_ms.max(50))).await;
             return Ok(IngestReport {
                 fetched: 0,
                 applied: 0,
@@ -1350,7 +1352,9 @@ mod tests {
         let mut ingestor = Ingestor::new(source, sink, IngestConfig::new(1, 7))
             .await
             .unwrap();
+        let started = Instant::now();
         let report = ingestor.run_once().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
         assert_eq!(0, report.fetched);
         assert_eq!(0, report.applied);
         assert_eq!(0, calls.load(Ordering::Acquire));

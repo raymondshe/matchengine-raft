@@ -14,10 +14,16 @@ use clap::Parser;
 use clap::Subcommand;
 use matchengine_ledger::archive::ArchiveReader;
 use matchengine_ledger::client::LedgerClient;
+use matchengine_ledger::reconcile;
+use matchengine_ledger::reconcile::ReconcileReport;
 use matchengine_ledger::types::LedgerCommand;
 use matchengine_ledger::types::asset_id;
 use matchengine_raft::match_result::EventId;
+use matchengine_raft::network::grpc::pb::ReadCommand;
+use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use tonic::transport::Endpoint;
 
 #[derive(Parser, Debug)]
 #[command(about = "Administrative CLI for the Raft-replicated asset ledger")]
@@ -70,6 +76,22 @@ enum Command {
         target: u64,
         #[arg(long, default_value_t = 0)]
         engine_id: u64,
+    },
+    /// Compare one engine target's live orders/stops with the ledger's
+    /// non-terminal intents and holds. Prints a deterministic JSON report and
+    /// exits non-zero when the book is not clean.
+    Reconcile {
+        #[arg(long)]
+        target: u64,
+        /// Engine HTTP API address (`host:port` or an `http://` URI). The
+        /// read uses the engine gRPC port (HTTP port + 1000).
+        #[arg(long)]
+        engine: String,
+        #[arg(long, default_value_t = 1)]
+        engine_id: u64,
+        /// Optional read-your-writes barrier.
+        #[arg(long, default_value_t = 0)]
+        min_seq: u64,
     },
     /// Replay the events_bridge JSONL archive into the ledger from its current
     /// cursor (or an explicit `--after`). Stops on the first rejected page.
@@ -274,6 +296,35 @@ async fn main() -> anyhow::Result<()> {
                 ),
             }
         }
+        Command::Reconcile {
+            target,
+            engine,
+            engine_id: _,
+            min_seq,
+        } => {
+            let (ledger_orders, ledger_seq) = client
+                .list_orders(target, false, 0, min_seq)
+                .await
+                .context("read ledger orders")?;
+            let orders: Vec<Order> = serde_json::from_str(
+                &engine_read(&engine, "orderbook_orders")
+                    .await
+                    .context("read engine orders")?,
+            )
+            .context("decode engine orders")?;
+            let stops: Vec<Order> = serde_json::from_str(
+                &engine_read(&engine, "orderbook_stops")
+                    .await
+                    .context("read engine stops")?,
+            )
+            .context("decode engine stops")?;
+            let report: ReconcileReport =
+                reconcile::reconcile(target, ledger_seq, &orders, &stops, &ledger_orders);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.clean {
+                std::process::exit(1);
+            }
+        }
         Command::Resync {
             archive,
             target,
@@ -329,6 +380,29 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads one engine key over the trusted gRPC API. The CLI may run inside a
+/// ledger pod whose NetworkPolicy admits engine gRPC but not the engine HTTP
+/// port; deriving the gRPC port keeps the reconciliation tool usable there.
+async fn engine_read(engine_http: &str, key: &str) -> anyhow::Result<String> {
+    let grpc = matchengine_raft::network::raft_addr_from_http(engine_http)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let endpoint = Endpoint::from_shared(format!("http://{grpc}"))
+        .context("engine gRPC endpoint")?
+        .timeout(std::time::Duration::from_secs(5))
+        .connect_timeout(std::time::Duration::from_secs(5));
+    let mut client = MatchEngineApiClient::connect(endpoint)
+        .await
+        .context("connect engine gRPC")?;
+    let reply = client
+        .read(ReadCommand {
+            key: key.to_string(),
+            min_applied_index: None,
+        })
+        .await
+        .context("engine read")?;
+    Ok(reply.into_inner().value)
 }
 
 fn parse_event_id(value: &str) -> anyhow::Result<EventId> {

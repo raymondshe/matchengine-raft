@@ -42,6 +42,7 @@ use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
 use crate::types::PendingAmend;
+use crate::types::ReconcileOrder;
 use crate::types::SettlementId;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
@@ -413,6 +414,48 @@ impl LedgerState {
 
     pub fn orders(&self) -> &FxHashMap<OrderId, OrderIntent> {
         &self.orders
+    }
+
+    /// Deterministically ordered compact projection for reconciliation.
+    /// `target == 0` means every target. Terminal intents are excluded unless
+    /// requested; a missing hold is reported as zero remaining.
+    pub fn reconcile_orders(
+        &self,
+        target: TargetId,
+        include_terminal: bool,
+        limit: usize,
+    ) -> Vec<ReconcileOrder> {
+        let mut rows: Vec<ReconcileOrder> = self
+            .orders
+            .values()
+            .filter(|order| target == 0 || order.target == target)
+            .filter(|order| include_terminal || !order.state.is_terminal())
+            .map(|order| ReconcileOrder {
+                id: order.id,
+                target: order.target,
+                user: order.user,
+                side: order.side,
+                price: order.price,
+                volume: order.volume,
+                filled_volume: order.filled_volume,
+                hold_id: order.hold_id,
+                hold_amount: order.hold_amount,
+                hold_remaining: self
+                    .holds
+                    .get(&order.hold_id)
+                    .filter(|hold| hold.order_id == Some(order.id))
+                    .map_or(Fixed::ZERO, |hold| hold.remaining),
+                stop_price: order.engine_order.stop_price,
+                state: order.state,
+                engine_id: order.engine_id,
+                engine_sequence: order.engine_sequence,
+                created_seq: order.created_seq,
+                updated_seq: order.updated_seq,
+            })
+            .collect();
+        rows.sort_unstable_by_key(|order| (order.engine_sequence.unwrap_or(u64::MAX), order.id));
+        rows.truncate(limit.clamp(1, 100_000));
+        rows
     }
 
     pub fn outbox(&self) -> &FxHashMap<(OrderId, OutboxKind), OutboxRecord> {
@@ -3183,6 +3226,34 @@ mod tests {
         assert!(state.outbox_lease(100, OutboxKind::Submit).is_none());
         assert!(state.outbox_lease(101, OutboxKind::Submit).is_some());
         assert_eq!(state.claim_outbox(12, 1_700, 500, 10, &[1]).len(), 1);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn reconcile_projection_carries_holds_and_filters_terminal() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        bind(&mut state, 100, 7, 10);
+        place_buy(&mut state, 101, 901, 7, 100, 1, 100);
+        bind(&mut state, 101, 7, 11);
+        assert!(
+            state
+                .apply(&LedgerCommand::CancelOrder { order_id: 101 })
+                .is_ok()
+        );
+
+        let open = state.reconcile_orders(1, false, 100);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, 100);
+        assert_eq!(open[0].hold_amount, Fixed::from_units(1_000));
+        assert_eq!(open[0].hold_remaining, Fixed::from_units(1_000));
+        assert_eq!(open[0].engine_sequence, Some(10));
+
+        let all = state.reconcile_orders(1, true, 100);
+        assert_eq!(all.len(), 2);
+        assert_eq!(state.reconcile_orders(2, false, 100).len(), 0);
+        assert_eq!(state.reconcile_orders(1, false, 100).len(), 1);
         state.validate().unwrap();
     }
 

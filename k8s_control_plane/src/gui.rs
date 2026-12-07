@@ -71,6 +71,15 @@ mod tests {
     use super::INDEX;
 
     #[test]
+    fn trading_terminal_view_has_a_direct_open_link() {
+        assert!(INDEX.contains("id=\"tradingTerminalOpen\""));
+        assert!(INDEX.contains("function syncTradingTerminalOpen()"));
+        assert!(INDEX.contains("function tradingTerminalFallbackUrl()"));
+        assert!(INDEX.contains("terminal.${host.slice(\"console.\".length)}"));
+        assert!(INDEX.contains("open terminal ↗"));
+    }
+
+    #[test]
     fn index_has_a_nonce_csp_and_no_inline_handlers() {
         let (headers, body) = super::render_index();
         let csp = headers

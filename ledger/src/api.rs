@@ -56,9 +56,11 @@ use pb::ChangeMembershipRequest;
 use pb::CursorRequest;
 use pb::CursorResponse;
 use pb::InitRequest;
+use pb::ListOrdersRequest;
 use pb::Member;
 use pb::OrderRequest;
 use pb::OrderResponse;
+use pb::OrdersResponse;
 use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
@@ -301,6 +303,30 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(128);
         encode_value(&order, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn list_orders(
+        &self,
+        request: Request<ListOrdersRequest>,
+    ) -> Result<Response<OrdersResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let limit = if request.limit == 0 {
+            100_000
+        } else {
+            (request.limit as usize).clamp(1, 100_000)
+        };
+        let orders = self
+            .state_machine
+            .reconcile_orders(request.target, request.include_terminal, limit)
+            .await;
+        let seq = self.state_machine.seq().await;
+        let mut buffer = Vec::with_capacity(orders.len() * 128);
+        encode_value(&orders, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrdersResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn get_cursor(
