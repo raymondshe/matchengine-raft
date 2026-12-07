@@ -79,7 +79,7 @@ orders/s. The #41g applied-sequence watch then cut in-process placement p50/p99
 from ~41-43/47 to ~17-22/23-27 ms, and the fill p99 from ~62-72 to
 ~42-46 ms (`docs/LEDGER_PIPELINE_LATENCY.md`). Execution batches a claimed page into one engine `Batch` and one ledger
 `Batch`; the lab drain measured ~142 orders/s at `--batch-max 1` and ~3,300-3,700/s at 128 (#41b).
-Batch apply still clones the full state for atomicity (#41a). The
+Batch apply journals only the touched entries and rolls them back on failure (#41a). The
 current state machine is still in-memory with full-state snapshots; #43 tracks the durable
 storage/partitioning work needed for large user and asset counts. Not yet implemented: a separate
 clearing policy service, PostgreSQL
@@ -155,7 +155,7 @@ largest item and only partly reproducible on one host.
 | 4 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (code slices done; live matrix pending) | yes | Ingestor initial-`EventsStatus` backoff and the `SymbolShard.spec.httpWrites` guard are landed and tested. Remaining: run the full three-voter leader-kill matrix on ledger `arm64-v44`/BFF `arm64-v37` and record evidence. |
 | 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA/chaos drill done) | partial | Leader-aware `PerpLedgerClient` (redirect hints, member fallback, read-your-writes `min_seq`), the 3-voter leader-kill test and the cross-cell router leader-kill test are landed. Remaining: user-range shard routing, per-cell liquidation/read budgets, deeper scale/chaos and compliance. |
 | 6 | #46m | #46 | P1 | Perp/Perf | Dispatcher latency: batch reads, parallelize targets | open (measured) | yes | `prepare` awaits one `GetOrder` per record and target groups dispatch sequentially. Add a batch intent read and bounded-concurrent target groups; done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others. |
-| 7 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; #43a/#41e (History) have bounded the retained state, so this is the next large-state slice. |
+| 7 | #45d | #45 | P1 | Ops | Ledger backup/verify/restore drill | open | yes | Snapshot/VG export, checksum, restore into a scratch cell and compare accounts/orders/cursors. Done when a restore matches the source state hash. |
 | 8 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
 | 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
 | 10 | #7c | #7 | P1 | Security | Namespace/RBAC/default-deny matrix | open | yes | Finish the default-deny matrix so an unlisted namespace cannot reach the services; pair with #7b. |
@@ -303,10 +303,9 @@ remains lab-limited.
 - **#18d (open)** — Multi-host, TLS/auth capacity run. Done when one run covers multiple hosts with authentication enabled.
 
 **#41 — ledger performance (P2)**
-- **#41a (open, measured)** — Copy-on-write overlay for `SettleBatch`/`ApplyEngineEvents`. Batch apply clones the full state per page, so a 445k-order/363k-outbox state allocates ~1 GB per engine event page, pins both CPU workers and the apply lock, and starves the status listener. A reset (fresh cell) was the only cleanup after the 2026-12-04 burst. Done when batch apply no longer clones the full state and a large-state soak keeps apply lock hold time bounded.
 - **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
 - **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`; run it on a fresh cell (or after #41a) so the per-page state clone does not dominate the result.
-- Completed #41b/#41e/#41f/#41g are in History.
+- Completed #41a/#41b/#41e/#41f/#41g are in History.
 
 **#7 — supply-chain and namespace hardening (P1)**
 - **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
@@ -402,6 +401,15 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   100k drill accepts 50,000 mixed auction decisions plus 50,000 ADL orders in ~0.24-0.29 s
   (p99 ~12-18 µs), or 100,000 all-long decisions with no counterparties in ~0.25 s (p99 ~6 µs); `PERP_SLO_CHECK=1 cargo bench
   --bench positions -- --check` enforces p99 ≤ 50 µs and drain ≤ 2 s.
+
+- **2026-12-08 — journaled batch apply removes the full-state clone (#41a).**
+  `SettleBatch` and `ApplyEngineEvents` now apply in place with an undo journal of touched
+  accounts, holds, orders, outbox records/leases, sequence bindings, terminal-index keys and
+  seen-fill entries. Terminal/outbox pruning is deferred to commit, so a failed page rolls back
+  every mutation without restoring arbitrary pruned history. A rollback test covers a terminal
+  fill followed by an invalid event and asserts the canonical state and apply journal are clean;
+  the new `apply_batch` bench at 445,002 orders/outbox allocates 15/12 allocations and 7.4/6.1 KiB
+  for one `ApplyEngineEvents`/`SettleBatch` fill (~0.77-0.79 ms), replacing the ~1 GB clone.
 
 - **2026-12-07 — per-user read path and BFF poll coalescing (#46l).**
   Added derived newest-first `(created_seq, id)` conditional and `(created_ms, id)` transfer

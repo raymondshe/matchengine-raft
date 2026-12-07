@@ -82,3 +82,24 @@ workload.
   sleeps `idle_wait_ms` after an empty page: the source's wait (long-poll,
   persistent stream, or HTTP) is the pacing, so a freshly committed event is
   not delayed by a second idle interval.
+
+## Batch apply
+
+`ApplyEngineEvents` and `SettleBatch` previously cloned the complete `LedgerState` so a failed page
+could not leave earlier fills applied. On a 445k-order/445k-outbox cell that clone allocated roughly
+1 GB and held the apply lock while it copied.
+
+The batch path now applies in place with an undo journal of the touched accounts, holds, orders,
+outbox records/leases, sequence bindings, terminal-index keys and seen fills. Terminal-order and
+done-outbox pruning is deferred to commit, so rollback never has to reconstruct arbitrary pruned
+history. A failed page restores the journal; a successful page prunes once.
+
+Measured on the development host with `LEDGER_BENCH_ORDERS=445000 cargo bench --bench apply_batch`:
+
+| Path | Time | Allocations | Bytes |
+|---|---:|---:|---:|
+| `ApplyEngineEvents`, one fill | ~0.79 ms | 15 | 7.4 KiB |
+| `SettleBatch`, one fill | ~0.77 ms | 12 | 6.1 KiB |
+
+`cargo bench --bench apply_batch -- --check` enforces ≤100 allocations and ≤1 MiB at the default
+200k-order fixture, which would fail if the full-state clone returned.

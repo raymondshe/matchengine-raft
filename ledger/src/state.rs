@@ -330,6 +330,103 @@ pub struct LedgerState {
     /// Highest terminal `updated_seq` pruned by the cap. Persisted in v7.
     terminal_watermark: u64,
     seq: u64,
+    /// Active batch undo log. Only `SettleBatch`/`ApplyEngineEvents` set it;
+    /// touched entries are copied here instead of cloning the whole state.
+    journal: Option<BatchJournal>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BatchJournal {
+    accounts: FxHashMap<AccountKey, Option<Fixed>>,
+    holds: FxHashMap<HoldId, Option<Hold>>,
+    orders: FxHashMap<OrderId, Option<OrderIntent>>,
+    outbox: FxHashMap<(OrderId, OutboxKind), Option<OutboxRecord>>,
+    outbox_leases: FxHashMap<(OrderId, OutboxKind), Option<OutboxLease>>,
+    sequence_orders: FxHashMap<(TargetId, u64), Option<OrderId>>,
+    terminal_orders: FxHashMap<(u64, OrderId), bool>,
+    seen_fills: FxHashMap<FillKey, Option<u64>>,
+}
+
+impl BatchJournal {
+    fn restore(self, state: &mut LedgerState) {
+        for (key, value) in self.accounts {
+            match value {
+                Some(value) => {
+                    state.accounts.insert(key, value);
+                }
+                None => {
+                    state.accounts.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.holds {
+            match value {
+                Some(value) => {
+                    state.holds.insert(key, value);
+                }
+                None => {
+                    state.holds.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.orders {
+            match value {
+                Some(value) => {
+                    state.orders.insert(key, value);
+                }
+                None => {
+                    state.orders.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.outbox {
+            match value {
+                Some(value) => {
+                    state.outbox.insert(key, value);
+                }
+                None => {
+                    state.outbox.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.outbox_leases {
+            match value {
+                Some(value) => {
+                    state.outbox_leases.insert(key, value);
+                }
+                None => {
+                    state.outbox_leases.remove(&key);
+                }
+            }
+        }
+        for (key, value) in self.sequence_orders {
+            match value {
+                Some(value) => {
+                    state.sequence_orders.insert(key, value);
+                }
+                None => {
+                    state.sequence_orders.remove(&key);
+                }
+            }
+        }
+        for (key, present) in self.terminal_orders {
+            if present {
+                state.terminal_orders.insert(key);
+            } else {
+                state.terminal_orders.remove(&key);
+            }
+        }
+        for (key, value) in self.seen_fills {
+            match value {
+                Some(value) => {
+                    state.seen_fills.insert(key, value);
+                }
+                None => {
+                    state.seen_fills.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 /// A short advisory claim held by one dispatcher. The lease is replicated and
@@ -372,6 +469,71 @@ pub struct LedgerStats {
 }
 
 impl LedgerState {
+    fn begin_batch_undo(&mut self) {
+        debug_assert!(self.journal.is_none(), "nested batch undo");
+        self.journal = Some(BatchJournal::default());
+    }
+
+    fn commit_batch_undo(&mut self) {
+        self.journal = None;
+    }
+
+    fn rollback_batch_undo(&mut self) {
+        if let Some(journal) = self.journal.take() {
+            journal.restore(self);
+        }
+    }
+
+    fn journal_account(&mut self, key: AccountKey) {
+        let previous = self.accounts.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.accounts.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_hold(&mut self, key: HoldId) {
+        let previous = self.holds.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.holds.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_order(&mut self, key: OrderId) {
+        let previous = self.orders.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.orders.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_outbox(&mut self, key: (OrderId, OutboxKind)) {
+        let previous = self.outbox.get(&key).copied();
+        let lease = self.outbox_leases.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.outbox.entry(key).or_insert(previous);
+            journal.outbox_leases.entry(key).or_insert(lease);
+        }
+    }
+
+    fn journal_sequence(&mut self, key: (TargetId, u64)) {
+        let previous = self.sequence_orders.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.sequence_orders.entry(key).or_insert(previous);
+        }
+    }
+
+    fn journal_terminal(&mut self, key: (u64, OrderId)) {
+        let present = self.terminal_orders.contains(&key);
+        if let Some(journal) = self.journal.as_mut() {
+            journal.terminal_orders.entry(key).or_insert(present);
+        }
+    }
+
+    fn journal_seen_fill(&mut self, key: FillKey) {
+        let previous = self.seen_fills.get(&key).copied();
+        if let Some(journal) = self.journal.as_mut() {
+            journal.seen_fills.entry(key).or_insert(previous);
+        }
+    }
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -1227,6 +1389,15 @@ impl LedgerState {
         let previous_sequence = order.engine_sequence;
         let previous_updated_seq = order.updated_seq;
         let was_terminal = order.state.is_terminal();
+        self.journal_order(order_id);
+        self.journal_sequence((target, engine_sequence));
+        if let Some(previous) = previous_sequence {
+            self.journal_sequence((target, previous));
+        }
+        if was_terminal {
+            self.journal_terminal((previous_updated_seq, order_id));
+            self.journal_terminal((seq, order_id));
+        }
         {
             let Some(order) = self.orders.get_mut(&order_id) else {
                 return Err(LedgerErrorCode::OrderNotFound);
@@ -1436,6 +1607,7 @@ impl LedgerState {
             .orders
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
+        self.journal_order(order_id);
         let Some(pending) = order.pending_amend else {
             // The ingestor and the dispatcher can both confirm the same amend
             // (or the ingestor may confirm before a delayed dispatcher retry).
@@ -1470,6 +1642,7 @@ impl LedgerState {
             .get(&order_id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
         let pending = order.pending_amend.ok_or(LedgerErrorCode::NoPendingAmend)?;
+        self.journal_order(order_id);
         if pending.delta_hold > Fixed::ZERO {
             self.release_hold_amount(order.hold_id, pending.delta_hold)?;
         }
@@ -1734,6 +1907,7 @@ impl LedgerState {
             seq,
         )?;
 
+        self.journal_seen_fill(event);
         self.seen_fills.insert(event, payload_hash);
         let taker = *self
             .orders
@@ -1769,31 +1943,44 @@ impl LedgerState {
             });
         }
 
-        // The first batch implementation deliberately stages a clone so a
-        // later failure cannot leave earlier fills posted. A copy-on-write
-        // overlay is the performance follow-up.
-        let mut staged = self.clone();
-        for fill in fills {
-            staged.settle_fill(
-                fill.event,
-                fill.taker_order,
-                fill.maker_order,
-                fill.price,
-                fill.volume,
-                fill.notional,
-                fill.taker_fee,
-                fill.taker_fee_asset,
-                fill.maker_fee,
-                fill.maker_fee_asset,
-                seq,
-            )?;
+        // Apply in place with an undo journal of touched entries. This keeps
+        // atomicity without cloning the order/outbox maps (the old path
+        // allocated ~1 GB per page on a 445k-order cell).
+        self.begin_batch_undo();
+        let result = (|| {
+            for fill in fills {
+                self.settle_fill(
+                    fill.event,
+                    fill.taker_order,
+                    fill.maker_order,
+                    fill.price,
+                    fill.volume,
+                    fill.notional,
+                    fill.taker_fee,
+                    fill.taker_fee_asset,
+                    fill.maker_fee,
+                    fill.maker_fee_asset,
+                    seq,
+                )?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.commit_batch_undo();
+                self.seen_settlements.insert(settlement_id, payload_hash);
+                self.prune_terminal_orders();
+                self.prune_done_outbox();
+                Ok(LedgerOutcome::BatchSettled {
+                    settlement_id,
+                    applied: fills.len() as u32,
+                })
+            }
+            Err(error) => {
+                self.rollback_batch_undo();
+                Err(error)
+            }
         }
-        staged.seen_settlements.insert(settlement_id, payload_hash);
-        *self = staged;
-        Ok(LedgerOutcome::BatchSettled {
-            settlement_id,
-            applied: fills.len() as u32,
-        })
     }
 
     fn apply_engine_events(
@@ -1811,39 +1998,51 @@ impl LedgerState {
         }
         let cursor_key = (target, engine_id);
         let previous_cursor = self.engine_cursors.get(&cursor_key).copied();
-        let mut staged = self.clone();
-        let mut applied = 0u32;
-        let mut skipped = 0u32;
-        let mut cursor = previous_cursor;
-        let mut last_in_batch = None;
-        for event in events {
-            if let Some(last) = last_in_batch
-                && event.event_id <= last
-            {
-                return Err(LedgerErrorCode::EventOutOfOrder);
+        self.begin_batch_undo();
+        let result = (|| {
+            let mut applied = 0u32;
+            let mut skipped = 0u32;
+            let mut cursor = previous_cursor;
+            let mut last_in_batch = None;
+            for event in events {
+                if let Some(last) = last_in_batch
+                    && event.event_id <= last
+                {
+                    return Err(LedgerErrorCode::EventOutOfOrder);
+                }
+                if let Some(last) = cursor
+                    && event.event_id <= last
+                {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                self.apply_engine_event(target, engine_id, event, seq)?;
+                applied = applied.saturating_add(1);
+                cursor = Some(event.event_id);
+                last_in_batch = Some(event.event_id);
             }
-            if let Some(last) = cursor
-                && event.event_id <= last
-            {
-                skipped = skipped.saturating_add(1);
-                continue;
-            }
-            staged.apply_engine_event(target, engine_id, event, seq)?;
-            applied = applied.saturating_add(1);
-            cursor = Some(event.event_id);
-            last_in_batch = Some(event.event_id);
-        }
-        if applied > 0 {
             let cursor = cursor.ok_or(LedgerErrorCode::EventOutOfOrder)?;
-            staged.engine_cursors.insert(cursor_key, cursor);
+            Ok((applied, skipped, cursor))
+        })();
+        match result {
+            Ok((applied, skipped, cursor)) => {
+                self.commit_batch_undo();
+                if applied > 0 {
+                    self.engine_cursors.insert(cursor_key, cursor);
+                }
+                self.prune_terminal_orders();
+                self.prune_done_outbox();
+                Ok(LedgerOutcome::Ingested {
+                    applied,
+                    skipped,
+                    cursor,
+                })
+            }
+            Err(error) => {
+                self.rollback_batch_undo();
+                Err(error)
+            }
         }
-        let cursor = cursor.ok_or(LedgerErrorCode::EventOutOfOrder)?;
-        *self = staged;
-        Ok(LedgerOutcome::Ingested {
-            applied,
-            skipped,
-            cursor,
-        })
     }
 
     fn apply_engine_event(
@@ -1902,11 +2101,12 @@ impl LedgerState {
                     .get(&order_id)
                     .map(|order| order.state)
                     .ok_or(LedgerErrorCode::OrderNotFound)?;
-                if (state == OrderState::PendingSubmit || state == OrderState::Unknown)
-                    && let Some(order) = self.orders.get_mut(&order_id)
-                {
-                    order.state = OrderState::Open;
-                    order.updated_seq = seq;
+                if state == OrderState::PendingSubmit || state == OrderState::Unknown {
+                    self.journal_order(order_id);
+                    if let Some(order) = self.orders.get_mut(&order_id) {
+                        order.state = OrderState::Open;
+                        order.updated_seq = seq;
+                    }
                 }
             }
             EngineEventKind::Cancelled => {
@@ -1959,6 +2159,7 @@ impl LedgerState {
                     // The order was already live, so this rejection belongs
                     // to a refused cancel or amend: the order stays open.
                     if order.cancel_pending {
+                        self.journal_order(order_id);
                         if let Some(current) = self.orders.get_mut(&order_id) {
                             current.cancel_pending = false;
                             current.updated_seq = seq;
@@ -2039,6 +2240,7 @@ impl LedgerState {
         seq: u64,
     ) -> Result<(), LedgerErrorCode> {
         let terminal = state.is_terminal();
+        self.journal_order(order.id);
         {
             let Some(current) = self.orders.get_mut(&order.id) else {
                 return Err(LedgerErrorCode::OrderNotFound);
@@ -2089,12 +2291,14 @@ impl LedgerState {
             .get(&order.hold_id)
             .copied()
             .ok_or(LedgerErrorCode::HoldNotFound)?;
-        let current = self
+        let current = *self
             .orders
             .get(&order.id)
             .ok_or(LedgerErrorCode::OrderNotFound)?;
         let remaining = add_fixed(hold.remaining, shortfall)?;
         let hold_amount = add_fixed(current.hold_amount, shortfall)?;
+        self.journal_hold(order.hold_id);
+        self.journal_order(order.id);
         self.post(
             AccountOwner::User(order.user),
             asset,
@@ -2128,6 +2332,7 @@ impl LedgerState {
             .get(&hold_id)
             .copied()
             .ok_or(LedgerErrorCode::HoldNotFound)?;
+        self.journal_hold(hold_id);
         let remaining = sub_fixed(hold.remaining, amount)?;
         if remaining < Fixed::ZERO {
             return Err(LedgerErrorCode::InsufficientHold);
@@ -2156,6 +2361,7 @@ impl LedgerState {
             }
             return Err(LedgerErrorCode::OrderTerminal);
         }
+        self.journal_order(order_id);
         self.release_order_hold(order.hold_id)?;
         let Some(order) = self.orders.get_mut(&order_id) else {
             return Err(LedgerErrorCode::OrderNotFound);
@@ -2182,8 +2388,11 @@ impl LedgerState {
         if !order.state.is_terminal() {
             return;
         }
+        self.journal_terminal((order.updated_seq, order.id));
         self.terminal_orders.insert((order.updated_seq, order.id));
-        if self.terminal_orders.len() > MAX_TERMINAL_ORDERS + TERMINAL_PRUNE_SLACK {
+        if self.journal.is_none()
+            && self.terminal_orders.len() > MAX_TERMINAL_ORDERS + TERMINAL_PRUNE_SLACK
+        {
             self.prune_terminal_orders();
         }
     }
@@ -2228,9 +2437,11 @@ impl LedgerState {
     }
 
     fn release_order_hold(&mut self, hold_id: HoldId) -> Result<(), LedgerErrorCode> {
-        let Some(hold) = self.holds.remove(&hold_id) else {
+        let Some(hold) = self.holds.get(&hold_id).copied() else {
             return Ok(());
         };
+        self.journal_hold(hold_id);
+        self.holds.remove(&hold_id);
         if hold.remaining > Fixed::ZERO {
             self.post(
                 AccountOwner::User(hold.user),
@@ -2259,6 +2470,7 @@ impl LedgerState {
             .get(&hold_id)
             .copied()
             .ok_or(LedgerErrorCode::HoldNotFound)?;
+        self.journal_hold(hold_id);
         if hold.remaining < amount {
             return Err(LedgerErrorCode::InsufficientHold);
         }
@@ -2287,13 +2499,14 @@ impl LedgerState {
     }
 
     fn mark_outbox(&mut self, order_id: OrderId, kind: OutboxKind, state: OutboxState) {
+        self.journal_outbox((order_id, kind));
         if let Some(record) = self.outbox.get_mut(&(order_id, kind)) {
             record.state = state;
         }
         if state != OutboxState::Pending {
             self.outbox_leases.remove(&(order_id, kind));
         }
-        if state == OutboxState::Done {
+        if state == OutboxState::Done && self.journal.is_none() {
             self.prune_done_outbox();
         }
     }
@@ -2469,6 +2682,7 @@ impl LedgerState {
             asset,
             bucket,
         };
+        self.journal_account(key);
         let current = self.accounts.get(&key).copied().unwrap_or(Fixed::ZERO);
         let raw = current
             .raw()
@@ -2740,6 +2954,7 @@ impl LedgerState {
             terminal_orders: std::collections::BTreeSet::new(),
             terminal_watermark: canonical.terminal_watermark,
             seq: canonical.seq,
+            journal: None,
         };
         state.accounts.extend(canonical.accounts);
         state.holds.extend(canonical.holds);
@@ -4320,6 +4535,44 @@ mod tests {
     }
 
     #[test]
+    fn engine_event_batch_rolls_back_every_touched_entry() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        deposit(&mut state, 8, BASE, 10, 2);
+        place_buy(&mut state, 100, 900, 7, 100, 10, 1_000);
+        place_sell(&mut state, 200, 901, 8, 100, 10);
+        bind(&mut state, 100, 7, 10);
+        bind(&mut state, 200, 7, 20);
+        let before_seq = state.seq;
+        let before_hash = state.state_hash().unwrap();
+
+        let good = engine_fill(1, 0, 10, 20, 100, 4, 0, 0);
+        let bad = engine_fill(2, 0, 999, 998, 100, 1, 0, 0);
+        let response = apply_events(&mut state, vec![good, bad]);
+        assert_eq!(
+            response.outcome,
+            LedgerOutcome::Rejected {
+                code: LedgerErrorCode::UnknownSequence
+            }
+        );
+        assert_eq!(state.seq, before_seq + 1);
+        let after_seq = state.seq;
+        state.seq = before_seq;
+        assert_eq!(before_hash, state.state_hash().unwrap());
+        state.seq = after_seq;
+        assert!(state.journal.is_none(), "rollback must clear the undo log");
+        state.validate().unwrap();
+
+        let response = apply_events(&mut state, vec![engine_fill(1, 0, 10, 20, 100, 4, 0, 0)]);
+        assert!(matches!(
+            response.outcome,
+            LedgerOutcome::Ingested { applied: 1, .. }
+        ));
+        assert!(state.journal.is_none(), "commit must clear the undo log");
+        state.validate().unwrap();
+    }
+
+    #[test]
     fn rejected_cancel_keeps_the_order_open_and_clears_the_outbox() {
         let mut state = LedgerState::default();
         deposit(&mut state, 7, QUOTE, 10_000, 1);
@@ -4678,6 +4931,7 @@ mod tests {
         assert_eq!(state.order(100).unwrap().state, OrderState::Filled);
         assert_eq!(state.order(200).unwrap().state, OrderState::Filled);
         assert_eq!(state.available(7, BASE), Fixed::from_units(10));
+        assert!(state.journal.is_none());
         state.validate().unwrap();
 
         let replay = state.apply(&batch);
@@ -4718,8 +4972,8 @@ mod tests {
             taker_order: 100,
             maker_order: 200,
             price: Fixed::from_units(100),
-            volume: Fixed::from_units(1),
-            notional: Fixed::from_units(100),
+            volume: Fixed::from_units(10),
+            notional: Fixed::from_units(1_000),
             taker_fee: Fixed::ZERO,
             taker_fee_asset: QUOTE,
             maker_fee: Fixed::ZERO,
@@ -4742,8 +4996,11 @@ mod tests {
             }
         );
         assert_eq!(state.order(100).unwrap().filled_volume, Fixed::ZERO);
+        assert_eq!(state.order(100).unwrap().state, OrderState::Open);
+        assert_eq!(state.order(200).unwrap().state, OrderState::Open);
         assert_eq!(state.held(7, QUOTE), Fixed::from_units(1_000));
         assert!(!state.seen_settlements.contains_key(&56));
+        assert!(state.journal.is_none());
         state.validate().unwrap();
     }
 

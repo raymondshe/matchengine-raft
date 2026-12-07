@@ -251,9 +251,9 @@ throughput path.
   ~2.13 on average.
 - C=32 improves **+36% RPS** and **-29% p99** even on a larger ledger state.
 - C=8 is lower than the earlier baseline. The ledger state grew from ~15k to
-  ~28k retained orders between the two runs; `ApplyEngineEvents` still clones the
-  state per page, which hurts the single-order path at this size. The batch path
-  below avoids most of that sensitivity.
+  ~28k retained orders between the two runs. `ApplyEngineEvents` now journals only the
+  touched entries instead of cloning the state per page, so this size sensitivity should
+  shrink; the batch path below remains the throughput path.
 
 **Batch entry (`POST /demo/api/orders/batch`, 64 resting limits per batch):**
 
@@ -569,8 +569,9 @@ the BFF's per-order `symbol_config` read and the ledger submit RPC.
 - **Terminal-order retention.** The v7 snapshot migration caps terminal orders at 100,000 and
   prunes their client/sequence/outbox bindings; #41e adds the bulk `prune-quarantined` console
   action for unbound Submit quarantines (releases their holds, then the terminal cap prunes them).
-  Bound quarantines still need per-order rebind/cancel. `ApplyEngineEvents` still clones the ledger
-  state for page atomicity; the outbox cap and terminal/quarantine pruning reduce that state.
+  Bound quarantines still need per-order rebind/cancel. `ApplyEngineEvents` now uses the touched-
+  entry undo journal for page atomicity; the outbox cap and terminal/quarantine pruning keep the
+  journal and snapshot footprint bounded.
 - **Batch cancel.** Cleanup still uses one cancel per order; a batched cancel
   would complete the symmetric batch lifecycle.
 - **Fsync mode.** `--wal-sync=false` is available but remains an explicit

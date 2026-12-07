@@ -27,8 +27,12 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
 
 - The ledger service is `ledger/` (OpenRaft 0.10; one-node recovery, three-voter failover and
   snapshot-install tests, the order-intent/outbox lifecycle, and engine event ingestion/settlement):
-  `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
-  `cargo bench --bench wire` run from that directory. It pins
+  `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`,
+  `cargo bench --bench wire` and `cargo bench --bench apply_batch` run from that directory.
+  `SettleBatch`/`ApplyEngineEvents` apply in place with an undo journal of touched entries
+  (accounts, holds, orders, outbox records/leases, sequence bindings, terminal keys and seen
+  fills); terminal/outbox pruning is deferred to commit, so `apply_batch` at 445k orders reports
+  ~0.8 ms and 12-15 allocations per fill instead of a full-state clone. It pins
   `openraft`/`openraft-rt`/`openraft-rt-tokio`/`openraft-legacy` to `=0.10.2`. The wire envelope
   is 6 and snapshots are 7 (v6/v5/v4 snapshots still load); the new
   `QuarantineOutbox`/`SetTargetStatus`/`ClaimOutbox`/`Batch` commands and the `OutboxClaimed`

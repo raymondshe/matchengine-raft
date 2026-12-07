@@ -131,8 +131,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
   retry loop or a close-only gate.
 - **Idempotent.** Replaying a page after a crash is a no-op for every already-applied event; the
   ledger returns `applied`/`skipped` counters and the cursor.
-- **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` stage a clone so a later failure cannot
-  leave earlier postings applied. The copy-on-write overlay is the performance follow-up.
+- **Atomic batches.** `ApplyEngineEvents` and `SettleBatch` apply in place with a journal of the
+  touched accounts, holds, orders, outbox records/leases, sequence bindings, terminal keys and
+  seen fills. A later failure rolls the journal back; terminal/outbox pruning waits for commit,
+  so rollback never has to reconstruct arbitrary pruned history.
 - **Lifecycle vs fills.** A `Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired` or `Amended`
   event for an order the ledger has not bound is ignored because it carries no ledger postings (the
   dispatcher/outbox owns a matching intent). A fill for an unknown sequence still blocks; it is
@@ -143,6 +145,10 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - `LedgerTypeConfig` for OpenRaft 0.10.
 - Fixed-width command/response fields; the command enum is `Clone` rather than `Copy` because
   `SettleBatch` and `ApplyEngineEvents` carry one `Vec` for an atomic batch.
+- In-place atomic batch apply: touched accounts, holds, orders, outbox records/leases, sequence
+  bindings, terminal keys and seen fills are journaled and rolled back on failure; terminal/outbox
+  pruning is deferred to commit. `cargo bench --bench apply_batch` reports the large-state path
+  (445k orders: one fill ~0.8 ms, 12-15 allocations, ~6-7 KiB).
 - Double-entry `LedgerState`: deposits, withdrawals, reserves, releases, transfers and order
   intents with holds and an in-ledger outbox.
 - `FxHashMap` hot apply; canonical sorted snapshot/state-hash representation.
@@ -279,6 +285,7 @@ From this directory:
 ```shell
 cargo test
 cargo bench --bench wire
+cargo bench --bench apply_batch -- --check
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 

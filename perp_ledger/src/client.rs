@@ -257,27 +257,39 @@ impl PerpLedgerClient {
         }
 
         let mut last_error = None;
-        for _ in 0..self.members.len() {
-            let client = self.next_seed();
-            match call(client).await {
-                Ok(value) => return Ok(value),
-                Err(status) => {
-                    if Self::is_not_leader(&status) {
-                        let leader = self.redirect_leader(status).await?;
-                        return call(leader).await.map_err(ClientError::Status);
-                    }
-                    if status.code() == Code::FailedPrecondition {
-                        // A follower can briefly report "not leader" before it
-                        // has observed the new leader. Try the next member.
+        for pass in 0..5u32 {
+            last_error = None;
+            for _ in 0..self.members.len() {
+                let client = self.next_seed();
+                match call(client).await {
+                    Ok(value) => return Ok(value),
+                    Err(status) => {
+                        if Self::is_not_leader(&status) {
+                            let leader = self.redirect_leader(status).await?;
+                            return call(leader).await.map_err(ClientError::Status);
+                        }
+                        if status.code() == Code::FailedPrecondition {
+                            // A follower can briefly report "not leader" before
+                            // it has observed the new leader. Try the next
+                            // member, then retry the set after a short backoff.
+                            last_error = Some(ClientError::Status(status));
+                            continue;
+                        }
+                        if !Self::is_transport(&status) {
+                            return Err(ClientError::Status(status));
+                        }
                         last_error = Some(ClientError::Status(status));
-                        continue;
                     }
-                    if !Self::is_transport(&status) {
-                        return Err(ClientError::Status(status));
-                    }
-                    last_error = Some(ClientError::Status(status));
                 }
             }
+            if let Some(ClientError::Status(status)) = &last_error
+                && status.code() == Code::FailedPrecondition
+                && pass < 4
+            {
+                tokio::time::sleep(Duration::from_millis(25 * u64::from(pass + 1))).await;
+                continue;
+            }
+            break;
         }
         Err(last_error.unwrap_or_else(|| {
             ClientError::Transport("perp ledger member set is empty".to_string())
