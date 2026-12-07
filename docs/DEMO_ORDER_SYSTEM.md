@@ -72,7 +72,9 @@ a target starts at the engine tail (`scripts/cancel-engine-orders.py`). The
 `perpInstrument`/`perpTarget`, default 1). One BFF process can carry both target kinds at the same
 time. A perpetual target without `perpLedgerAddr` remains the legacy synthetic demo overlay; with it,
 the BFF reserves isolated perp margin through `PlacePerpIntent`, returns a durable pending intent,
-and exposes the perp account/positions/mark through `/demo/api/state` and `/demo/api/assets`.
+and exposes the perp account/positions/mark, conditionals and bridge transfers through
+`/demo/api/state` and `/demo/api/assets`. One cached `GetUserState` ledger read backs all of them,
+so the terminal's 1 Hz poll no longer fetches positions, conditionals and transfers separately.
 `perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered fills, so positions
 update in the running vertical slice. `orderEntry: "inline"` remains the controlled migration
 fallback that performs the BFF engine write.

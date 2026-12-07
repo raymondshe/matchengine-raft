@@ -15,6 +15,7 @@ mod test_fee_assets;
 mod test_fees;
 mod test_grpc_app;
 mod test_health;
+mod test_http_writes;
 mod test_late_join;
 mod test_leadership;
 mod test_log_reversion;

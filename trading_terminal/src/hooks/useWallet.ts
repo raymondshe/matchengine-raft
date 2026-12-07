@@ -107,11 +107,9 @@ export function useWallet(
       let nextPositions: DeskPerpPosition[] = [];
       let nextState: DeskState | null = null;
       if (perpTarget) {
-        [nextTransfers, nextPositions, nextState] = await Promise.all([
-          desk.getWalletTransfers(perpTarget.id, userId, 64).catch(() => []),
-          desk.getPerpPositions(perpTarget.id, userId).catch(() => []),
-          desk.getState(perpTarget.id, 1, userId).catch(() => null),
-        ]);
+        nextState = await desk.getState(perpTarget.id, 1, userId).catch(() => null);
+        nextTransfers = nextState?.perp?.transfers?.slice(0, 64) ?? [];
+        nextPositions = nextState?.perp?.positions ?? [];
       }
       if (run !== generation.current) return;
       const nextAssets: Record<string, DeskAssets | null> = {};

@@ -408,6 +408,23 @@ fn main() {
         view.len()
     );
 
+    // The BFF poll unit: account, positions, conditionals, transfers and risk
+    // under one state lock. 100 pollers model the terminal fan-out; warm the
+    // first allocation before reporting the steady-state read.
+    let _ = state.user_state_view(3, QUOTE, INSTRUMENT, 64, 64);
+    let (user_state_time, user_state) =
+        best_of(5, || state.user_state_view(3, QUOTE, INSTRUMENT, 64, 64));
+    println!(
+        "user_state_view(one user, {} positions): {user_state_time:?}",
+        user_state.positions.len()
+    );
+    let (pollers_time, _) = best_of(1, || {
+        for user in 3..103 {
+            let _ = state.user_state_view(user, QUOTE, INSTRUMENT, 8, 8);
+        }
+    });
+    println!("100 sequential user_state polls: {pollers_time:?}");
+
     let mut funded = state;
     let _ = funded.apply(&PerpCommand::BeginFundingSweep {
         instrument: INSTRUMENT,

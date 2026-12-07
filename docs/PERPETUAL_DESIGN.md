@@ -837,7 +837,10 @@ fetch budget.
   streams are self-routing. That is an engine wire/snapshot change and must be decided explicitly.
 
 **D21** records the router vs engine-tag choice, the cross-cell clearing protocol and the one-cell
-fallback.
+fallback. Implemented evidence: `tests/perp_router.rs` splits a cross-cell fill into two
+idempotent postings and checks the duplicate/unbound gates; `tests/perp_router_ha.rs` kills a
+three-voter taker cell's leader after the bind and proves the router follows the new leader for two
+consecutive cross-cell fills.
 
 ### 6.5.3 Position ownership boundary (why positions are not a separate service)
 

@@ -1369,6 +1369,24 @@ pub struct PositionView {
     pub mark: Option<MarkPoint>,
 }
 
+/// One coherent per-user read: collateral, positions, conditionals, bridge
+/// history and the instrument risk snapshot. The BFF uses this as its 1 Hz
+/// poll unit so a user request does not fan out into separate ledger RPCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserStateView {
+    pub user: UserId,
+    pub asset: AssetId,
+    pub instrument: InstrumentId,
+    pub account: AccountView,
+    pub positions: Vec<PositionView>,
+    pub conditionals: Vec<ConditionalOrderView>,
+    pub transfers: Vec<BridgeTransferView>,
+    pub mark: Option<MarkPoint>,
+    pub instrument_risk: Option<InstrumentRiskView>,
+    pub account_risk: Option<PositionRisk>,
+    pub seq: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerpStats {
     pub accounts: u64,

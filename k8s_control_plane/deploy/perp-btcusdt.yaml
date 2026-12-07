@@ -42,6 +42,7 @@ spec:
   class: Dedicated
   image: matchengine-raft:k8s-nats-arm64-v12
   replicas: 3
+  httpWrites: false
   defaultProcessResources:
     requests:
       cpu: 50m

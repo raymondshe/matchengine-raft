@@ -1636,7 +1636,7 @@ curl -s -X POST http://console.match-eu-1.example/api/v1/order-systems   -H 'con
     "name": "orders",
     "spec": {
       "cell": "eu-1",
-      "image": "matchengine-order-system:arm64-v2",
+      "image": "matchengine-order-system:arm64-v37",
       "replicas": 1,
       "autoscaling": {"minReplicas": 1, "maxReplicas": 2, "targetCpuUtilization": 70},
       "port": 24300,
@@ -1666,7 +1666,7 @@ Roll a new stateless image without touching Raft:
 ```sh
 curl -s 'http://console.match-eu-1.example/api/v1/images?orderSystem=orders'
 curl -s -X POST http://console.match-eu-1.example/api/v1/order-systems/orders/upgrade \
-  -H 'content-type: application/json' -d '{"image":"matchengine-order-system:arm64-v3"}'
+  -H 'content-type: application/json' -d '{"image":"matchengine-order-system:arm64-v37"}'
 kubectl -n match-eu-1 rollout status deploy/orders
 ```
 
@@ -1727,7 +1727,7 @@ Build the image from the repository root (the crate path-depends on `match_engin
 on every rebuild because the pods use `imagePullPolicy: IfNotPresent`:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v27 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v44 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-service.yaml
 kubectl -n match-eu-1 get ledgerservice ledger-ha
@@ -1752,6 +1752,11 @@ The renderer copies both fields into `targets.json` and rejects a half-set pair,
 engine-only path, so enforcement can be rolled out one symbol at a time. The enforced target must
 name a symbol on a **dedicated** shard: only those render a `<shard>-leader` Service, and that
 Service now also exposes the gRPC listener (`httpPort + 1000`) the ingestor and dispatcher use.
+Set `spec.httpWrites: false` on those shards after the BFF/dispatcher migration; the operator
+renders `MATCHENGINE_HTTP_WRITES=0`, so the engine's JSON `/write` path returns `403` while
+`ConfigureSymbol` remains available. The ingestor's initial gRPC `EventsStatus` lookup retries with
+100 ms → 2 s backoff (`--events-status-timeout-ms`, default 10000), so a worker restarted during an
+election does not exit.
 
 Seed balances before trading. Asset ids are `blake3(code)[..4]` little-endian and shared by the BFF
 and the CLI, so `--asset BTC` and the BFF's `asset_ids` agree:
@@ -2002,7 +2007,7 @@ a tag; otherwise a recreated pod keeps the cached image. Apply the manifest, the
 at a time and wait for its replacement:
 
 ```sh
-docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v27 .
+docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile -t matchengine-ledger:arm64-v44 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 kubectl -n match-eu-1 delete pod ledger-ha-2

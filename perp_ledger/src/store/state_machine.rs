@@ -212,6 +212,23 @@ impl PerpStateMachine {
         self.inner.lock().await.state.positions_view(user)
     }
 
+    pub async fn user_state_view(
+        &self,
+        user: u64,
+        asset: u32,
+        instrument: u32,
+        conditional_limit: usize,
+        transfer_limit: usize,
+    ) -> crate::types::UserStateView {
+        self.inner.lock().await.state.user_state_view(
+            user,
+            asset,
+            instrument,
+            conditional_limit,
+            transfer_limit,
+        )
+    }
+
     pub async fn instrument_view(&self, instrument: InstrumentId) -> Option<InstrumentSpec> {
         self.inner.lock().await.state.instrument(instrument)
     }
@@ -343,6 +360,18 @@ impl PerpStateMachine {
             .await
             .state
             .bridge_transfers_by_state(state, limit)
+    }
+
+    pub async fn bridge_transfers_for_user(
+        &self,
+        user: u64,
+        limit: usize,
+    ) -> Vec<crate::types::BridgeTransfer> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .bridge_transfers_for_user(user, limit)
     }
 
     pub async fn bridge_stats(&self) -> crate::types::BridgeStats {

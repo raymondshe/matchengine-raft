@@ -31,7 +31,9 @@ ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the #46
 `perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
 idempotent legs and a `bridge_not_backed` risk gate. The demo desk now has a **Collateral wallet**
 panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfers` and
-`GET /demo/api/perp/positions`, so a user can deposit, trade and withdraw from the browser. The
+`GET /demo/api/perp/positions`, so a user can deposit, trade and withdraw from the browser.
+`GET /demo/api/state` now carries the same positions, conditionals and transfers from one cached
+per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). Next: the index/mark service,
 liquidation/ADL and the perp control-plane flow (#46g).

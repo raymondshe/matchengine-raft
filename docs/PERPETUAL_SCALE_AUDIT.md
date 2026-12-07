@@ -262,6 +262,10 @@ Maintain incremental open interest, margin, insurance and position counts per in
 do not scan 1M positions for dashboards. `GetPositions(user)` is keyed; risk/liquidation queries
 use the per-instrument index. A full-cell risk snapshot should be a bounded page, not a clone.
 
+**Implemented (2026-12-07):** per-user conditionals and bridge transfers use derived newest-first
+indexes, and `GetUserState` returns account, positions, conditionals, transfers, mark and risk under
+one state lock. At 1M positions a user-state read measures sub-3 µs warm and 100 sequential polls ~70-90 µs.
+
 ---
 
 ## 4. Capacity model

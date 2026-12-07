@@ -55,7 +55,7 @@ lab cell plus its `ledger-ha-lab.yaml` node-access overlay. The control plane re
 validates the pair, requires it on every target when `spec.requireLedger` is set and admits
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
-ledger restart. The lab runs engine `k8s-nats-arm64-v11`, ledger `arm64-v40` (wire 6), BFF
+ledger restart. The lab runs engine `k8s-nats-arm64-v11`, ledger `arm64-v44` (wire 6), BFF
 `arm64-v37`, market-data `history-arm64-v25`, terminal `arm64-v12` and control plane
 `operator-v127`; all six
 desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
@@ -142,7 +142,8 @@ were moved to History by the 2026-12-07 cleanup. The latest batch closed #14b, #
 #37f, #39a, #39d, #39e, #41b, #41e, #41f, #41g, #43a, #45c, #45e, #45f, #45g, #46b–#46e and
 #46h–#46k and #46f. #46c is code-complete for V1 (external multi-vantage oracle evidence remains
 lab-limited); #46g retains its product-depth/scale slice. The 2026-12-07 perp
-services audit added #46l–#46p for the remaining read/dispatcher/worker/status/router work.
+services audit added #46l–#46p for the remaining read/dispatcher/worker/status/router work;
+#46l is now complete.
 P0 auth/TLS (#1a–#1e) remains the top production gate but is not lab-ranked because it is the
 largest item and only partly reproducible on one host.
 
@@ -151,9 +152,9 @@ largest item and only partly reproducible on one host.
 | 1 | #14a | #14 | P1 | Security | Correlation IDs | open | yes | Add a request/correlation id at the manager edge, propagate it into logs/audit/responses and cover it with a probe. The CSP/nonce and cross-origin guard are in History (#14c). |
 | 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the matrix nightly. |
 | 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and has no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
-| 4 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (partial) | yes | Infrastructure exists; refresh the stale v31 references to the current ledger/BFF images and run the matrix. |
-| 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA drill done) | partial | Leader-aware `PerpLedgerClient` (redirect hints, member fallback, read-your-writes `min_seq`) and the 3-voter leader-kill test are landed. Remaining: user-range shard routing, per-cell liquidation/read budgets, deeper scale/chaos and compliance. |
-| 6 | #46l | #46 | P1 | Perp/Perf | Per-user reads and BFF poll amplification | open (measured) | yes | `positions_view` is already indexed; add per-user conditional/transfer indexes, one additive `GetUserState` RPC, a poll cache and remove the duplicate positions fetch. Done when 100 pollers at 1M add <5% apply-lock time. |
+| 4 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (code slices done; live matrix pending) | yes | Ingestor initial-`EventsStatus` backoff and the `SymbolShard.spec.httpWrites` guard are landed and tested. Remaining: run the full three-voter leader-kill matrix on ledger `arm64-v44`/BFF `arm64-v37` and record evidence. |
+| 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA/chaos drill done) | partial | Leader-aware `PerpLedgerClient` (redirect hints, member fallback, read-your-writes `min_seq`), the 3-voter leader-kill test and the cross-cell router leader-kill test are landed. Remaining: user-range shard routing, per-cell liquidation/read budgets, deeper scale/chaos and compliance. |
+| 6 | #46m | #46 | P1 | Perp/Perf | Dispatcher latency: batch reads, parallelize targets | open (measured) | yes | `prepare` awaits one `GetOrder` per record and target groups dispatch sequentially. Add a batch intent read and bounded-concurrent target groups; done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others. |
 | 7 | #41a | #41 | P2 | Perf | Copy-on-write apply for `SettleBatch`/`ApplyEngineEvents` | open (measured) | yes | The full-state clone is the known large-state pathology; #43a/#41e (History) have bounded the retained state, so this is the next large-state slice. |
 | 8 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
 | 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
@@ -162,7 +163,7 @@ largest item and only partly reproducible on one host.
 After this closure batch, the next lab-verifiable pieces are **#20b, #20c, #13a,
 #18a, #45d, #43b, #18b**, then the measured ledger follow-ups **#37b, #37c, #43c-#43e**.
 The perp audit follow-ups **#46m-#46p** (dispatcher reads, worker batching, status/SIGTERM,
-router scale) come after the P0 batch; #46l is now ranked. #41a still gates large-state runs.
+router scale) come after the P0 batch; #46l is complete. #41a still gates large-state runs.
 #46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1,
 and #46g is V1-done with leader-aware/leader-kill HA landed and user-range routing/scale remaining. The
 external-oracle multi-vantage evidence for #46c stays a lab-limited production gate.
@@ -221,7 +222,7 @@ optional umbrellas.
 - Completed #45a–#45c and #45e–#45g are in History.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Build order: **#46g HA → #46l-#46p (worker/read/ops)**. #46b–#46f and #46h–#46k are
+Build order: **#46g HA → #46m-#46p (worker/dispatcher/ops)**. #46b–#46f, #46h–#46l are
 landed (History); #46g keeps the HA/product-depth slice, and #46c's external-oracle evidence
 remains lab-limited.
 - **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
@@ -235,18 +236,18 @@ remains lab-limited.
   dynamic premium/interest curves remain later policy slices; do not add them to
   the v1 wire/snapshot. See
   [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
-- **#46g (open — leader-aware/HA drill done)** — Perp product/HA. The V1 BFF/terminal/control-plane
-  slice (spot+perp targets, perp ticket/wallet/positions/conditionals/risk panels, public mark
-  stream, `PerpLedgerService` roll, OrbStack smoke and the three-voter leader-kill test) is in
-  History, including the leader-aware `PerpLedgerClient` and its member fallback/read barrier.
-  Remaining: user-range shard
-  routing, per-cell liquidation/read budgets, the portfolio-margin gap (D19), deeper scale/chaos
-  and compliance. Done when a linear isolated perp market deploys, rolls, recovers through a perp
-  leader kill, and the spot ledger can roll independently.
+- **#46g (open — leader-aware/HA and cross-cell chaos drill done)** — Perp product/HA. The V1
+  BFF/terminal/control-plane slice (spot+perp targets, perp ticket/wallet/positions/conditionals/
+  risk panels, public mark stream, `PerpLedgerService` roll, OrbStack smoke, the three-voter
+  leader-kill test and the cross-cell router leader-kill test) is in History, including the
+  leader-aware `PerpLedgerClient`, its member fallback/read barrier and the router's new-leader
+  continuation. Remaining: user-range shard routing, per-cell liquidation/read budgets, the
+  portfolio-margin gap (D19), deeper scale/chaos and compliance. Done when a linear isolated perp
+  market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll
+  independently.
 
-**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice. The first four audit rows (#46h–#46k) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
+**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice. The first five audit rows (#46h–#46l) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
 
-- **#46l (P1, measured)** — Per-user reads and BFF poll amplification. `positions_view` now uses the derived `(user, instrument)` BTree index (`10.5 ms` → ~3 µs at 1M; `src/state.rs`); `conditionals` still filters all conditionals (`:533`), and the BFF fetches 256 global transfers then filters per user (`order_system/src/perp_flow.rs:563-577`). `perp_view` makes five serial ledger RPCs plus an engine `symbol_config` read per poll (`order_system/src/state.rs:584-604`), and the terminal polls five endpoints every 1 s including `state` (positions) **and** `/perp/positions` (positions again) (`trading_terminal/src/hooks/useDesk.ts:56,138-141`). Fix: per-user conditional/transfer indexes, one `GetUserState` RPC (additive; no command-wire change), a per-user cache for the poll interval and dropping the duplicate positions fetch. Done when 100 pollers on the 1M fixture add <5% apply-lock time and `/demo/api/wallet/transfers` returns the user's newest rows.
 - **#46m (P1, measured)** — Dispatcher latency: batch reads, parallelize targets. `prepare` awaits one `GetOrder` per record before any engine write (`dispatch.rs:324-345`), so a 128-record page costs 128 serial RTTs on top of the 25 ms poll, and target groups dispatch sequentially so one slow engine stalls the rest (`:338-342`). Reads now carry the client's last applied sequence, but a `GetOrder` per record and sequential target groups remain. Fix: a `GetOrders` batch RPC (or return the intent in the claim response) and bounded-concurrent target groups. Done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others.
 - **#46n (P1, measured)** — Worker batching and cadence. Funding defaults to 500 positions per chunk (`perp_ledger/src/bin/perp-funding.rs:54`), i.e. 2,000 entries per 1M-position epoch, although 10k measured 7.6 ms; the liquidator proposes 32 decisions/s with one write each (`perp_ledger/src/bin/perp-liquidator.rs:50-54`, apply p50 0.5 µs); the mark trigger does two RPCs plus one write per conditional (`perp_ledger/src/mark.rs:416-455`); and the mark loop shares observation, trigger, checkpoint and publish (`perp_ledger/src/bin/perp-mark.rs:255-355`). Fix: default funding chunk 10k, submit liquidation/trigger decisions in existing `PerpCommand::Batch` entries (no wire change), page the mark band sweep and split the mark publisher from the trigger/checkpoint task. Done when the 100k liquidation drill drains inside the target window and the mark stays fresh through a 256-conditional burst.
 - **#46o (P1)** — Perp status/metrics, probes and shutdown. The ledger serves only gRPC (`perp_ledger/src/bin/perp-ledger.rs:120-130`): no `/health`, `/ready` or `/metrics`; probes are `tcpSocket` (`k8s_control_plane/src/render.rs:4243-4255`), and the `SUBMIT_*`/`AWAIT_PENDING_*` counters are incremented but never exposed. All perp binaries handle only `ctrl_c` (SIGINT) and run as PID 1, so every stop waits the 30 s grace (`render.rs:4197`). BFF reads use `min_seq: 0`. Fix: a `--status-addr` HTTP listener (health/ready/metrics plus the existing counters, outbox/apply/snapshot/worker/mark gauges), HTTP probes, SIGTERM drain with WAL flush and read barriers. Done when a wedged or leaderless node fails readiness, a roll terminates in <2 s and the audit metrics are on the dashboard.
@@ -274,7 +275,13 @@ remains lab-limited.
 **#37 — order-system/clearing hardening (P1)**
 - **#37b (open)** — Per-target clearing lease and HPA. Done when two replicas share a target safely and scale without duplicate engine calls.
 - **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
-- **#37d (open)** — Lab `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full three-voter leader-kill matrix. Done when the matrix passes on the current ledger/BFF images (the v31 reference is stale).
+- **#37d (in progress — code slices done, live matrix pending)** — Lab
+  `MATCHENGINE_HTTP_WRITES=0`, ingestor initial-`EventsStatus` backoff/reconnect and the full
+  three-voter leader-kill matrix. `GrpcEventSource::tail` now retries the initial status lookup
+  with 100 ms → 2 s backoff for `--events-status-timeout-ms` (default 10000), and
+  `SymbolShard.spec.httpWrites: false` renders `MATCHENGINE_HTTP_WRITES=0` on engine pods; unit and
+  renderer tests pass. Remaining: run the full matrix on the current ledger `arm64-v44`/BFF
+  `arm64-v37` images and record it (this workspace has no OrbStack/kubectl).
 - **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
 - Completed #37a/#37e/#37f are in History.
 
@@ -324,8 +331,9 @@ ledger foundation are recorded in History.
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
 2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny; correlation IDs remain #14a.
 3. **#45 integrity boundaries + #37 hardening** — finish #45d (the ledger backup/restore drill);
-   set `MATCHENGINE_HTTP_WRITES=0`; add the live 202-timeout and `Σ user + clearing = 0` probes;
-   and back off the ingestor's initial `EventsStatus`. Then #38–#40 (PostgreSQL projection, Raft
+   set `MATCHENGINE_HTTP_WRITES=0` (renderer guard landed); add the live 202-timeout and
+   `Σ user + clearing = 0` probes; the ingestor initial-`EventsStatus` backoff is landed. Then
+   #38–#40 (PostgreSQL projection, Raft
    workload, authorization); #43's remaining storage slices (#43b–#43e) and #41a follow; #42 covers
    read-offload measurement. The user-range cell (D7) is the scale-out follow-up after one cell's
    throughput is measured.
@@ -363,9 +371,9 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   split-brain drill.
 - **Ledger lab (#37):** the lab cell is `LedgerService/ledger-ha`; `ledger-ha.yaml` is the static
   bootstrap fallback and `ledger-ha-lab.yaml` adds OrbStack node/pod access. Current images are
-  ledger `arm64-v40` (wire 6) and BFF `arm64-v37`. Remaining: rerun the full three-voter
-  leader-kill matrix; set `MATCHENGINE_HTTP_WRITES=0`; add ingestor initial-`EventsStatus` backoff
-  and reconnect-on-`failed_precondition`. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` targets return `503` until that shard
+  ledger `arm64-v44` (wire 6) and BFF `arm64-v37`. The ingestor initial-`EventsStatus` backoff and
+  the `spec.httpWrites` guard are landed; remaining is the full three-voter leader-kill matrix on
+  these images. `fx-eu-02` is Reserved, so the `audusd`/`usdjpy` targets return `503` until that shard
   starts. The v31 rollout and live close-only/place/cancel evidence are in History; the coalescer
   and quarantine/readiness fixes are in the 2026-12-04 entries there.
 
@@ -394,6 +402,33 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   100k drill accepts 50,000 mixed auction decisions plus 50,000 ADL orders in ~0.24-0.29 s
   (p99 ~12-18 µs), or 100,000 all-long decisions with no counterparties in ~0.25 s (p99 ~6 µs); `PERP_SLO_CHECK=1 cargo bench
   --bench positions -- --check` enforces p99 ≤ 50 µs and drain ≤ 2 s.
+
+- **2026-12-07 — per-user read path and BFF poll coalescing (#46l).**
+  Added derived newest-first `(created_seq, id)` conditional and `(created_ms, id)` transfer
+  indexes, rebuilt on snapshot load and pruned with the terminal windows. `GetUserState` returns
+  account, positions, conditionals, transfers, mark and risk under one state lock in a single
+  postcard RPC; `GetUserState` is additive (wire/snapshot stays v8). The BFF caches one user view
+  for the 1 s poll interval and invalidates it when the client sees a newer ledger sequence, while
+  `/state` now carries conditionals/transfers and the terminal's state poll no longer duplicates
+  `/perp/positions`, `/wallet/transfers` or `/conditionals` (the wallet page uses the same state).
+  At 1M positions `positions_view` measured ~2 µs, `user_state_view` sub-3 µs warm and 100
+  sequential user-state polls ~70-90 µs (well under 1% of a one-second apply window); `/demo/api/wallet/transfers`
+  returns the user's newest rows from the per-user index.
+
+- **2026-12-07 — ingestor EventsStatus backoff and shard HTTP-write guard (#37d slice).**
+  `GrpcEventSource::tail` retries the initial `EventsStatus` lookup with 100 ms → 2 s exponential
+  backoff under `--events-status-timeout-ms` (default 10000), so a clearing ingestor started during
+  an election or rolling Service does not exit. `SymbolShard.spec.httpWrites: false` renders
+  `MATCHENGINE_HTTP_WRITES=0` on engine pods; the standalone perp shard sets it. Unit tests cover
+  the retry helper, the renderer test covers the env, and `test_http_writes.rs` spawns the engine to
+  prove HTTP Place is `403` while gRPC Place still commits.
+
+- **2026-12-07 — cross-cell router survives a perp-cell leader kill (#46g slice).**
+  `tests/perp_router_ha.rs` runs the D21 router over a single-voter maker cell and a three-voter
+  taker cell, forces the router client to cache the taker leader through a follower redirect, then
+  kills that leader after the taker binds. The router follows the new leader, applies both
+  cross-cell clearing postings, continues with a second fill through the same client and leaves
+  both cell cursors equal.
 
 - **2026-12-07 — perp leader-aware client and three-voter leader-kill test (#46g slice).**
   `PerpLedgerClient` now caches a follower's `leader-addr` redirect, falls back across a member

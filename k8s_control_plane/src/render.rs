@@ -986,6 +986,9 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
     if let Some(value) = ctx.shard.spec.raft.wal_fsync.env_value() {
         env.push(json!({ "name": "RAFT_WAL_FSYNC_MS", "value": value }));
     }
+    if !ctx.shard.spec.http_writes {
+        env.push(json!({ "name": "MATCHENGINE_HTTP_WRITES", "value": "0" }));
+    }
 
     let mut supervisor_args = vec![
         json!("--config"),
@@ -1209,6 +1212,9 @@ fn container(ctx: &Ctx<'_>, deployment: &SymbolDeployment, symbol: &TradingSymbo
     ];
     if let Some(value) = ctx.shard.spec.raft.wal_fsync.env_value() {
         env.push(json!({ "name": "RAFT_WAL_FSYNC_MS", "value": value }));
+    }
+    if !ctx.shard.spec.http_writes {
+        env.push(json!({ "name": "MATCHENGINE_HTTP_WRITES", "value": "0" }));
     }
 
     let mut args = vec![
@@ -5671,6 +5677,27 @@ mod tests {
                 .unwrap()["value"],
             "0"
         );
+    }
+
+    #[test]
+    fn http_writes_false_sets_the_engine_guard() {
+        let mut catalog = demo_catalog();
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("packed shard")
+            .spec
+            .http_writes = false;
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        let stateful_set = object(&objects, "StatefulSet");
+        let env = stateful_set["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .expect("container env");
+        let guard = env
+            .iter()
+            .find(|entry| entry["name"] == "MATCHENGINE_HTTP_WRITES")
+            .expect("http write guard");
+        assert_eq!(guard["value"], "0");
     }
 
     #[test]

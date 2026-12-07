@@ -184,15 +184,18 @@ next build priority.**
   liability/backing, funding, funding sweep, insurance, pending outbox and
   stats through `LedgerApi.Read`.
 - **Client:** `perp_ledger::client::PerpLedgerClient` (submit/batch, account,
-  order, order-by-sequence, instrument, positions, mark, conditional/decision
-  reads, trigger/cancel conditional, bindings, cross-cell postings and bridge
-  transfer/backing helpers) is used by the order-system BFF for
+  order, order-by-sequence, instrument, positions, mark, conditionals,
+  `GetUserState`, trigger/cancel conditional, bindings, cross-cell postings and
+  bridge transfer/backing helpers) is used by the order-system BFF for
   `perpLedgerAddr` targets. It is leader-aware: a `leader-addr` redirect is
   followed and cached, `connect_lazy_uris` provides member fallback, and the
   last applied sequence travels as `min_seq` so a lagging follower cannot serve
   stale state. `tests/perp_ha.rs` kills the elected leader of a three-voter
   cluster and proves reads, writes, `ClaimOutbox` and `SubmitBatch` continue
-  through the new leader.
+  through the new leader. `tests/perp_router_ha.rs` extends the same recovery to
+  the D21 router: a two-cell cross-cell fill still applies both clearing postings
+  after one cell's cached leader is killed, and a second fill continues through
+  the new leader.
 - **Dispatcher:** `perp-dispatcher` claims a bounded pending submit/cancel/amend
   page through the replicated `ClaimOutbox` lease, groups records by engine
   target, coalesces each target group into one engine `Batch` (up to 128
@@ -441,8 +444,11 @@ MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh
 
 See [`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md).
 
-The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads). The
-optional `Read` key surface is JSON for operator/UI reads:
+The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads).
+`GetUserState` returns one coherent per-user postcard view (account, positions,
+conditionals, bridge transfers, mark and risk) for the BFF's 1 Hz poll; it holds
+the state lock once and replaces five serial RPCs. The optional `Read` key
+surface is JSON for operator/UI reads:
 
 ```text
 stats
@@ -468,6 +474,7 @@ bindings:<after_seq>:<limit>
 posting:<target>:<log_index>:<ordinal>
 bridge:<transfer_id>
 bridges:pending:<limit>
+bridges:user:<user>:<limit>
 bridges:<complete|failed|all>:<limit>
 bridge_stats
 bridge_liability:<asset>
@@ -480,6 +487,7 @@ outbox:<limit>
 ```sh
 cargo test
 cargo test --test perp_ha            # 3-voter leader kill + leader-aware client
+cargo test --test perp_router_ha     # cross-cell router + perp-cell leader kill
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench --bench positions
@@ -495,7 +503,10 @@ through the dispatcher and the close-only gate, and two targets on two
 engines dispatched and ingested by one process with one engine batch per target.
 `perp_router.rs` boots two perp cells, splits a cross-cell fill into one
 posting per cell, checks duplicate-posting idempotency and proves an unbound
-sequence moves every router cell close-only. `target_scale.rs` claims/binds
+sequence moves every router cell close-only. `perp_router_ha.rs` makes the
+taker cell a three-voter group, kills its elected leader after the taker binds,
+and proves the router follows the new leader for two consecutive cross-cell
+fills. `target_scale.rs` claims/binds
 1,000 targets and advances 1,000 per-target cursors. Unit tests cover the
 margin lifecycle (open, partial close, flip, liquidation price), amend
 reserve/confirm/reject and event binding, conditional trigger/cancel/stale-mark/
@@ -515,12 +526,17 @@ enforces the published p99 ≤ 50 µs and drain ≤ 2 s limits; override with
 
 The 1,000-target debug test measured 9.4 ms setup, 0.9 ms claim+bind, 1.0 ms
 per-target cursor fan-out and 32 ms state-hash+reload on the development host.
+At 1M positions the per-user `positions_view` measured ~2 µs,
+`user_state_view` sub-3 µs warm and 100 sequential user-state polls ~70-90 µs,
+i.e. well under 1% of a one-second apply window; the per-user conditional/transfer
+indexes keep those reads O(rows), not O(cell).
 
 ## Next slices (priority order)
 
 1. **Perp product depth** — user-range shard routing, per-cell liquidation/read
-   budgets and portfolio-margin exploration (#46g). The leader-aware client and
-   three-voter leader-kill drill are landed; conditional entry/TP-SL, the risk
-   panels and public risk fields are landed.
+   budgets and portfolio-margin exploration (#46g). The leader-aware client, the
+   three-voter leader-kill drill and the cross-cell router leader-kill drill are
+   landed; conditional entry/TP-SL, the risk panels and public risk fields are
+   landed.
 2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and
    insurance/socialized-loss governance remain later policy slices.

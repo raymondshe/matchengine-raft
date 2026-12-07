@@ -280,6 +280,11 @@ pub struct ShardSpec {
     pub default_process_resources: Resources,
     #[serde(default)]
     pub raft: RaftSettings,
+    /// Enable the engine's JSON `/write` and `/write_batch` routes. Production
+    /// and ledger-only lab profiles set this false so the order BFF, dispatcher
+    /// and ingestor can only mutate through the gRPC application API.
+    #[serde(default = "default_true")]
+    pub http_writes: bool,
     #[serde(default)]
     pub quotas: Quotas,
     #[serde(default)]
@@ -313,6 +318,7 @@ impl Default for ShardSpec {
             storage: StorageSpec::default(),
             default_process_resources: Resources::default(),
             raft: RaftSettings::default(),
+            http_writes: true,
             quotas: Quotas::default(),
             network: NetworkSettings::default(),
             upgrade: UpgradeSettings::default(),

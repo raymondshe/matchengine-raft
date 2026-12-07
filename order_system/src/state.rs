@@ -475,6 +475,9 @@ impl EngineBackend {
         // Lock order must match `state()` (state_cache first, then book_cache).
         self.state_cache.lock().await.clear();
         *self.book_cache.lock().await = None;
+        if let Some(perp) = &self.perp {
+            perp.clear_user_state_cache().await;
+        }
     }
 
     /// A resting or parked order plus its demo-side product/leverage tag and
@@ -590,18 +593,16 @@ impl EngineBackend {
         };
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         let asset = matchengine_ledger::types::asset_id(&symbol.quote_asset.code);
-        let account = perp.account(user_id, asset).await?;
-        let positions = perp.positions(user_id).await?;
-        let mark = perp.mark().await?;
-        let risk = perp.instrument_risk().await?;
-        let account_risk = perp.position_risk(user_id).await?;
+        let view = perp.user_state(user_id, asset).await?;
         Ok(Some(PerpStateView {
             instrument: perp.instrument_id(),
-            account,
-            positions,
-            mark,
-            risk,
-            account_risk,
+            account: view.account,
+            positions: view.positions,
+            mark: view.mark,
+            risk: view.instrument_risk,
+            account_risk: view.account_risk,
+            conditionals: view.conditionals,
+            transfers: view.transfers,
         }))
     }
 
@@ -2644,8 +2645,7 @@ impl DemoApp {
             .perp
             .as_ref()
             .ok_or_else(|| ApiError::bad_request("wallet transfers require a perpetual target"))?;
-        let transfers = perp.transfers(user_id, limit).await?;
-        Ok(transfers.iter().map(BridgeTransferView::from).collect())
+        perp.transfers(user_id, limit).await
     }
 
     pub async fn assets(&self, target: &str, user_id: u64) -> Result<AssetsState, ApiError> {
@@ -3144,6 +3144,10 @@ pub struct PerpStateView {
     /// The user's position risk at the replicated mark checkpoint (margin,
     /// equity, maintenance margin, liquidation price).
     pub account_risk: Option<matchengine_perp_ledger::types::PositionRisk>,
+    /// Newest-first TP/SL records for the user (bounded by the poll limit).
+    pub conditionals: Vec<ConditionalOrderView>,
+    /// Newest-first collateral bridge transfers for the user.
+    pub transfers: Vec<BridgeTransferView>,
 }
 
 /// The terminal's ledger-backed balance view for one user and target. A

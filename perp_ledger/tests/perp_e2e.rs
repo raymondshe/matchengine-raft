@@ -516,6 +516,14 @@ async fn idle_dispatcher_awaits_without_replicating_claims() {
 
     let ledger =
         PerpLedgerClient::connect_lazy_uri(&format!("http://{}", harness.api.addr)).unwrap();
+    let view = ledger.user_state(7, 2, 1, 8, 8).await.unwrap();
+    assert_eq!(view.user, 7);
+    assert_eq!(view.account.available, Fixed::from_units(1_000));
+    assert!(view.positions.is_empty());
+    assert!(view.conditionals.is_empty());
+    assert!(view.transfers.is_empty());
+    assert_eq!(view.seq, harness.state_machine.seq().await);
+
     let mut dispatcher =
         PerpDispatcher::new(ledger, HashMap::new(), 128, Duration::from_millis(10))
             .unwrap()

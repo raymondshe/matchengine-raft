@@ -28,6 +28,7 @@ use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitBatchRequest;
 use crate::api::pb::SubmitRequest;
+use crate::api::pb::UserStateRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
 use crate::types::AccountView;
@@ -55,6 +56,7 @@ use crate::types::PositionView;
 use crate::types::TargetId;
 use crate::types::TransferId;
 use crate::types::UserId;
+use crate::types::UserStateView;
 use crate::wire::WireError;
 use crate::wire::decode_response;
 use crate::wire::decode_value;
@@ -373,6 +375,37 @@ impl PerpLedgerClient {
         let view: AccountView = decode_value(&response.payload).map_err(ClientError::Wire)?;
         self.note_seq(view.seq);
         Ok(view)
+    }
+
+    /// One coherent per-user read for the BFF poll path. The ledger applies
+    /// the request under one state lock, so account, positions, conditionals,
+    /// transfers and risk all reflect the same sequence.
+    pub async fn user_state(
+        &self,
+        user: UserId,
+        asset: u32,
+        instrument: u32,
+        conditional_limit: usize,
+        transfer_limit: usize,
+    ) -> Result<UserStateView, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = UserStateRequest {
+                    user,
+                    asset,
+                    instrument,
+                    conditional_limit: u32::try_from(conditional_limit.clamp(1, 256))
+                        .unwrap_or(256),
+                    transfer_limit: u32::try_from(transfer_limit.clamp(1, 4096)).unwrap_or(4096),
+                    min_seq: self.last_seq(),
+                    leader_only: false,
+                };
+                async move { client.get_user_state(request).await }
+            })
+            .await?
+            .into_inner();
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     pub async fn order(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {
@@ -928,7 +961,6 @@ impl PerpLedgerClient {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub async fn start_liquidation(
         &self,

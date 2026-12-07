@@ -751,6 +751,9 @@ scenario preview; use **overview** for the operator's live rollout status.
 For one shard:
 
 - a `ConfigMap` with the derived slot/port map (a cache, not the source of truth);
+- engine pods receive `MATCHENGINE_HTTP_WRITES=0` when `spec.httpWrites` is `false` (the default is
+  `true`), making the gRPC application API the only order-mutation path while keeping
+  `ConfigureSymbol` available for the operator;
 - a headless `Service` with one HTTP and one Raft port per process, `publishNotReadyAddresses:
   true` (bootstrap needs DNS before readiness);
 - a metrics `Service`;

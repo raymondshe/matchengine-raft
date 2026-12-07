@@ -71,6 +71,8 @@ use pb::SubmitBatchResponse;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
 use pb::TransferLeaderRequest;
+use pb::UserStateRequest;
+use pb::UserStateResponse;
 use pb::ledger_api_server::LedgerApi;
 use pb::ledger_api_server::LedgerApiServer;
 
@@ -276,6 +278,40 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(32);
         encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(AccountResponse { payload: buffer }))
+    }
+
+    async fn get_user_state(
+        &self,
+        request: Request<UserStateRequest>,
+    ) -> Result<Response<UserStateResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let conditional_limit = usize::try_from(request.conditional_limit)
+            .unwrap_or(0)
+            .clamp(1, 256);
+        let transfer_limit = usize::try_from(request.transfer_limit)
+            .unwrap_or(0)
+            .clamp(1, 4096);
+        let view = self
+            .state_machine
+            .user_state_view(
+                request.user,
+                request.asset,
+                request.instrument,
+                conditional_limit,
+                transfer_limit,
+            )
+            .await;
+        let seq = view.seq;
+        let mut buffer = Vec::with_capacity(512);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(UserStateResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn get_order(
@@ -590,6 +626,23 @@ impl LedgerApi for LedgerApiService {
                         .await
                         .map(|transfer| BridgeTransferView::from(&transfer))
                 )
+            }
+            ["bridges", "user", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let rows: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .bridge_transfers_for_user(user, limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(rows)
             }
             ["bridges", "pending", limit] => {
                 let limit = limit

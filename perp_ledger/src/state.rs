@@ -455,6 +455,8 @@ pub struct PerpState {
     conditionals: FxHashMap<OrderId, ConditionalOrder>,
     conditional_client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
     conditional_index: FxHashMap<InstrumentId, BTreeSet<TriggerKey>>,
+    /// Derived newest-first per-user conditional index.
+    user_conditionals: FxHashMap<UserId, BTreeSet<(u64, OrderId)>>,
     decisions: FxHashMap<DecisionId, DecisionRecord>,
     decision_queue: VecDeque<DecisionId>,
     sequence_orders: FxHashMap<(TargetId, u64), OrderId>,
@@ -468,6 +470,8 @@ pub struct PerpState {
     bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
     /// Pending transfers ordered by `(created_ms, transfer_id)` for the worker.
     bridge_pending: BTreeSet<(u64, TransferId)>,
+    /// Derived newest-first per-user transfer index.
+    user_bridge_transfers: FxHashMap<UserId, BTreeSet<(u64, TransferId)>>,
     /// Last reconciliation observation per collateral asset.
     bridge_backing: FxHashMap<AssetId, BridgeBacking>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
@@ -685,24 +689,31 @@ impl PerpState {
         self.conditionals.get(&order_id).cloned()
     }
 
-    /// Bounded newest-first conditionals for one user. The set is small (only
-    /// open/cancelled/triggered TP/SL records), so a scan keeps the snapshot
-    /// schema unchanged; a per-user index is a later scale optimization.
+    /// Bounded newest-first conditionals for one user, backed by the derived
+    /// `(created_seq, id)` index. The index is rebuilt on snapshot load and
+    /// pruned with the terminal-conditional window, so the read never scans
+    /// the global conditional map.
     pub fn conditionals(&self, user: UserId, limit: usize) -> Vec<ConditionalOrder> {
-        let mut rows: Vec<ConditionalOrder> = self
-            .conditionals
-            .values()
-            .filter(|conditional| conditional.user == user)
-            .cloned()
-            .collect();
-        rows.sort_by(|left, right| {
-            right
-                .created_seq
-                .cmp(&left.created_seq)
-                .then_with(|| right.id.cmp(&left.id))
-        });
-        rows.truncate(limit.clamp(1, 256));
-        rows
+        let Some(ids) = self.user_conditionals.get(&user) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .rev()
+            .take(limit.clamp(1, 256))
+            .filter_map(|(_, order_id)| self.conditionals.get(order_id).cloned())
+            .collect()
+    }
+
+    /// Bounded newest-first bridge transfers for one user.
+    pub fn bridge_transfers_for_user(&self, user: UserId, limit: usize) -> Vec<BridgeTransfer> {
+        let Some(ids) = self.user_bridge_transfers.get(&user) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .rev()
+            .take(limit.clamp(1, 4096))
+            .filter_map(|(_, transfer_id)| self.bridge_transfers.get(transfer_id).cloned())
+            .collect()
     }
 
     pub fn decision(&self, decision_id: DecisionId) -> Option<DecisionRecord> {
@@ -822,6 +833,53 @@ impl PerpState {
         transfers.sort_by_key(|transfer| (transfer.created_ms, transfer.transfer_id));
         transfers.truncate(limit.clamp(1, 4096));
         transfers
+    }
+
+    /// One coherent per-user view for the BFF poll path. Called under one
+    /// state lock so account, positions, conditionals and transfers all come
+    /// from the same applied sequence.
+    pub fn user_state_view(
+        &self,
+        user: UserId,
+        asset: AssetId,
+        instrument: InstrumentId,
+        conditional_limit: usize,
+        transfer_limit: usize,
+    ) -> crate::types::UserStateView {
+        let account = self.account_view(user, asset);
+        let positions = self.positions_view(user);
+        let conditionals = self
+            .conditionals(user, conditional_limit)
+            .into_iter()
+            .map(crate::types::ConditionalOrderView::from)
+            .collect();
+        let transfers = self
+            .bridge_transfers_for_user(user, transfer_limit)
+            .iter()
+            .map(crate::types::BridgeTransferView::from)
+            .collect();
+        let (mark, instrument_risk, account_risk) = if instrument != 0 {
+            (
+                self.mark_view(instrument),
+                self.instrument_risk(instrument),
+                self.position_risk(user, instrument, Fixed::ZERO),
+            )
+        } else {
+            (None, None, None)
+        };
+        crate::types::UserStateView {
+            user,
+            asset,
+            instrument,
+            account,
+            positions,
+            conditionals,
+            transfers,
+            mark,
+            instrument_risk,
+            account_risk,
+            seq: self.seq,
+        }
     }
 
     pub fn bridge_stats(&self) -> BridgeStats {
@@ -1461,6 +1519,10 @@ impl PerpState {
             updated_seq: seq,
         };
         self.bridge_pending.insert((now_ms, transfer_id));
+        self.user_bridge_transfers
+            .entry(user)
+            .or_default()
+            .insert((now_ms, transfer_id));
         self.bridge_transfers.insert(transfer_id, transfer);
         Ok(PerpOutcome::BridgeTransfer {
             transfer_id,
@@ -1873,6 +1935,10 @@ impl PerpState {
             .entry(instrument)
             .or_default()
             .insert(TriggerKey::new(&conditional));
+        self.user_conditionals
+            .entry(conditional.user)
+            .or_default()
+            .insert((conditional.created_seq, order_id));
         self.conditionals.insert(order_id, conditional);
         self.conditional_client_keys
             .insert((user, client_key), order_id);
@@ -1922,6 +1988,10 @@ impl PerpState {
         self.remove_conditional_index(&conditional);
         conditional.state = ConditionalState::Cancelled;
         conditional.updated_seq = seq;
+        self.user_conditionals
+            .entry(conditional.user)
+            .or_default()
+            .insert((conditional.created_seq, order_id));
         self.conditionals.insert(order_id, conditional);
         self.record_terminal_conditional(order_id);
         let view = self.account_view(user, hold_asset);
@@ -2097,6 +2167,10 @@ impl PerpState {
         conditional.updated_seq = seq;
         let user = conditional.user;
         let hold_asset = conditional.hold_asset;
+        self.user_conditionals
+            .entry(conditional.user)
+            .or_default()
+            .insert((conditional.created_seq, order_id));
         self.conditionals.insert(order_id, conditional);
         self.record_terminal_conditional(order_id);
         self.push_decision(DecisionRecord {
@@ -5239,6 +5313,7 @@ impl PerpState {
             conditionals: state.conditionals.into_iter().collect(),
             conditional_client_keys: state.conditional_client_keys.into_iter().collect(),
             conditional_index: FxHashMap::default(),
+            user_conditionals: FxHashMap::default(),
             decisions,
             decision_queue,
             sequence_orders: state.sequence_orders.into_iter().collect(),
@@ -5248,6 +5323,7 @@ impl PerpState {
             target_status: state.target_status.into_iter().collect(),
             bridge_transfers: state.bridge_transfers.into_iter().collect(),
             bridge_pending: BTreeSet::new(),
+            user_bridge_transfers: FxHashMap::default(),
             bridge_backing: state.bridge_backing.into_iter().collect(),
             outbox: state.outbox.into_iter().collect(),
             outbox_pending: FxHashMap::default(),
@@ -5404,6 +5480,12 @@ impl PerpState {
         };
         self.terminal_conditionals
             .remove(&(conditional.updated_seq, order_id));
+        if let Some(ids) = self.user_conditionals.get_mut(&conditional.user) {
+            ids.remove(&(conditional.created_seq, order_id));
+            if ids.is_empty() {
+                self.user_conditionals.remove(&conditional.user);
+            }
+        }
         if self
             .conditional_client_keys
             .get(&(conditional.user, conditional.client_key))
@@ -5446,6 +5528,12 @@ impl PerpState {
         };
         self.bridge_pending
             .remove(&(transfer.created_ms, transfer_id));
+        if let Some(ids) = self.user_bridge_transfers.get_mut(&transfer.user) {
+            ids.remove(&(transfer.created_ms, transfer_id));
+            if ids.is_empty() {
+                self.user_bridge_transfers.remove(&transfer.user);
+            }
+        }
         self.terminal_bridge_transfers
             .remove(&(transfer.updated_seq, transfer_id));
     }
@@ -5466,6 +5554,8 @@ impl PerpState {
         self.outbox_pending.clear();
         self.risk_index.clear();
         self.conditional_index.clear();
+        self.user_conditionals.clear();
+        self.user_bridge_transfers.clear();
         self.active_liquidations.clear();
         self.active_adls.clear();
         self.adl_index.clear();
@@ -5501,12 +5591,22 @@ impl PerpState {
             }
         }
         for conditional in self.conditionals.values() {
+            self.user_conditionals
+                .entry(conditional.user)
+                .or_default()
+                .insert((conditional.created_seq, conditional.id));
             if conditional.state == ConditionalState::Pending {
                 self.conditional_index
                     .entry(conditional.instrument)
                     .or_default()
                     .insert(TriggerKey::new(conditional));
             }
+        }
+        for transfer in self.bridge_transfers.values() {
+            self.user_bridge_transfers
+                .entry(transfer.user)
+                .or_default()
+                .insert((transfer.created_ms, transfer.transfer_id));
         }
         for ((user, instrument), position) in &self.positions {
             self.user_positions.insert((*user, *instrument));

@@ -15,6 +15,9 @@ service LedgerApi {
   // commands are rejected; send their commands directly.
   rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
   rpc GetAccount(AccountRequest) returns (AccountResponse);
+  // One coherent per-user read for the BFF poll path: collateral, positions,
+  // conditionals, bridge transfers and the instrument risk snapshot.
+  rpc GetUserState(UserStateRequest) returns (UserStateResponse);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
@@ -66,6 +69,28 @@ message AccountRequest {
 
 message AccountResponse {
   bytes payload = 1;
+}
+
+message UserStateRequest {
+  uint64 user = 1;
+  uint32 asset = 2;
+  // 0 omits mark/risk fields; the BFF sets the target instrument.
+  uint32 instrument = 3;
+  // Bounded newest-first conditionals (server clamps to 1..=256).
+  uint32 conditional_limit = 4;
+  // Bounded newest-first bridge transfers (server clamps to 1..=4096).
+  uint32 transfer_limit = 5;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 6;
+  // Bypass a follower for control-plane status reads.
+  bool leader_only = 7;
+}
+
+message UserStateResponse {
+  // Versioned postcard `UserStateView`.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
 }
 
 message OrderRequest {

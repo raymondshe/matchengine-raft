@@ -19,6 +19,7 @@
 //! advancing the cursor. The page is retried; it is never silently skipped.
 
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -136,6 +137,11 @@ pub struct GrpcEventSource {
 /// one linearizable read; the age bound keeps a follower/removed node from
 /// serving a stale tail indefinitely.
 const STREAM_MAX_AGE: Duration = Duration::from_secs(10);
+
+/// Initial `EventsStatus` lookups can race an election or a rolling Service.
+const TAIL_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const TAIL_RETRY_INITIAL: Duration = Duration::from_millis(100);
+const TAIL_RETRY_MAX: Duration = Duration::from_secs(2);
 
 fn event_client(raft_addr: &str) -> Result<EventServiceClient<Channel>, IngestError> {
     let endpoint = Endpoint::from_shared(format!("http://{raft_addr}"))
@@ -306,7 +312,34 @@ impl GrpcEventSource {
     /// Reads the engine's retained-event tail over the gRPC
     /// `MatchEngineApi.EventsStatus` RPC. The call follows the reported leader
     /// so a fresh ledger starts at the leader's applied tail.
+    ///
+    /// A new ledger commonly starts while an election or a rolling restart is
+    /// in progress. Retry a failed status read with bounded exponential backoff
+    /// instead of exiting the ingestor; the caller's timeout bounds the wait.
     pub async fn tail(engine_http_addr: &str) -> Result<Option<EventId>, IngestError> {
+        Self::tail_with_timeout(engine_http_addr, TAIL_STATUS_TIMEOUT).await
+    }
+
+    /// [`Self::tail`] with an explicit retry window. `timeout` is the total
+    /// time spent retrying; the first attempt always runs.
+    pub async fn tail_with_timeout(
+        engine_http_addr: &str,
+        timeout: Duration,
+    ) -> Result<Option<EventId>, IngestError> {
+        let addr = engine_http_addr.to_string();
+        retry_with_timeout(
+            move || {
+                let addr = addr.clone();
+                async move { Self::tail_once(&addr).await }
+            },
+            timeout,
+            TAIL_RETRY_INITIAL,
+            TAIL_RETRY_MAX,
+        )
+        .await
+    }
+
+    async fn tail_once(engine_http_addr: &str) -> Result<Option<EventId>, IngestError> {
         let bootstrap = matchengine_raft::network::raft_addr_from_http(engine_http_addr)
             .map_err(IngestError::Engine)?;
         let raft_addr = leader_hint(&bootstrap)
@@ -322,6 +355,37 @@ impl GrpcEventSource {
             postcard::from_bytes(&reply.payload)
                 .map_err(|error| IngestError::Engine(error.to_string()))?;
         Ok(status.last_event_id)
+    }
+}
+
+/// Runs `operation` until it succeeds or `timeout` elapses, doubling the delay
+/// between attempts from `initial` up to `max`.
+async fn retry_with_timeout<T, F, Fut>(
+    mut operation: F,
+    timeout: Duration,
+    initial: Duration,
+    max: Duration,
+) -> Result<T, IngestError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, IngestError>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut delay = initial;
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+                warn!(attempt, %error, "engine EventsStatus unavailable; retrying");
+                sleep(delay).await;
+                delay = (delay * 2).min(max);
+            }
+        }
     }
 }
 
@@ -950,6 +1014,10 @@ mod tests {
     use matchengine_raft::order_book::OrderSide as EngineSide;
     use matchengine_raft::order_book::VolumeUnit;
 
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use crate::LedgerState;
     use crate::types::AssetId;
     use crate::types::LedgerCommand;
@@ -957,6 +1025,50 @@ mod tests {
 
     const BASE: AssetId = 1;
     const QUOTE: AssetId = 2;
+
+    #[tokio::test]
+    async fn retry_with_timeout_retries_then_succeeds() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let value = retry_with_timeout(
+            move || {
+                let attempt = counter.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if attempt < 2 {
+                        Err(IngestError::Engine("election in progress".to_string()))
+                    } else {
+                        Ok(7)
+                    }
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(7, value);
+        assert_eq!(3, attempts.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn retry_with_timeout_stops_at_the_deadline() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let error = retry_with_timeout(
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async { Err::<(), _>(IngestError::Engine("still leaderless".to_string())) }
+            },
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!("engine event source: still leaderless", error.to_string());
+        assert_eq!(1, attempts.load(Ordering::Relaxed));
+    }
 
     struct FakeSource {
         page: EventsResponse,

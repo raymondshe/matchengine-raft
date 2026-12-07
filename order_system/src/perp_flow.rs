@@ -11,9 +11,12 @@
 //! migration shape as the spot inline path and is explicit in the target's
 //! `orderEntry` reporting.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -103,6 +106,9 @@ impl MarkClient {
     }
 }
 
+const USER_STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
+const USER_STATE_CACHE_MAX_USERS: usize = 4_096;
+
 pub struct PerpEnforcement {
     client: PerpLedgerClient,
     mark: Option<MarkClient>,
@@ -110,6 +116,14 @@ pub struct PerpEnforcement {
     instrument: u32,
     engine_id: u64,
     next_id: AtomicU64,
+    /// Per-user poll cache. One `GetUserState` RPC per user per second backs
+    /// `/state`, `/assets`, `/perp/positions`, `/perp/conditionals` and the
+    /// wallet transfer history.
+    user_state_cache:
+        tokio::sync::Mutex<HashMap<u64, (Instant, matchengine_perp_ledger::types::UserStateView)>>,
+    /// One async lock per user coalesces `/state` and `/assets` polls that
+    /// arrive together into one ledger RPC.
+    user_state_locks: tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +156,8 @@ impl PerpEnforcement {
             instrument,
             engine_id,
             next_id: AtomicU64::new(1),
+            user_state_cache: tokio::sync::Mutex::new(HashMap::new()),
+            user_state_locks: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -358,10 +374,14 @@ impl PerpEnforcement {
         user: u64,
         limit: usize,
     ) -> Result<Vec<ConditionalOrderView>, ApiError> {
-        self.client
-            .conditionals(user, limit)
-            .await
-            .map_err(perp_client_error)
+        let asset = self
+            .instrument()
+            .await?
+            .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?
+            .quote_asset;
+        let mut rows = self.user_state(user, asset).await?.conditionals;
+        rows.truncate(limit.clamp(1, 256));
+        Ok(rows)
     }
 
     pub async fn cancel_conditional(&self, order_id: u128) -> Result<(), ApiError> {
@@ -462,11 +482,52 @@ impl PerpEnforcement {
             .map_err(perp_client_error)
     }
 
-    pub async fn account(&self, user: u64, asset: u32) -> Result<AccountView, ApiError> {
-        self.client
-            .account(user, asset)
+    /// One coherent per-user read, cached for the BFF poll interval. The
+    /// underlying ledger request holds one state lock, so all fields reflect
+    /// the same applied sequence.
+    pub async fn user_state(
+        &self,
+        user: u64,
+        asset: u32,
+    ) -> Result<matchengine_perp_ledger::types::UserStateView, ApiError> {
+        let user_lock = {
+            let mut locks = self.user_state_locks.lock().await;
+            if locks.len() >= USER_STATE_CACHE_MAX_USERS {
+                locks.clear();
+            }
+            locks
+                .entry(user)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _single_flight = user_lock.lock().await;
+        let now = Instant::now();
+        if let Some((fetched_at, view)) = self.user_state_cache.lock().await.get(&user)
+            && now.duration_since(*fetched_at) < USER_STATE_CACHE_TTL
+            && view.seq >= self.client.last_seq()
+        {
+            return Ok(view.clone());
+        }
+        let view = self
+            .client
+            .user_state(user, asset, self.instrument, 256, 256)
             .await
-            .map_err(perp_client_error)
+            .map_err(perp_client_error)?;
+        let mut cache = self.user_state_cache.lock().await;
+        cache.retain(|_, (fetched_at, _)| now.duration_since(*fetched_at) < USER_STATE_CACHE_TTL);
+        if cache.len() >= USER_STATE_CACHE_MAX_USERS {
+            cache.clear();
+        }
+        cache.insert(user, (now, view.clone()));
+        Ok(view)
+    }
+
+    pub async fn clear_user_state_cache(&self) {
+        self.user_state_cache.lock().await.clear();
+    }
+
+    pub async fn account(&self, user: u64, asset: u32) -> Result<AccountView, ApiError> {
+        Ok(self.user_state(user, asset).await?.account)
     }
 
     pub async fn instrument(&self) -> Result<Option<InstrumentSpec>, ApiError> {
@@ -477,42 +538,14 @@ impl PerpEnforcement {
     }
 
     pub async fn positions(&self, user: u64) -> Result<Vec<PositionView>, ApiError> {
-        self.client.positions(user).await.map_err(perp_client_error)
-    }
-
-    pub async fn mark(
-        &self,
-    ) -> Result<Option<matchengine_perp_ledger::types::MarkPoint>, ApiError> {
-        self.client
-            .mark(self.instrument)
-            .await
-            .map_err(perp_client_error)
-    }
-
-    /// Per-position risk at the replicated mark checkpoint: equity,
-    /// maintenance margin, health and liquidation price. The terminal shows
-    /// margin ratio/maintenance margin from this; it is replicated state, not
-    /// a live mark tick.
-    pub async fn position_risk(
-        &self,
-        user: matchengine_perp_ledger::types::UserId,
-    ) -> Result<Option<matchengine_perp_ledger::types::PositionRisk>, ApiError> {
-        self.client
-            .risk(user, self.instrument, None)
-            .await
-            .map_err(perp_client_error)
-    }
-
-    /// Aggregate instrument risk (open interest, position count, funding and
-    /// insurance views). The terminal shows open interest in the contract
-    /// strip; it is replicated state, never a live mark tick.
-    pub async fn instrument_risk(
-        &self,
-    ) -> Result<Option<matchengine_perp_ledger::types::InstrumentRiskView>, ApiError> {
-        self.client
-            .instrument_risk(self.instrument)
-            .await
-            .map_err(perp_client_error)
+        // The caller normally reads through `perp_view`; this fallback keeps
+        // the direct endpoint on the same cache.
+        let asset = self
+            .instrument()
+            .await?
+            .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?
+            .quote_asset;
+        Ok(self.user_state(user, asset).await?.positions)
     }
 
     /// Create a durable spot<->perp collateral transfer. The bridge worker
@@ -564,17 +597,15 @@ impl PerpEnforcement {
         &self,
         user: u64,
         limit: usize,
-    ) -> Result<Vec<BridgeTransfer>, ApiError> {
-        let mut transfers = self
-            .client
-            .bridge_transfers("all", limit.clamp(1, 256))
-            .await
-            .map_err(perp_client_error)?;
-        transfers.retain(|transfer| transfer.user == user);
-        transfers.sort_by(|left, right| {
-            (right.created_ms, right.transfer_id).cmp(&(left.created_ms, left.transfer_id))
-        });
-        Ok(transfers)
+    ) -> Result<Vec<matchengine_perp_ledger::types::BridgeTransferView>, ApiError> {
+        let asset = self
+            .instrument()
+            .await?
+            .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?
+            .quote_asset;
+        let mut rows = self.user_state(user, asset).await?.transfers;
+        rows.truncate(limit.clamp(1, 256));
+        Ok(rows)
     }
 
     async fn expect_ok(

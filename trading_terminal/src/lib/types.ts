@@ -338,6 +338,10 @@ export interface DeskPerpState {
   risk?: DeskPerpRisk | null;
   /** The user's position risk at the replicated mark checkpoint. */
   account_risk?: DeskPerpPositionRisk | null;
+  /** Newest-first TP/SL records carried by the same per-user read. */
+  conditionals?: DeskConditionalOrder[];
+  /** Newest-first collateral bridge transfers carried by the same read. */
+  transfers?: DeskWalletTransfer[];
 }
 
 export interface DeskState {

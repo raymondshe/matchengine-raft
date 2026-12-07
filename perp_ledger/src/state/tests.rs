@@ -1121,6 +1121,62 @@ fn conditionals_are_listed_per_user_newest_first() {
 }
 
 #[test]
+fn user_state_view_uses_per_user_indexes_and_limits() {
+    let mut state = two_user_state();
+    for (transfer_id, user, now_ms) in [(1, 7, 1_000), (2, 7, 2_000), (3, 8, 3_000)] {
+        assert!(matches!(
+            state
+                .apply(&PerpCommand::BeginBridgeTransfer {
+                    transfer_id,
+                    user,
+                    asset: 2,
+                    amount: Fixed::from_units(10),
+                    direction: BridgeDirection::Deposit,
+                    now_ms,
+                })
+                .outcome,
+            PerpOutcome::BridgeTransfer { .. }
+        ));
+    }
+    for (id, user) in [(100, 7), (101, 7), (102, 8)] {
+        assert!(
+            state
+                .apply(&conditional(
+                    id,
+                    user,
+                    OrderSide::Buy,
+                    100,
+                    1,
+                    10,
+                    false,
+                    TriggerKind::StopLoss,
+                    101,
+                    TriggerSource::Mark,
+                ))
+                .is_ok()
+        );
+    }
+
+    let view = state.user_state_view(7, 2, 1, 16, 16);
+    assert_eq!(view.user, 7);
+    assert_eq!(view.asset, 2);
+    assert_eq!(view.instrument, 1);
+    assert_eq!(view.account.available, Fixed::from_units(980));
+    assert_eq!(view.conditionals.len(), 2);
+    assert_eq!(view.conditionals[0].id, "101");
+    assert_eq!(view.transfers.len(), 2);
+    assert_eq!(view.transfers[0].transfer_id, "2");
+    assert_eq!(view.seq, state.seq);
+
+    let limited = state.user_state_view(7, 2, 1, 1, 1);
+    assert_eq!(limited.conditionals.len(), 1);
+    assert_eq!(limited.conditionals[0].id, "101");
+    assert_eq!(limited.transfers.len(), 1);
+    assert_eq!(limited.transfers[0].transfer_id, "2");
+    assert!(!view.positions.iter().any(|row| row.position.user != 7));
+}
+
+#[test]
 fn reduce_only_reservations_block_concurrent_over_close() {
     let mut state = two_user_state();
     assert!(

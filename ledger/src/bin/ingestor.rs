@@ -77,6 +77,11 @@ struct Opt {
     /// ledger joins an engine that already has history.
     #[arg(long)]
     start_at_tail: bool,
+    /// Retry window for the initial gRPC `EventsStatus` lookup. The lookup can
+    /// race an engine election or a rolling Service; retries use 100 ms
+    /// exponential backoff up to 2 s.
+    #[arg(long, default_value_t = 10_000)]
+    events_status_timeout_ms: u64,
     /// Kubernetes Lease base name. The target id is appended, so one Lease is
     /// created per `--target`. Omit outside Kubernetes for single-worker mode.
     #[arg(long, env = "INGESTOR_LEASE_NAME")]
@@ -107,6 +112,10 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(
         opt.unknown_sequence_grace_ms <= 60_000,
         "--unknown-sequence-grace-ms must be 0..=60000"
+    );
+    anyhow::ensure!(
+        opt.events_status_timeout_ms <= 60_000,
+        "--events-status-timeout-ms must be 0..=60000"
     );
     anyhow::ensure!(
         opt.lease_ttl_secs >= 5,
@@ -162,9 +171,12 @@ async fn main() -> anyhow::Result<()> {
     let start_after = opt.start_after.as_deref().map(parse_event_id).transpose()?;
     let start_at_tail = if opt.start_at_tail && start_after.is_none() {
         match opt.transport {
-            Transport::Grpc => GrpcEventSource::tail(&opt.engine_addr)
-                .await
-                .context("read engine events status over gRPC")?,
+            Transport::Grpc => GrpcEventSource::tail_with_timeout(
+                &opt.engine_addr,
+                Duration::from_millis(opt.events_status_timeout_ms),
+            )
+            .await
+            .context("read engine events status over gRPC")?,
             Transport::Http => engine_tail(&opt.engine_addr, opt.engine_id).await?,
         }
     } else {

@@ -383,6 +383,32 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             .iter()
             .any(|item| item.transfer_id == transfer_id.to_string())
     );
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newest = app
+        .wallet_transfer(WalletTransferTicket {
+            user_id: 7,
+            target: "btcusdt".to_string(),
+            direction: "deposit".to_string(),
+            amount: Fixed::from_units(5),
+            client_transfer_id: Some("bff-wallet-test-2".to_string()),
+        })
+        .await
+        .unwrap();
+    let transfers = app.wallet_transfers("btcusdt", 7, 16).await.unwrap();
+    assert_eq!(transfers[0].transfer_id, newest.transfer_id);
+    let polled = app
+        .state("btcusdt", 10, Some(7))
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    assert_eq!(polled.transfers[0].transfer_id, newest.transfer_id);
+    assert!(
+        polled
+            .transfers
+            .iter()
+            .any(|item| item.transfer_id == transfer_id.to_string())
+    );
 
     // Perp volume is base quantity; quote-volume tickets are rejected before
     // the ledger or engine sees them.
@@ -454,6 +480,14 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert!(engine_orders(&engine_client).await.is_empty());
     let conditionals = app.perp_conditionals("btcusdt", 7, 16).await.unwrap();
     assert_eq!(conditionals.len(), 1);
+    let polled = app
+        .state("btcusdt", 10, Some(7))
+        .await
+        .unwrap()
+        .perp
+        .expect("perp state");
+    assert_eq!(polled.conditionals.len(), 1);
+    assert_eq!(polled.conditionals[0].id, conditional.order_id);
     let conditional_id: u128 = conditional.order_id.parse().unwrap();
     assert_eq!(conditionals[0].id, conditional.order_id);
     assert!(!conditionals[0].reduce_only);

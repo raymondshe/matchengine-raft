@@ -127,19 +127,16 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       if (document.hidden || loadingRef.current.state) return;
       loadingRef.current.state = true;
       try {
-        const [next, nextAssets, nextPositions, nextTransfers, nextConditionals] = await Promise.all([
+        const [next, nextAssets] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
-          isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
-          isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
-          isPerp ? desk.getConditionals(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         if (!cancelled) {
           applyState(next);
           if (nextAssets) setAssets(nextAssets);
-          setPositions(nextPositions);
-          setTransfers(nextTransfers);
-          setConditionals(nextConditionals ?? []);
+          setPositions(next.perp?.positions ?? null);
+          setTransfers(next.perp?.transfers ?? []);
+          setConditionals(next.perp?.conditionals ?? []);
         }
       } catch (error) {
         if (!cancelled) setWarning(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
@@ -153,7 +150,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [symbol, target, userId, isPerp, applyState]);
+  }, [symbol, target, userId, applyState]);
 
   // ---- event cursor-follow ----
   const pullEvents = useCallback(
@@ -230,24 +227,21 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const afterWrite = useCallback(() => {
     void (async () => {
       try {
-        const [next, nextAssets, nextPositions, nextTransfers, nextConditionals] = await Promise.all([
+        const [next, nextAssets] = await Promise.all([
           desk.getState(target, 20, userId),
           desk.getAssets(target, userId).catch(() => null),
-          isPerp ? desk.getPerpPositions(target, userId).catch(() => null) : Promise.resolve(null),
-          isPerp ? desk.getWalletTransfers(target, userId).catch(() => []) : Promise.resolve([]),
-          isPerp ? desk.getConditionals(target, userId).catch(() => []) : Promise.resolve([]),
         ]);
         applyState(next);
         if (nextAssets) setAssets(nextAssets);
-        setPositions(nextPositions);
-        setTransfers(nextTransfers);
-        setConditionals(nextConditionals ?? []);
+        setPositions(next.perp?.positions ?? null);
+        setTransfers(next.perp?.transfers ?? []);
+        setConditionals(next.perp?.conditionals ?? []);
       } catch {
         // the next poll surfaces the failure
       }
       void pullEvents(false);
     })();
-  }, [target, userId, isPerp, applyState, pullEvents]);
+  }, [target, userId, applyState, pullEvents]);
 
   const place = useCallback(
     async (body: Omit<PlaceBody, "user_id" | "target">) => {

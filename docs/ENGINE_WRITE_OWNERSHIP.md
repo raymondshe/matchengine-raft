@@ -104,6 +104,9 @@ for holds, intents and settlement.
   the BFF places, amends and cancels through the ledger, the dispatcher writes exactly one engine
   order, a duplicate client key returns the bound sequence without a second write, and the cancel
   terminal event finishes the intent.
+- `SymbolShard.spec.httpWrites: false` renders `MATCHENGINE_HTTP_WRITES=0` on the engine pods;
+  the operator's `ConfigureSymbol` path stays available over HTTP, but every order mutation must
+  use the gRPC API. Set it once the BFF, dispatcher and ingestor are the only writers.
 - `order_system/src/exchange_api.rs` exposes a borrowed, unsigned Binance-style `/api/v3/*` adapter
   (`order`, `openOrders`, `account`, `exchangeInfo`, `time`) over the same path. It does not call
   Binance or use Binance credentials; signed auth is #37g.

@@ -171,10 +171,12 @@ the postings, so a crash cannot advance the cursor without settling the page.
   ledger's cursor at the engine's current event tail, so a new ledger can join an engine that
   already has history instead of replaying orders it never reserved. The tail is read over the
   selected transport (`EventsStatus` over gRPC by default), so the gRPC worker never needs the
-  engine's HTTP port. A current engine can serve `StreamEvents` from a follower (leader linearizer
-  anchor plus local pages), so the worker may point at a follower; if an older node returns
-  `failed_precondition`, the worker asks `NodeStatus` for the new leader and reconnects before
-  retrying the page.
+  engine's HTTP port. The initial status read retries with 100 ms → 2 s exponential backoff for
+  `--events-status-timeout-ms` (default 10000), covering an election or a rolling Service; page
+  fetches separately reconnect on `failed_precondition`/`unavailable`. A current engine can serve
+  `StreamEvents` from a follower (leader linearizer anchor plus local pages), so the worker may
+  point at a follower; if an older node returns `failed_precondition`, the worker asks `NodeStatus`
+  for the new leader and reconnects before retrying the page.
 - `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
   and the worker claims `PendingOutbox` pages with a replicated short lease before draining them
   through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`, `cancel:<order_id>` and
