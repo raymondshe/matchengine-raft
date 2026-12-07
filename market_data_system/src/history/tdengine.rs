@@ -19,6 +19,8 @@ use super::BarRow;
 use super::BarRowValidationError;
 use super::FIVE_MIN_MS;
 use super::MIN_MS;
+use super::PriceBar;
+use super::PriceKind;
 use super::SEC_MS;
 use super::decimal;
 use super::state;
@@ -91,6 +93,10 @@ const META_COLUMNS: &[(&str, &str)] = &[
     ("created_at", "TIMESTAMP"),
     ("note", "VARCHAR"),
 ];
+/// Raw public mark/index observations. `idx` is the index price, `mark` the
+/// three-reference mark; both are exact `DECIMAL(38,18)`.
+const PRICE_COLUMNS: &[(&str, &str)] =
+    &[("ts", "TIMESTAMP"), ("mark", "DECIMAL"), ("idx", "DECIMAL")];
 
 /// Database KEEP as read back from TDengine, not as requested in configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,10 +363,23 @@ impl HistoryStore {
             .await?;
         self.sql("INSERT INTO bar_meta VALUES (NOW, 1, NOW, 'historical bars P1')")
             .await?;
+        // Public mark/index ticks are additive: a deployment that only serves
+        // trade bars keeps its existing schema. Aggregation to klines happens
+        // at read time with TDengine INTERVAL/FIRST/LAST.
+        self.sql(
+            "CREATE STABLE IF NOT EXISTS price_ticks (\
+             ts TIMESTAMP, mark DECIMAL(38,18), idx DECIMAL(38,18)\
+             ) TAGS (symbol VARCHAR(32))",
+        )
+        .await?;
 
         for symbol in symbols {
             let table_symbol = history_table_name(&symbol.symbol);
             let name = valid_identifier(&table_symbol)?;
+            self.sql(&format!(
+                "CREATE TABLE IF NOT EXISTS price_ticks_{name} USING price_ticks TAGS ('{name}')"
+            ))
+            .await?;
             for interval in ["1s", "1m", "5m"] {
                 self.sql(&format!(
                     "CREATE TABLE IF NOT EXISTS bars_{interval}_{name} \
@@ -457,6 +476,13 @@ impl HistoryStore {
         self.verify_table("bar_imports", IMPORT_COLUMNS, true)
             .await?;
         self.verify_table("bar_meta", META_COLUMNS, false).await?;
+        // `price_ticks` is additive and created by the history writer. A
+        // read-only replica may start before its writer has created it (and
+        // before any mark source exists), so a missing table only disables the
+        // mark/index REST history rather than failing startup.
+        if let Err(error) = self.verify_table("price_ticks", PRICE_COLUMNS, true).await {
+            tracing::warn!(%error, "price_ticks schema missing; mark/index history disabled");
+        }
 
         let versions = self
             .sql("SELECT schema_version FROM bar_meta ORDER BY ts DESC LIMIT 1")
@@ -802,6 +828,102 @@ impl HistoryStore {
             )));
         }
         decimal_at(row, 0).map(Some)
+    }
+
+    /// Appends one public mark/index observation. One row per observed
+    /// millisecond; a duplicate timestamp replaces the row, so a retry is
+    /// idempotent.
+    pub async fn upsert_price_tick(
+        &self,
+        symbol: &str,
+        ts_ms: u64,
+        mark: matchengine_raft::order_book::Fixed,
+        index: matchengine_raft::order_book::Fixed,
+    ) -> io::Result<()> {
+        if mark <= matchengine_raft::order_book::Fixed::ZERO
+            || index <= matchengine_raft::order_book::Fixed::ZERO
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mark/index must be positive",
+            ));
+        }
+        validate_price_decimal(mark, "mark")?;
+        validate_price_decimal(index, "index")?;
+        let ts_us = ts_ms
+            .checked_mul(1_000)
+            .filter(|value| *value <= i64::MAX as u64)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mark timestamp {ts_ms}ms is outside TIMESTAMP range"),
+                )
+            })?;
+        let table = price_table(symbol)?;
+        self.sql(&format!(
+            "INSERT INTO {table} VALUES ({ts_us}, {}, {})",
+            decimal::to_sql(mark),
+            decimal::to_sql(index)
+        ))
+        .await
+        .map(|_| ())
+    }
+
+    /// Aggregated mark/index OHLC windows, newest query bounded by
+    /// `[from_us, to_us)`.
+    pub async fn price_bars(
+        &self,
+        symbol: &str,
+        kind: PriceKind,
+        from_us: u64,
+        to_us: u64,
+        interval_ms: u64,
+    ) -> io::Result<Vec<PriceBar>> {
+        validate_range(from_us, to_us)?;
+        if from_us == to_us {
+            return Ok(Vec::new());
+        }
+        let table = price_table(symbol)?;
+        let column = kind.column();
+        let window = price_interval(interval_ms).ok_or_else(|| {
+            io::Error::other(format!("unsupported mark history interval {interval_ms}ms"))
+        })?;
+        let data = self
+            .sql(&format!(
+                "SELECT _wstart AS ts, CAST(FIRST({column}) AS VARCHAR), \
+                 CAST(MAX({column}) AS VARCHAR), CAST(MIN({column}) AS VARCHAR), \
+                 CAST(LAST({column}) AS VARCHAR), COUNT(*) \
+                 FROM {table} WHERE ts >= {from_us} AND ts < {to_us} INTERVAL({window})"
+            ))
+            .await?;
+        let mut bars = Vec::with_capacity(data.len());
+        for (index, values) in data.into_iter().enumerate() {
+            bars.push(parse_price_bar(&values).map_err(|error| {
+                io::Error::other(format!("invalid TDengine price row {index}: {error}"))
+            })?);
+        }
+        Ok(bars)
+    }
+
+    /// Newest stored public price timestamp in microseconds.
+    pub async fn latest_price_ts(&self, symbol: &str) -> io::Result<Option<u64>> {
+        let table = price_table(symbol)?;
+        // TDengine rejects `MAX(ts)` on the primary timestamp column; LAST
+        // reads the last cached value and is the supported form.
+        let data = self.sql(&format!("SELECT LAST(ts) FROM {table}")).await?;
+        let Some(row) = data.first() else {
+            return Ok(None);
+        };
+        if row.len() != 1 {
+            return Err(io::Error::other(format!(
+                "invalid latest-price row: {} columns",
+                row.len()
+            )));
+        }
+        if row[0].is_null() {
+            return Ok(None);
+        }
+        timestamp_us(&row[0], "latest_price.ts").map(Some)
     }
 
     /// Bars whose `seq` is at least `since`, inside a bounded repair slice.
@@ -1449,6 +1571,53 @@ fn table_name(interval_ms: u64, symbol: &str) -> io::Result<String> {
         }
     };
     Ok(format!("bars_{suffix}_{name}"))
+}
+
+fn price_table(symbol: &str) -> io::Result<String> {
+    let table_symbol = history_table_name(symbol);
+    let name = valid_identifier(&table_symbol)?;
+    Ok(format!("price_ticks_{name}"))
+}
+
+fn price_interval(interval_ms: u64) -> Option<&'static str> {
+    if interval_ms == SEC_MS {
+        Some("1s")
+    } else if interval_ms == MIN_MS {
+        Some("1m")
+    } else {
+        tdengine_interval(interval_ms)
+    }
+}
+
+fn validate_price_decimal(
+    value: matchengine_raft::order_book::Fixed,
+    field: &str,
+) -> io::Result<()> {
+    let raw = value.raw();
+    if raw <= -decimal::DECIMAL_MAX_RAW || raw >= decimal::DECIMAL_MAX_RAW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{field} is outside DECIMAL(38,18): raw={raw}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_price_bar(values: &[Value]) -> io::Result<PriceBar> {
+    if values.len() < 6 {
+        return Err(io::Error::other(format!(
+            "short price bar row: {} columns",
+            values.len()
+        )));
+    }
+    Ok(PriceBar {
+        ts_us: timestamp_us(&values[0], "price.ts")?,
+        open: decimal_at(values, 1)?,
+        high: decimal_at(values, 2)?,
+        low: decimal_at(values, 3)?,
+        close: decimal_at(values, 4)?,
+        ticks: required_u64(&values[5], "price.ticks")?,
+    })
 }
 
 fn valid_identifier(name: &str) -> io::Result<&str> {

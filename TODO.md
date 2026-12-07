@@ -308,6 +308,42 @@ the live mark exposed a leftover mass-drill position at 52k: without book liquid
 retried every second and produced ~565 decisions. The worker now runs `arm64-v11` with a 60s
 retry (one submission, then skips) and remains a live reminder that a backstop/auction is #46f work.
 
+**2026-12-07 — perpetual order-flow simulator.** Added `scripts/perp-sim.py`, a host-side
+BFF client that reads the live mark from `/md/ready` (or `/v1/mark/1`), keeps a two-sided maker
+ladder around it and sends market orders from a taker user. Prices are quantized to 0.01 and stay
+inside the 5% band; the taker opens to `--max-position` then closes in `--size` steps, so the
+terminal shows a moving book with depth, a trade tape and maker/taker positions. It tops up perp
+collateral from spot via the BFF wallet transfer and cancels stale maker orders at startup. The
+first live run used two quotes; the depth run uses eight levels per side (16 resting orders) and
+refills only the filled top level.
+
+**2026-12-07 — mark/index fan-out over NATS and public price history.** `perp-mark` now publishes
+the latest `MarkView` on `<prefix>.mark.<instrument>` (`--nats-url` + `--nats-subject-prefix`) on
+every tick; the HTTP `/v1/mark/{instrument}` API remains the synchronous fallback for the BFF,
+funding and liquidation workers. `market_data_system` subscribes with `--mark-nats` (HTTP `--mark-url` after three quiet poll intervals, then a `healthy=false` stale frame when neither
+transport is available), keeps the Binance `markPriceUpdate` `p`/`i` shape and the
+subscribe-time snapshot, and projects `/fapi/v1/premiumIndex`,
+`/fapi/v1/indexPriceKlines` (Binance `pair` parameter) and `/fapi/v1/markPriceKlines` (Binance `symbol`
+parameter). With `--history`, healthy ticks are
+written to the additive TDengine `price_ticks` super table (`mark`, `idx`, tag `symbol`) and
+aggregated at read time. The CRD `MarketDataMarkSource` gains `natsSubject`; a NATS-only source
+renders `--mark-nats` and no HTTP fallback. Tests cover the payload shape, REST projection,
+renderer args/policy, and exact 18-decimal OHLC from TDengine (skipped unless `TDENGINE_URL`).
+Live OrbStack check (2026-12-07): the shared terminal's `/md/ws` emitted `markPriceUpdate`
+`p=47306.6`, `i=47329.65`, `P=47329.65`; `/md/fapi/v1/premiumIndex` returned the same mark/index;
+`/fapi/v1/indexPriceKlines?pair=BTCUSDT` and `/fapi/v1/markPriceKlines` served bars from
+`price_ticks`, which recorded about one healthy tick per second.
+
+**2026-12-07 — full-close margin dust.** A live ledger rollout exposed an exact invariant failure on
+restart: a full close set the position margin to zero but released the proportional
+`margin * close_qty / old_abs`, whose intermediate truncation can be one or more raw units smaller
+than the claim. The remainder stayed in the user's `held` bucket with no hold or position margin to
+claim it. `apply_fill_to_order` now releases the whole `margin_after_funding` when `new_size` is
+zero, and `full_close_releases_the_entire_position_margin` reproduces the 18-decimal case. The lab
+snapshot was repaired offline (the dust was added back to the open position margins) before the
+fixed image rolled. This changes the state produced by a full-close entry, so it is not a
+mixed-version-safe roll: upgrade every perp-ledger voter together (or stop the group first).
+
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order: **#46d → #46e hardening → #46b → #46c → #46f → #46g**. #46b, #46c, #46d and #46e are
 landed; #46f's full-workflow MVP is landed with a hardening backlog; #46c's external-oracle

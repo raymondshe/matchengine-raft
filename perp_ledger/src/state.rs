@@ -2813,7 +2813,14 @@ impl PerpState {
             old.margin
         };
         let released_margin = if close_qty > Fixed::ZERO && old_abs > Fixed::ZERO {
-            margin_after_funding * close_qty / old_abs
+            if new_size == Fixed::ZERO {
+                // A full close releases the whole claim. The proportional
+                // division below can lose low digits and leave unclaimed dust
+                // in `held` (caught by `validate`).
+                margin_after_funding
+            } else {
+                margin_after_funding * close_qty / old_abs
+            }
         } else {
             Fixed::ZERO
         };
@@ -6525,6 +6532,102 @@ mod tests {
         assert_eq!(closed.margin, Fixed::ZERO);
         assert_eq!(closed.realized_pnl, Fixed::ZERO);
         assert_eq!(state.available(7, 2), Fixed::from_units(1_000));
+        assert_eq!(state.held(7, 2), Fixed::ZERO);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn full_close_releases_the_entire_position_margin() {
+        let mut state = two_user_state();
+        let price = Fixed::from_raw(100_000_000_000_000_000_010);
+        let volume = Fixed::from_raw(300_000_000_000_000_000);
+        let hold = Fixed::from_raw(10_100_000_000_000_000_000);
+        let place = |order_id: OrderId,
+                     user: UserId,
+                     side: OrderSide,
+                     reduce_only: bool,
+                     hold_id: HoldId| {
+            PerpCommand::PlacePerpIntent {
+                order_id,
+                client_key: order_id,
+                user,
+                instrument: 1,
+                side,
+                price,
+                volume,
+                leverage: 3,
+                reduce_only,
+                hold_id,
+                hold_amount: hold,
+                engine_order: engine_order(side, price, volume),
+            }
+        };
+        assert!(
+            state
+                .apply(&place(10, 7, OrderSide::Buy, false, 12))
+                .is_ok()
+        );
+        assert!(
+            state
+                .apply(&place(20, 8, OrderSide::Sell, false, 22))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(10, 1)).is_ok());
+        assert!(state.apply(&bind(20, 2)).is_ok());
+        let fill =
+            |log_index: u64, order_sequence: u64, counterparty_sequence: u64, side: OrderSide| {
+                PerpEvent {
+                    event_id: EventId {
+                        log_index,
+                        ordinal: 0,
+                    },
+                    kind: PerpEventKind::Fill,
+                    order_sequence,
+                    counterparty_sequence: Some(counterparty_sequence),
+                    previous_sequence: None,
+                    side,
+                    price,
+                    volume,
+                    notional: price * volume,
+                    taker_fee: Fixed::ZERO,
+                    maker_fee: Fixed::ZERO,
+                }
+            };
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(1, 1, 2, OrderSide::Buy)],
+                })
+                .is_ok()
+        );
+        let opened = state.position_view(7, 1).unwrap().position;
+        assert_eq!(opened.size, volume);
+        // 100.00000000000000001 * 0.3 / 3
+        assert_eq!(opened.margin, Fixed::from_raw(10_000_000_000_000_000_001));
+        state.validate().unwrap();
+
+        assert!(
+            state
+                .apply(&place(30, 7, OrderSide::Sell, true, 32))
+                .is_ok()
+        );
+        assert!(state.apply(&place(40, 8, OrderSide::Buy, true, 42)).is_ok());
+        assert!(state.apply(&bind(30, 3)).is_ok());
+        assert!(state.apply(&bind(40, 4)).is_ok());
+        assert!(
+            state
+                .apply(&PerpCommand::ApplyPerpEvents {
+                    target: 1,
+                    engine_id: 1,
+                    events: vec![fill(2, 3, 4, OrderSide::Sell)],
+                })
+                .is_ok()
+        );
+        let closed = state.position_view(7, 1).unwrap().position;
+        assert_eq!(closed.size, Fixed::ZERO);
+        assert_eq!(closed.margin, Fixed::ZERO);
         assert_eq!(state.held(7, 2), Fixed::ZERO);
         state.validate().unwrap();
     }

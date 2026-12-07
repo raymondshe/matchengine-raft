@@ -2911,6 +2911,129 @@ async fn a_second_loss_gets_its_own_durable_gap() {
 }
 
 #[tokio::test]
+async fn serves_exact_mark_and_index_klines_from_tdengine() {
+    let Ok(url) = std::env::var("TDENGINE_URL") else {
+        eprintln!("TDENGINE_URL unset; skipping TDengine mark history test");
+        return;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let database = format!(
+        "mdhist_price_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let spec = SymbolSpec {
+        symbol: "btcusdt-perp".to_string(),
+        symbol_id: 0,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    };
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.history.enabled = true;
+    config.history.url = url;
+    config.history.database = database.clone();
+    config.history.auto_create = true;
+    config.history.keep_days = 365;
+    config.history.replica = 1;
+    config.history.vgroups = 1;
+    let dir = spool_dir();
+    config.history.spool_dir = dir.clone();
+    config.symbols = vec![spec.clone()];
+
+    let store = HistoryStore::new(&config.history).unwrap();
+    let _ = store.drop_database().await;
+    let (_source_tx, source) = channel_source(32);
+    let service = start(config.clone(), vec![(spec, source)]).await.unwrap();
+    let addr = service.addr.clone();
+
+    let base_ms = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64)
+        / 60_000
+        * 60_000;
+    for (offset_ms, mark, index) in [
+        (0u64, "60000.123456789012345678", "59990.000000000000000001"),
+        (
+            1_000,
+            "60005.000000000000000002",
+            "59995.500000000000000003",
+        ),
+        (
+            2_000,
+            "59999.999999999999999999",
+            "59989.999999999999999999",
+        ),
+    ] {
+        store
+            .upsert_price_tick(
+                "btcusdt-perp",
+                base_ms + offset_ms,
+                mark.parse().unwrap(),
+                index.parse().unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mark_path = format!(
+        "/fapi/v1/markPriceKlines?symbol=btcusdt-perp&interval=1m&startTime={base_ms}&limit=1"
+    );
+    let marks = get_json(&addr, &mark_path).await.unwrap();
+    let marks = marks.as_array().unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0][0], base_ms);
+    assert_eq!(marks[0][1], "60000.123456789012345678");
+    assert_eq!(marks[0][2], "60005.000000000000000002");
+    assert_eq!(marks[0][3], "59999.999999999999999999");
+    assert_eq!(marks[0][4], "59999.999999999999999999");
+    assert_eq!(marks[0][5], "0");
+    assert_eq!(marks[0][6], base_ms + 59_999);
+    assert_eq!(marks[0][8], 3);
+
+    let index_path =
+        format!("/fapi/v1/indexPriceKlines?pair=BTCUSDT&interval=1m&startTime={base_ms}&limit=1");
+    let indexes = get_json(&addr, &index_path).await.unwrap();
+    let indexes = indexes.as_array().unwrap();
+    assert_eq!(indexes[0][1], "59990.000000000000000001");
+    assert_eq!(indexes[0][2], "59995.500000000000000003");
+    assert_eq!(indexes[0][3], "59989.999999999999999999");
+    assert_eq!(indexes[0][4], "59989.999999999999999999");
+    assert_eq!(indexes[0][8], 3);
+
+    // A 1s read exposes the individual observations.
+    let seconds = get_json(
+        &addr,
+        &format!(
+            "/fapi/v1/markPriceKlines?symbol=btcusdt-perp&interval=1s&startTime={base_ms}&limit=3"
+        ),
+    )
+    .await
+    .unwrap();
+    let seconds = seconds.as_array().unwrap();
+    assert_eq!(seconds.len(), 3);
+    assert_eq!(seconds[1][1], "60005.000000000000000002");
+    assert_eq!(seconds[2][4], "59999.999999999999999999");
+
+    // With no window, the handler anchors on the newest stored tick. This is
+    // the path that issues LAST(ts); MAX(ts) is rejected by TDengine.
+    let default_rows = get_json(
+        &addr,
+        "/fapi/v1/markPriceKlines?symbol=btcusdt-perp&interval=1s&limit=3",
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_rows.as_array().unwrap().len(), 3);
+
+    service.shutdown().await;
+    let _ = store.drop_database().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn tdengine_verifies_an_operator_managed_schema_without_writes() {
     let Ok(url) = std::env::var("TDENGINE_URL") else {
         eprintln!("TDENGINE_URL unset; skipping TDengine schema verification test");

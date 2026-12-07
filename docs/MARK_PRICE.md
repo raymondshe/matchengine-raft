@@ -7,8 +7,8 @@ each carries the `mark_epoch`, `mark` and `position_seq` it used so the ledger c
 decisions.
 
 The implementation is `perp_ledger/src/mark.rs` (aggregation, exchange parsers, deterministic
-trigger loop) and `perp_ledger/src/bin/perp-mark.rs` (HTTP publisher, checkpoint writer and
-trigger worker).
+trigger loop) and `perp_ledger/src/bin/perp-mark.rs` (HTTP API, NATS publisher, checkpoint writer
+and trigger worker).
 
 ## Formula
 
@@ -140,19 +140,57 @@ The target is also rejected earlier when `perpTarget` does not match the replica
 
 ### Public market-data stream
 
-`market_data_system --mark-url <symbol>:<instrument>:<base-url>` polls
-`GET /v1/mark/<instrument>` and serves the Binance `markPriceUpdate` shape on
-`<symbol>@markPrice` and `<symbol>@markPrice@1s`: `p` (mark), `i` (index), `P`
-(estimated settle = mark), `r` (funding), `T` (next funding), plus additive
-`epoch`, `healthy`, `reason`, `sources`, `openInterest`, `insuranceBalance` and
-`fundingEpoch`. The risk fields are refreshed every `--risk-ms` (default
-5000 ms, `0` disables them) from the replicated `instrument_risk` read, so a
-public subscriber can show open interest/insurance/funding state without
-calling the private BFF. The latest view is cached for a subscribe-time
-snapshot. The terminal's contract strip and dashed chart line read this public
-stream; they never call the private mark API. A live OrbStack sample
+`perp-mark` is the publisher. It offers the observation on two transports:
+
+- **NATS (primary):** `--nats-url` plus `--nats-subject-prefix <prefix>` publishes the latest
+  `MarkView` JSON to `<prefix>.mark.<instrument>` on every tick (healthy and unhealthy). Core
+  NATS is at-most-once; the publisher reconnects and republishes the current observation, and a
+  slow consumer never queues a backlog because only the latest value matters.
+- **HTTP (synchronous fallback):** `GET /v1/mark/<instrument>` stays the contract for the BFF
+  risk gate, funding and liquidation workers, and for the market-data service when the subject is
+  stale or NATS is unavailable.
+
+### Binance contract (confirmed 2026-12-07)
+
+USDⓈ-M pushes mark and index together on `<symbol>@markPrice` and `<symbol>@markPrice@1s`
+(`e=markPriceUpdate`, `p` mark, `i` index, `P` estimated settle, `r` funding, `T` next funding);
+there is no separate USDⓈ-M `indexPrice` WebSocket stream (COIN-M has `<pair>@indexPrice`). History
+is REST: `GET /fapi/v1/premiumIndex?symbol=`, `GET /fapi/v1/markPriceKlines?symbol=` and
+`GET /fapi/v1/indexPriceKlines?pair=`. A live USDⓈ-M response returns 12-field rows with `"0"`
+volumes and the observation count in field 8, which is why our klines put the tick count there. The
+terminal therefore reads `markPrice.i`; it never opens a separate index stream or calls the private
+mark API.
+
+`market_data_system --mark-nats <symbol>:<instrument>:<subject>` (repeatable, with the NATS URL
+defaulting to `--nats-url` or `--mark-nats-url`) subscribes to that subject and serves the
+Binance `markPriceUpdate` shape on `<symbol>@markPrice` and `<symbol>@markPrice@1s`: `p` (mark),
+`i` (index), `P` (estimated settle; V1 uses the index as the settlement reference because it has no
+settlement-window average), `r` (funding), `T` (next funding), plus additive
+`epoch`, `healthy`, `reason`, `sources`, `openInterest`, `insuranceBalance` and `fundingEpoch`.
+`--mark-url <symbol>:<instrument>:<base-url>` remains the HTTP fallback and poll cadence. When
+the subject is quiet for three poll intervals the service polls HTTP; with no HTTP URL it
+republishes the last observation as `healthy=false` instead of freezing a stale value. The
+latest view is cached for a subscribe-time snapshot. The terminal's contract strip and dashed
+chart line read this public stream; they never call the private mark API. A live OrbStack sample
 (2026-12-07) carried `p=60000`, `i=60000`, `r=0.0001`, `openInterest=0.22`,
 `insuranceBalance=0` and `fundingEpoch=175` with three healthy sources.
+
+The same observation is projected over REST, matching Binance's premium-index and price-kline
+endpoints:
+
+| Endpoint | Shape |
+|---|---|
+| `GET /fapi/v1/premiumIndex?symbol=<symbol>` | `symbol`, `markPrice`, `indexPrice`, `estimatedSettlePrice`, `lastFundingRate`, `nextFundingTime`, `interestRate`, `time`, plus additive risk/health fields |
+| `GET /fapi/v1/markPriceKlines?symbol=&interval=&startTime=&endTime=&limit=` | Binance kline arrays from the mark ticks |
+| `GET /fapi/v1/indexPriceKlines?pair=&interval=&startTime=&endTime=&limit=` | Binance kline arrays from the index ticks (`pair` is Binance's parameter; the service also accepts the public `symbol`) |
+
+With `--history`, the history writer records one healthy observation per second in the TDengine
+`price_ticks` super table (`ts`, `mark`, `idx`, tag `symbol`) and aggregates windows at read time
+with `INTERVAL`/`FIRST`/`MAX`/`MIN`/`LAST`. The price tables are additive: a deployment without
+mark history keeps serving trade bars, and a missing table only disables these REST endpoints.
+Rows are sparse (a window with no observation is omitted) because a gap means the collector was
+down, not that the price was flat. Binance has no separate USDⓈ-M `indexPrice` WebSocket stream;
+`i` inside `markPrice` is the index, which is why the terminal reads `markPrice.i`.
 
 ### Trigger worker
 
@@ -189,6 +227,7 @@ Standalone live source:
 
 ```sh
 perp-mark --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
+  --nats-url nats://127.0.0.1:4222 --nats-subject-prefix md.eu-1.perp \
   --live --venues binance,gate --min-sources 2 --interval-ms 1000 \
   --checkpoint-ms 60000 --risk-ms 5000 --trigger
 ```

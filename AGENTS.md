@@ -5,6 +5,14 @@ Single-crate Rust project (edition 2024): a Raft-replicated order-book matching 
 ## Working rules
 
 - **Do not commit unless the user explicitly asks.** Leave completed changes in the working tree and summarize them; never create a commit on your own initiative.
+- **Before any commit, run the full GitHub CI matrix locally and fix every failure.** That means
+  `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` in the
+  engine (`match_engine/`), `order_system/`, `k8s_control_plane/` and `perp_ledger/`, the `--locked`
+  variants where CI uses them (`order_system`, `k8s_control_plane`, the Rust 1.89 MSRV check), and
+  `cargo bench --bench apply_path -- --check` from `match_engine/`. When the change touches the
+  storage/WAL or the fuzz crate, also run the engine `fuzz/` fmt check and the `async-wal` feature
+  Clippy/test job (`cargo test --features async-wal --test cluster async_wal`). `market_data_system/`
+  is a standalone CI-checked crate too; run its fmt, Clippy and test suite for changes there.
 
 ## Commands
 
@@ -130,7 +138,12 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `#46c` (index/mark + live trigger worker) → `#46f` (liquidation/ADL; funding sweep core is in
   `#46d`) → `#46g` (perp UI/control plane/evidence).
 - The perpetual ledger foundation is `perp_ledger/` (separate crate, OpenRaft 0.10.2, own wire and
-  snapshot v6). It implements instruments, perp USDT collateral accounts/holds, idempotent
+  snapshot v6). **v13 is an apply-semantics fix:** a full close now releases the entire margin
+  claim; the old proportional `margin * close_qty / old_abs` release could truncate and leave
+  unclaimed dust in the user's `held` bucket (the snapshot invariant catches it on restart). Do not
+  roll a multi-voter perp-ledger group one voter at a time across v12/v13: stop the group or upgrade
+  every voter together, because replaying the same full-close entry produces a different state.
+  It implements instruments, perp USDT collateral accounts/holds, idempotent
   `CreditCollateral`/`DebitCollateral` bridge commands, perp order intents plus a submit/cancel/amend
   outbox, ordered `ApplyPerpEvents`, the #46d position/margin core (isolated margin moved from
   order holds, entry/realized/unrealized PnL, partial close/flip, liquidation price, separate
@@ -152,14 +165,20 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   file/mock), selected with `--venues`; `--proxy` sends Binance/OKX/Bybit through an HTTP proxy
   while Gate.io is fetched directly. It computes the three-reference mark (`median(P1, P2, P3)`
   with basis EMA, funding-time basis and the contract reference), applies
-  source quorum/outlier/staleness/deviation guards, publishes `GET /v1/mark/{instrument}` and
-  can write the optional coarse `SetMarkCheckpoint` plus mark-trigger decisions (`--trigger`);
-  `--probe` prints one normalized sample without a ledger. The OrbStack perp manifest runs live
-  Binance+Gate and reaches Binance through the QuickQ host-proxy relay at
-  `host.docker.internal:11003`.
+  source quorum/outlier/staleness/deviation guards, publishes the latest view on
+  `<prefix>.mark.<instrument>` over Core NATS (`--nats-url` + `--nats-subject-prefix`) and
+  `GET /v1/mark/{instrument}`, and can write the optional coarse `SetMarkCheckpoint` plus
+  mark-trigger decisions (`--trigger`); `--probe` prints one normalized sample without a ledger.
+  The OrbStack perp manifest runs live Binance+Gate and reaches Binance through the QuickQ
+  host-proxy relay at `host.docker.internal:11003`.
   The published view also carries additive `openInterest`, `insuranceBalance` and `fundingEpoch`
   refreshed every `--risk-ms` (default 5000, 0 disables) from `instrument_risk`, so the public
   `markPrice` stream exposes funding/risk state without the private BFF.
+  `market_data_system` subscribes with `--mark-nats` (HTTP `--mark-url` stays the fallback after
+  three quiet intervals), keeps the Binance `markPriceUpdate` `p`/`i` shape, records healthy
+  ticks in the TDengine `price_ticks` super table, and serves `/fapi/v1/premiumIndex`,
+  `/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines`. The terminal keeps reading
+  `markPrice.i` from the market-data WebSocket, never the private mark API.
   The mark stays off-ledger: normal placements/fills carry no mark. A perp `OrderSystem` target
   with `perpMarkAddr` rejects risk-increasing placements on a stale/unhealthy mark (503
   `perp_mark_stale`/`perp_mark_unhealthy`/`perp_mark_unavailable`) or an out-of-band limit price
@@ -195,6 +214,10 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   `perpMarkAddr`; `MVP_SMOKE=1`
   runs the full spot→bridge→order→position→withdraw flow and exits. `perp-cli` configures
   the demo instrument and reads accounts/positions. See `docs/PERPETUAL_MVP.md`.
+  `scripts/perp-sim.py` is the host-side order-flow simulator: it keeps a
+  two-sided maker ladder around the live mark (`--levels`/`--step`) and sends
+  market orders from a taker user to create positions; `--dry-run --once`
+  previews it.
   `target_scale.rs` covers 1,000 targets and `tests/perp_router.rs` covers a two-cell split,
   duplicate-posting skip, amend re-binding and unbound/expired-cursor close-only; `perp_bridge.rs`
   proves the spot escrow round trip, crash recovery after each spot leg, duplicate-safe completion

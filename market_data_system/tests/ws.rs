@@ -2010,6 +2010,7 @@ async fn mark_price_source_publishes_the_public_stream() {
         symbol: spec.symbol.clone(),
         instrument: 1,
         url: format!("http://{mark_addr}"),
+        nats_subject: None,
         poll_ms: 100,
     }];
     let (_tx, source) = channel_source(16);
@@ -2043,10 +2044,180 @@ async fn mark_price_source_publishes_the_public_stream() {
     assert_eq!(frame["s"], "btcusdt-perp");
     assert_eq!(frame["p"], "60001");
     assert_eq!(frame["i"], "60000");
+    assert_eq!(frame["P"], "60000");
     assert_eq!(frame["r"], "0.0001");
     assert_eq!(frame["T"], 1_796_572_800_000u64);
     assert_eq!(frame["healthy"], true);
     assert_eq!(frame["sources"].as_array().unwrap().len(), 3);
+
+    // The REST projection carries the same `p`/`i` observation.
+    let premium: Value = reqwest::get(format!(
+        "http://{}/fapi/v1/premiumIndex?symbol=btcusdt-perp",
+        running.addr
+    ))
+    .await
+    .expect("premiumIndex request")
+    .json()
+    .await
+    .expect("premiumIndex json");
+    assert_eq!(premium["symbol"], "btcusdt-perp");
+    assert_eq!(premium["markPrice"], "60001");
+    assert_eq!(premium["indexPrice"], "60000");
+    assert_eq!(premium["estimatedSettlePrice"], "60000");
+    assert_eq!(premium["lastFundingRate"], "0.0001");
+    assert_eq!(premium["nextFundingTime"], 1_796_572_800_000u64);
+    assert_eq!(premium["healthy"], true);
+
+    // Price klines need the TDengine tier; without history the route still
+    // exists and fails closed instead of masquerading as trade klines.
+    let status = reqwest::get(format!(
+        "http://{}/fapi/v1/markPriceKlines?symbol=btcusdt-perp&interval=1m",
+        running.addr
+    ))
+    .await
+    .expect("markPriceKlines request")
+    .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+
+    // Binance's index endpoint identifies the underlying by pair; a known
+    // pair resolves and fails closed on the missing history tier, while an
+    // unknown pair is rejected before store access.
+    let status = reqwest::get(format!(
+        "http://{}/fapi/v1/indexPriceKlines?pair=BTCUSDT&interval=1m",
+        running.addr
+    ))
+    .await
+    .expect("indexPriceKlines pair request")
+    .status();
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    let status = reqwest::get(format!(
+        "http://{}/fapi/v1/indexPriceKlines?pair=NOPE&interval=1m",
+        running.addr
+    ))
+    .await
+    .expect("indexPriceKlines unknown pair request")
+    .status();
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+
+    running.shutdown().await;
+}
+
+/// Live-NATS ingest test. The source has no HTTP URL, so a healthy frame can
+/// only come from the subject; stopping the publisher must age the cached view
+/// out as `healthy=false` instead of freezing it.
+#[tokio::test]
+async fn mark_price_source_ingests_nats_and_ages_out_without_http() {
+    let Ok(nats_url) = std::env::var("NATS_URL") else {
+        eprintln!("NATS_URL unset; skipping mark NATS ingest test");
+        return;
+    };
+    use matchengine_marketdata::config::MarkSourceSpec;
+    use std::collections::HashMap;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let subject = format!(
+        "md.test.mark.{}.{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let spec = SymbolSpec {
+        symbol: "btcusdt-perp".to_string(),
+        symbol_id: 0,
+        base_asset: "BTC".to_string(),
+        quote_asset: "USDT".to_string(),
+    };
+    let mut config = Config::new("127.0.0.1:0", vec![spec.clone()]);
+    config.mark_nats_url = Some(nats_url.clone());
+    config.mark_sources = vec![MarkSourceSpec {
+        symbol: spec.symbol.clone(),
+        instrument: 1,
+        url: String::new(),
+        nats_subject: Some(subject.clone()),
+        poll_ms: 250,
+    }];
+    let (_tx, source) = channel_source(16);
+    let running = start_with_snapshot_requesters(
+        config,
+        vec![(spec, source)],
+        HashMap::<String, SnapshotRequester>::new(),
+    )
+    .await
+    .expect("start");
+
+    let url = format!("ws://{}/ws/btcusdt-perp@markPrice@1s", running.addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("mark websocket");
+
+    let publisher = async_nats::connect(&nats_url)
+        .await
+        .expect("NATS publisher connect");
+    let payload = serde_json::to_vec(&json!({
+        "instrument": 1,
+        "epoch": 7,
+        "mark": "61234.5",
+        "index": "61230.25",
+        "price1": "61234.5",
+        "price2": "61236",
+        "price3": "61234.5",
+        "basisEma": "0",
+        "fundingRate": "0.0001",
+        "nextFundingMs": 1_796_572_800_000u64,
+        "timestampMs": 1_796_558_273_388u64,
+        "healthy": true,
+        "reason": "",
+        "sources": ["binance", "gate"]
+    }))
+    .unwrap();
+    let publish_subject = subject.clone();
+    let publish_task = tokio::spawn(async move {
+        for _ in 0..40 {
+            let _ = publisher
+                .publish(publish_subject.clone(), payload.clone().into())
+                .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = ws.next().await {
+            let Ok(Message::Text(text)) = message else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value["e"] == "markPriceUpdate" && value["healthy"] == true {
+                return value;
+            }
+        }
+        panic!("websocket closed before a healthy mark frame");
+    })
+    .await
+    .expect("healthy mark frame");
+    assert_eq!(frame["s"], "btcusdt-perp");
+    assert_eq!(frame["p"], "61234.5");
+    assert_eq!(frame["i"], "61230.25");
+    assert_eq!(frame["sources"].as_array().unwrap().len(), 2);
+
+    publish_task.abort();
+    let stale = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(message) = ws.next().await {
+            let Ok(Message::Text(text)) = message else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value["e"] == "markPriceUpdate" && value["healthy"] == false {
+                return value;
+            }
+        }
+        panic!("websocket closed before a stale mark frame");
+    })
+    .await
+    .expect("stale mark frame");
+    assert_eq!(stale["p"], "61234.5");
+    assert_eq!(stale["reason"], "mark source stale");
 
     running.shutdown().await;
 }

@@ -92,9 +92,12 @@ entry lands with #46g. **Perpetual is the next build priority.**
   carries the mark it used. Mark ticks are never a WAL stream. `perp-mark`
   (`src/mark.rs`, `src/bin/perp-mark.rs`) aggregates independent venue quotes,
   filters outliers/quorum, computes `median(P1, P2, P3)` (basis EMA,
-  funding-time basis, contract reference), publishes `GET /v1/mark/{id}` with
-  additive open-interest/insurance/funding-epoch fields, and can write
-  checkpoints and trigger conditionals. The BFF rejects a stale, unhealthy or
+  funding-time basis, contract reference), publishes the latest view on
+  `<prefix>.mark.<instrument>` over Core NATS and `GET /v1/mark/{id}`, and can
+  write checkpoints and trigger conditionals. The market-data service
+  subscribes to the subject for the public mark/index stream and keeps the
+  HTTP API as its fallback, so the terminal never calls the private risk path.
+  The BFF rejects a stale, unhealthy or
   out-of-band risk-increasing perp placement before the ledger or engine write;
   reduce-only orders skip the gate. See
   [`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md).
@@ -284,16 +287,17 @@ engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim and
 Index/mark service and live trigger worker:
 
 ```sh
-# Live multi-venue source; publish on :7300, checkpoint every minute, trigger
-# mark-based TP/SL conditionals once per second.
+# Live multi-venue source; publish the latest view to NATS and :7300,
+# checkpoint every minute, trigger mark-based TP/SL conditionals once per second.
 cargo run --bin perp-mark -- \
   --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
-  --live --venues binance,gate --min-sources 2 --interval-ms 1000 \
+  --nats-url nats://127.0.0.1:4222 --nats-subject-prefix md.eu-1.perp \
+  --live --venues binance,okx,bybit,gate --min-sources 2 --interval-ms 1000 \
   --checkpoint-ms 60000 --trigger
 
 # One-shot source probe without a ledger. `--proxy` routes Binance/OKX/Bybit
 # through an HTTP proxy; Gate.io is always fetched directly.
-cargo run --bin perp-mark -- --probe --live --venues binance,gate \
+cargo run --bin perp-mark -- --probe --live --venues binance,okx,bybit,gate \
   --proxy http://127.0.0.1:10903
 
 # Deterministic lab mock (no --live).
@@ -304,6 +308,27 @@ A perp `OrderSystem` target sets
 `"perpMarkAddr": "<host>:7300"` to enable the pre-trade gate. See
 [`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md) for the formula, source policy,
 error codes and the worked example.
+
+Lab order-flow simulator:
+
+```sh
+python3 ../scripts/perp-sim.py \
+  --bff http://orders.match-eu-1.example \
+  --mark-url http://terminal.match-eu-1.example/md/ready \
+  --maker-user 1 --taker-user 2 \
+  --levels 6 --size 0.001 --max-position 0.005 \
+  --spread 10 --step 10 --requote 20 --trade-every 3
+```
+
+The simulator reads the live mark, keeps a two-sided maker **ladder** around it
+(`--levels` price levels per side, spaced by `--step`), and sends small market
+orders from a taker user. It quantizes prices to the 0.01 tick, stays inside the
+instrument price band, alternates opening to `--max-position` and closing in
+`--size` steps, and tops up perp collateral from spot through the BFF when free
+USDT is low. The ladder refills only the level that filled; a full re-quote
+happens when the mark moves beyond `--requote`. `--dry-run --once` prints the
+mark, planned ladder and current position without mutating state. The maker and
+taker users need spot USDT; the lab's users 1 and 2 do.
 
 Sharded D21 router: one process consumes each engine stream once and posts into
 every configured cell.

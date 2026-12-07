@@ -49,6 +49,7 @@ use matchengine_raft::order_book::Fixed;
 use serde_json::Value;
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tracing::info;
 use tracing::warn;
 
@@ -64,6 +65,14 @@ struct Opt {
     /// HTTP listen address for the mark API.
     #[arg(long, default_value = "0.0.0.0:7300")]
     listen: SocketAddr,
+    /// NATS server URL for the public mark/index fan-out. Optional; the HTTP
+    /// API remains the synchronous risk read either way.
+    #[arg(long, env = "PERP_MARK_NATS_URL")]
+    nats_url: Option<String>,
+    /// NATS subject prefix; the service publishes
+    /// `<prefix>.mark.<instrument>` (for example `md.eu-1.perp`).
+    #[arg(long, env = "PERP_MARK_NATS_SUBJECT_PREFIX")]
+    nats_subject_prefix: Option<String>,
     /// Observation cadence.
     #[arg(long, default_value_t = 1000)]
     interval_ms: u64,
@@ -171,6 +180,11 @@ async fn main() -> anyhow::Result<()> {
         opt.trigger_limit > 0 && opt.trigger_limit <= 4096,
         "--trigger-limit must be 1..=4096"
     );
+    let nats_subject = match (&opt.nats_url, &opt.nats_subject_prefix) {
+        (Some(_), Some(prefix)) => Some(mark_subject(prefix, opt.instrument)?),
+        (None, None) => None,
+        _ => anyhow::bail!("--nats-url and --nats-subject-prefix must be set together"),
+    };
 
     if opt.probe {
         return probe(&opt).await;
@@ -230,6 +244,13 @@ async fn main() -> anyhow::Result<()> {
     let mut last_checkpoint_ms = 0u64;
     let mut last_risk_ms = 0u64;
     let mut cached_risk: Option<matchengine_perp_ledger::types::InstrumentRiskView> = None;
+    // The NATS feed is a latest-value watch: a slow or reconnecting publisher
+    // never queues a backlog of stale marks, and a reconnect immediately
+    // publishes the current observation.
+    let (nats_tx, nats_rx) = watch::channel(None::<MarkView>);
+    if let (Some(url), Some(subject)) = (opt.nats_url.clone(), nats_subject.clone()) {
+        tokio::spawn(publish_mark_feed(url, subject, nats_rx));
+    }
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
@@ -298,6 +319,7 @@ async fn main() -> anyhow::Result<()> {
             let mut views = state.views.write().expect("mark state lock");
             views.insert(view.instrument, view.clone());
         }
+        let _ = nats_tx.send(Some(view.clone()));
 
         if opt.trigger && view.healthy && view.fresh_at(now_ms, config.max_age_ms) {
             match trigger_once(&client, opt.instrument, &view, opt.trigger_limit).await {
@@ -715,6 +737,76 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// `<prefix>.mark.<instrument>` subject for the public mark feed.
+fn mark_subject(prefix: &str, instrument: u32) -> anyhow::Result<String> {
+    let prefix = prefix.trim().trim_matches('.');
+    anyhow::ensure!(!prefix.is_empty(), "NATS subject prefix is empty");
+    anyhow::ensure!(
+        prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+        "NATS subject prefix contains an unsupported character"
+    );
+    anyhow::ensure!(
+        !prefix.split('.').any(str::is_empty),
+        "NATS subject prefix contains an empty token"
+    );
+    Ok(format!("{prefix}.mark.{instrument}"))
+}
+
+/// Publishes the latest `MarkView` to Core NATS until the process exits.
+///
+/// Core NATS is at-most-once; the market-data service keeps its HTTP poll as a
+/// fallback and marks the view stale when the subject goes quiet. The publisher
+/// reconnects independently, so a NATS outage never stops mark computation,
+/// triggers or checkpoints.
+async fn publish_mark_feed(
+    url: String,
+    subject: String,
+    mut views: watch::Receiver<Option<MarkView>>,
+) {
+    loop {
+        match async_nats::connect(&url).await {
+            Ok(client) => {
+                info!(%url, %subject, "mark NATS publisher connected");
+                let mut failed = false;
+                let initial = { views.borrow_and_update().clone() };
+                if let Some(view) = initial
+                    && let Err(error) = publish_view(&client, &subject, &view).await
+                {
+                    warn!(%error, %subject, "mark NATS publish failed");
+                    failed = true;
+                }
+                while !failed {
+                    if views.changed().await.is_err() {
+                        return;
+                    }
+                    let Some(view) = views.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    if let Err(error) = publish_view(&client, &subject, &view).await {
+                        warn!(%error, %subject, "mark NATS publish failed; reconnecting");
+                        failed = true;
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%url, %error, "mark NATS publisher connect failed; retrying");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn publish_view(
+    client: &async_nats::Client,
+    subject: &str,
+    view: &MarkView,
+) -> Result<(), async_nats::PublishError> {
+    let payload = serde_json::to_vec(view).expect("MarkView serializes");
+    client.publish(subject.to_string(), payload.into()).await
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let has_view = !state.views.read().expect("mark state lock").is_empty();
     if has_view {
@@ -773,5 +865,30 @@ async fn mark(
             Json(json!({"error": "mark not published"})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_subject_appends_the_instrument() {
+        assert_eq!(
+            mark_subject("md.eu-1.perp", 1).unwrap(),
+            "md.eu-1.perp.mark.1"
+        );
+        assert_eq!(
+            mark_subject(".md.eu-1.perp.", 2).unwrap(),
+            "md.eu-1.perp.mark.2"
+        );
+    }
+
+    #[test]
+    fn mark_subject_rejects_wildcards_and_empty_prefixes() {
+        assert!(mark_subject("", 1).is_err());
+        assert!(mark_subject("md..perp", 1).is_err());
+        assert!(mark_subject("md.*.perp", 1).is_err());
+        assert!(mark_subject("md.>.perp", 1).is_err());
     }
 }

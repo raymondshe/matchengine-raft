@@ -112,7 +112,7 @@ spec:
       symbols:
         - btcusdt-perp
       streamBase: 2001
-  image: matchengine-marketdata:history-arm64-v28
+  image: matchengine-marketdata:history-arm64-v31
   history:
     url: http://tdengine.match-eu-1.svc.cluster.local:6041
     database: market_bars
@@ -123,6 +123,7 @@ spec:
     - symbol: btcusdt-perp
       instrument: 1
       url: http://perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+      natsSubject: md.eu-1.perp.mark.1
       pollMs: 1000
   release:
     wireVersion: 7
@@ -161,7 +162,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v11
+  image: matchengine-perp-ledger:arm64-v13
   release:
     wireVersion: 7
     snapshotVersion: 6
@@ -256,7 +257,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-mark
-          image: matchengine-perp-ledger:arm64-v11
+          image: matchengine-perp-ledger:arm64-v13
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -266,6 +267,10 @@ spec:
             - "1"
             - --listen
             - 0.0.0.0:7300
+            - --nats-url
+            - nats://nats.match-eu-1.svc.cluster.local:4222
+            - --nats-subject-prefix
+            - md.eu-1.perp
             - --interval-ms
             - "1000"
             - --checkpoint-ms
@@ -360,7 +365,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-funding
-          image: matchengine-perp-ledger:arm64-v11
+          image: matchengine-perp-ledger:arm64-v13
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -427,7 +432,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-liquidator
-          image: matchengine-perp-ledger:arm64-v11
+          image: matchengine-perp-ledger:arm64-v13
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:
@@ -490,6 +495,16 @@ spec:
               app.kubernetes.io/instance: perp-btcusdt
       ports:
         - port: 7200
+          protocol: TCP
+    # Public mark/index fan-out. Core NATS is the primary path; the HTTP API
+    # above stays available as the MDS fallback.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nats
+              app.kubernetes.io/part-of: matchengine
+      ports:
+        - port: 4222
           protocol: TCP
     - to:
         - namespaceSelector: {}

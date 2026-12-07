@@ -407,10 +407,13 @@ collateral wallet (deposit/withdraw) and a **Positions** tab. The local V1
 stack is [`scripts/demo-perp-mvp.sh`](./scripts/demo-perp-mvp.sh); see
 [`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md).
 
-![Trading terminal with TDengine-backed historical candles](./docs/trading-terminal-history.png)
+![Spot trading terminal with order book, trade tape and chart](./docs/trading-terminal-spot.png)
 
-The screenshot is the live OrbStack lab at <http://terminal.match-eu-1.example/> (seeded demo bars,
-not exchange history). See [`trading_terminal/README.md`](./trading_terminal/README.md) and
+![Perpetual trading terminal with mark/index strip, positions and collateral wallet](./docs/trading-terminal-perp.png)
+
+The screenshots are the live OrbStack lab at <http://terminal.match-eu-1.example/> (spot GBP/USD and
+perpetual BTC/USDT; lab/demo data, not exchange history). See
+[`trading_terminal/README.md`](./trading_terminal/README.md) and
 [`k8s_control_plane/deploy/terminal.yaml`](./k8s_control_plane/deploy/terminal.yaml) for the
 deployment.
 

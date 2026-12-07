@@ -133,8 +133,12 @@ serves both profiles: raw `/ws/<symbol>@<stream>`, combined
 `/stream?streams=...`, terminal `/ws`, plus `/info`, `/health`, `/ready` and
 TDengine-backed `/klines`/`/bars`. Its streams are `bookTicker`, `trade`,
 `depth@100ms`/`depth@1000ms`, `depth5/10/20` and `kline_1s`/`kline_1m` for
-`btcusdt-perp` (symbol id 9). The terminal proxies the same service at
-`http://terminal.match-eu-1.example/md/*`. The OrbStack example enables TDengine history for the
+`btcusdt-perp` (symbol id 9). `perp-mark` publishes the same observation on
+`md.eu-1.perp.mark.1`, and the service subscribes for `markPrice` /
+`markPrice@1s` (HTTP `/v1/mark/1` remains the fallback) and projects
+`/fapi/v1/premiumIndex`, `/fapi/v1/indexPriceKlines` and
+`/fapi/v1/markPriceKlines` from the durable tick history. The terminal proxies
+the same service at `http://terminal.match-eu-1.example/md/*`. The OrbStack example enables TDengine history for the
 perp feed (`spec.history` in the manifest), so the chart loads bars from the
 existing `market_bars` database. The mark service writes a coarse checkpoint
 every 60 s, so `/demo/api/state` now carries a `mark`; mark-based uPnL panels
@@ -168,6 +172,8 @@ TP/SL editor that places full-size mark conditionals. The ticket has a
 conditional (mark-trigger) mode, and the **Conditional** tab lists/cancels the
 durable TP/SL records. A ledger-backed collateral wallet handles spot ↔ perp
 transfers with state.
+
+![Perpetual terminal: public mark/index strip, 8-level book, mark line and positions](./trading-terminal-perp.png)
 
 The header's **Trade / Wallet** switch opens the full Wallet page: spot and
 perp account cards, a spot ↔ perp **transfer** form with `Max` and validation,
@@ -249,8 +255,8 @@ Without the browser:
 - `perp_ledger/src/bridge.rs` — bridge worker and reconciliation.
 - `perp_ledger/src/mark.rs` — index aggregation, three-reference mark, exchange
   adapters and the deterministic trigger pass.
-- `perp_ledger/src/bin/perp-mark.rs` — mark publisher, checkpoint writer and
-  live trigger worker.
+- `perp_ledger/src/bin/perp-mark.rs` — mark publisher (NATS + HTTP),
+  checkpoint writer and live trigger worker.
 - `perp_ledger/src/funding.rs` and `src/bin/perp-funding.rs` — funding math and
   the bounded sweep producer.
 - `perp_ledger/src/liquidation.rs` and `src/bin/perp-liquidator.rs` —

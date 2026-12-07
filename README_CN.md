@@ -353,9 +353,11 @@ SPA，并把同源 `/md/*` 代理到全局行情服务、`/demo/api/*` 代理到
 切换时从 TDengine 支持的 `/md/klines` 拉取最多 500 根 K 线来初始化，再叠加实时成交与 `kline` 帧，
 且不会重新打开已闭合的历史 K 线；标题栏显示种子数量（`HISTORY 500`）。
 
-![由 TDengine 历史 K 线初始化的交易终端](./docs/trading-terminal-history.png)
+![现货交易终端](./docs/trading-terminal-spot.png)
 
-截图来自 OrbStack 实验环境 <http://terminal.match-eu-1.example/>（演示种子数据，非交易所历史）。
+![永续交易终端](./docs/trading-terminal-perp.png)
+
+截图来自 OrbStack 实验环境 <http://terminal.match-eu-1.example/>（现货 GBP/USD 与永续 BTC/USDT，演示数据，非交易所历史）。
 部署说明见 [`trading_terminal/README.md`](./trading_terminal/README.md) 和
 [`k8s_control_plane/deploy/terminal.yaml`](./k8s_control_plane/deploy/terminal.yaml)。
 

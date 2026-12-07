@@ -10,6 +10,7 @@ pub mod builder;
 pub mod catalog;
 pub mod decimal;
 pub mod lease;
+pub mod mark;
 pub mod query;
 pub mod rest;
 pub mod runtime;
@@ -24,6 +25,51 @@ pub use runtime::HistoryStatus;
 pub use runtime::HistorySymbolStatus;
 
 use matchengine_raft::order_book::Fixed;
+
+/// Which public perp price series a history query reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriceKind {
+    Index,
+    Mark,
+}
+
+impl PriceKind {
+    /// TDengine column in the `price_ticks` super table.
+    pub fn column(self) -> &'static str {
+        match self {
+            Self::Index => "idx",
+            Self::Mark => "mark",
+        }
+    }
+
+    /// Public series label used in diagnostics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Mark => "mark",
+        }
+    }
+}
+
+/// One aggregated mark/index window (the tick table is the system of record).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriceBar {
+    pub ts_us: u64,
+    pub open: Fixed,
+    pub high: Fixed,
+    pub low: Fixed,
+    pub close: Fixed,
+    pub ticks: u64,
+}
+
+/// One healthy public mark/index observation for durable price history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkObservation {
+    pub symbol: String,
+    pub mark: Fixed,
+    pub index: Fixed,
+    pub ts_ms: u64,
+}
 
 /// Runs one TDengine read query under the process-wide history-query bound.
 ///

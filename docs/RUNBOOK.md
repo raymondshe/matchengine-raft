@@ -206,6 +206,23 @@ clients never create duplicate writers. Each per-symbol fast service owns its ow
 the writer there with the same `history` block and `readOnly: false` (the default). Because every
 symbol belongs to exactly one fast feed group, each `bars_*_<symbol>` subtable has one writer:
 
+For a perpetual symbol, add a `perp` feed group and point `markSources` at the NATS subject the
+publisher writes, keeping the HTTP `url` as the fallback. The read-only global service then serves
+the live `markPrice` stream and `premiumIndex` from the subject while the perp symbol's fast
+service (`readOnly: false`) records the durable `price_ticks` rows:
+
+```yaml
+  feedGroups:
+    # ... one group per symbol ...
+    - {name: perp, symbols: [btcusdt-perp], streamBase: 2001}
+  markSources:
+    - symbol: btcusdt-perp
+      instrument: 1
+      url: http://perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300
+      natsSubject: md.eu-1.perp.mark.1
+      pollMs: 1000
+```
+
 Production writers should set the HA schema explicitly:
 
 ```yaml
@@ -273,7 +290,9 @@ seen trades (or you seed demo bars below); live fills then paint candles from th
 
 ### 10. Optional: seed demo bars for a cold chart
 
-Run the lab seeder through the ingress from step 6. **This drops and recreates `market_bars`.**
+Run the lab seeder through the ingress from step 6. **This drops and recreates `market_bars`.** That
+also drops the additive `price_ticks` mark/index history; the market-data writer recreates the table
+and resumes recording on the next healthy mark tick.
 
 ```sh
 TDENGINE_URL=http://tdengine.match-eu-1.example ./scripts/seed-history-lab.py
@@ -285,7 +304,7 @@ If the ingress/front door is not installed, the equivalent local tunnel is
 
 The seeder gives each symbol its own lab price scale (GBPUSD ~1.10, AUDUSD ~0.65, USDJPY ~150,
 BTCUSDT ~50000) so switching pairs visibly changes the chart. Reload the terminal: the header shows
-`HISTORY 500` and candles appear without any new trade, as in
+`HISTORY 500` and the chart seeds from the retained (or newly seeded) TDengine bars, as in
 [the screenshot](./trading-terminal-history.png). For the interactive architecture view, open
 [the exported Archify diagram](./historical-bars-tdengine.html).
 

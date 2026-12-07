@@ -34,10 +34,20 @@ struct Opt {
     symbols: Vec<String>,
 
     /// Perpetual mark source `symbol:instrument:base-url`, repeatable. The
-    /// service polls `<base-url>/v1/mark/<instrument>` and serves
-    /// `<symbol>@markPrice` and `@markPrice@1s` in the Binance shape.
+    /// service polls `<base-url>/v1/mark/<instrument>` as the synchronous
+    /// fallback and serves `<symbol>@markPrice` / `@markPrice@1s`.
     #[clap(long = "mark-url", value_name = "SYMBOL:INSTRUMENT:URL")]
     mark_urls: Vec<String>,
+
+    /// Perpetual mark source over NATS `symbol:instrument:subject`,
+    /// repeatable. The subject carries the latest `MarkView` JSON from
+    /// `perp-mark` and is the primary fan-out path.
+    #[clap(long = "mark-nats", value_name = "SYMBOL:INSTRUMENT:SUBJECT")]
+    mark_nats: Vec<String>,
+
+    /// NATS URL for mark sources; defaults to `--nats-url`.
+    #[clap(long, env = "MARK_NATS_URL")]
+    mark_nats_url: Option<String>,
 
     /// Mark source poll cadence in milliseconds.
     #[clap(long, default_value_t = 1000)]
@@ -279,6 +289,40 @@ fn normalize_nats_prefix(raw: &str) -> Result<String, String> {
     Ok(prefix.to_string())
 }
 
+fn parse_mark_instrument(raw: &str, flag: &str) -> Result<u32, String> {
+    let instrument: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid instrument in {flag}: {raw}"))?;
+    if instrument == 0 {
+        return Err(format!("{flag} instrument must be positive"));
+    }
+    Ok(instrument)
+}
+
+fn validate_mark_subject(subject: &str) -> Result<(), String> {
+    if subject.is_empty() {
+        return Err("mark NATS subject must not be empty".to_string());
+    }
+    if subject.len() > 512 {
+        return Err("mark NATS subject is too long".to_string());
+    }
+    for token in subject.split('.') {
+        if token.is_empty() {
+            return Err("mark NATS subject must not contain empty tokens".to_string());
+        }
+        if !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(format!(
+                "mark NATS subject tokens may contain only ASCII letters, digits, '_' or '-': {subject}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_symbol(raw: &str) -> Result<SymbolSpec, String> {
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() != 4 {
@@ -333,8 +377,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         symbols.push(spec);
     }
 
-    let mut mark_sources = Vec::new();
-    let mut seen_mark_symbols = HashSet::new();
+    let mut mark_sources: HashMap<String, MarkSourceSpec> = HashMap::new();
+    let poll_ms = opt.mark_poll_ms.clamp(100, 60_000);
     for raw in &opt.mark_urls {
         let parts: Vec<&str> = raw.splitn(3, ':').collect();
         if parts.len() != 3 {
@@ -346,27 +390,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let Some(spec) = symbols.iter().find(|spec| spec.symbol == symbol) else {
             return Err(format!("--mark-url references unknown symbol {symbol}").into());
         };
-        if !seen_mark_symbols.insert(symbol.clone()) {
-            return Err(format!("duplicate --mark-url for {symbol}").into());
-        }
-        let instrument: u32 = parts[1]
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid instrument in --mark-url {raw}"))?;
-        if instrument == 0 {
-            return Err("--mark-url instrument must be positive".into());
-        }
+        let instrument = parse_mark_instrument(parts[1], "--mark-url")?;
         let url = parts[2].trim().trim_end_matches('/').to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(format!("--mark-url must be an http(s) URL (got {url})").into());
         }
-        mark_sources.push(MarkSourceSpec {
-            symbol: spec.symbol.clone(),
-            instrument,
-            url,
-            poll_ms: opt.mark_poll_ms.clamp(100, 60_000),
-        });
+        let entry = mark_sources
+            .entry(symbol.clone())
+            .or_insert_with(|| MarkSourceSpec {
+                symbol: spec.symbol.clone(),
+                instrument,
+                url: String::new(),
+                nats_subject: None,
+                poll_ms,
+            });
+        if entry.instrument != instrument {
+            return Err(format!("conflicting instruments for mark source {symbol}").into());
+        }
+        if !entry.url.is_empty() {
+            return Err(format!("duplicate --mark-url for {symbol}").into());
+        }
+        entry.url = url;
     }
+    for raw in &opt.mark_nats {
+        let parts: Vec<&str> = raw.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            return Err(
+                format!("--mark-nats must be symbol:instrument:subject (got {raw})").into(),
+            );
+        }
+        let symbol = parts[0].trim().to_ascii_lowercase();
+        let Some(spec) = symbols.iter().find(|spec| spec.symbol == symbol) else {
+            return Err(format!("--mark-nats references unknown symbol {symbol}").into());
+        };
+        let instrument = parse_mark_instrument(parts[1], "--mark-nats")?;
+        let subject = parts[2].trim().to_string();
+        validate_mark_subject(&subject)
+            .map_err(|error| format!("--mark-nats {}: {error}", symbol))?;
+        let entry = mark_sources
+            .entry(symbol.clone())
+            .or_insert_with(|| MarkSourceSpec {
+                symbol: spec.symbol.clone(),
+                instrument,
+                url: String::new(),
+                nats_subject: None,
+                poll_ms,
+            });
+        if entry.instrument != instrument {
+            return Err(format!("conflicting instruments for mark source {symbol}").into());
+        }
+        if entry.nats_subject.is_some() {
+            return Err(format!("duplicate --mark-nats for {symbol}").into());
+        }
+        entry.nats_subject = Some(subject);
+    }
+    let mark_nats_configured = mark_sources
+        .values()
+        .any(|spec| spec.nats_subject.is_some());
+    let mark_nats_url = opt.mark_nats_url.clone().or_else(|| opt.nats_url.clone());
+    if mark_nats_configured && mark_nats_url.is_none() {
+        return Err("--mark-nats requires --mark-nats-url or --nats-url".into());
+    }
+    let mut mark_sources: Vec<MarkSourceSpec> = mark_sources.into_values().collect();
+    mark_sources.sort_by(|a, b| a.symbol.cmp(&b.symbol));
 
     // Validate the historical-store identifiers at startup. The store sanitizes
     // '-' into '_' at the storage boundary, but names that cannot be sanitized
@@ -418,6 +504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.heartbeat_timeout = Duration::from_secs(opt.heartbeat_timeout_secs.max(1));
     config.snapshot_levels = opt.snapshot_levels.max(1);
     config.mark_sources = mark_sources;
+    config.mark_nats_url = mark_nats_url;
     config.history.enabled = opt.history;
     config.history.read_only = opt.history_read_only;
     config.history.url = opt.tdengine_url;
@@ -677,6 +764,20 @@ mod tests {
                 "accepted unsafe prefix {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn mark_nats_subjects_require_exact_tokens() {
+        assert!(validate_mark_subject("md.eu-1.perp.mark.1").is_ok());
+        for invalid in ["", ".mark", "mark.", "md..mark", "md.*", "md.>", "md mark"] {
+            assert!(
+                validate_mark_subject(invalid).is_err(),
+                "accepted unsafe subject {invalid:?}"
+            );
+        }
+        assert_eq!(parse_mark_instrument(" 7 ", "--mark-nats").unwrap(), 7);
+        assert!(parse_mark_instrument("0", "--mark-nats").is_err());
+        assert!(parse_mark_instrument("x", "--mark-nats").is_err());
     }
 
     #[test]

@@ -5,13 +5,14 @@ fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,
 collateral bridge and a positions panel, deployed to the OrbStack cluster as a
 static React SPA behind nginx.
 
-![Trading terminal with 500 historical 1m bars seeded from TDengine](../docs/trading-terminal-history.png)
+![Spot trading terminal with order book, trade tape and live candles](../docs/trading-terminal-spot.png)
 
 The screenshot is the live OrbStack lab at
-`http://terminal.match-eu-1.example/`: the chart header shows `HISTORY 500`,
-the `1m` toggle is active, and the candles/volumes were loaded from the
-TDengine-backed `GET /md/klines` endpoint before any new trade arrived.
-It is seeded lab data, not exchange history.
+`http://terminal.match-eu-1.example/`: the spot GBP/USD page with the order
+book, recent trades and the `1s` chart view. The `1m`/`5m`/… views and the
+`HISTORY 500` header load up to 500 windows from the TDengine-backed
+`GET /md/klines` endpoint (see `../docs/trading-terminal-history.png`); the bars
+are lab/demo data, not exchange history.
 
 ## Architecture — frontend/backend separation
 
@@ -83,7 +84,7 @@ On a symbol that is not ledger-enforced, such as GBP/USD, the wallet still
 shows the selected pair plus the enforced pair while the ticket shows
 `ledger off`.
 
-![Trading terminal on GBP/USD showing GBP, USD, BTC and USDT balances](../docs/trading-terminal-wallet.png)
+![Collateral wallet page with spot and perp balances, margin ratio, ADL rank and spot↔perp transfers](../docs/trading-terminal-wallet.png)
 
 ### Perpetual mode
 
@@ -98,7 +99,17 @@ dashed `Mark` price line and offers `1s/1m/5m/15m/1H/4H/1D` intervals; the
 Positions tab shows symbol, size, entry, mark, uPnL, ROE, margin and
 liquidation price with a reduce-only **Close**. The values are public
 stream/history data; the terminal never calls the private `perp-mark` HTTP
-API. The strip appears only for a perpetual target.
+API. The mark/index feed reaches the market-data service over NATS
+(`<prefix>.mark.<instrument>`, with the mark HTTP API only as its fallback),
+and the same service projects Binance-shaped `/md/fapi/v1/premiumIndex`,
+`/md/fapi/v1/markPriceKlines` and `/md/fapi/v1/indexPriceKlines` from the
+durable TDengine tick history. The strip appears only for a perpetual target.
+
+![Perpetual trading terminal with the mark/index strip, order book and positions](../docs/trading-terminal-perp.png)
+
+The capture is the shared terminal on `btcusdt-perp`: public mark/index from
+`/md/ws`, the maker ladder, the 1m chart with the dashed mark line, and the
+isolated margin/positions panel.
 
 
 The market selector lists every market-data symbol and matches it to the order

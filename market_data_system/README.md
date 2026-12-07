@@ -384,7 +384,7 @@ restarts.
 | `<symbol>@depth@100ms` / `@1000ms` | conflated `U`..`u` diff depth, absolute levels |
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | partial book depth (`lastUpdateId`, `bids`, `asks`, plus `s` for raw multi-symbol connections) |
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
-| `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle = mark), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
+| `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
 | `<symbol>@status` | engine watermark, epoch, leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle, no fees/errors (engine extension; `--no-lifecycle` hides it) |
@@ -392,11 +392,17 @@ restarts.
 | `depthSnapshot` | subscribe-time full book (engine extension; Binance clients would fetch REST depth) |
 
 The `markPrice` stream is the public projection of the private `perp-mark`
-service. Configure it per symbol with
-`--mark-url <symbol>:<instrument>:<base-url>` (repeatable) and
-`--mark-poll-ms`; the service polls `<base-url>/v1/mark/<instrument>` and serves
-the last cached view at subscribe time. The stream is latest-value and silent
-for a symbol without a configured source. Marks remain off the ledger.
+service. The primary path is NATS:
+`--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or
+`--mark-nats-url`), which subscribes to the subject the publisher writes the
+latest `MarkView` to. `--mark-url <symbol>:<instrument>:<base-url>`
+(repeatable) is the HTTP fallback; after three quiet poll intervals the service
+polls `<base-url>/v1/mark/<instrument>`, and with no HTTP URL it republishes
+the last view as unhealthy instead of freezing it. The stream is latest-value
+and silent for a symbol without a configured source. Marks remain off the
+ledger. With `--history`, healthy ticks are also recorded in TDengine and
+served through the Binance-shaped `/fapi/v1/premiumIndex`,
+`/fapi/v1/indexPriceKlines` and `/fapi/v1/markPriceKlines` endpoints.
 
 A terminal-profile `trade` subscription first replays the last 50 cached prints
 (oldest first, then live frames) so the tape is not blank until the next fill.
@@ -545,6 +551,16 @@ read-time rollup of `1m`, and `15m`/`30m`/`1h`…`3d` prefer `5m` children with 
 phase P5 and return `400` rather than a wrong window. Responses carry
 `X-Bar-Schema: 1` and `X-Bar-Sealed-Through`.
 
+Perpetual mark/index history shares the database but not the trade spool:
+`price_ticks` stores one healthy observation per second (`ts`, `mark`, `idx`,
+tag `symbol`), and `GET /fapi/v1/indexPriceKlines` (Binance `pair`) /
+`/fapi/v1/markPriceKlines` (Binance `symbol`) aggregate it at read time in the Binance kline shape
+(`volume` fields are `"0"`, `trades` is the observation count). Rows are sparse: a missing window
+means no observation, not a flat price. `GET /fapi/v1/premiumIndex?symbol=...` returns the latest
+mark/index/funding observation from the live cache. All three are additive; a
+database without `price_ticks` keeps serving trade bars and returns `503` for
+mark history.
+
 ```bash
 cargo run -- --addr 127.0.0.1:24700 \
   --symbol eurusd:0:EUR:USD --market-data-log /tmp/eurusd.jsonl \
@@ -584,6 +600,10 @@ the chart header):
 | `--nats-url` | unset | NATS server URL for the direct Profile N source |
 | `--nats-subject-prefix` | unset | NATS prefix per symbol; repeat once per `--symbol` |
 | `--nats-stream-base` | `2001` | first NATS stream id per symbol; repeat once per `--symbol` |
+| `--mark-nats` | unset | mark source `symbol:instrument:subject`; repeatable (primary) |
+| `--mark-nats-url` | `--nats-url` | NATS URL for mark sources |
+| `--mark-url` | unset | mark source `symbol:instrument:base-url`; repeatable HTTP fallback |
+| `--mark-poll-ms` | `1000` | mark fallback poll and stale-watchdog cadence |
 | `--aeron-channel` | unset | Aeron feed (requires `--features aeron`); repeat per symbol |
 | `--aeron-stream-base` | `2001` | first stream id per symbol; repeat once per `--symbol` |
 | `--aeron-dir` | `AERON_DIR` | media-driver directory; repeat per symbol |

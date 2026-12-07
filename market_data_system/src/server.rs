@@ -34,6 +34,8 @@ use crate::history::HistoryCatalog;
 use crate::history::HistoryRuntime;
 use crate::history::HistoryStatus;
 use crate::history::MIN_MS;
+use crate::history::PriceBar;
+use crate::history::PriceKind;
 use crate::history::SEC_MS;
 use crate::history::is_materialized;
 use crate::history::query;
@@ -269,6 +271,11 @@ pub async fn start_with_snapshot_requesters(
             .await?;
     }
     let history_tx = history.as_ref().map(|runtime| runtime.tx.clone());
+    // Mark/index ticks share TDengine with trade bars but not the spool: they
+    // are best-effort risk observations, written about once per second.
+    let mark_history_tx = history
+        .as_ref()
+        .map(|runtime| crate::history::mark::start(runtime.store.clone(), stop_rx.clone()));
     let history_status = history.as_ref().map(|runtime| runtime.status.clone());
     let history_queries = Arc::new(tokio::sync::Semaphore::new(
         config.max_history_queries.max(1),
@@ -318,8 +325,9 @@ pub async fn start_with_snapshot_requesters(
     }
 
     // Optional perpetual index/mark sources. They are independent of the
-    // engine feed: one poller per configured symbol writes the latest view and
-    // fans out `<symbol>@markPrice` / `@markPrice@1s`.
+    // engine feed: NATS is the primary fan-out, HTTP the synchronous fallback,
+    // and one task per symbol writes the latest view and fans out
+    // `<symbol>@markPrice` / `@markPrice@1s`.
     for spec in config.mark_sources.clone() {
         let Some(runtime) = symbols.get(&spec.symbol).cloned() else {
             tracing::warn!(symbol = %spec.symbol, "mark source has no configured symbol");
@@ -329,6 +337,8 @@ pub async fn start_with_snapshot_requesters(
             spec,
             runtime,
             registry.clone(),
+            config.mark_nats_url.clone(),
+            mark_history_tx.clone(),
             stop_rx.clone(),
         ));
     }
@@ -359,6 +369,9 @@ pub async fn start_with_snapshot_requesters(
             .service(metrics)
             .service(klines)
             .service(bars)
+            .service(index_price_klines)
+            .service(mark_price_klines)
+            .service(premium_index)
             .service(ws_bare)
             .service(ws_single)
             .service(ws_combined)
@@ -1025,6 +1038,242 @@ async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpR
 }
 
 #[derive(Debug, Deserialize)]
+struct PriceKlinesQuery {
+    /// Binance `markPriceKlines` identifies the contract by symbol.
+    symbol: Option<String>,
+    /// Binance `indexPriceKlines` identifies the underlying by pair, e.g.
+    /// `BTCUSDT`. Accepted as an alias for the public symbol.
+    pair: Option<String>,
+    interval: String,
+    #[serde(rename = "startTime")]
+    start_time: Option<u64>,
+    #[serde(rename = "endTime")]
+    end_time: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// Binance-compatible `GET /fapi/v1/indexPriceKlines`.
+#[get("/fapi/v1/indexPriceKlines")]
+async fn index_price_klines(
+    state: Data<AppState>,
+    params: web::Query<PriceKlinesQuery>,
+) -> HttpResponse {
+    price_klines(state.get_ref(), params.into_inner(), PriceKind::Index).await
+}
+
+/// Binance-compatible `GET /fapi/v1/markPriceKlines`.
+#[get("/fapi/v1/markPriceKlines")]
+async fn mark_price_klines(
+    state: Data<AppState>,
+    params: web::Query<PriceKlinesQuery>,
+) -> HttpResponse {
+    price_klines(state.get_ref(), params.into_inner(), PriceKind::Mark).await
+}
+
+/// Resolves a price-kline request. Binance's index endpoint uses `pair`
+/// (`BTCUSDT`) while the mark endpoint uses the public `symbol`
+/// (`btcusdt-perp`); accept either so both shapes work.
+fn resolve_price_symbol<'a>(
+    config: &'a Config,
+    params: &PriceKlinesQuery,
+) -> Option<&'a SymbolSpec> {
+    if let Some(symbol) = params.symbol.as_deref() {
+        return config.symbol(symbol);
+    }
+    let pair = params.pair.as_deref()?.trim();
+    let mut fallback = None;
+    for spec in &config.symbols {
+        let matches = spec.symbol.eq_ignore_ascii_case(pair)
+            || format!("{}{}", spec.base_asset, spec.quote_asset).eq_ignore_ascii_case(pair);
+        if !matches {
+            continue;
+        }
+        // A shared service can list a spot pair and a perpetual contract for
+        // the same underlying. Price klines belong to the mark-enabled
+        // contract; keep the first match only as a fallback.
+        if config
+            .mark_sources
+            .iter()
+            .any(|source| source.symbol.eq_ignore_ascii_case(&spec.symbol))
+        {
+            return Some(spec);
+        }
+        fallback.get_or_insert(spec);
+    }
+    fallback
+}
+
+/// Aggregated public index/mark OHLC rows from the durable tick table.
+///
+/// The rows are sparse: windows with no observation are omitted instead of
+/// being filled from a stale close, because a mark-history hole usually means
+/// the collector was down, not that the price was flat.
+async fn price_klines(state: &AppState, params: PriceKlinesQuery, kind: PriceKind) -> HttpResponse {
+    let Some(spec) = resolve_price_symbol(&state.config, &params) else {
+        return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
+    };
+    let interval_ms = match parse_history_interval(&params.interval) {
+        Ok(interval_ms) => interval_ms,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"error": -1120, "msg": message}));
+        }
+    };
+    let Some(store) = state.history.as_ref() else {
+        return HttpResponse::NotFound().json(json!({"error": "historical store disabled"}));
+    };
+    let Ok(_permit) = state.history_queries.clone().try_acquire_owned() else {
+        return HttpResponse::TooManyRequests()
+            .insert_header(("Retry-After", "1"))
+            .json(json!({"error": -1003, "msg": "query capacity exhausted; retry"}));
+    };
+    let limit = params.limit.unwrap_or(500).clamp(1, 1_500);
+    let align = |value: u64| value / interval_ms * interval_ms;
+    let span = interval_ms.saturating_mul(limit as u64 - 1);
+    let (start_ms, end_ms) = match (params.start_time, params.end_time) {
+        (Some(start), Some(end)) => {
+            let start = align(start);
+            let requested_end = align(end.max(start));
+            (start, requested_end.min(start.saturating_add(span)))
+        }
+        (Some(start), None) => {
+            let start = align(start);
+            (start, start.saturating_add(span))
+        }
+        (None, Some(end)) => {
+            let end = align(end);
+            (end.saturating_sub(span), end)
+        }
+        (None, None) => {
+            let latest = match store.latest_price_ts(&spec.symbol).await {
+                Ok(latest) => latest,
+                Err(error) => {
+                    tracing::error!(%error, symbol = %spec.symbol, "price history last-timestamp query failed");
+                    return HttpResponse::ServiceUnavailable()
+                        .json(json!({"error": "store unavailable"}));
+                }
+            };
+            let Some(latest) = latest else {
+                return HttpResponse::Ok().json(Vec::<Value>::new());
+            };
+            let end = align(latest / 1_000);
+            (end.saturating_sub(span), end)
+        }
+    };
+    if end_ms < start_ms {
+        return HttpResponse::Ok().json(Vec::<Value>::new());
+    }
+    let from_us = start_ms.saturating_mul(1_000);
+    let to_us = end_ms.saturating_add(interval_ms).saturating_mul(1_000);
+    let price_rows = match store
+        .price_bars(&spec.symbol, kind, from_us, to_us, interval_ms)
+        .await
+    {
+        Ok(price_rows) => price_rows,
+        Err(error) => {
+            tracing::error!(%error, symbol = %spec.symbol, ?kind, "price history query failed");
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "store unavailable"}));
+        }
+    };
+    let rows: Vec<Value> = price_rows
+        .iter()
+        .map(|bar| price_kline_row(bar, interval_ms))
+        .collect();
+    HttpResponse::Ok()
+        .insert_header(("X-Price-Kind", kind.label()))
+        .json(rows)
+}
+
+/// Binance kline array: `[openTime, open, high, low, close, volume,
+/// closeTime, quoteVolume, trades, takerBase, takerQuote, ignore]`. Price
+/// klines have no volume, so the volume fields stay `"0"` and `trades` is the
+/// number of ticks in the window.
+fn price_kline_row(bar: &PriceBar, interval_ms: u64) -> Value {
+    let open_ms = bar.ts_us / 1_000;
+    let close_ms = open_ms.saturating_add(interval_ms).saturating_sub(1);
+    json!([
+        open_ms,
+        bar.open.to_string(),
+        bar.high.to_string(),
+        bar.low.to_string(),
+        bar.close.to_string(),
+        "0",
+        close_ms,
+        "0",
+        bar.ticks,
+        "0",
+        "0",
+        "0",
+    ])
+}
+
+#[derive(Debug, Deserialize)]
+struct PremiumIndexQuery {
+    symbol: Option<String>,
+}
+
+/// Binance-compatible `GET /fapi/v1/premiumIndex`: the latest public
+/// mark/index observation with funding state. Additive diagnostic fields make
+/// staleness explicit without changing the Binance keys.
+#[get("/fapi/v1/premiumIndex")]
+async fn premium_index(
+    state: Data<AppState>,
+    params: web::Query<PremiumIndexQuery>,
+) -> HttpResponse {
+    let specs: Vec<&SymbolSpec> = match params.symbol.as_deref() {
+        Some(name) => match state.config.symbol(name) {
+            Some(spec) => vec![spec],
+            None => {
+                return HttpResponse::BadRequest()
+                    .json(json!({"error": -1121, "msg": "invalid symbol"}));
+            }
+        },
+        None => state.config.symbols.iter().collect(),
+    };
+    let mut rows = Vec::new();
+    for spec in specs {
+        let Some(runtime) = state.symbols.get(&spec.symbol.to_lowercase()) else {
+            continue;
+        };
+        let view = runtime
+            .shared
+            .lock()
+            .expect("state lock")
+            .mark_price
+            .clone();
+        let Some(view) = view else {
+            continue;
+        };
+        rows.push(json!({
+            "symbol": spec.symbol,
+            "markPrice": view.mark,
+            "indexPrice": view.index,
+            "estimatedSettlePrice": view.index,
+            "lastFundingRate": view.funding_rate,
+            "nextFundingTime": view.next_funding_ms,
+            "interestRate": "0",
+            "time": view.timestamp_ms,
+            "openInterest": view.open_interest,
+            "insuranceBalance": view.insurance_balance,
+            "fundingEpoch": view.funding_epoch,
+            "epoch": view.epoch,
+            "healthy": view.healthy,
+            "reason": view.reason,
+            "sources": view.sources,
+        }));
+    }
+    if params.symbol.is_some() {
+        match rows.pop() {
+            Some(row) => HttpResponse::Ok().json(row),
+            None => {
+                HttpResponse::ServiceUnavailable().json(json!({"error": "mark source unavailable"}))
+            }
+        }
+    } else {
+        HttpResponse::Ok().json(rows)
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct BarsQuery {
     symbol: String,
     interval: String,
@@ -1578,5 +1827,88 @@ mod tests {
         for label in ["0ms", "2500ms", "2m", "1w", "1M"] {
             assert!(parse_history_interval(label).is_err(), "{label}");
         }
+    }
+
+    #[test]
+    fn price_kline_pair_prefers_the_mark_enabled_contract() {
+        use crate::config::MarkSourceSpec;
+
+        let mut config = Config::for_test("127.0.0.1:0");
+        config.symbols = vec![
+            SymbolSpec {
+                symbol: "btcusdt".to_string(),
+                symbol_id: 3,
+                base_asset: "BTC".to_string(),
+                quote_asset: "USDT".to_string(),
+            },
+            SymbolSpec {
+                symbol: "btcusdt-perp".to_string(),
+                symbol_id: 9,
+                base_asset: "BTC".to_string(),
+                quote_asset: "USDT".to_string(),
+            },
+        ];
+        let query = PriceKlinesQuery {
+            symbol: None,
+            pair: Some("BTCUSDT".to_string()),
+            interval: "1m".to_string(),
+            start_time: None,
+            end_time: None,
+            limit: None,
+        };
+        assert_eq!(
+            resolve_price_symbol(&config, &query).unwrap().symbol,
+            "btcusdt"
+        );
+        config.mark_sources = vec![MarkSourceSpec {
+            symbol: "btcusdt-perp".to_string(),
+            instrument: 1,
+            url: String::new(),
+            nats_subject: Some("md.test.mark.1".to_string()),
+            poll_ms: 1_000,
+        }];
+        assert_eq!(
+            resolve_price_symbol(&config, &query).unwrap().symbol,
+            "btcusdt-perp"
+        );
+        let by_symbol = PriceKlinesQuery {
+            symbol: Some("btcusdt".to_string()),
+            pair: None,
+            ..query
+        };
+        assert_eq!(
+            resolve_price_symbol(&config, &by_symbol).unwrap().symbol,
+            "btcusdt"
+        );
+    }
+
+    #[test]
+    fn price_kline_rows_follow_the_binance_shape() {
+        let bar = PriceBar {
+            ts_us: 1_796_558_280_000_000,
+            open: "100.5"
+                .parse::<matchengine_raft::order_book::Fixed>()
+                .unwrap(),
+            high: "101"
+                .parse::<matchengine_raft::order_book::Fixed>()
+                .unwrap(),
+            low: "99.25"
+                .parse::<matchengine_raft::order_book::Fixed>()
+                .unwrap(),
+            close: "100.75"
+                .parse::<matchengine_raft::order_book::Fixed>()
+                .unwrap(),
+            ticks: 60,
+        };
+        let row = price_kline_row(&bar, 60_000);
+        assert_eq!(row[0], json!(1_796_558_280_000u64));
+        assert_eq!(row[1], json!("100.5"));
+        assert_eq!(row[2], json!("101"));
+        assert_eq!(row[3], json!("99.25"));
+        assert_eq!(row[4], json!("100.75"));
+        assert_eq!(row[5], json!("0"));
+        assert_eq!(row[6], json!(1_796_558_339_999u64));
+        assert_eq!(row[7], json!("0"));
+        assert_eq!(row[8], json!(60));
     }
 }

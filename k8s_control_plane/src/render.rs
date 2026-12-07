@@ -1525,11 +1525,25 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
         )));
     }
     for mark in &ctx.service.spec.mark_sources {
-        args.push(json!("--mark-url"));
-        args.push(json!(format!(
-            "{}:{}:{}",
-            mark.symbol, mark.instrument, mark.url
-        )));
+        if let Some(subject) = mark
+            .nats_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|subject| !subject.is_empty())
+        {
+            args.push(json!("--mark-nats"));
+            args.push(json!(format!(
+                "{}:{}:{}",
+                mark.symbol, mark.instrument, subject
+            )));
+        }
+        if !mark.url.trim().is_empty() {
+            args.push(json!("--mark-url"));
+            args.push(json!(format!(
+                "{}:{}:{}",
+                mark.symbol, mark.instrument, mark.url
+            )));
+        }
     }
     if let Some(mark) = ctx.service.spec.mark_sources.first() {
         args.push(json!("--mark-poll-ms"));
@@ -1946,10 +1960,34 @@ fn market_data_hpa(ctx: &MarketDataCtx<'_>) -> Value {
     })
 }
 
-/// Ports used by configured mark sources, defaulting to HTTP(S) ports.
+fn validate_mark_nats_subject(subject: &str) -> Result<(), String> {
+    if subject.len() > 512 {
+        return Err("subject is too long".to_string());
+    }
+    for token in subject.split('.') {
+        if token.is_empty() {
+            return Err("subject must not contain empty tokens".to_string());
+        }
+        if !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(
+                "subject tokens may contain only ASCII letters, digits, '_' or '-'".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Ports used by configured mark sources, defaulting to HTTP(S) ports. A
+/// NATS-only source contributes no HTTP port.
 fn mark_source_ports(sources: &[crate::model::MarketDataMarkSource]) -> Vec<u16> {
     let mut ports = std::collections::BTreeSet::new();
     for source in sources {
+        if source.url.trim().is_empty() {
+            continue;
+        }
         let after_scheme = source
             .url
             .split_once("://")
@@ -2040,15 +2078,17 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
     if !ctx.service.spec.mark_sources.is_empty() {
         // The mark service is internal; scope egress to its pod label and the
         // ports parsed from the configured URLs instead of opening a
-        // namespace-wide rule.
+        // namespace-wide rule. NATS-only mark sources add no HTTP egress.
         let ports: Vec<Value> = mark_source_ports(&ctx.service.spec.mark_sources)
             .into_iter()
             .map(|port| json!({ "protocol": "TCP", "port": port }))
             .collect();
-        egress.push(json!({
-            "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-mark" } } }],
-            "ports": ports,
-        }));
+        if !ports.is_empty() {
+            egress.push(json!({
+                "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-mark" } } }],
+                "ports": ports,
+            }));
+        }
     }
     if ctx.service.spec.history.is_some() {
         // taosAdapter is internal only: admit the market-data pods to 6041
@@ -2332,12 +2372,46 @@ pub fn render_market_data_service(
             ));
         }
         let url = mark.url.trim();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
             return Err(market_data_error(
                 "market_data_mark",
                 name,
                 format!("mark source {} needs an http(s) URL", mark.symbol),
             ));
+        }
+        let subject = mark
+            .nats_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|subject| !subject.is_empty());
+        if url.is_empty() && subject.is_none() {
+            return Err(market_data_error(
+                "market_data_mark",
+                name,
+                format!(
+                    "mark source {} needs an http(s) URL or a natsSubject",
+                    mark.symbol
+                ),
+            ));
+        }
+        if let Some(subject) = subject {
+            validate_mark_nats_subject(subject).map_err(|message| {
+                market_data_error(
+                    "market_data_mark",
+                    name,
+                    format!("mark source {} natsSubject: {message}", mark.symbol),
+                )
+            })?;
+            if service.spec.transport.mode != MarketDataTransportMode::Nats {
+                return Err(market_data_error(
+                    "market_data_mark",
+                    name,
+                    format!(
+                        "mark source {} uses natsSubject, so transport.mode must be nats",
+                        mark.symbol
+                    ),
+                ));
+            }
         }
         if !(100..=60_000).contains(&mark.poll_ms) {
             return Err(market_data_error(
@@ -6998,6 +7072,7 @@ mod tests {
             symbol: "btcusdt".to_string(),
             instrument: 1,
             url: "http://perp-mark.match-eu-1.svc.cluster.local:7300".to_string(),
+            nats_subject: None,
             poll_ms: 1_000,
         }];
         catalog
@@ -7044,6 +7119,101 @@ mod tests {
     }
 
     #[test]
+    fn market_data_service_renders_nats_only_mark_sources() {
+        let mut catalog = demo_catalog();
+        let mut service = demo_market_data(&mut catalog, "fx-mark-nats");
+        service.spec.transport = crate::model::MarketDataTransport {
+            mode: crate::model::MarketDataTransportMode::Nats,
+            nats_url: Some("nats://nats.match-eu-1.svc.cluster.local:4222".to_string()),
+            ..Default::default()
+        };
+        service.spec.mark_sources = vec![crate::model::MarketDataMarkSource {
+            symbol: "btcusdt".to_string(),
+            instrument: 1,
+            url: String::new(),
+            nats_subject: Some("md.eu-1.perp.mark.1".to_string()),
+            poll_ms: 1_000,
+        }];
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let objects = render_market_data_service(&catalog, "fx-mark-nats", None).unwrap();
+        let deployment = object(&objects, "Deployment");
+        let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        assert!(
+            args.windows(2).any(|pair| {
+                pair[0] == "--mark-nats" && pair[1] == "btcusdt:1:md.eu-1.perp.mark.1"
+            }),
+            "{args:?}"
+        );
+        assert!(
+            !args.contains(&"--mark-url"),
+            "NATS-only source rendered an HTTP fallback: {args:?}"
+        );
+        let config: Value = serde_json::from_str(
+            object(&objects, "ConfigMap")["data"]["marketdata.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["markSources"][0]["natsSubject"],
+            "md.eu-1.perp.mark.1"
+        );
+        let policy = object(&objects, "NetworkPolicy");
+        assert!(
+            policy["spec"]["egress"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["ports"].as_array().is_some_and(|ports| ports
+                    .iter()
+                    .any(|port| port["port"].as_u64() == Some(4222)))),
+            "{policy}"
+        );
+        assert!(
+            !policy["spec"]["egress"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| rule["ports"].as_array().is_some_and(|ports| ports
+                    .iter()
+                    .any(|port| port["port"].as_u64() == Some(7300)))),
+            "NATS-only source opened the mark HTTP port: {policy}"
+        );
+    }
+
+    #[test]
+    fn market_data_service_rejects_nats_mark_sources_without_nats_transport() {
+        let mut catalog = demo_catalog();
+        let mut service = demo_market_data(&mut catalog, "fx-mark-multicast");
+        service.spec.mark_sources = vec![crate::model::MarketDataMarkSource {
+            symbol: "btcusdt".to_string(),
+            instrument: 1,
+            url: String::new(),
+            nats_subject: Some("md.eu-1.perp.mark.1".to_string()),
+            poll_ms: 1_000,
+        }];
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let error = render_market_data_service(&catalog, "fx-mark-multicast", None).unwrap_err();
+        assert!(
+            error
+                .issues
+                .iter()
+                .any(|issue| issue.code == "market_data_mark"
+                    && issue.message.contains("transport.mode must be nats")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn market_data_service_rejects_a_mark_source_outside_the_service() {
         let mut catalog = demo_catalog();
         let mut service = demo_market_data(&mut catalog, "fx-mark");
@@ -7051,6 +7221,7 @@ mod tests {
             symbol: "btcusdt-perp".to_string(),
             instrument: 1,
             url: "http://perp-mark:7300".to_string(),
+            nats_subject: None,
             poll_ms: 1_000,
         }];
         catalog

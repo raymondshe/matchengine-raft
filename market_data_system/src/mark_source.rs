@@ -1,18 +1,23 @@
 //! Public perpetual index/mark stream.
 //!
-//! `perp-mark` publishes the private risk observation over HTTP. This task
-//! polls it, keeps the latest `MarkPriceView` for subscribe-time snapshots and
-//! fans a Binance-style `markPriceUpdate` out to `<symbol>@markPrice` and
-//! `<symbol>@markPrice@1s` subscribers. Marks stay off the ledger; this is only
-//! the public market-data projection.
+//! `perp-mark` publishes the private risk observation over NATS (primary) and
+//! HTTP (synchronous fallback). This task subscribes to the subject, keeps the
+//! latest `MarkPriceView` for subscribe-time snapshots and fans a Binance-style
+//! `markPriceUpdate` out to `<symbol>@markPrice` and `<symbol>@markPrice@1s`.
+//! When the subject goes quiet it falls back to polling the HTTP API and marks
+//! the view unhealthy if neither transport is available. Marks stay off the
+//! ledger; this is only the public market-data projection.
 
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use matchengine_raft::order_book::Fixed;
 use serde::Deserialize;
+use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tracing::info;
 use tracing::warn;
@@ -20,19 +25,32 @@ use tracing::warn;
 use crate::config::MarkSourceSpec;
 use crate::feed::Registry;
 use crate::feed::SymbolRuntime;
+use crate::history::MarkObservation;
 use crate::protocol;
 use crate::protocol::MarkPriceView;
 
-/// Polls one mark source until shutdown. Transport errors keep the last
-/// observation but publish it as unhealthy, so a terminal can show the halt
-/// instead of silently freezing a healthy-looking mark.
+/// A quiet subject falls back to HTTP after this many poll intervals. Three
+/// intervals tolerate one dropped publish without flapping the public view.
+fn stale_after(spec: &MarkSourceSpec) -> Duration {
+    Duration::from_millis(spec.poll_ms.max(250).saturating_mul(3))
+}
+
+/// Runs one mark source until shutdown.
+///
+/// NATS messages are published as they arrive. A ticker at `poll_ms` checks
+/// freshness: a stale subject polls the HTTP fallback, and with no HTTP URL it
+/// republishes the last observation as unhealthy so a terminal can show the
+/// halt instead of silently freezing a healthy-looking mark.
 pub async fn run(
     spec: MarkSourceSpec,
     runtime: Arc<SymbolRuntime>,
     registry: Arc<Mutex<Registry>>,
+    nats_url: Option<String>,
+    history: Option<mpsc::Sender<MarkObservation>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let interval = Duration::from_millis(spec.poll_ms.max(100));
+    let stale_after = stale_after(&spec);
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_millis(2_500))
         .build()
@@ -48,56 +66,191 @@ pub async fn run(
         spec.url.trim_end_matches('/'),
         spec.instrument
     );
+    let mut nats_rx = match (&nats_url, &spec.nats_subject) {
+        (Some(nats_url), Some(subject)) => {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(nats_loop(
+                nats_url.clone(),
+                subject.clone(),
+                tx,
+                stop.clone(),
+            ));
+            info!(
+                symbol = %spec.symbol,
+                %nats_url,
+                %subject,
+                "mark source subscribing over NATS"
+            );
+            Some(rx)
+        }
+        _ => None,
+    };
     info!(symbol = %spec.symbol, %url, poll_ms = spec.poll_ms, "mark source polling");
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last: Option<MarkPriceView> = None;
+    let mut last_nats: Option<Instant> = None;
     loop {
         if *stop.borrow() {
             break;
         }
-        let view = match fetch(&client, &url).await {
-            Ok(view) => {
-                last = Some(view.clone());
-                view
-            }
-            Err(error) => {
-                let Some(mut stale) = last.clone() else {
-                    warn!(symbol = %spec.symbol, %url, %error, "mark source unavailable");
-                    if wait(&mut stop, interval).await {
-                        break;
-                    }
-                    continue;
-                };
-                stale.healthy = false;
-                stale.reason = error;
-                stale
-            }
-        };
-        {
-            let mut shared = runtime.shared.lock().expect("state lock");
-            shared.mark_price = Some(view.clone());
-        }
-        let payload = Bytes::from(protocol::mark_price_payload(&runtime.spec, &view));
-        {
-            let mut registry = registry.lock().expect("registry lock");
-            for key in [
-                format!("{}@markPrice", spec.symbol),
-                format!("{}@markPrice@1s", spec.symbol),
-            ] {
-                if registry.has_subscribers(&key) {
-                    let _ = registry.publish(&key, payload.clone());
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
                 }
             }
-        }
-        if wait(&mut stop, interval).await {
-            break;
+            message = next_nats(&mut nats_rx) => {
+                match message {
+                    Some(payload) => match decode(&payload) {
+                        Ok(view) => {
+                            last_nats = Some(Instant::now());
+                            last = Some(view.clone());
+                            publish(&runtime, &registry, &spec.symbol, view, history.as_ref());
+                        }
+                        Err(error) => warn!(symbol = %spec.symbol, %error, "bad mark NATS message"),
+                    },
+                    None => {
+                        // The subscriber task only ends on shutdown or a
+                        // closed channel; fall back to HTTP polling.
+                        nats_rx = None;
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if last_nats.is_some_and(|at| at.elapsed() < stale_after) {
+                    continue;
+                }
+                if !spec.url.is_empty() {
+                    match fetch(&client, &url).await {
+                        Ok(view) => {
+                            last = Some(view.clone());
+                            publish(&runtime, &registry, &spec.symbol, view, history.as_ref());
+                        }
+                        Err(error) => {
+                            let Some(mut stale) = last.clone() else {
+                                warn!(symbol = %spec.symbol, %url, %error, "mark source unavailable");
+                                continue;
+                            };
+                            stale.healthy = false;
+                            stale.reason = error;
+                            publish(&runtime, &registry, &spec.symbol, stale, history.as_ref());
+                        }
+                    }
+                } else if let Some(mut stale) = last.clone() {
+                    stale.healthy = false;
+                    stale.reason = "mark source stale".to_string();
+                    publish(&runtime, &registry, &spec.symbol, stale, history.as_ref());
+                }
+            }
         }
     }
 }
 
-async fn wait(stop: &mut watch::Receiver<bool>, interval: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(interval) => false,
-        changed = stop.changed() => changed.is_err() || *stop.borrow(),
+/// Waits on the NATS receiver while it exists; never completes once it is
+/// cleared so the ticker keeps running.
+async fn next_nats(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn decode(payload: &[u8]) -> Result<MarkPriceView, String> {
+    let body: MarkResponse =
+        serde_json::from_slice(payload).map_err(|error| format!("decode mark message: {error}"))?;
+    parse_response(body)
+}
+
+/// Writes the latest observation into shared state and fans it out to every
+/// `markPrice` subscriber. A healthy observation is also offered to the
+/// durable mark-history writer; that queue is best-effort, so an unavailable
+/// TDengine never stalls the public mark.
+fn publish(
+    runtime: &SymbolRuntime,
+    registry: &Mutex<Registry>,
+    symbol: &str,
+    view: MarkPriceView,
+    history: Option<&mpsc::Sender<MarkObservation>>,
+) {
+    {
+        let mut shared = runtime.shared.lock().expect("state lock");
+        shared.mark_price = Some(view.clone());
+    }
+    if view.healthy
+        && view.timestamp_ms > 0
+        && view.mark > Fixed::ZERO
+        && view.index > Fixed::ZERO
+        && let Some(history) = history
+    {
+        let _ = history.try_send(MarkObservation {
+            symbol: symbol.to_string(),
+            mark: view.mark,
+            index: view.index,
+            ts_ms: view.timestamp_ms,
+        });
+    }
+    let payload = Bytes::from(protocol::mark_price_payload(&runtime.spec, &view));
+    let mut registry = registry.lock().expect("registry lock");
+    for key in [
+        format!("{symbol}@markPrice"),
+        format!("{symbol}@markPrice@1s"),
+    ] {
+        if registry.has_subscribers(&key) {
+            let _ = registry.publish(&key, payload.clone());
+        }
+    }
+}
+
+/// Keeps one Core NATS subscription alive, reconnecting on failure. Core NATS
+/// is at-most-once; the HTTP poll above is the durable fallback.
+async fn nats_loop(
+    url: String,
+    subject: String,
+    tx: mpsc::Sender<Bytes>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(5), async_nats::connect(&url)).await {
+            Ok(Ok(client)) => {
+                info!(%url, %subject, "mark NATS subscriber connected");
+                match client.subscribe(subject.clone()).await {
+                    Ok(mut subscription) => loop {
+                        tokio::select! {
+                            changed = stop.changed() => {
+                                if changed.is_err() || *stop.borrow() {
+                                    return;
+                                }
+                            }
+                            message = subscription.next() => match message {
+                                Some(message) => {
+                                    if tx.send(message.payload).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                    },
+                    Err(error) => warn!(%url, %subject, %error, "mark NATS subscribe failed"),
+                }
+            }
+            Ok(Err(error)) => {
+                warn!(%url, %error, "mark NATS connect failed; retrying");
+            }
+            Err(_) => warn!(%url, "mark NATS connect timed out; retrying"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -226,6 +379,32 @@ mod tests {
         assert_eq!(view.funding_epoch, 9);
         assert!(view.healthy);
         assert_eq!(view.sources.len(), 3);
+    }
+
+    #[test]
+    fn decodes_the_nats_mark_view() {
+        // `perp-mark` serializes the full `MarkView`; unknown fields are
+        // ignored and the decimal strings parse exactly.
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "instrument": 1,
+            "epoch": 7,
+            "mark": "61234.5",
+            "index": "61230.25",
+            "price1": "61234.5",
+            "price2": "61236",
+            "price3": "61234.5",
+            "basisEma": "0",
+            "fundingRate": "0.0001",
+            "nextFundingMs": 1_796_572_800_000u64,
+            "timestampMs": 1_796_558_273_388u64,
+            "healthy": true,
+            "reason": "",
+            "sources": ["binance", "okx", "bybit"]
+        }))
+        .unwrap();
+        let view = decode(&payload).unwrap();
+        assert_eq!(view.mark, "61234.5".parse::<Fixed>().unwrap());
+        assert_eq!(view.index, "61230.25".parse::<Fixed>().unwrap());
     }
 
     #[test]

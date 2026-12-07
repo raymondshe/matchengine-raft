@@ -1005,8 +1005,14 @@ pub struct MarketDataMarkSource {
     /// Perp-ledger instrument id used by `/v1/mark/<instrument>`.
     pub instrument: u32,
     /// Base URL of the `perp-mark` service, e.g. `http://perp-mark:7300`.
+    /// Empty when the source is NATS-only.
+    #[serde(default)]
     pub url: String,
-    /// Poll cadence in milliseconds.
+    /// Exact NATS subject carrying the latest `MarkView` from `perp-mark`,
+    /// e.g. `md.eu-1.perp.mark.1`. The primary fan-out path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_subject: Option<String>,
+    /// Poll cadence in milliseconds (HTTP fallback and stale watchdog).
     #[serde(default = "default_mark_poll_ms")]
     pub poll_ms: u64,
 }

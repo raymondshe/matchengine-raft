@@ -464,7 +464,10 @@ pub fn mark_price_payload(symbol: &SymbolSpec, view: &MarkPriceView) -> Vec<u8> 
         "s": symbol.symbol,
         "p": view.mark,
         "i": view.index,
-        "P": view.mark,
+        // Binance's `P` is the estimated settlement price, not the mark. V1
+        // has no settlement-window average, so the index (the settlement
+        // reference for a linear perpetual) is the least-wrong public value.
+        "P": view.index,
         "r": view.funding_rate,
         "T": view.next_funding_ms,
         "openInterest": view.open_interest,

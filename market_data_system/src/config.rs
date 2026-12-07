@@ -234,16 +234,24 @@ pub struct SymbolSpec {
     pub quote_asset: String,
 }
 
-/// A perpetual index/mark source polled from the `perp-mark` HTTP API.
+/// A perpetual index/mark source.
+///
+/// NATS is the primary fan-out (`perp-mark` publishes `<prefix>.mark.<id>`);
+/// the HTTP URL remains the synchronous fallback when the subject goes quiet
+/// or NATS is not configured.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MarkSourceSpec {
     /// Lowercase stream symbol, e.g. `btcusdt-perp`.
     pub symbol: String,
     /// Perp-ledger instrument id used by `/v1/mark/<instrument>`.
     pub instrument: u32,
-    /// Base URL of the mark service, e.g. `http://perp-mark:7300`.
+    /// Base URL of the mark service, e.g. `http://perp-mark:7300`. Empty when
+    /// only the NATS feed is configured.
     pub url: String,
-    /// Poll cadence in milliseconds.
+    /// Exact NATS subject carrying the latest `MarkView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_subject: Option<String>,
+    /// Poll cadence in milliseconds (HTTP fallback and stale/watchdog checks).
     pub poll_ms: u64,
 }
 
@@ -362,6 +370,9 @@ pub struct Config {
     pub history: HistoryConfig,
     /// Perpetual index/mark sources served as `<symbol>@markPrice`.
     pub mark_sources: Vec<MarkSourceSpec>,
+    /// NATS URL for mark sources that subscribe to a `perp-mark` subject.
+    /// Usually the same server as the engine feed.
+    pub mark_nats_url: Option<String>,
 }
 
 impl Config {
@@ -397,6 +408,7 @@ impl Config {
             broadcast_capacity: 1_024,
             history: HistoryConfig::default(),
             mark_sources: Vec::new(),
+            mark_nats_url: None,
         }
     }
 
