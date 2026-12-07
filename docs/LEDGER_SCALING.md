@@ -170,6 +170,10 @@ Regardless of storage engine, a production ledger needs:
 - a clear consistency rule for late engine events after an intent is pruned
   (keep a tombstone or sequence index long enough).
 
+The spot ledger implements the terminal cap (`MAX_TERMINAL_ORDERS`), the done-outbox cap, and a
+leader-console bulk rejection for unbound Submit quarantines after an `engineAbsent` confirmation;
+bound quarantines remain per-order reconciliation because the engine may still hold the order.
+
 ## 8. Migration plan
 
 1. **Guardrails (current cell).** 4 GiB voter limit, snapshot interval 20k,

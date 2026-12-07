@@ -44,6 +44,7 @@ use crate::state::AccountOwner;
 use crate::state::Bucket;
 use crate::state::LedgerState;
 use crate::types::LedgerCommand;
+use crate::types::LedgerOutcome;
 
 const INDEX_HTML: &str = include_str!("../web/console/index.html");
 const APP_CSS: &str = include_str!("../web/console/app.css");
@@ -64,16 +65,26 @@ struct ConsoleState {
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     started_at_ms: u64,
+    /// Leader status port = leader Raft port + this offset; `1` matches the
+    /// Kubernetes layout (Raft 7101, status 7102), `100` the same-host
+    /// bare-metal layout (Raft 7200, status 7300).
+    status_port_offset: u16,
     action_lock: AsyncMutex<()>,
     recent_actions: Mutex<VecDeque<ActionRecord>>,
 }
 
 impl ConsoleState {
-    fn new(raft: LedgerRaft, state_machine: LedgerStateMachine, started_at_ms: u64) -> Self {
+    fn new(
+        raft: LedgerRaft,
+        state_machine: LedgerStateMachine,
+        started_at_ms: u64,
+        status_port_offset: u16,
+    ) -> Self {
         Self {
             raft,
             state_machine,
             started_at_ms,
+            status_port_offset,
             action_lock: AsyncMutex::new(()),
             recent_actions: Mutex::new(VecDeque::new()),
         }
@@ -109,8 +120,14 @@ pub(crate) fn router(
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     started_at_ms: u64,
+    status_port_offset: u16,
 ) -> Router {
-    let state = Arc::new(ConsoleState::new(raft, state_machine, started_at_ms));
+    let state = Arc::new(ConsoleState::new(
+        raft,
+        state_machine,
+        started_at_ms,
+        status_port_offset,
+    ));
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -133,6 +150,10 @@ pub(crate) fn router(
         .route("/console/api/ledger/rebind", post(rebind))
         .route("/console/api/ledger/cancel-intent", post(cancel_intent))
         .route("/console/api/ledger/target-status", post(target_status))
+        .route(
+            "/console/api/ledger/prune-quarantined",
+            post(prune_quarantined),
+        )
         .with_state(state)
 }
 
@@ -213,6 +234,8 @@ fn metrics_text(
          ledger_outbox {outbox}\n\
          ledger_outbox_pending {outbox_pending}\n\
          ledger_outbox_quarantined {outbox_quarantined}\n\
+         ledger_outbox_quarantined_unbound {outbox_quarantined_unbound}\n\
+         ledger_outbox_quarantined_bound {outbox_quarantined_bound}\n\
          ledger_outbox_oldest_lag_seqs {outbox_oldest_lag_seqs}\n\
          ledger_targets_close_only {targets_close_only}\n\
          ledger_terminal_orders {terminal_orders}\n\
@@ -236,6 +259,8 @@ fn metrics_text(
         outbox = stats.outbox,
         outbox_pending = stats.outbox_pending,
         outbox_quarantined = stats.outbox_quarantined,
+        outbox_quarantined_unbound = stats.outbox_quarantined_unbound,
+        outbox_quarantined_bound = stats.outbox_quarantined_bound,
         outbox_oldest_lag_seqs = stats.outbox_oldest_lag_seqs,
         targets_close_only = stats.targets_close_only,
         terminal_orders = stats.terminal_orders,
@@ -338,6 +363,8 @@ struct StatsSnapshot {
     outbox: usize,
     outbox_pending: usize,
     outbox_quarantined: usize,
+    outbox_quarantined_unbound: usize,
+    outbox_quarantined_bound: usize,
     outbox_oldest_lag_seqs: u64,
     outbox_leases: usize,
     terminal_orders: usize,
@@ -415,6 +442,8 @@ async fn collect_node(state: &ConsoleState) -> NodeSnapshot {
             outbox: stats.outbox,
             outbox_pending: stats.outbox_pending,
             outbox_quarantined: stats.outbox_quarantined,
+            outbox_quarantined_unbound: stats.outbox_quarantined_unbound,
+            outbox_quarantined_bound: stats.outbox_quarantined_bound,
             outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
             terminal_orders: stats.terminal_orders,
@@ -429,6 +458,7 @@ async fn collect_node(state: &ConsoleState) -> NodeSnapshot {
             "rebind".to_string(),
             "cancel-intent".to_string(),
             "target-status".to_string(),
+            "prune-quarantined".to_string(),
         ],
         errors,
     }
@@ -485,20 +515,23 @@ async fn cluster(State(state): State<Arc<ConsoleState>>) -> Json<ClusterSnapshot
         .cloned()
         .collect();
 
-    let fetched = futures::stream::iter(peers.into_iter().map(|(id, addr, voter)| async move {
-        let started = std::time::Instant::now();
-        let result = fetch_peer(&addr).await;
-        (
-            id,
-            addr,
-            voter,
-            started.elapsed().as_millis() as u64,
-            result,
-        )
-    }))
-    .buffer_unordered(PEER_CONCURRENCY)
-    .collect::<Vec<_>>()
-    .await;
+    let fetched = {
+        let status_port_offset = state.status_port_offset;
+        futures::stream::iter(peers.into_iter().map(|(id, addr, voter)| async move {
+            let started = std::time::Instant::now();
+            let result = fetch_peer(&addr, status_port_offset).await;
+            (
+                id,
+                addr,
+                voter,
+                started.elapsed().as_millis() as u64,
+                result,
+            )
+        }))
+        .buffer_unordered(PEER_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await
+    };
 
     let mut nodes = Vec::with_capacity(members.len());
     for (id, addr, voter) in members {
@@ -574,8 +607,8 @@ async fn cluster(State(state): State<Arc<ConsoleState>>) -> Json<ClusterSnapshot
     })
 }
 
-async fn fetch_peer(raft_addr: &str) -> Result<NodeSnapshot, String> {
-    let status_addr = status_addr_from_raft(raft_addr)?;
+async fn fetch_peer(raft_addr: &str, status_port_offset: u16) -> Result<NodeSnapshot, String> {
+    let status_addr = status_addr_from_raft(raft_addr, status_port_offset)?;
     let mut stream = timeout(PEER_TIMEOUT, TcpStream::connect(&status_addr))
         .await
         .map_err(|_| format!("connect {status_addr} timed out"))?
@@ -598,7 +631,7 @@ async fn fetch_peer(raft_addr: &str) -> Result<NodeSnapshot, String> {
     serde_json::from_slice(body).map_err(|error| format!("decode {status_addr}: {error}"))
 }
 
-fn status_addr_from_raft(addr: &str) -> Result<String, String> {
+fn status_addr_from_raft(addr: &str, status_port_offset: u16) -> Result<String, String> {
     let (host, port) = addr
         .rsplit_once(':')
         .ok_or_else(|| format!("invalid raft address {addr:?}"))?;
@@ -606,7 +639,7 @@ fn status_addr_from_raft(addr: &str) -> Result<String, String> {
         .parse()
         .map_err(|error| format!("invalid raft port in {addr:?}: {error}"))?;
     let status = port
-        .checked_add(1)
+        .checked_add(status_port_offset)
         .ok_or_else(|| format!("raft port overflow in {addr:?}"))?;
     Ok(format!("{host}:{status}"))
 }
@@ -771,6 +804,8 @@ async fn ledger(State(state): State<Arc<ConsoleState>>) -> Json<LedgerSnapshot> 
             outbox: stats.outbox,
             outbox_pending: stats.outbox_pending,
             outbox_quarantined: stats.outbox_quarantined,
+            outbox_quarantined_unbound: stats.outbox_quarantined_unbound,
+            outbox_quarantined_bound: stats.outbox_quarantined_bound,
             outbox_oldest_lag_seqs: stats.outbox_oldest_lag_seqs,
             outbox_leases: stats.outbox_leases,
             terminal_orders: stats.terminal_orders,
@@ -973,6 +1008,25 @@ struct TargetStatusAction {
     close_only: bool,
     #[serde(default)]
     reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PruneQuarantinedAction {
+    /// Ledger target; 0 means every target.
+    #[serde(default)]
+    target: u64,
+    #[serde(default = "default_prune_quarantined_max")]
+    max_orders: usize,
+    /// Required operator confirmation that the engine has no order for the
+    /// unbound quarantined submits. Without it the action refuses to release
+    /// their holds.
+    #[serde(default)]
+    engine_absent: bool,
+}
+
+fn default_prune_quarantined_max() -> usize {
+    1_024
 }
 
 async fn actions(State(state): State<Arc<ConsoleState>>) -> Json<Vec<ActionRecord>> {
@@ -1398,6 +1452,128 @@ async fn target_status(
     )
 }
 
+async fn prune_quarantined(
+    State(state): State<Arc<ConsoleState>>,
+    headers: HeaderMap,
+    Json(body): Json<PruneQuarantinedAction>,
+) -> Response {
+    if !action_headers_ok(&headers) {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "missing X-Console-Action header or cross-origin request",
+        );
+    }
+    if !body.engine_absent {
+        return action_error(
+            StatusCode::BAD_REQUEST,
+            "refusing to release quarantined holds without engineAbsent: true; reconcile the engine first",
+        );
+    }
+    let target = body.target;
+    let max_orders = body.max_orders.clamp(1, 10_000);
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    if metrics.current_leader != Some(metrics.id) {
+        return forward_action(
+            &state,
+            "/console/api/ledger/prune-quarantined",
+            &body,
+            "prune-quarantined",
+            Some(target),
+        )
+        .await;
+    }
+    let guard = match state.action_guard().await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return action_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "another console action is in progress",
+            );
+        }
+    };
+    let ids = {
+        let current = state.state_machine.state().await;
+        current.quarantined_unbound_orders(target, max_orders)
+    };
+    let mut rejected = 0usize;
+    let mut failure = None;
+    for chunk in ids.chunks(crate::submit::MAX_BATCH_COMMANDS) {
+        let submitted = chunk.len();
+        let commands = chunk
+            .iter()
+            .copied()
+            .map(|order_id| LedgerCommand::RejectOrder { order_id })
+            .collect();
+        match state
+            .raft
+            .client_write(LedgerCommand::Batch { commands })
+            .await
+        {
+            Ok(response) => {
+                let accepted = response
+                    .data
+                    .batch
+                    .iter()
+                    .filter(|record| !matches!(&record.outcome, LedgerOutcome::Rejected { .. }))
+                    .count();
+                rejected += accepted;
+                if accepted == 0 {
+                    failure = Some(format!(
+                        "all {submitted} rejection(s) in the batch were already terminal"
+                    ));
+                    break;
+                }
+            }
+            Err(error) => {
+                failure = Some(format!("rejection batch failed: {error}"));
+                break;
+            }
+        }
+    }
+    let current = state.state_machine.state().await;
+    let (unbound, bound) = current.quarantined_counts(target);
+    let terminal_orders = current.stats().terminal_orders;
+    drop(current);
+    let accepted = failure.is_none();
+    let message = match &failure {
+        Some(error) => format!(
+            "rejected {rejected} unbound quarantined submit(s), then stopped: {error}; {unbound} unbound and {bound} bound/manual record(s) remain"
+        ),
+        None => format!(
+            "rejected {rejected} unbound quarantined submit(s); {unbound} unbound and {bound} bound/manual record(s) remain; terminal retention holds {terminal_orders}"
+        ),
+    };
+    state.record(ActionRecord {
+        at_ms: now_ms(),
+        action: "prune-quarantined".to_string(),
+        target: Some(target),
+        result: if accepted { "accepted" } else { "failed" }.to_string(),
+        error: failure,
+        detail: Some(format!(
+            "target={target} max_orders={max_orders} rejected={rejected} unbound_remaining={unbound} bound_remaining={bound}"
+        )),
+    });
+    drop(guard);
+    let response = json!({
+        "accepted": accepted,
+        "action": "prune-quarantined",
+        "target": target,
+        "nodeId": metrics.id,
+        "leaderId": metrics.current_leader,
+        "term": metrics.current_term,
+        "message": message,
+        "rejected": rejected,
+        "remainingUnbound": unbound,
+        "remainingBound": bound,
+        "terminalOrders": terminal_orders,
+    });
+    if accepted {
+        (StatusCode::ACCEPTED, Json(response)).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(response)).into_response()
+    }
+}
+
 async fn forward_action<T: Serialize>(
     state: &ConsoleState,
     path: &str,
@@ -1421,7 +1597,7 @@ async fn forward_action<T: Serialize>(
             format!("leader {leader} is not in the current membership"),
         );
     };
-    let Some(status) = status_addr_from_raft(&addr).ok() else {
+    let Some(status) = status_addr_from_raft(&addr, state.status_port_offset).ok() else {
         return action_error(
             StatusCode::BAD_GATEWAY,
             format!("cannot derive the status address for leader {leader}"),
@@ -1567,9 +1743,13 @@ mod tests {
     #[test]
     fn status_address_is_derived_from_the_raft_port() {
         assert_eq!(
-            status_addr_from_raft("ledger-ha-1.ledger-ha-headless:7101").unwrap(),
+            status_addr_from_raft("ledger-ha-1.ledger-ha-headless:7101", 1).unwrap(),
             "ledger-ha-1.ledger-ha-headless:7102"
         );
-        assert!(status_addr_from_raft("ledger-ha-0").is_err());
+        assert_eq!(
+            status_addr_from_raft("127.0.0.1:7200", 100).unwrap(),
+            "127.0.0.1:7300"
+        );
+        assert!(status_addr_from_raft("ledger-ha-0", 1).is_err());
     }
 }

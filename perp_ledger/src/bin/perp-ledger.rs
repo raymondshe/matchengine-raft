@@ -26,6 +26,12 @@ struct Opt {
     /// Raft peer transport listen address.
     #[arg(long, default_value = "127.0.0.1:7201")]
     raft_addr: SocketAddr,
+    /// Leader API port = leader Raft port - this offset. Omit to use the local
+    /// `raft_addr.port() - api_addr.port()` (1 for Kubernetes Raft 7201/API
+    /// 7200; 100 for same-host Raft 7200/API 7100). `0` keeps the uniform
+    /// API-port fallback.
+    #[arg(long, env = "PERP_API_PORT_OFFSET")]
+    api_port_offset: Option<u16>,
     /// Root for `<prefix>-<id>/{log,snapshot}`.
     #[arg(long, default_value = "/tmp/matchengine-perp-ledger")]
     data_dir: PathBuf,
@@ -59,6 +65,9 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let opt = Opt::parse();
+    let api_port_offset = opt
+        .api_port_offset
+        .unwrap_or_else(|| opt.raft_addr.port().saturating_sub(opt.api_addr.port()));
     if opt.api_addr == opt.raft_addr {
         anyhow::bail!("--api-addr and --raft-addr must differ");
     }
@@ -111,9 +120,14 @@ async fn main() -> anyhow::Result<()> {
     let raft_server = spawn_server(raft.clone(), opt.raft_addr)
         .await
         .context("serve Raft transport")?;
-    let api_server = api::spawn_at(raft.clone(), state_machine.clone(), opt.api_addr)
-        .await
-        .context("serve perp ledger API")?;
+    let api_server = api::spawn_at(
+        raft.clone(),
+        state_machine.clone(),
+        opt.api_addr,
+        api_port_offset,
+    )
+    .await
+    .context("serve perp ledger API")?;
 
     println!(
         "perp-ledger id={} api={} raft={} data={}",

@@ -27,11 +27,13 @@ fills. The ledger client writes `PlaceIntent` reservations, which create the
 hold, order intent and outbox record. Both are the per-order entry paths their
 production clients use.
 
-Same-host caveat: the ledger's follower→leader redirect assumes every node
-serves the same API port (true in Kubernetes, where the port is uniform). With
-per-node ports on one host, the redirect points at the serving node's own API
-port, so the load generator connects to the leader directly. The engine client
-discovers the leader's HTTP address from Raft metrics and is unaffected.
+Same-host redirects: the ledger derives the leader's API port as `raft_port - offset`.
+Kubernetes uses the uniform layout (offset 1); this same-host benchmark uses
+`--api-port-offset 100 --status-port-offset 100` on every voter, so a load
+generator may connect through any follower and the redirect names the leader's
+own API/status port. `same_host_follower_redirect_uses_per_node_api_ports`
+covers the 3-voter layout. The engine client discovers the leader's HTTP address
+from Raft metrics and is unaffected.
 
 ## Single-command placement
 
@@ -282,12 +284,15 @@ curl -X POST 127.0.0.1:21001/init -H 'Content-Type: application/json' \
 ENGINE_ADDR=127.0.0.1:21001 ENGINE_BENCH_CLIENTS=64 ENGINE_BENCH_PER_CLIENT=500 \
   ./match_engine/target/release/examples/bench_live
 
-# ledger, 3 voters, every-append fsync
+# ledger, 3 voters, every-append fsync. The same-host layout uses per-node
+# API/status ports; the offsets make follower redirects name the leader's port.
 ./ledger/target/release/ledger --id 0 --api-addr 127.0.0.1:7100 \
   --raft-addr 127.0.0.1:7200 --status-addr 127.0.0.1:7300 \
+  --api-port-offset 100 --status-port-offset 100 \
   --data-dir /tmp/ledger-bench --instance-prefix ledger --init \
   --members 0=127.0.0.1:7200,1=127.0.0.1:7201,2=127.0.0.1:7202
-# repeat ids 1/2 on API 7101/7102 and Raft 7201/7202 without --init, then:
+# repeat ids 1/2 on API 7101/7102 and Raft 7201/7202, with the same offsets,
+# without --init, then:
 ./ledger/target/release/ledger-cli deposit --addr 127.0.0.1:7100 \
   --user 9001 --asset 2 --amount 1000000000
 LEDGER_ADDR=127.0.0.1:7100 LEDGER_USER=9001 LEDGER_TARGET=12 \

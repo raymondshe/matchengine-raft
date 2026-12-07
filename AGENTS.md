@@ -66,7 +66,12 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   duplicate recovery attempt is deduped; a Pending record 100k ledger sequences behind is
   quarantined (`QuarantineOutbox`) only after an earlier claim (the replicated `attempts` count),
   with the order `Unknown` and the hold retained — a record merely queued behind a placement burst
-  is dispatched normally instead of destroyed. An idle dispatcher waits up to
+  is dispatched normally instead of destroyed. An unbound Submit quarantine can be bulk-rejected
+  from the leader console (`prune-quarantined`, requires `engineAbsent: true`) after the engine is
+  reconciled; each rejection releases the hold and the terminal cap prunes the rejected intent,
+  while bound Submit/Cancel/Amend quarantines still need per-order rebind/cancel. `/metrics` exposes
+  `ledger_outbox_quarantined_unbound` and `_bound`; the action uses existing `RejectOrder` commands,
+  so the wire and snapshot versions do not change. An idle dispatcher waits up to
   `--await-pending-ms` (default 1000, 0 = off) on the ledger's applied-sequence watch
   (`AwaitPending`) for a claimable page; an older ledger without the RPC, or a failed wait, falls
   back to the `--poll-ms` idle sleep. The dispatcher
@@ -103,7 +108,12 @@ repository root. Paths such as `src/`, `tests/`, `benches/`, `examples/`, `proto
   7200/7201/7202, PDB 3); it is not deployed in the OrbStack lab. The admin RPCs (`Init`/`AddLearner`/`ChangeMembership`/`TransferLeader`),
   the `min_seq` read barrier, quorum-loss fail-closed and uncommitted-tail reversion tests, the
   rolling-restart test and the isolated-leader partition test are implemented; the 5-voter profile
-  boots and serves leader transfer. Remaining #39 is the clearing-tier HPA and a DB-failover drill
+  boots and serves leader transfer. A follower's leader redirect derives the leader API port as
+  `raft_port - --api-port-offset`; the offset defaults to the local `raft_port - api_port` (1 for
+  Kubernetes Raft 7101/API 7100, 100 for same-host Raft 7200/API 7100; explicit 0 keeps the
+  uniform API-port fallback). The console derives the leader status port as
+  `raft_port + --status-port-offset`, defaulting to the local status/Raft difference (1
+  Kubernetes, 100 same-host). The uniform-port Kubernetes layout needs no flags. Remaining #39 is the clearing-tier HPA and a DB-failover drill
   (blocked on the #38 projector). The base NetworkPolicy is lab-CIDR-free; `ledger-ha-lab.yaml`
   adds the OrbStack node/pod CIDR. The order BFF defaults to ledger-only entry for targets with
   `ledgerAddr`; the standalone dispatcher is the sole engine writer and uses a replicated

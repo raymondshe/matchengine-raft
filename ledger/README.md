@@ -160,7 +160,13 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - Forced-snapshot + purged-log learner test proving chunked snapshot install.
 - Node binary with Raft/API servers, optional CL1 engine ingestion and `--init`/`--members`
   bootstrap. `--init` is idempotent: a restarted node keeps its durable membership instead of
-  failing on an already-initialized cluster.
+  failing on an already-initialized cluster. A follower's leader redirect derives the leader API
+  port as `raft_port - --api-port-offset`; the offset defaults to the local
+  `raft_addr.port() - api_addr.port()` (1 for Kubernetes Raft 7101/API 7100, 100 for same-host Raft
+  7200/API 7100). Pass the flag explicitly when the voters share a different offset; `0` keeps the
+  uniform API-port fallback. The console derives the leader status port as
+  `raft_port + --status-port-offset`, defaulting to the local status/Raft port difference (1
+  Kubernetes, 100 same-host).
 - `ingestor` binary for a standalone gRPC/HTTP settlement worker. `--start-at-tail` seeds a fresh
   ledger's cursor at the engine's current event tail, so a new ledger can join an engine that
   already has history instead of replaying orders it never reserved. The tail is read over the
@@ -196,12 +202,14 @@ the postings, so a crash cannot advance the cursor without settling the page.
   at `--engine` HTTP port + 1000, so it also works from a ledger pod whose NetworkPolicy admits
   engine gRPC but not engine HTTP.
 - Leader-aware `LedgerClient`: writes follow a follower's `ForwardToLeader` hint, re-dial the
-  leader's API address and cache it. The API server maps the leader's Raft host to the cell's
-  uniform API port, so a multi-voter API Service works without a leader-only selector. Reads can
-  use `LedgerReadMode::PreferFollower`: they go to the configured endpoint (a multi-voter Service
-  spreads them), carry the client's high-water `seq` as a `min_seq` barrier, and follow one leader
-  hint only when the serving voter is behind. The BFF opts into this mode; the default remains
-  leader-first for compatibility. Order status and engine-sequence resolution use the
+  leader's API address and cache it. The API server maps the leader's Raft address to its API port
+  with the `--api-port-offset` rule (defaulting to the local Raft/API difference), so a multi-voter
+  API Service works without a leader-only selector and a same-host per-node layout follows the
+  leader's own port. Reads can use `LedgerReadMode::PreferFollower`: they go to the configured
+  endpoint (a multi-voter Service spreads them), carry the client's high-water `seq` as a `min_seq`
+  barrier, and follow one leader hint only when the serving voter is behind. The BFF opts into this
+  mode; the default remains leader-first for compatibility. Order status and engine-sequence
+  resolution use the
   `*_leader` variants so a lagging voter cannot report a just-bound intent as missing.
 - `LedgerService` CRD in the control plane: the operator renders the three-voter StatefulSet,
   one PVC per voter, PDB `minAvailable: 2`, preferred anti-affinity/topology spread, NetworkPolicy,
@@ -235,6 +243,24 @@ still returns the terminal intent; a retry after it can create a new intent, mat
 engine client-order-id window. A v6 snapshot with more than 100,000 terminal orders is
 pruned during load, so the v7 migration also bounds an existing oversized cell.
 
+Quarantined unbound submits no longer require a cell wipe. After confirming the engine has no order
+for the intent, the leader console accepts:
+
+```sh
+curl -sS -X POST http://<ledger-status>/console/api/ledger/prune-quarantined \
+  -H 'Content-Type: application/json' -H 'X-Console-Action: 1' \
+  -d '{"engineAbsent":true,"maxOrders":10000}'
+```
+
+It rejects up to `maxOrders` (1..=10,000) `Unknown` orders whose Submit outbox is `Quarantined`
+and has no engine sequence, in batches of 128 `RejectOrder` commands. Each rejection releases the
+hold and marks the order `rejected`; the terminal retention cap then prunes it. The response carries
+`rejected`, `remainingUnbound`, `remainingBound` and `terminalOrders`, so a script can loop until
+`remainingUnbound` is 0. Bound Submit/Cancel/Amend quarantines still need per-order
+`rebind`/`cancel-intent` reconciliation, because the engine may hold the order. `/metrics` exposes
+`ledger_outbox_quarantined_unbound` and `ledger_outbox_quarantined_bound`. The action uses existing
+`RejectOrder` commands, so the wire envelope and snapshot version do not change.
+
 Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
 an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
 status listener and the 3/5-voter profiles are implemented; the Raft `read_index`/lease read policy
@@ -254,6 +280,12 @@ cargo clippy --all-targets -- -D warnings
 cargo run --bin ledger -- --id 1 --init \
   --api-addr 127.0.0.1:27000 --raft-addr 127.0.0.1:27001 \
   --data-dir /tmp/matchengine-ledger
+
+# Same-host 3-node bare metal with per-node ports:
+#   API 7100/7101/7102, Raft 7200/7201/7202, status 7300/7301/7302
+# The binary defaults the offsets to the local port differences (100 here,
+# 1 for Kubernetes Raft 7101/API 7100/status 7102). Pass them explicitly only
+# when the voters share a different rule; 0 keeps the uniform API-port fallback.
 
 # Standalone clearing/settlement worker (gRPC by default):
 cargo run --bin ingestor -- \
@@ -409,11 +441,11 @@ in the OrbStack lab. It renders a `ledger-ha` StatefulSet (one PVC per voter,
 preferred anti-affinity/topology spread and a NetworkPolicy.
 
 Only ordinal 0 calls `--init`; the other voters start empty and receive the initial membership from
-the leader. A follower's `ForwardToLeader` response maps the leader's Raft host to the cell's
-uniform API port; `LedgerClient` re-dials the leader pod and caches it, so writes and `min_seq`
-reads through the multi-voter API Service work without a leader-only selector. `--status-addr
-0.0.0.0:7102` serves `/health`, `/ready` and `/metrics`; the kubelet probes use HTTP, so no sidecar
-is needed.
+the leader. A follower's `ForwardToLeader` response maps the leader's Raft address to its API port
+with the `--api-port-offset` rule (default 1 in Kubernetes, so 7101→7100); `LedgerClient` re-dials
+the leader pod and caches it, so writes and `min_seq` reads through the multi-voter API Service work
+without a leader-only selector. `--status-addr 0.0.0.0:7102` serves `/health`, `/ready` and
+`/metrics`; the kubelet probes use HTTP, so no sidecar is needed.
 
 Pods use `imagePullPolicy: IfNotPresent`; bump the tag on every rebuild (v7, v8, ...) so a
 recreated voter does not keep the cached image.

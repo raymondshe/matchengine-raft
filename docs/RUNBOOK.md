@@ -1524,6 +1524,25 @@ hold reserved. Inspect the engine book, then either `rebind` the intent to the e
 `cancel-intent` to release the hold. Quarantine is a fail-closed boundary for a terminal record
 that outlived the engine's bounded submission window, not an automatic resync.
 
+For a backlog of **unbound Submit** quarantines, after confirming the engine has none of them, use
+the leader console action; it rejects up to `maxOrders` (1..=10,000) in 128-command batches, releases
+the holds and lets the terminal retention cap prune the rejected intents:
+
+```sh
+status=http://ledger-ha-0.ledger-ha-headless.match-eu-1.svc.cluster.local:7102
+while true; do
+  out=$(curl -sS -X POST "$status/console/api/ledger/prune-quarantined" \
+    -H 'Content-Type: application/json' -H 'X-Console-Action: 1' \
+    -d '{"engineAbsent":true,"maxOrders":10000}')
+  echo "$out"
+  echo "$out" | grep -q '"remainingUnbound":0' && break
+done
+```
+
+`ledger_outbox_quarantined_unbound`/`_bound` track progress. Bound Submit/Cancel/Amend quarantines
+are deliberately untouched: the engine may hold the order, so they still need per-order
+`rebind`/`cancel-intent` reconciliation before the target is reopened.
+
 `seed` reads each account first and deposits only the shortfall, so a re-run converges. The cursor
 must advance past the tail the ingestor started at once the first enforced order fills. A `202` from
 `POST /demo/api/orders` means the intent is committed but the engine outcome is unknown; poll the

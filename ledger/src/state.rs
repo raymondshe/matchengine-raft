@@ -350,6 +350,13 @@ pub struct LedgerStats {
     pub outbox: usize,
     pub outbox_pending: usize,
     pub outbox_quarantined: usize,
+    /// Quarantined Submit records whose order has no engine sequence. These
+    /// can be bulk-rejected after the operator confirms the engine has no
+    /// order; the hold is released by `RejectOrder`.
+    pub outbox_quarantined_unbound: usize,
+    /// Quarantined Cancel/Amend records, or Submit records with an engine
+    /// sequence. They still need per-order rebind/cancel reconciliation.
+    pub outbox_quarantined_bound: usize,
     /// Sequence gap between the oldest Pending record and the applied head.
     /// This is the same clock the dispatcher uses to quarantine a record that
     /// may outlive the engine submission-dedupe window.
@@ -376,6 +383,8 @@ impl LedgerState {
         // counter that every transition would have to maintain.
         let mut outbox_pending = 0usize;
         let mut outbox_quarantined = 0usize;
+        let mut outbox_quarantined_unbound = 0usize;
+        let mut outbox_quarantined_bound = 0usize;
         let mut oldest_pending = None;
         for record in self.outbox.values() {
             match record.state {
@@ -384,7 +393,18 @@ impl LedgerState {
                     oldest_pending =
                         Some(oldest_pending.map_or(record.seq, |seq: u64| seq.min(record.seq)));
                 }
-                OutboxState::Quarantined => outbox_quarantined += 1,
+                OutboxState::Quarantined => {
+                    outbox_quarantined += 1;
+                    let unbound = record.kind == OutboxKind::Submit
+                        && self.orders.get(&record.order_id).is_some_and(|order| {
+                            order.state == OrderState::Unknown && order.engine_sequence.is_none()
+                        });
+                    if unbound {
+                        outbox_quarantined_unbound += 1;
+                    } else {
+                        outbox_quarantined_bound += 1;
+                    }
+                }
                 OutboxState::Done | OutboxState::Dead => {}
             }
         }
@@ -396,6 +416,8 @@ impl LedgerState {
             outbox: self.outbox.len(),
             outbox_pending,
             outbox_quarantined,
+            outbox_quarantined_unbound,
+            outbox_quarantined_bound,
             outbox_oldest_lag_seqs: oldest_pending.map_or(0, |seq| self.seq.saturating_sub(seq)),
             targets_close_only: self.target_status.len(),
             outbox_leases: self.outbox_leases.len(),
@@ -460,6 +482,59 @@ impl LedgerState {
 
     pub fn outbox(&self) -> &FxHashMap<(OrderId, OutboxKind), OutboxRecord> {
         &self.outbox
+    }
+
+    /// Unbound Submit records that the dispatcher quarantined because the
+    /// engine's retained submission lookup missed. They are the only
+    /// quarantined records safe to bulk-reject after an operator confirms the
+    /// engine has no order; a bounded order id page keeps the console action
+    /// cheap even on a large cell.
+    pub fn quarantined_unbound_orders(&self, target: TargetId, limit: usize) -> Vec<OrderId> {
+        let mut ids: Vec<(u64, OrderId)> = self
+            .orders
+            .values()
+            .filter(|order| {
+                order.state == OrderState::Unknown
+                    && order.engine_sequence.is_none()
+                    && (target == 0 || order.target == target)
+                    && self
+                        .outbox
+                        .get(&(order.id, OutboxKind::Submit))
+                        .is_some_and(|record| record.state == OutboxState::Quarantined)
+            })
+            .map(|order| (order.updated_seq, order.id))
+            .collect();
+        ids.sort_unstable();
+        ids.truncate(limit);
+        ids.into_iter().map(|(_, order_id)| order_id).collect()
+    }
+
+    /// Quarantined record counts as `(unbound submit records, bound/manual
+    /// records)`. The first group is eligible for the bulk console cleanup;
+    /// the second still needs per-order rebind/cancel reconciliation.
+    pub fn quarantined_counts(&self, target: TargetId) -> (usize, usize) {
+        let mut unbound = 0usize;
+        let mut bound = 0usize;
+        for ((order_id, kind), record) in &self.outbox {
+            if record.state != OutboxState::Quarantined {
+                continue;
+            }
+            let Some(order) = self.orders.get(order_id) else {
+                continue;
+            };
+            if target != 0 && order.target != target {
+                continue;
+            }
+            if *kind == OutboxKind::Submit
+                && order.state == OrderState::Unknown
+                && order.engine_sequence.is_none()
+            {
+                unbound += 1;
+            } else {
+                bound += 1;
+            }
+        }
+        (unbound, bound)
     }
 
     pub fn target_status(&self) -> &BTreeMap<TargetId, TargetStatus> {
@@ -3160,6 +3235,67 @@ mod tests {
             reason: "again".to_string(),
         });
         assert!(!repeated.is_ok(), "{repeated}");
+        state.validate().unwrap();
+
+        // Only unbound Submit quarantines are bulk-rejectable. A retry of the
+        // same client key must still resolve to the terminal outcome while the
+        // intent is retained.
+        assert_eq!(state.quarantined_unbound_orders(0, 10), vec![100]);
+        assert_eq!(state.quarantined_counts(0), (1, 0));
+        let pruned = state.apply(&LedgerCommand::Batch {
+            commands: vec![LedgerCommand::RejectOrder { order_id: 100 }],
+        });
+        assert!(pruned.is_ok(), "{pruned}");
+        assert_eq!(state.order(100).unwrap().state, OrderState::Rejected);
+        assert_eq!(state.available(7, QUOTE), Fixed::from_units(10_000));
+        assert_eq!(state.held(7, QUOTE), Fixed::ZERO);
+        assert_eq!(state.order_view(100).unwrap().submit, OutboxState::Done);
+        assert_eq!(
+            state.quarantined_unbound_orders(0, 10),
+            Vec::<OrderId>::new()
+        );
+        assert_eq!(state.quarantined_counts(0), (0, 0));
+        assert_eq!(state.stats().outbox_quarantined_unbound, 0);
+        assert_eq!(state.stats().terminal_orders, 1);
+        let retry = place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        assert_eq!(intent_state(&retry), OrderState::Rejected);
+        state.validate().unwrap();
+
+        // Once the bounded terminal window prunes it, a retry can create a
+        // fresh intent under the same client key, matching the engine's finite
+        // client-order-id window.
+        state.prune_terminal_orders_to(0);
+        assert!(state.order(100).is_none());
+        let fresh = place_buy(&mut state, 101, 900, 7, 100, 1, 100);
+        assert_eq!(intent_state(&fresh), OrderState::PendingSubmit);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn quarantine_counts_keep_bound_records_for_manual_reconciliation() {
+        let mut state = LedgerState::default();
+        deposit(&mut state, 7, QUOTE, 10_000, 1);
+        place_buy(&mut state, 100, 900, 7, 100, 1, 100);
+        let bound = state.apply(&LedgerCommand::BindOrder {
+            order_id: 100,
+            engine_id: 1,
+            engine_sequence: 7,
+        });
+        assert!(bound.is_ok(), "{bound}");
+        let cancel = state.apply(&LedgerCommand::CancelIntent { order_id: 100 });
+        assert!(cancel.is_ok(), "{cancel}");
+        let quarantined = state.apply(&LedgerCommand::QuarantineOutbox {
+            order_id: 100,
+            kind: OutboxKind::Cancel,
+            reason: "cancel outbox older than the engine dedupe window".to_string(),
+        });
+        assert!(quarantined.is_ok(), "{quarantined}");
+        assert_eq!(
+            state.quarantined_unbound_orders(0, 10),
+            Vec::<OrderId>::new()
+        );
+        assert_eq!(state.quarantined_counts(0), (0, 1));
+        assert_eq!(state.stats().outbox_quarantined_bound, 1);
         state.validate().unwrap();
     }
 

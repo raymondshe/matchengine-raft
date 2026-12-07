@@ -114,9 +114,15 @@ pub struct SubmitBatcher {
 impl SubmitBatcher {
     /// Spawns the writer for one API server. The task exits when every
     /// `SubmitBatcher` clone (and therefore every submit path) is dropped.
-    pub fn spawn(raft: LedgerRaft, api_port: u16) -> Self {
+    pub fn spawn(raft: LedgerRaft, api_port: u16, api_port_offset: u16) -> Self {
         let (tx, rx) = mpsc::channel(4096);
-        tokio::spawn(run(rx, raft, api_port, SubmitConfig::from_env()));
+        tokio::spawn(run(
+            rx,
+            raft,
+            api_port,
+            api_port_offset,
+            SubmitConfig::from_env(),
+        ));
         Self { tx }
     }
 
@@ -172,6 +178,7 @@ async fn run(
     mut rx: mpsc::Receiver<Pending>,
     raft: LedgerRaft,
     api_port: u16,
+    api_port_offset: u16,
     config: SubmitConfig,
 ) {
     // A command that did not fit the previous entry's weight budget is carried
@@ -226,7 +233,7 @@ async fn run(
                 SUBMIT_MAX_ENTRIES.fetch_max(entries, Ordering::Relaxed);
                 SUBMIT_MAX_WRITE_COMMANDS.fetch_max(commands, Ordering::Relaxed);
 
-                complete_write(stream, planned, api_port).await;
+                complete_write(stream, planned, api_port, api_port_offset).await;
             }
             Err(fatal) => {
                 let status = Status::unavailable(fatal.to_string());
@@ -266,8 +273,12 @@ fn build_entry(
 
 /// Resolves one `client_write_many` stream, in payload order, into the caller
 /// replies of each planned entry.
-async fn complete_write<S>(mut stream: S, planned: Vec<PlannedEntry>, api_port: u16)
-where
+async fn complete_write<S>(
+    mut stream: S,
+    planned: Vec<PlannedEntry>,
+    api_port: u16,
+    api_port_offset: u16,
+) where
     S: futures::Stream<
             Item = Result<
                 openraft::raft::WriteResult<crate::LedgerTypeConfig>,
@@ -303,7 +314,7 @@ where
                 let Some(mut entry) = planned.next() else {
                     break;
                 };
-                let status = map_write_error(error, api_port);
+                let status = map_write_error(error, api_port, api_port_offset);
                 entry.fail(&status);
             }
             Some(Err(fatal)) => {
@@ -329,11 +340,15 @@ where
     }
 }
 
-fn map_write_error(error: ClientWriteError<crate::LedgerTypeConfig>, api_port: u16) -> Status {
+fn map_write_error(
+    error: ClientWriteError<crate::LedgerTypeConfig>,
+    api_port: u16,
+    api_port_offset: u16,
+) -> Status {
     match error {
         ClientWriteError::ForwardToLeader(forward)
         | ClientWriteError::LogEntryDiscarded(forward) => {
-            crate::api::forward_status(forward, api_port)
+            crate::api::forward_status(forward, api_port, api_port_offset)
         }
         other => Status::internal(other.to_string()),
     }

@@ -406,8 +406,11 @@ cancel/amend) set `leader_only` and follow the leader. A configurable Raft
 - the client follows a follower's `leader-id`/`leader-addr` redirect for writes and re-dials the
   leader's API address; a read mode selects the cached leader (default) or a follower-first read
   path. Writes still follow the leader; member-list discovery and the Raft read policy remain open;
-- the API server maps the leader's Raft host to the cell's uniform API port in `leader-addr`, so a
-  client behind a multi-voter API Service can reach the leader pod directly;
+- the API server maps the leader's Raft address to its API port in `leader-addr` using
+  `--api-port-offset` (`raft_port - offset`; the offset defaults to the local `raft_port - api_port`
+  — 1 for Kubernetes 7101→7100, 100 for a same-host 7200→7100 layout; explicit 0 uses the uniform
+  API-port fallback), so a client behind a multi-voter API Service can reach the leader pod
+  directly;
 - typed errors: `Transport`, `Status`, `Wire`, `Decode`; a redirect carries the leader hint;
 - `PlaceIntent`/`CancelIntent`/`AmendIntent` always carry the idempotency key; retries are safe;
 - a follower API returns `FailedPrecondition` with the leader hint, not a generic 503.
@@ -645,9 +648,10 @@ The former single-voter `ledger.yaml` cell has been removed. The image is
 - only ordinal 0 calls `--init`; the other voters start empty and receive the initial membership
   from the leader. Do not wipe an initialized voter's PVC;
 - the API Service selects every voter. A follower returns `ForwardToLeader` with the leader's Raft
-  host mapped to the cell's uniform API port (`7100`), and `LedgerClient` re-dials and caches the
-  leader pod. This is the leader-aware redirect path; the API Service itself does not need a
-  leader-only selector. A `min_seq` read on a follower that is behind returns the same
+  host mapped to the leader's API port (`raft_port - --api-port-offset`, defaulting to the local
+  `raft_port - api_port`: Kubernetes 7101→7100), and `LedgerClient` re-dials and caches the leader
+  pod. This is the leader-aware redirect path; the API Service itself does not need a leader-only
+  selector. A `min_seq` read on a follower that is behind returns the same
   `FailedPrecondition`/leader hint, so the client re-reads the leader.
 - `--status-addr 0.0.0.0:7102` serves `/health`, `/ready` and `/metrics` over plain HTTP for the
   kubelet probes and Prometheus-style scrapes; no sidecar is required. `/ready` requires a known

@@ -94,6 +94,11 @@ pub struct LedgerApiService {
     /// The uniform API port this cell serves. A follower's redirect carries the
     /// leader's Raft host with this API port, so clients can re-dial the leader.
     api_port: u16,
+    /// Raft-port-minus-offset rule for the leader API port. `1` matches the
+    /// Kubernetes layout (Raft 7101, API 7100); a same-host multi-port layout
+    /// (Raft 7200/7201/7202, API 7100/7101/7102) sets `100`. `0` keeps the
+    /// uniform `api_port` fallback.
+    api_port_offset: u16,
     /// Coalesces concurrent writes into one Raft entry. It only runs on this
     /// node; a follower's batch fails with a leader redirect like any other
     /// `client_write`.
@@ -105,12 +110,14 @@ impl LedgerApiService {
         raft: LedgerRaft,
         state_machine: LedgerStateMachine,
         api_port: u16,
+        api_port_offset: u16,
         batcher: SubmitBatcher,
     ) -> Self {
         Self {
             raft,
             state_machine,
             api_port,
+            api_port_offset,
             batcher,
         }
     }
@@ -165,7 +172,7 @@ impl LedgerApiService {
                 status.metadata_mut().insert("leader-id", value);
             }
             if let Some(node) = metrics.membership_config.membership().get_node(&leader_id) {
-                let api_addr = api_addr_from_raft(&node.addr, self.api_port);
+                let api_addr = api_addr_from_raft(&node.addr, self.api_port, self.api_port_offset);
                 if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
                     status.metadata_mut().insert("leader-addr", value);
                 }
@@ -432,7 +439,7 @@ impl LedgerApi for LedgerApiService {
                 targets: request.targets.clone(),
             })
             .await
-            .map_err(|error| map_client_write_error(error, self.api_port))?
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?
             .data;
         if !matches!(response.outcome, LedgerOutcome::OutboxClaimed) {
             return Err(Status::internal(format!(
@@ -486,7 +493,7 @@ impl LedgerApi for LedgerApiService {
         self.raft
             .add_learner(request.id, BasicNode::new(request.addr), request.blocking)
             .await
-            .map_err(|error| map_client_write_error(error, self.api_port))?;
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?;
         Ok(Response::new(AdminReply {}))
     }
 
@@ -504,7 +511,7 @@ impl LedgerApi for LedgerApiService {
         self.raft
             .change_membership(voters, request.retain)
             .await
-            .map_err(|error| map_client_write_error(error, self.api_port))?;
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?;
         Ok(Response::new(AdminReply {}))
     }
 
@@ -523,12 +530,13 @@ impl LedgerApi for LedgerApiService {
 pub(crate) fn map_client_write_error(
     error: RaftError<crate::LedgerTypeConfig, ClientWriteError<crate::LedgerTypeConfig>>,
     api_port: u16,
+    api_port_offset: u16,
 ) -> Status {
     match error {
         RaftError::APIError(
             ClientWriteError::ForwardToLeader(forward)
             | ClientWriteError::LogEntryDiscarded(forward),
-        ) => forward_status(forward, api_port),
+        ) => forward_status(forward, api_port, api_port_offset),
         RaftError::APIError(other) => Status::internal(other.to_string()),
         RaftError::Fatal(fatal) => Status::unavailable(fatal.to_string()),
     }
@@ -537,6 +545,7 @@ pub(crate) fn map_client_write_error(
 pub(crate) fn forward_status(
     forward: ForwardToLeader<crate::LedgerTypeConfig>,
     api_port: u16,
+    api_port_offset: u16,
 ) -> Status {
     let mut status = Status::failed_precondition("not leader");
     if let Some(leader_id) = forward.leader_id
@@ -545,7 +554,7 @@ pub(crate) fn forward_status(
         status.metadata_mut().insert("leader-id", value);
     }
     if let Some(node) = forward.leader_node {
-        let api_addr = api_addr_from_raft(&node.addr, api_port);
+        let api_addr = api_addr_from_raft(&node.addr, api_port, api_port_offset);
         if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
             status.metadata_mut().insert("leader-addr", value);
         }
@@ -553,12 +562,26 @@ pub(crate) fn forward_status(
     status
 }
 
-/// Replaces the leader's Raft port with the cell's uniform API port. The
-/// `--members` map stays Raft addresses; the client only needs the host and the
-/// API port to follow the redirect.
-fn api_addr_from_raft(raft_addr: &str, api_port: u16) -> String {
+/// Derives the leader's API address from its Raft address. The leader's API
+/// port is `raft_port - api_port_offset`; `offset == 0` keeps the uniform
+/// `api_port` fallback for a cell whose voters share one API port but use
+/// arbitrary Raft ports. The Kubernetes layout is offset 1 (Raft 7101, API
+/// 7100); a same-host bare-metal layout with Raft 7200/7201/7202 and API
+/// 7100/7101/7102 uses offset 100.
+fn api_addr_from_raft(raft_addr: &str, api_port: u16, api_port_offset: u16) -> String {
     match raft_addr.rsplit_once(':') {
-        Some((host, _)) => format!("{host}:{api_port}"),
+        Some((host, port)) => {
+            let port = if api_port_offset == 0 {
+                api_port
+            } else {
+                port.parse::<u16>()
+                    .ok()
+                    .and_then(|port| port.checked_sub(api_port_offset))
+                    .filter(|port| *port > 0)
+                    .unwrap_or(api_port)
+            };
+            format!("{host}:{port}")
+        }
         None => raft_addr.to_string(),
     }
 }
@@ -579,7 +602,13 @@ impl ApiHandle {
 
 /// Binds an ephemeral API port and serves `LedgerApi`.
 pub async fn spawn(raft: LedgerRaft, state_machine: LedgerStateMachine) -> io::Result<ApiHandle> {
-    spawn_at(raft, state_machine, SocketAddr::from(([127, 0, 0, 1], 0))).await
+    spawn_at(
+        raft,
+        state_machine,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        1,
+    )
+    .await
 }
 
 /// Serves `LedgerApi` on a specific address.
@@ -587,12 +616,13 @@ pub async fn spawn_at(
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     addr: SocketAddr,
+    api_port_offset: u16,
 ) -> io::Result<ApiHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let batcher = SubmitBatcher::spawn(raft.clone(), addr.port());
-    let service = LedgerApiService::new(raft, state_machine, addr.port(), batcher);
+    let batcher = SubmitBatcher::spawn(raft.clone(), addr.port(), api_port_offset);
+    let service = LedgerApiService::new(raft, state_machine, addr.port(), api_port_offset, batcher);
 
     let join = tokio::spawn(async move {
         Server::builder()
@@ -638,15 +668,29 @@ mod tests {
     use super::api_addr_from_raft;
 
     #[test]
-    fn redirect_replaces_the_raft_port_with_the_api_port() {
+    fn redirect_uses_the_raft_port_offset() {
         assert_eq!(
             "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7100",
             api_addr_from_raft(
                 "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7101",
-                7100
+                7100,
+                1
             )
         );
-        assert_eq!("127.0.0.1:7100", api_addr_from_raft("127.0.0.1:7101", 7100));
-        assert_eq!("no-port", api_addr_from_raft("no-port", 7100));
+        // Same-host bare metal: Raft 7200/7201/7202, API 7100/7101/7102.
+        assert_eq!(
+            "127.0.0.1:7100",
+            api_addr_from_raft("127.0.0.1:7200", 7100, 100)
+        );
+        assert_eq!(
+            "127.0.0.1:7101",
+            api_addr_from_raft("127.0.0.1:7201", 7101, 100)
+        );
+        // Offset 0 keeps the old uniform-API-port behaviour.
+        assert_eq!(
+            "127.0.0.1:7100",
+            api_addr_from_raft("127.0.0.1:7201", 7100, 0)
+        );
+        assert_eq!("no-port", api_addr_from_raft("no-port", 7100, 1));
     }
 }

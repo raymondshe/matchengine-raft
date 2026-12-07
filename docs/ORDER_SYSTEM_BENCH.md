@@ -566,10 +566,11 @@ the BFF's per-order `symbol_config` read and the ledger submit RPC.
   page is one engine `Batch` and one `LedgerCommand::Batch`, measured above. A
   `FinishOrders` batch variant and batch cancel remain
   ([`QUEUE_OF_QUEUES.md`](./QUEUE_OF_QUEUES.md)).
-- **Terminal-order retention.** `ApplyEngineEvents` still clones the ledger state
-  for page atomicity; the outbox cap reduces that state, but pruning terminal
-  orders needs a snapshot-version migration or a tombstone design. The single
-  C=8 result shows this sensitivity as the retained-order count grows.
+- **Terminal-order retention.** The v7 snapshot migration caps terminal orders at 100,000 and
+  prunes their client/sequence/outbox bindings; #41e adds the bulk `prune-quarantined` console
+  action for unbound Submit quarantines (releases their holds, then the terminal cap prunes them).
+  Bound quarantines still need per-order rebind/cancel. `ApplyEngineEvents` still clones the ledger
+  state for page atomicity; the outbox cap and terminal/quarantine pruning reduce that state.
 - **Batch cancel.** Cleanup still uses one cancel per order; a batched cancel
   would complete the symmetric batch lifecycle.
 - **Fsync mode.** `--wal-sync=false` is available but remains an explicit

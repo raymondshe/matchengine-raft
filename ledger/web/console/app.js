@@ -522,6 +522,21 @@
       $("action-purge-result"),
     );
   });
+  $("action-prune-quarantine").addEventListener("click", () => {
+    const maxOrders = Number($("action-prune-max").value) || 1024;
+    if (
+      !window.confirm(
+        "Confirm the engine has no order for these unbound quarantined submits. This releases their ledger holds; bound cancel/amend records are left alone.",
+      )
+    ) {
+      return;
+    }
+    action(
+      "/console/api/ledger/prune-quarantined",
+      { engineAbsent: true, maxOrders },
+      $("action-prune-result"),
+    );
+  });
   $("action-target-close").addEventListener("click", () => {
     const target = Number($("action-target-id").value);
     if (!Number.isFinite(target) || target <= 0) return;

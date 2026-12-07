@@ -17,12 +17,15 @@ use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::LedgerTypeConfig;
 use matchengine_ledger::Outcome;
 use matchengine_ledger::api;
+use matchengine_ledger::api::pb::SubmitRequest;
+use matchengine_ledger::api::pb::ledger_api_client::LedgerApiClient;
 use matchengine_ledger::client::LedgerClient;
 use matchengine_ledger::client::LedgerReadMode;
 use matchengine_ledger::network::grpc::LedgerGrpcNetwork;
 use matchengine_ledger::network::grpc::LedgerGrpcNetworkFactory;
 use matchengine_ledger::network::grpc::RaftServerHandle;
 use matchengine_ledger::network::grpc::spawn_server;
+use matchengine_ledger::wire;
 use matchengine_raft::order_book::Fixed;
 use openraft::BasicNode;
 use openraft::OptionalSend;
@@ -191,6 +194,10 @@ async fn spawn_node(id: u64) -> TestNode {
 }
 
 async fn spawn_node_at(id: u64, ip: [u8; 4]) -> TestNode {
+    spawn_node_on(id, SocketAddr::from((ip, 0))).await
+}
+
+async fn spawn_node_on(id: u64, raft_addr: SocketAddr) -> TestNode {
     let dir = unique_dir(id);
     std::fs::create_dir_all(&dir).unwrap();
     let log =
@@ -207,9 +214,7 @@ async fn spawn_node_at(id: u64, ip: [u8; 4]) -> TestNode {
     )
     .await
     .unwrap();
-    let server = spawn_server(raft.clone(), SocketAddr::from((ip, 0)))
-        .await
-        .unwrap();
+    let server = spawn_server(raft.clone(), raft_addr).await.unwrap();
 
     TestNode {
         id,
@@ -1166,4 +1171,110 @@ async fn prefer_follower_reads_serve_local_state_without_the_leader() {
         api.shutdown().await;
     }
     let _ = std::fs::remove_dir_all(follower.dir);
+}
+
+/// Same-host bare metal uses Raft 7200/7201/7202 and API 7100/7101/7102. The
+/// follower must advertise the leader's own API port, not the follower's
+/// uniform API port, or every redirected client loops back to the follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_host_follower_redirect_uses_per_node_api_ports() {
+    const API_BASE: u16 = 25_400;
+    const RAFT_BASE: u16 = 25_500;
+    const API_PORT_OFFSET: u16 = 100;
+
+    let mut nodes = Vec::new();
+    let mut apis = Vec::new();
+    for id in 1u64..=3 {
+        let raft_addr = SocketAddr::from(([127, 0, 0, 1], RAFT_BASE + id as u16 - 1));
+        let node = spawn_node_on(id, raft_addr).await;
+        let api_addr = SocketAddr::from(([127, 0, 0, 1], API_BASE + id as u16 - 1));
+        let api = api::spawn_at(
+            node.raft.clone(),
+            node.state_machine.clone(),
+            api_addr,
+            API_PORT_OFFSET,
+        )
+        .await
+        .unwrap();
+        nodes.push(node);
+        apis.push(api);
+    }
+    let members = nodes
+        .iter()
+        .map(|node| (node.id, BasicNode::new(node.server.addr.to_string())))
+        .collect::<BTreeMap<_, _>>();
+    nodes[0].raft.initialize(members).await.unwrap();
+    let leader = wait_for_leader(&nodes, Duration::from_secs(10)).await;
+    // Every voter must know the leader before the follower can advertise the
+    // leader API address in a redirect.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if nodes
+            .iter()
+            .all(|node| current_leader(&node.raft) == Some(leader))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "voters did not converge on leader {leader}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let follower_index = nodes.iter().position(|node| node.id != leader).unwrap();
+    let follower_api = apis[follower_index].addr;
+    let leader_api = format!("127.0.0.1:{}", API_BASE + leader as u16 - 1);
+
+    // The follower's raw redirect must name the leader's API port. A newly
+    // promoted/loaded voter can briefly redirect without the leader node
+    // attached; retry until the metadata is present.
+    let mut raw = LedgerApiClient::connect(format!("http://{follower_api}"))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let advertised = loop {
+        let mut command = Vec::new();
+        wire::encode_command(&LedgerCommand::Noop, &mut command).unwrap();
+        match raw.submit(SubmitRequest { command }).await {
+            Err(error) if error.code() == tonic::Code::FailedPrecondition => {
+                if let Some(addr) = error.metadata().get("leader-addr") {
+                    break addr.to_str().unwrap().to_string();
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "redirect never named the leader: {error:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => panic!("follower submit failed: {error:?}"),
+            Ok(_) => panic!("follower accepted a write"),
+        }
+    };
+    assert_eq!(advertised, leader_api);
+
+    // The production client follows that address and commits on the leader.
+    let mut client = LedgerClient::connect_uri(&format!("http://{follower_api}"))
+        .await
+        .unwrap();
+    let deposit = client
+        .submit(&LedgerCommand::Deposit {
+            user: 77,
+            asset: 1,
+            amount: Fixed::from_units(5),
+            external_ref: 1,
+        })
+        .await
+        .unwrap();
+    assert!(deposit.is_ok(), "{deposit:?}");
+    let view = client.account_shared(77, 1).await.unwrap();
+    assert_eq!(view.available, Fixed::from_units(5));
+
+    for api in apis {
+        api.shutdown().await;
+    }
+    for node in nodes {
+        node.raft.shutdown().await.unwrap();
+        node.server.shutdown().await;
+        let _ = std::fs::remove_dir_all(node.dir);
+    }
 }

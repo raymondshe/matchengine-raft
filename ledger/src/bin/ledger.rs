@@ -29,9 +29,20 @@ struct Opt {
     /// Raft peer transport listen address.
     #[arg(long, default_value = "127.0.0.1:7001")]
     raft_addr: SocketAddr,
+    /// Leader API port = leader Raft port - this offset. Omit to use the local
+    /// `raft_addr.port() - api_addr.port()` (1 for Kubernetes Raft 7101/API
+    /// 7100; 100 for same-host Raft 7200/API 7100). `0` keeps the uniform
+    /// API-port fallback.
+    #[arg(long, env = "LEDGER_API_PORT_OFFSET")]
+    api_port_offset: Option<u16>,
     /// Optional HTTP status/metrics listen address, for example `0.0.0.0:7002`.
     #[arg(long, env = "LEDGER_STATUS_ADDR")]
     status_addr: Option<SocketAddr>,
+    /// Leader status port = leader Raft port + this offset. Omit to use the
+    /// local `status_addr.port() - raft_addr.port()` (1 for Kubernetes Raft
+    /// 7101/status 7102; 100 for same-host Raft 7200/status 7300).
+    #[arg(long, env = "LEDGER_STATUS_PORT_OFFSET")]
+    status_port_offset: Option<u16>,
     /// Root for `<prefix>-<id>/{log,snapshot}`.
     #[arg(long, default_value = "/tmp/matchengine-ledger")]
     data_dir: PathBuf,
@@ -79,6 +90,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
     let opt = Opt::parse();
+    let api_port_offset = opt
+        .api_port_offset
+        .unwrap_or_else(|| opt.raft_addr.port().saturating_sub(opt.api_addr.port()));
+    let status_port_offset = opt.status_port_offset.unwrap_or_else(|| {
+        opt.status_addr.map_or(1, |status| {
+            status.port().saturating_sub(opt.raft_addr.port())
+        })
+    });
     if opt.api_addr == opt.raft_addr {
         anyhow::bail!("--api-addr and --raft-addr must differ");
     }
@@ -136,14 +155,24 @@ async fn main() -> anyhow::Result<()> {
     let raft_server = spawn_server(raft.clone(), opt.raft_addr)
         .await
         .context("serve Raft transport")?;
-    let api_server = api::spawn_at(raft.clone(), state_machine.clone(), opt.api_addr)
-        .await
-        .context("serve ledger API")?;
+    let api_server = api::spawn_at(
+        raft.clone(),
+        state_machine.clone(),
+        opt.api_addr,
+        api_port_offset,
+    )
+    .await
+    .context("serve ledger API")?;
     let status_server = match opt.status_addr {
         Some(addr) => Some(
-            matchengine_ledger::status::spawn(raft.clone(), state_machine.clone(), addr)
-                .await
-                .context("serve ledger status")?,
+            matchengine_ledger::status::spawn(
+                raft.clone(),
+                state_machine.clone(),
+                addr,
+                status_port_offset,
+            )
+            .await
+            .context("serve ledger status")?,
         ),
         None => None,
     };

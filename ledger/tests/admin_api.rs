@@ -74,6 +74,7 @@ async fn spawn_node(id: u64) -> TestNode {
         raft.clone(),
         state_machine.clone(),
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        1,
     )
     .await
     .unwrap();

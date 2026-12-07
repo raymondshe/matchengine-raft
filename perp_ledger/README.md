@@ -237,6 +237,10 @@ cargo run --bin perp-ledger -- \
   --init
 ```
 
+A follower redirect derives the leader API port as `raft_port - --api-port-offset`;
+the offset defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7201 → API 7200,
+100 for a same-host Raft 7200/API 7100 layout). Explicit `0` keeps the uniform API-port fallback.
+
 Funding producer and liquidation proposer:
 
 ```sh

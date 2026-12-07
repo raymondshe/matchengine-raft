@@ -33,11 +33,17 @@ pub async fn spawn(
     raft: LedgerRaft,
     state_machine: LedgerStateMachine,
     addr: SocketAddr,
+    status_port_offset: u16,
 ) -> io::Result<StatusHandle> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let app = crate::console::router(raft, state_machine, crate::console::now_ms());
+    let app = crate::console::router(
+        raft,
+        state_machine,
+        crate::console::now_ms(),
+        status_port_offset,
+    );
 
     let join = tokio::spawn(async move {
         axum::serve(listener, app)
