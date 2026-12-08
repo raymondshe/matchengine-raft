@@ -17,6 +17,8 @@ use matchengine_ledger::api::pb::InitRequest;
 use matchengine_ledger::api::pb::ListOrdersRequest;
 use matchengine_ledger::api::pb::OrderRequest;
 use matchengine_ledger::api::pb::OrderResponse;
+use matchengine_ledger::api::pb::OrdersByIdRequest;
+use matchengine_ledger::api::pb::OrdersByIdResponse;
 use matchengine_ledger::api::pb::OrdersResponse;
 use matchengine_ledger::api::pb::OutboxClaimRequest;
 use matchengine_ledger::api::pb::OutboxRequest;
@@ -91,6 +93,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<OrderRequest>,
     ) -> Result<Response<OrderResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_orders(
+        &self,
+        _request: Request<OrdersByIdRequest>,
+    ) -> Result<Response<OrdersByIdResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -241,6 +250,20 @@ impl LedgerApi for Leader {
         )
         .unwrap();
         Ok(Response::new(OrderResponse { payload }))
+    }
+
+    async fn get_orders(
+        &self,
+        _request: Request<OrdersByIdRequest>,
+    ) -> Result<Response<OrdersByIdResponse>, Status> {
+        self.hits.fetch_add(1, Ordering::SeqCst);
+        let mut payload = Vec::new();
+        encode_value(
+            &Vec::<Option<matchengine_ledger::types::OrderView>>::new(),
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(OrdersByIdResponse { payload, seq: 7 }))
     }
 
     async fn get_order_by_sequence(

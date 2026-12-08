@@ -9,7 +9,8 @@
 //!
 //! ```text
 //! perp-liquidator --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
-//!   --instrument 1 --target-health 1.25 --budget 32
+//!   --instrument 1 --target-health 1.25 --budget 32 \
+//!   --cell-budget 64 --notional-budget 500000
 //! ```
 
 use std::collections::HashMap;
@@ -49,9 +50,17 @@ struct Opt {
     /// Candidates read per instrument per scan.
     #[arg(long, default_value_t = 128)]
     limit: usize,
-    /// New decisions submitted per scan (risk budget).
+    /// New decisions submitted per instrument per scan.
     #[arg(long, default_value_t = 32)]
     budget: usize,
+    /// New decisions submitted across the whole cell per scan. 0 keeps the
+    /// per-instrument `--budget` as the only decision cap.
+    #[arg(long, default_value_t = 0)]
+    cell_budget: usize,
+    /// Maximum quote notional of new decisions per cell scan, in quote units.
+    /// 0 disables the notional cap.
+    #[arg(long, default_value = "0")]
+    notional_budget: String,
     /// Minimum delay before retrying a user/instrument whose liquidation did
     /// not close the position (for example an IOC with no book liquidity).
     /// `0` disables the backoff.
@@ -87,6 +96,14 @@ async fn main() -> anyhow::Result<()> {
         "--limit must be 1..=4096"
     );
     anyhow::ensure!(opt.budget > 0, "--budget must be positive");
+    let notional_budget = opt
+        .notional_budget
+        .parse::<Fixed>()
+        .context("--notional-budget")?;
+    anyhow::ensure!(
+        notional_budget >= Fixed::ZERO,
+        "--notional-budget must be non-negative"
+    );
     let target_health = opt
         .target_health
         .parse::<Fixed>()
@@ -137,7 +154,12 @@ async fn main() -> anyhow::Result<()> {
             let horizon = opt.retry_ms.saturating_mul(4).max(60_000);
             last_attempt.retain(|_, at| now.saturating_sub(*at) < horizon);
         }
-        for spec in &instruments {
+        let mut cell_submitted = 0usize;
+        let mut notional_left = (notional_budget > Fixed::ZERO).then_some(notional_budget);
+        'instruments: for spec in &instruments {
+            if opt.cell_budget > 0 && cell_submitted >= opt.cell_budget {
+                break;
+            }
             let view = match mark.view(spec.instrument_id).await {
                 Ok(Some(view)) => view,
                 Ok(None) => {
@@ -184,6 +206,9 @@ async fn main() -> anyhow::Result<()> {
                 if submitted >= opt.budget {
                     break;
                 }
+                if opt.cell_budget > 0 && cell_submitted >= opt.cell_budget {
+                    break 'instruments;
+                }
                 if risk.health > Fixed::from_units(1) {
                     skipped += 1;
                     continue;
@@ -206,6 +231,14 @@ async fn main() -> anyhow::Result<()> {
                     skipped += 1;
                     continue;
                 }
+                let Some(notional) = Fixed::notional(view.mark, volume) else {
+                    skipped += 1;
+                    continue;
+                };
+                if !notional_fits(notional_left, notional) {
+                    skipped += 1;
+                    continue;
+                }
                 let decision_id = liquidation_decision_id(
                     spec.instrument_id,
                     position.position.updated_seq,
@@ -222,6 +255,8 @@ async fn main() -> anyhow::Result<()> {
                         "liquidation proposal (dry run)"
                     );
                     submitted += 1;
+                    cell_submitted += 1;
+                    consume_notional(&mut notional_left, notional);
                     continue;
                 }
                 if opt.retry_ms > 0 {
@@ -246,6 +281,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(response) => match response.outcome {
                         PerpOutcome::Liquidation { volume, .. } => {
                             submitted += 1;
+                            cell_submitted += 1;
+                            consume_notional(&mut notional_left, notional);
                             info!(
                                 instrument = spec.instrument_id,
                                 user = risk.user,
@@ -296,6 +333,15 @@ async fn main() -> anyhow::Result<()> {
                     "liquidation scan complete"
                 );
             }
+        }
+        if cell_submitted > 0 || notional_left.is_some_and(|left| left != notional_budget) {
+            let used = notional_left.map_or(Fixed::ZERO, |left| notional_budget - left);
+            info!(
+                decisions = cell_submitted,
+                notional_used = %used,
+                notional_budget = %notional_budget,
+                "liquidation cell budget"
+            );
         }
         if opt.risk_order_ttl_ms > 0 && now.saturating_sub(last_risk_sweep) >= opt.risk_sweep_ms {
             last_risk_sweep = now;
@@ -376,9 +422,42 @@ async fn wait_for_instrument(
     }
 }
 
+fn notional_fits(remaining: Option<Fixed>, notional: Fixed) -> bool {
+    remaining.is_none_or(|left| notional <= left)
+}
+
+fn consume_notional(remaining: &mut Option<Fixed>, notional: Fixed) {
+    if let Some(left) = remaining {
+        *left = (*left - notional).max(Fixed::ZERO);
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notional_budget_is_optional_and_exact() {
+        assert!(notional_fits(None, Fixed::from_units(100)));
+        assert!(notional_fits(
+            Some(Fixed::from_units(100)),
+            Fixed::from_units(100)
+        ));
+        assert!(!notional_fits(
+            Some(Fixed::from_units(99)),
+            Fixed::from_units(100)
+        ));
+        let mut remaining = Some(Fixed::from_units(100));
+        consume_notional(&mut remaining, Fixed::from_units(40));
+        assert_eq!(remaining, Some(Fixed::from_units(60)));
+        consume_notional(&mut remaining, Fixed::from_units(60));
+        assert_eq!(remaining, Some(Fixed::ZERO));
+    }
 }

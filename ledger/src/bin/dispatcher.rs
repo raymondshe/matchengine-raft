@@ -31,6 +31,9 @@ struct Opt {
     /// the per-record path; the claim page is already the coalescing window.
     #[arg(long, default_value_t = 1)]
     batch_max: usize,
+    /// Maximum target groups whose engine Batch writes run concurrently.
+    #[arg(long, default_value_t = 8)]
+    target_concurrency: usize,
     /// Idle poll interval in milliseconds.
     #[arg(long, default_value_t = 25)]
     poll_ms: u64,
@@ -104,6 +107,10 @@ async fn main() -> anyhow::Result<()> {
         (1..=128).contains(&opt.batch_max),
         "--batch-max must be 1..=128"
     );
+    anyhow::ensure!(
+        (1..=64).contains(&opt.target_concurrency),
+        "--target-concurrency must be 1..=64"
+    );
     anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
     anyhow::ensure!(
         (1..=300_000).contains(&opt.lease_ms),
@@ -138,12 +145,13 @@ async fn main() -> anyhow::Result<()> {
     .with_lease(worker_id, opt.lease_ms)
     .with_grace(opt.grace_ms)
     .with_batch_max(opt.batch_max)
+    .with_target_concurrency(opt.target_concurrency)
     .with_await_pending(Duration::from_millis(opt.await_pending_ms))
     .with_quarantine_after(opt.quarantine_after_seqs)
     .with_retention_interval(Duration::from_millis(opt.retention_interval_ms));
 
     println!(
-        "ledger dispatcher: ledger={} targets={} poll={}ms await_pending={}ms worker={} lease={}ms grace={}ms batch_max={} quarantine_after={}seqs retention_interval={}ms",
+        "ledger dispatcher: ledger={} targets={} poll={}ms await_pending={}ms worker={} lease={}ms grace={}ms batch_max={} target_concurrency={} quarantine_after={}seqs retention_interval={}ms",
         opt.ledger_addr,
         opt.engines.len(),
         opt.poll_ms,
@@ -152,6 +160,7 @@ async fn main() -> anyhow::Result<()> {
         opt.lease_ms,
         opt.grace_ms,
         opt.batch_max,
+        opt.target_concurrency,
         opt.quarantine_after_seqs,
         opt.retention_interval_ms
     );

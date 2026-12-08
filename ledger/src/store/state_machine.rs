@@ -175,6 +175,15 @@ impl LedgerStateMachine {
         self.inner.lock().await.state.order_view(order_id)
     }
 
+    /// Reads a claimed dispatcher page in one state-lock acquisition.
+    pub async fn orders_view(&self, order_ids: &[OrderId]) -> Vec<Option<OrderView>> {
+        let inner = self.inner.lock().await;
+        order_ids
+            .iter()
+            .map(|order_id| inner.state.order_view(*order_id))
+            .collect()
+    }
+
     /// Reads one order intent by target and engine sequence.
     pub async fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         let inner = self.inner.lock().await;

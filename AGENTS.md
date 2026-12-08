@@ -49,7 +49,7 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   BFF's batch placement and cancel routes use it. Only a new leader writes a `Batch`, so a
   followers-first roll is safe.
   `ApplyEngineEvents`/`SettleBatch` carry the ingestion and clearing batches; `GetOrder`,
-  `GetOrderBySequence`, `GetCursor`, `PendingOutbox` and `AwaitPending` are local queries (the last
+  `GetOrders`, `GetOrderBySequence`, `GetCursor`, `PendingOutbox` and `AwaitPending` are local queries (the last
   waits on the applied-sequence watch for a claimable page), while `ClaimOutbox` is a
   replicated write whose lease is stored in snapshot v7. Terminal intents are retained at most
   100,000; older terminal orders are pruned with their client-key/sequence/outbox bindings and
@@ -135,6 +135,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   perp USDT collateral account for a perp target. `--batch-max N` (rendered from `workers.dispatcherBatchMax`, default 1 = off, max 128)
   coalesces a claimed page per target into one engine `MatchEngineRequest::Batch` and one
   `LedgerCommand::Batch` of binds/finishes/rejects; the engine dedupe keys make a retry safe.
+  A claimed page is read with one `GetOrders` RPC (up to 256 ids, one state lock), and target
+  groups run through `--target-concurrency` (default 8); chunks for one target stay ordered.
   Each ingestor target is guarded by a Kubernetes `coordination.k8s.io/v1` Lease
   (`<cell>-ingestor-<target>`, operator-rendered ServiceAccount/Role/RoleBinding) and an HPA
   (min 1, max `ingestorMaxReplicas` default 3, CPU `ingestorCpuPercent` default 70) that owns the
@@ -214,7 +216,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep` (resume from
   `last_chunk+1`; a margin-capped payer shortfall is covered at End); `perp-liquidator` pages
   `GetLiquidatable`, sizes a partial-first close and submits `StartLiquidationAuction` with a
-  deterministic `decision_id`/`mark_epoch`/`position_seq`. The ledger validates the decision,
+  deterministic `decision_id`/`mark_epoch`/`position_seq`, under per-instrument (`--budget`),
+  per-cell (`--cell-budget`) and quote-notional (`--notional-budget`) caps. The ledger validates the decision,
   caps the IOC to the position size minus the user's working reduce-only volume, computes the
   bankruptcy price and creates the order at the mark band edge plus its outbox record. The
   auction path also creates engine-order ADL counterparties at the bankruptcy price from a

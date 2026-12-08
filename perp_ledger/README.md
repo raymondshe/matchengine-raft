@@ -296,8 +296,14 @@ cargo run --bin perp-funding -- \
 cargo run --bin perp-liquidator -- \
   --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
   --instrument 1 --target-health 1.25 --budget 16 \
+  --cell-budget 64 --notional-budget 500000 \
   --risk-order-ttl-ms 60000 --risk-sweep-ms 5000
 ```
+
+`--budget` caps new decisions per instrument per scan; `--cell-budget` caps the whole scan across
+instruments and `--notional-budget` caps the quote notional of accepted decisions per scan. The
+notional budget is charged only when a decision is submitted (or counted in `--dry-run`), so a
+rejected/illiquid candidate does not consume it.
 
 `perp-cli` now exposes `funding`, `funding-settle`, `liquidations`,
 `liquidate` (with `--auction`), `risk-orders`, `backstop`, `insurance`,
@@ -533,10 +539,10 @@ indexes keep those reads O(rows), not O(cell).
 
 ## Next slices (priority order)
 
-1. **Perp product depth** — user-range shard routing, per-cell liquidation/read
-   budgets and portfolio-margin exploration (#46g). The leader-aware client, the
-   three-voter leader-kill drill and the cross-cell router leader-kill drill are
-   landed; conditional entry/TP-SL, the risk panels and public risk fields are
-   landed.
+1. **Perp product depth** — user-range shard routing, per-cell read budgets and
+   portfolio-margin exploration (#46g). The leader-aware client, the three-voter
+   leader-kill drill, the cross-cell router leader-kill drill and the liquidator
+   decision/notional budgets are landed; conditional entry/TP-SL, the risk panels
+   and public risk fields are landed.
 2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and
    insurance/socialized-loss governance remain later policy slices.

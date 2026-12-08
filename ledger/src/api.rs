@@ -60,6 +60,8 @@ use pb::ListOrdersRequest;
 use pb::Member;
 use pb::OrderRequest;
 use pb::OrderResponse;
+use pb::OrdersByIdRequest;
+use pb::OrdersByIdResponse;
 use pb::OrdersResponse;
 use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
@@ -292,6 +294,37 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(128);
         encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_orders(
+        &self,
+        request: Request<OrdersByIdRequest>,
+    ) -> Result<Response<OrdersByIdResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        if request.order_ids.is_empty() || request.order_ids.len() > 256 {
+            return Err(Status::invalid_argument(
+                "GetOrders needs 1..=256 order ids",
+            ));
+        }
+        let mut ids = Vec::with_capacity(request.order_ids.len());
+        for raw in &request.order_ids {
+            ids.push(
+                decode_value::<OrderId>(raw)
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?,
+            );
+        }
+        let views = self.state_machine.orders_view(&ids).await;
+        let seq = self.state_machine.seq().await;
+        let mut buffer = Vec::with_capacity(views.len() * 128);
+        encode_value(&views, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrdersByIdResponse {
+            payload: buffer,
+            seq,
+        }))
     }
 
     async fn get_order_by_sequence(

@@ -17,6 +17,7 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use futures::StreamExt;
 use matchengine_raft::match_result::MatchEventKind;
 use matchengine_raft::network::api::EventsStatus;
 use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
@@ -41,6 +42,7 @@ use crate::types::LedgerCommand;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
+use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxRecord;
 use crate::types::OutboxState;
@@ -193,6 +195,7 @@ pub struct EngineTarget {
     pub engine_id: u64,
 }
 
+#[derive(Clone)]
 pub struct TargetClient {
     target: EngineTarget,
     grpc_addr: String,
@@ -423,6 +426,20 @@ pub struct DispatchStats {
     pub await_errors: u64,
 }
 
+fn prepare_batch(
+    batch: Vec<(OutboxRecord, OrderIntent)>,
+) -> (Vec<MatchEngineRequest>, Vec<(OutboxRecord, OrderIntent)>) {
+    let mut requests = Vec::with_capacity(batch.len());
+    let mut prepared = Vec::with_capacity(batch.len());
+    for (record, intent) in batch {
+        if let Some(request) = batch_request(&intent, record.kind) {
+            requests.push(request);
+            prepared.push((record, intent));
+        }
+    }
+    (requests, prepared)
+}
+
 pub struct Dispatcher {
     ledger: LedgerClient,
     targets: HashMap<u64, TargetClient>,
@@ -444,6 +461,8 @@ pub struct Dispatcher {
     /// Maximum requests coalesced into one engine `Batch`. 1 keeps the
     /// per-record path; the claim page remains the coalescing window.
     batch_max: usize,
+    /// Maximum target groups whose engine Batch writes run concurrently.
+    target_concurrency: usize,
     /// Maximum time to wait for a claimable outbox record while idle. Zero
     /// disables `AwaitPending` and keeps the fixed `idle` poll.
     await_pending: Duration,
@@ -483,6 +502,7 @@ impl Dispatcher {
             quarantine_after_seqs: 100_000,
             retention_interval: Duration::from_secs(5),
             batch_max: 1,
+            target_concurrency: 8,
             await_pending: Duration::from_millis(1_000),
             last_retention_check: None,
             retention_marks: HashMap::new(),
@@ -515,6 +535,13 @@ impl Dispatcher {
     /// commands into one `LedgerCommand::Batch` entry. 1 disables batching.
     pub fn with_batch_max(mut self, batch_max: usize) -> Self {
         self.batch_max = batch_max.clamp(1, MAX_ENGINE_BATCH);
+        self
+    }
+
+    /// Bounds concurrent target-group engine writes. 1 keeps the sequential
+    /// target path; the default is 8.
+    pub fn with_target_concurrency(mut self, concurrency: usize) -> Self {
+        self.target_concurrency = concurrency.clamp(1, 64);
         self
     }
 
@@ -777,6 +804,25 @@ impl Dispatcher {
         }
 
         let current = self.ledger.last_seq();
+        let order_ids: Vec<OrderId> = records.iter().map(|record| record.order_id).collect();
+        let views = match self.ledger.orders(&order_ids).await {
+            Ok(views) => views,
+            Err(error) => {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(
+                    ?error,
+                    records = records.len(),
+                    "ledger outbox batch read failed"
+                );
+                return 0;
+            }
+        };
+        let views: HashMap<OrderId, OrderView> = order_ids
+            .iter()
+            .copied()
+            .zip(views)
+            .filter_map(|(order_id, view)| view.map(|view| (order_id, view)))
+            .collect();
         let mut groups: HashMap<u64, Vec<(OutboxRecord, OrderIntent)>> = HashMap::new();
         let mut fallback = Vec::new();
         for record in records {
@@ -786,14 +832,8 @@ impl Dispatcher {
             {
                 continue;
             }
-            let view = match self.ledger.order(record.order_id).await {
-                Ok(Some(view)) => view,
-                Ok(None) => continue,
-                Err(error) => {
-                    self.stats.failures = self.stats.failures.saturating_add(1);
-                    warn!(?error, order = record.order_id, "ledger outbox read failed");
-                    continue;
-                }
+            let Some(view) = views.get(&record.order_id) else {
+                continue;
             };
             let pending = match record.kind {
                 OutboxKind::Submit => view.submit == OutboxState::Pending,
@@ -822,14 +862,94 @@ impl Dispatcher {
                 .push((record, intent));
         }
 
-        let mut dispatched = 0usize;
         let mut targets = groups.keys().copied().collect::<Vec<_>>();
         targets.sort_unstable();
+        let mut jobs = Vec::new();
         for target_id in targets {
             let group = groups.remove(&target_id).expect("target group");
+            let Some(target) = self.targets.get(&target_id).cloned() else {
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                warn!(target = target_id, "no engine client for ledger target");
+                continue;
+            };
+            let engine_id = target.engine_id();
+            let mut chunks = Vec::new();
             for chunk in group.chunks(self.batch_max) {
-                dispatched =
-                    dispatched.saturating_add(self.dispatch_batch(target_id, chunk.to_vec()).await);
+                let (requests, prepared) = prepare_batch(chunk.to_vec());
+                if requests.is_empty() {
+                    continue;
+                }
+                let now = Instant::now();
+                for (record, _) in &prepared {
+                    self.last_attempt
+                        .insert((record.order_id, record.kind), now);
+                }
+                chunks.push((requests, prepared));
+            }
+            if !chunks.is_empty() {
+                jobs.push((target_id, engine_id, target.clone(), chunks));
+            }
+        }
+
+        let concurrency = self.target_concurrency.max(1);
+        let results = futures::stream::iter(jobs.into_iter().map(
+            |(target_id, engine_id, mut target, chunks)| async move {
+                let mut outcomes = Vec::with_capacity(chunks.len());
+                for (requests, prepared) in chunks {
+                    let result = target.write(&MatchEngineRequest::Batch { requests }).await;
+                    let transport_failure = matches!(result, Err(DispatchError::Unknown(_)));
+                    outcomes.push((prepared, result));
+                    if transport_failure {
+                        // A dead target should not burn one timeout per chunk.
+                        break;
+                    }
+                }
+                (target_id, engine_id, outcomes)
+            },
+        ))
+        .buffer_unordered(concurrency)
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut dispatched = 0usize;
+        for (target_id, engine_id, outcomes) in results {
+            for (prepared, result) in outcomes {
+                let count = prepared.len();
+                match result {
+                    Ok(result) => {
+                        let MatchEngineResponse { error, batch, .. } = result.response;
+                        if error.is_none() && batch.len() == count {
+                            self.stats.batched = self.stats.batched.saturating_add(1);
+                            dispatched = dispatched.saturating_add(
+                                self.finish_batch(target_id, engine_id, prepared, batch)
+                                    .await,
+                            );
+                        } else {
+                            warn!(
+                                target = target_id,
+                                expected = count,
+                                actual = batch.len(),
+                                error = ?error,
+                                "engine batch response did not match the request; retrying per record"
+                            );
+                            dispatched = dispatched
+                                .saturating_add(self.retry_prepared(target_id, prepared).await);
+                        }
+                    }
+                    Err(DispatchError::Definite(message)) => {
+                        warn!(
+                            target = target_id,
+                            reason = %message,
+                            "engine rejected the batch; retrying per record"
+                        );
+                        dispatched = dispatched
+                            .saturating_add(self.retry_prepared(target_id, prepared).await);
+                    }
+                    Err(error) => {
+                        self.stats.failures = self.stats.failures.saturating_add(1);
+                        warn!(target = target_id, ?error, "batched engine dispatch failed");
+                    }
+                }
             }
         }
         for record in fallback {
@@ -840,85 +960,32 @@ impl Dispatcher {
         dispatched
     }
 
-    /// Sends one engine `Batch` for a target and commits the resulting binds,
-    /// finishes and rejections in one ledger `Batch` entry.
-    async fn dispatch_batch(
+    async fn retry_prepared(
+        &mut self,
+        _target_id: u64,
+        prepared: Vec<(OutboxRecord, OrderIntent)>,
+    ) -> usize {
+        for (record, _) in &prepared {
+            self.last_attempt.remove(&(record.order_id, record.kind));
+        }
+        let mut dispatched = 0usize;
+        for (record, _) in prepared {
+            if self.dispatch_one(record).await {
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        dispatched
+    }
+
+    /// Commits the engine responses for one coalesced target batch.
+    async fn finish_batch(
         &mut self,
         target_id: u64,
-        batch: Vec<(OutboxRecord, OrderIntent)>,
+        engine_id: u64,
+        prepared: Vec<(OutboxRecord, OrderIntent)>,
+        responses: Vec<MatchEngineResponse>,
     ) -> usize {
-        let Some(mut target) = self.targets.remove(&target_id) else {
-            self.stats.failures = self.stats.failures.saturating_add(1);
-            warn!(target = target_id, "no engine client for ledger target");
-            return 0;
-        };
-        let mut requests = Vec::with_capacity(batch.len());
-        let mut prepared = Vec::with_capacity(batch.len());
-        for (record, intent) in batch {
-            if let Some(request) = batch_request(&intent, record.kind) {
-                requests.push(request);
-                prepared.push((record, intent));
-            }
-        }
-        if requests.is_empty() {
-            self.targets.insert(target_id, target);
-            return 0;
-        }
         let count = prepared.len();
-        let now = Instant::now();
-        for (record, _) in &prepared {
-            self.last_attempt
-                .insert((record.order_id, record.kind), now);
-        }
-
-        let responses = match target.write(&MatchEngineRequest::Batch { requests }).await {
-            Ok(result) => {
-                let MatchEngineResponse { error, batch, .. } = result.response;
-                if error.is_none() && batch.len() == count {
-                    self.stats.batched = self.stats.batched.saturating_add(1);
-                    Some(batch)
-                } else {
-                    warn!(
-                        target = target_id,
-                        expected = count,
-                        actual = batch.len(),
-                        error = ?error,
-                        "engine batch response did not match the request; retrying per record"
-                    );
-                    None
-                }
-            }
-            Err(DispatchError::Definite(message)) => {
-                warn!(
-                    target = target_id,
-                    reason = %message,
-                    "engine rejected the batch; retrying per record"
-                );
-                None
-            }
-            Err(error) => {
-                self.stats.failures = self.stats.failures.saturating_add(1);
-                warn!(target = target_id, ?error, "batched engine dispatch failed");
-                self.targets.insert(target_id, target);
-                return 0;
-            }
-        };
-
-        let Some(responses) = responses else {
-            for (record, _) in &prepared {
-                self.last_attempt.remove(&(record.order_id, record.kind));
-            }
-            self.targets.insert(target_id, target);
-            let mut dispatched = 0usize;
-            for (record, _) in prepared {
-                if self.dispatch_one(record).await {
-                    dispatched = dispatched.saturating_add(1);
-                }
-            }
-            return dispatched;
-        };
-
-        let engine_id = target.engine_id();
         let mut binds: HashMap<OrderId, u64> = HashMap::new();
         let mut commands = Vec::new();
         for ((record, intent), response) in prepared.into_iter().zip(responses) {
@@ -959,9 +1026,6 @@ impl Dispatcher {
                         commands.push(LedgerCommand::ConfirmAmend {
                             order_id: intent.id,
                         });
-                        // A re-priced amend re-inserts under a new sequence.
-                        // Keep the per-record order (confirm, then bind) so the
-                        // batch is behaviourally identical to the slow path.
                         if let Some(sequence) =
                             amended_sequence(&response, intent.engine_sequence.unwrap_or(0))
                             && intent.engine_sequence != Some(sequence)
@@ -977,7 +1041,6 @@ impl Dispatcher {
                 }
             }
         }
-        self.targets.insert(target_id, target);
         let binds = binds.into_iter().collect::<Vec<_>>();
         self.submit_ledger_batch(target_id, engine_id, binds, commands)
             .await;

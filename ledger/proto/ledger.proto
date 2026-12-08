@@ -16,6 +16,9 @@ service LedgerApi {
   rpc SubmitBatch(SubmitBatchRequest) returns (SubmitBatchResponse);
   rpc GetAccount(AccountRequest) returns (AccountResponse);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
+  // Batch intent read for the dispatcher: one state lock and one RPC for a
+  // claimed page. Order ids are versioned postcard u128 values.
+  rpc GetOrders(OrdersByIdRequest) returns (OrdersByIdResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   // Compact non-terminal (or all) order projection for reconciliation. Bodies
   // are a versioned postcard `Vec<ReconcileOrder>`.
@@ -80,6 +83,21 @@ message OrderRequest {
 message OrderResponse {
   // Versioned postcard `Option<OrderView>`; absent when the order is unknown.
   bytes payload = 1;
+}
+
+message OrdersByIdRequest {
+  // 1..=256 versioned postcard `u128` order ids.
+  repeated bytes order_ids = 1;
+  uint64 min_seq = 2;
+  // Bypass a follower for control-plane status reads.
+  bool leader_only = 3;
+}
+
+message OrdersByIdResponse {
+  // Versioned postcard `Vec<Option<OrderView>>` in request order.
+  bytes payload = 1;
+  // Applied ledger sequence at the time of the response.
+  uint64 seq = 2;
 }
 
 message ListOrdersRequest {

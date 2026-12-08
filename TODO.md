@@ -153,8 +153,8 @@ largest item and only partly reproducible on one host.
 | 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the matrix nightly. |
 | 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and has no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
 | 4 | #37d | #37 | P1 | Ops | Live `MATCHENGINE_HTTP_WRITES=0`, ingestor backoff/reconnect and three-voter leader-kill matrix | open (code slices done; live matrix pending) | yes | Ingestor initial-`EventsStatus` backoff and the `SymbolShard.spec.httpWrites` guard are landed and tested. Remaining: run the full three-voter leader-kill matrix on ledger `arm64-v44`/BFF `arm64-v37` and record evidence. |
-| 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA/chaos drill done) | partial | Leader-aware `PerpLedgerClient` (redirect hints, member fallback, read-your-writes `min_seq`), the 3-voter leader-kill test and the cross-cell router leader-kill test are landed. Remaining: user-range shard routing, per-cell liquidation/read budgets, deeper scale/chaos and compliance. |
-| 6 | #46m | #46 | P1 | Perp/Perf | Dispatcher latency: batch reads, parallelize targets | open (measured) | yes | `prepare` awaits one `GetOrder` per record and target groups dispatch sequentially. Add a batch intent read and bounded-concurrent target groups; done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others. |
+| 5 | #46g | #46 | P1 | Perp/Product | Perp HA: leader-aware client + multi-voter leader kill | open (HA/chaos + liquidation budgets done) | partial | Leader-aware `PerpLedgerClient`, the 3-voter leader-kill test, the cross-cell router leader-kill test and per-cell liquidation decision/notional budgets are landed. Remaining: user-range shard routing, per-cell read budgets, deeper scale/chaos and compliance. |
+| 6 | #46n | #46 | P1 | Perp/Perf | Worker batching and cadence | open (measured) | yes | Funding defaults to 500 positions/chunk; the liquidator and mark trigger write one decision at a time. Batch decisions in existing `PerpCommand::Batch` entries, raise the funding chunk, page the mark band sweep and split the publisher from trigger/checkpoint. |
 | 7 | #45d | #45 | P1 | Ops | Ledger backup/verify/restore drill | open | yes | Snapshot/VG export, checksum, restore into a scratch cell and compare accounts/orders/cursors. Done when a restore matches the source state hash. |
 | 8 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix with #7c. |
 | 9 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable; #20b/#20c depend on it. |
@@ -162,8 +162,8 @@ largest item and only partly reproducible on one host.
 
 After this closure batch, the next lab-verifiable pieces are **#20b, #20c, #13a,
 #18a, #45d, #43b, #18b**, then the measured ledger follow-ups **#37b, #37c, #43c-#43e**.
-The perp audit follow-ups **#46m-#46p** (dispatcher reads, worker batching, status/SIGTERM,
-router scale) come after the P0 batch; #46l is complete. #41a still gates large-state runs.
+The perp audit follow-ups **#46n-#46p** (worker batching, status/SIGTERM, router scale) come
+after the P0 batch; #46l/#46m are complete. #41a still gates large-state runs.
 #46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1,
 and #46g is V1-done with leader-aware/leader-kill HA landed and user-range routing/scale remaining. The
 external-oracle multi-vantage evidence for #46c stays a lab-limited production gate.
@@ -222,7 +222,7 @@ optional umbrellas.
 - Completed #45a–#45c and #45e–#45g are in History.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Build order: **#46g HA → #46m-#46p (worker/dispatcher/ops)**. #46b–#46f, #46h–#46l are
+Build order: **#46g HA → #46n-#46p (worker/ops)**. #46b–#46f and #46h–#46m are
 landed (History); #46g keeps the HA/product-depth slice, and #46c's external-oracle evidence
 remains lab-limited.
 - **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
@@ -236,19 +236,18 @@ remains lab-limited.
   dynamic premium/interest curves remain later policy slices; do not add them to
   the v1 wire/snapshot. See
   [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
-- **#46g (open — leader-aware/HA and cross-cell chaos drill done)** — Perp product/HA. The V1
+- **#46g (open — HA/chaos and liquidation budgets done)** — Perp product/HA. The V1
   BFF/terminal/control-plane slice (spot+perp targets, perp ticket/wallet/positions/conditionals/
   risk panels, public mark stream, `PerpLedgerService` roll, OrbStack smoke, the three-voter
-  leader-kill test and the cross-cell router leader-kill test) is in History, including the
-  leader-aware `PerpLedgerClient`, its member fallback/read barrier and the router's new-leader
-  continuation. Remaining: user-range shard routing, per-cell liquidation/read budgets, the
-  portfolio-margin gap (D19), deeper scale/chaos and compliance. Done when a linear isolated perp
-  market deploys, rolls, recovers through a perp leader kill, and the spot ledger can roll
-  independently.
+  leader-kill test, the cross-cell router leader-kill test and the per-cell liquidation budget) is
+  in History, including the leader-aware `PerpLedgerClient`, its member fallback/read barrier and
+  the router's new-leader continuation. Remaining: user-range shard routing, per-cell read
+  budgets, the portfolio-margin gap (D19), deeper scale/chaos and compliance. Done when a linear
+  isolated perp market deploys, rolls, recovers through a perp leader kill, and the spot ledger can
+  roll independently.
 
-**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice. The first five audit rows (#46h–#46l) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
+**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the lab's one-voter `walSync: false` profile; re-measure after each slice. The first six audit rows (#46h–#46m) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
 
-- **#46m (P1, measured)** — Dispatcher latency: batch reads, parallelize targets. `prepare` awaits one `GetOrder` per record before any engine write (`dispatch.rs:324-345`), so a 128-record page costs 128 serial RTTs on top of the 25 ms poll, and target groups dispatch sequentially so one slow engine stalls the rest (`:338-342`). Reads now carry the client's last applied sequence, but a `GetOrder` per record and sequential target groups remain. Fix: a `GetOrders` batch RPC (or return the intent in the claim response) and bounded-concurrent target groups. Done when a 128-record four-target page has no serial-read tail and a stalled target does not delay the others.
 - **#46n (P1, measured)** — Worker batching and cadence. Funding defaults to 500 positions per chunk (`perp_ledger/src/bin/perp-funding.rs:54`), i.e. 2,000 entries per 1M-position epoch, although 10k measured 7.6 ms; the liquidator proposes 32 decisions/s with one write each (`perp_ledger/src/bin/perp-liquidator.rs:50-54`, apply p50 0.5 µs); the mark trigger does two RPCs plus one write per conditional (`perp_ledger/src/mark.rs:416-455`); and the mark loop shares observation, trigger, checkpoint and publish (`perp_ledger/src/bin/perp-mark.rs:255-355`). Fix: default funding chunk 10k, submit liquidation/trigger decisions in existing `PerpCommand::Batch` entries (no wire change), page the mark band sweep and split the mark publisher from the trigger/checkpoint task. Done when the 100k liquidation drill drains inside the target window and the mark stays fresh through a 256-conditional burst.
 - **#46o (P1)** — Perp status/metrics, probes and shutdown. The ledger serves only gRPC (`perp_ledger/src/bin/perp-ledger.rs:120-130`): no `/health`, `/ready` or `/metrics`; probes are `tcpSocket` (`k8s_control_plane/src/render.rs:4243-4255`), and the `SUBMIT_*`/`AWAIT_PENDING_*` counters are incremented but never exposed. All perp binaries handle only `ctrl_c` (SIGINT) and run as PID 1, so every stop waits the 30 s grace (`render.rs:4197`). BFF reads use `min_seq: 0`. Fix: a `--status-addr` HTTP listener (health/ready/metrics plus the existing counters, outbox/apply/snapshot/worker/mark gauges), HTTP probes, SIGTERM drain with WAL flush and read barriers. Done when a wedged or leaderless node fails readiness, a roll terminates in <2 s and the audit metrics are on the dashboard.
 - **#46p (P2)** — Router/ingestor scale. Multi-target ingest uses `join_all` over 256-target chunks (`perp_ledger/src/ingest.rs:442-445`), so one target in its 5 s unbound grace stalls the chunk; the router clamps pages to 64 (`:707`), refreshes bindings for every cell every tick, keeps bindings in an unbounded map and applies cells sequentially (`:908`); `apply_events` clones the page on every retry. Fix: an `Arc` page, isolate stalled targets, raise the router page target, bound/prune router bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat and a stalled target does not close the others.
@@ -383,7 +382,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   #41b/#41e/#41f/#41g, #43a, #45c/#45e/#45f/#45g, #46b–#46e and #46h–#46k. The ranked queue
   held ten rows at that point (#14a, #11, #7a, #37d, #46g, #46f, #41a, #7b, #20a, #7c);
   #46f was completed later the same day and left the queue; #46l was promoted into the vacancy.
-  The remaining #46m–#46p audit follow-ups stay under the #46 breakdown until promoted.
+  The remaining #46n–#46p audit follow-ups stay under the #46 breakdown until promoted.
 
 - **2026-12-07 — engine-order ADL, bankruptcy-price auction, 100k drill and latency SLO (#46f).**
   `perp-liquidator` now submits `StartLiquidationAuction`. The ledger validates the same
@@ -401,6 +400,21 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   100k drill accepts 50,000 mixed auction decisions plus 50,000 ADL orders in ~0.24-0.29 s
   (p99 ~12-18 µs), or 100,000 all-long decisions with no counterparties in ~0.25 s (p99 ~6 µs); `PERP_SLO_CHECK=1 cargo bench
   --bench positions -- --check` enforces p99 ≤ 50 µs and drain ≤ 2 s.
+
+- **2026-12-08 — per-cell liquidation decision and notional budgets (#46g slice).**
+  `perp-liquidator` keeps `--budget` as the per-instrument cap and adds `--cell-budget` for the
+  whole scan plus `--notional-budget` for accepted quote notional. A rejected or illiquid
+  candidate does not consume the notional budget; dry-run decisions do. The worker logs the
+  per-scan decision/notional usage, and `notional_budget_is_optional_and_exact` covers the budget
+  arithmetic.
+
+- **2026-12-08 — dispatcher batch intent reads and concurrent target groups (#46m).**
+  Added grpc `GetOrders` (1..=256 order ids, one state-lock acquisition) and used it for a claimed
+  dispatcher page instead of one `GetOrder` per record. Engine `Batch` writes now run per target
+  through `buffer_unordered(--target-concurrency, default 8)`; chunks for the same target remain
+  sequential, so a dead target does not reorder that target's batches. A test with three
+  accepted-but-silent targets and one live target binds the live order in one 5 s timeout instead
+  of the ~15 s serial tail. `GetOrders` is an additive RPC; wire/snapshot versions are unchanged.
 
 - **2026-12-08 — journaled batch apply removes the full-state clone (#41a).**
   `SettleBatch` and `ApplyEngineEvents` now apply in place with an undo journal of touched

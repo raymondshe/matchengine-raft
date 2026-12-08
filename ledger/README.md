@@ -17,7 +17,7 @@ them:
   same log;
 - a durable Raft log plus state-machine snapshots; PostgreSQL is planned as an asynchronous
   projection, not the order-path authority;
-- a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
+- a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
 
 ## Scale-out
@@ -156,7 +156,7 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - Direct reuse of `matchengine_raft::store::LogStore<LedgerTypeConfig>`.
 - One-node Raft harness with restart/snapshot recovery tests.
 - Versioned postcard wire codec and `wire` benchmark.
-- Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrderBySequence`, `GetCursor`,
+- Internal gRPC ledger API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) using `bytes`/postcard payloads.
 - gRPC Raft transport: bidirectional `AppendStream` with role-specific replication/heartbeat/snapshot
   channels, unary AppendEntries/Vote/PreVote, chunked InstallSnapshot and a bounded server drain on
@@ -184,6 +184,9 @@ the postings, so a crash cannot advance the cursor without settling the page.
   point at a follower; if an older node returns `failed_precondition`, the worker asks `NodeStatus`
   for the new leader and reconnects before retrying the page.
 - `dispatcher` binary for crash recovery: committed intents carry the complete engine order payload,
+  and a claimed page is read with one `GetOrders` RPC (1..=256 ids, one state lock). Engine batch
+  writes for different targets run concurrently up to `--target-concurrency` (default 8), while
+  chunks for the same target stay ordered. The
   and the worker claims `PendingOutbox` pages with a replicated short lease before draining them
   through the gRPC `MatchEngineApi` with deterministic `intent:<order_id>`, `cancel:<order_id>` and
   `amend:<order_id>` ids. The lease is persisted in snapshot v7, so a leader change cannot hand the
@@ -317,7 +320,7 @@ cargo run --bin ingestor -- \
 # a claimed page into one engine Batch and one ledger Batch:
 cargo run --bin dispatcher -- \
   --ledger-addr 127.0.0.1:27000 \
-  --engine 1=127.0.0.1:21001=1 --batch-max 128
+  --engine 1=127.0.0.1:21001=1 --batch-max 128 --target-concurrency 8
 
 # Boundary administration. Asset codes are hashed to a stable id; `seed`
 # tops a user range up to the given balance and is safe to re-run.

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -33,6 +34,7 @@ use matchengine_raft::order_book::TimeInForce;
 use openraft::async_runtime::WatchReceiver;
 
 const ENGINE_ADDR: &str = "127.0.0.1:21992";
+const STALL_ENGINE_ADDR: &str = "127.0.0.1:21997";
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -83,8 +85,9 @@ fn intent_order(price: i128, tif: TimeInForce) -> Order {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn place_intent(
+async fn place_intent_on(
     ledger: &mut LedgerClient,
+    target: u64,
     order_id: u128,
     client_key: u128,
     hold_id: u128,
@@ -97,7 +100,7 @@ async fn place_intent(
             order_id,
             client_key,
             user: 7,
-            target: 1,
+            target,
             side: matchengine_ledger::types::OrderSide::Buy,
             base_asset: 1,
             quote_asset: 2,
@@ -111,6 +114,18 @@ async fn place_intent(
         .await
         .unwrap();
     assert!(response.is_ok(), "{response}");
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn place_intent(
+    ledger: &mut LedgerClient,
+    order_id: u128,
+    client_key: u128,
+    hold_id: u128,
+    price: i128,
+    tif: TimeInForce,
+) {
+    place_intent_on(ledger, 1, order_id, client_key, hold_id, price, tif).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -186,6 +201,12 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
     place_intent(&mut ledger, 12, 22, 32, 95, TimeInForce::Ioc).await;
     place_intent(&mut ledger, 13, 23, 33, 100, TimeInForce::Fok).await;
     assert_eq!(ledger.pending_outbox(10).await.unwrap().len(), 4);
+    let views = ledger.orders(&[10, 99]).await.unwrap();
+    assert!(views[0].is_some(), "GetOrders returns the existing intent");
+    assert!(
+        views[1].is_none(),
+        "GetOrders preserves unknown order slots"
+    );
 
     let applied_before = raft
         .metrics()
@@ -310,6 +331,170 @@ async fn claimed_page_is_coalesced_into_one_engine_and_ledger_batch() {
         engine_after
     );
 
+    engine.shutdown().await.unwrap();
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(engine_dir);
+    let _ = std::fs::remove_dir_all(ledger_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_targets_do_not_block_the_live_target() {
+    let ledger_dir = unique_dir("stall-ledger");
+    let engine_dir = unique_dir("stall-engine");
+    std::fs::create_dir_all(&ledger_dir).unwrap();
+    let log =
+        LedgerLogStore::open_with_segment_size_and_sync(ledger_dir.join("log"), 1 << 20, true)
+            .unwrap();
+    let state_machine = LedgerStateMachine::open(ledger_dir.join("snapshot")).unwrap();
+    let config = openraft::Config {
+        cluster_name: "ledger-dispatch-stall".to_string(),
+        election_timeout_min: 100,
+        election_timeout_max: 200,
+        heartbeat_interval: 50,
+        ..Default::default()
+    };
+    let raft = openraft::Raft::new(
+        1,
+        Arc::new(config.validate().unwrap()),
+        NoopNetworkFactory,
+        log,
+        state_machine.clone(),
+    )
+    .await
+    .unwrap();
+    raft.initialize(BTreeMap::from([(1, openraft::BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_ledger_leader(&raft).await;
+    let api = matchengine_ledger::api::spawn(raft.clone(), state_machine.clone())
+        .await
+        .unwrap();
+    let mut ledger = LedgerClient::connect(api.addr).await.unwrap();
+    assert!(
+        ledger
+            .submit(&LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(10_000),
+                external_ref: 1,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let engine = build_match_engine_node(
+        1,
+        STALL_ENGINE_ADDR.to_string(),
+        default_raft_config(),
+        StorageConfig::new(&engine_dir).with_instance_prefix("dispatch-stall"),
+    )
+    .await
+    .unwrap();
+    let engine_client =
+        MatchEngineClient::<MatchEngineTypeConfig>::new(1, STALL_ENGINE_ADDR.to_string());
+    engine_client.init().await.unwrap().unwrap();
+    wait_engine_leader(&engine_client).await;
+    engine_client
+        .provision_symbol(SymbolConfig::new(1, 2, 4).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    place_intent_on(&mut ledger, 1, 10, 20, 30, 90, TimeInForce::Gtc).await;
+    for (target, order_id) in [(2, 20), (3, 21), (4, 22)] {
+        place_intent_on(
+            &mut ledger,
+            target,
+            order_id,
+            order_id + 100,
+            order_id + 100,
+            90,
+            TimeInForce::Gtc,
+        )
+        .await;
+    }
+
+    // Accept TCP connections but never answer HTTP/2, so each stalled target
+    // waits for the dispatcher's 5 s RPC timeout.
+    let mut stalled = Vec::new();
+    for port in [21_993u16, 21_994, 21_995] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stalled.push(tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            drop(stream);
+        }));
+    }
+
+    let targets = HashMap::from([
+        (
+            1,
+            EngineTarget {
+                http_addr: STALL_ENGINE_ADDR.to_string(),
+                engine_id: 1,
+            },
+        ),
+        (
+            2,
+            EngineTarget {
+                http_addr: "127.0.0.1:20993".to_string(),
+                engine_id: 2,
+            },
+        ),
+        (
+            3,
+            EngineTarget {
+                http_addr: "127.0.0.1:20994".to_string(),
+                engine_id: 3,
+            },
+        ),
+        (
+            4,
+            EngineTarget {
+                http_addr: "127.0.0.1:20995".to_string(),
+                engine_id: 4,
+            },
+        ),
+    ]);
+    let mut dispatcher = Dispatcher::new(
+        LedgerClient::connect(api.addr).await.unwrap(),
+        targets,
+        16,
+        Duration::from_millis(50),
+    )
+    .unwrap()
+    .with_lease(909, 20_000)
+    .with_grace(0)
+    .with_batch_max(8)
+    .with_target_concurrency(4);
+
+    let started = Instant::now();
+    let dispatched = dispatcher.run_once().await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(dispatched, 1, "only the live target dispatches a batch");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "three stalled targets ran serially: {elapsed:?}"
+    );
+
+    let mut check = LedgerClient::connect(api.addr).await.unwrap();
+    let live = check.order(10).await.unwrap().unwrap();
+    assert_eq!(live.order.state, OrderState::Open);
+    for order_id in [20, 21, 22] {
+        assert_eq!(
+            check.order(order_id).await.unwrap().unwrap().order.state,
+            OrderState::PendingSubmit
+        );
+    }
+
+    for task in stalled {
+        task.abort();
+    }
     engine.shutdown().await.unwrap();
     api.shutdown().await;
     raft.shutdown().await.unwrap();

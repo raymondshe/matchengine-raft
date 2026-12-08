@@ -255,7 +255,8 @@ These remain later policy slices (recorded under the #46 design gate and the #46
 
 - cross-margin/portfolio shortfall, socialized-loss governance and insurance-fund governance;
 - dynamic premium-index/interest curves (the MVP uses the venue funding rate + instrument interest);
-- a leader-aware multi-voter perp client and per-cell liquidation budgets beyond the worker budget.
+- user-range shard routing and per-cell read-query budgets; the liquidator now has per-instrument,
+  per-cell decision and per-cell notional budgets.
 
 Engine-order ADL, the bankruptcy-price backstop auction, the 100k drill and the latency SLO are
 implemented in the previous sections.
@@ -271,6 +272,7 @@ perp-funding --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
 
 perp-liquidator --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
   --instrument 1 --target-health 1.25 --budget 16 \
+  --cell-budget 64 --notional-budget 500000 \
   --risk-order-ttl-ms 60000 --risk-sweep-ms 5000
 
 perp-cli --perp-addr 127.0.0.1:7200 funding --instrument 1

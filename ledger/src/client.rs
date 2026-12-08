@@ -20,6 +20,7 @@ use crate::api::pb::InitRequest;
 use crate::api::pb::ListOrdersRequest;
 use crate::api::pb::Member;
 use crate::api::pb::OrderRequest;
+use crate::api::pb::OrdersByIdRequest;
 use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
@@ -545,6 +546,35 @@ impl LedgerClient {
         order_id: OrderId,
     ) -> Result<Option<OrderView>, ClientError> {
         self.order_inner(order_id, self.last_seq(), true).await
+    }
+
+    /// Batch intent read for a claimed dispatcher page. One RPC and one
+    /// ledger state-lock acquisition return the views in request order.
+    pub async fn orders(
+        &self,
+        order_ids: &[OrderId],
+    ) -> Result<Vec<Option<OrderView>>, ClientError> {
+        let mut encoded = Vec::with_capacity(order_ids.len());
+        for order_id in order_ids {
+            let mut buffer = Vec::with_capacity(16);
+            encode_value(order_id, &mut buffer)?;
+            encoded.push(buffer);
+        }
+        let request = OrdersByIdRequest {
+            order_ids: encoded,
+            min_seq: self.last_seq(),
+            leader_only: false,
+        };
+        let mut client = self.read_client().await;
+        let response = match client.get_orders(request.clone()).await {
+            Ok(response) => response.into_inner(),
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                leader.get_orders(request).await?.into_inner()
+            }
+        };
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
     async fn order_inner(
