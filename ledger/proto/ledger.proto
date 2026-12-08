@@ -24,6 +24,9 @@ service LedgerApi {
   // are a versioned postcard `Vec<ReconcileOrder>`.
   rpc ListOrders(ListOrdersRequest) returns (OrdersResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
+  // Canonical logical state digest for backup/restore drills: hash plus
+  // account/order/outbox/cursor counts. Read-only and local.
+  rpc GetStateDigest(StateDigestRequest) returns (StateDigestResponse);
   rpc PendingOutbox(OutboxRequest) returns (OutboxResponse);
   // Wait for a claimable pending outbox record (or the wait deadline) using
   // the applied-sequence watch, then return the pending page. Read-only.
@@ -57,6 +60,15 @@ message SubmitBatchResponse {
   repeated bytes responses = 1;
   // Applied ledger sequence after the whole batch (the post-apply watermark).
   uint64 seq = 2;
+}
+
+message StateDigestRequest {
+  uint64 min_seq = 1;
+  bool leader_only = 2;
+}
+
+message StateDigestResponse {
+  bytes payload = 1;
 }
 
 message AccountRequest {

@@ -2381,7 +2381,16 @@ impl PerpState {
                         .get(&order_id)
                         .ok_or(PerpErrorCode::UnknownOrder)?;
                     if order.state.is_terminal() {
-                        // A stale cancel/amend rejection after settlement.
+                        // A stale cancel/amend rejection after settlement has
+                        // no postings, but it must retire a pending cancel so
+                        // the outbox record cannot spin forever.
+                        if order.cancel_pending {
+                            if let Some(current) = self.orders.get_mut(&order_id) {
+                                current.cancel_pending = false;
+                                current.updated_seq = seq;
+                            }
+                            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                        }
                     } else if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
                     {
                         self.terminate_order(order_id, OrderState::Rejected, seq)?;
@@ -2443,23 +2452,40 @@ impl PerpState {
     }
 
     fn cancel_intent(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
-        let (user, hold_asset) = {
+        let (user, hold_asset, terminal) = {
             let order = self
                 .orders
                 .get_mut(&order_id)
                 .ok_or(PerpErrorCode::UnknownOrder)?;
             if order.state.is_terminal() {
-                return Err(PerpErrorCode::InvalidOrder);
+                (order.user, order.hold_asset, true)
+            } else {
+                if order.pending_amend.is_some() {
+                    return Err(PerpErrorCode::AmendPending);
+                }
+                if !order.cancel_pending {
+                    order.cancel_pending = true;
+                    order.updated_seq = seq;
+                }
+                (order.user, order.hold_asset, false)
             }
-            if order.pending_amend.is_some() {
-                return Err(PerpErrorCode::AmendPending);
-            }
-            if !order.cancel_pending {
-                order.cancel_pending = true;
+        };
+        if terminal {
+            // Cancelling an already-terminal order is idempotent. Retire a
+            // stale cancel record and any superseded amend record instead of
+            // leaving the dispatcher to retry them forever.
+            self.retire_pending_amend(order_id, seq)?;
+            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
+            if let Some(order) = self.orders.get_mut(&order_id) {
+                order.cancel_pending = false;
                 order.updated_seq = seq;
             }
-            (order.user, order.hold_asset)
-        };
+            let view = self.account_view(user, hold_asset);
+            return Ok(PerpOutcome::Applied {
+                available: view.available,
+                held: view.held,
+            });
+        }
         if !self.outbox.contains_key(&(order_id, OutboxKind::Cancel)) {
             self.push_outbox(order_id, OutboxKind::Cancel, OutboxState::Pending, seq);
         }
@@ -2679,6 +2705,28 @@ impl PerpState {
             available: view.available,
             held: view.held,
         })
+    }
+
+    fn retire_pending_amend(&mut self, order_id: OrderId, seq: u64) -> Result<(), PerpErrorCode> {
+        let Some(order) = self.orders.get(&order_id).copied() else {
+            return Ok(());
+        };
+        if let Some(pending) = order.pending_amend {
+            if pending.delta_hold > Fixed::ZERO {
+                let remaining = self
+                    .holds
+                    .get(&order.hold_id)
+                    .map_or(Fixed::ZERO, |hold| hold.remaining);
+                self.release_hold_amount(order.hold_id, pending.delta_hold.min(remaining))?;
+            }
+            if let Some(order) = self.orders.get_mut(&order_id) {
+                order.hold_amount = pending.previous_hold;
+                order.pending_amend = None;
+                order.updated_seq = seq;
+            }
+        }
+        self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+        Ok(())
     }
 
     fn reject_amend(&mut self, order_id: OrderId, seq: u64) -> Result<PerpOutcome, PerpErrorCode> {
@@ -3001,7 +3049,15 @@ impl PerpState {
                         .ok_or(PerpErrorCode::UnknownOrder)?;
                     if order.state.is_terminal() {
                         // A stale cancel/amend rejection after the order
-                        // already settled has no postings.
+                        // already settled has no postings, but it must retire
+                        // a pending cancel so the outbox record cannot spin.
+                        if order.cancel_pending {
+                            if let Some(current) = self.orders.get_mut(&order_id) {
+                                current.cancel_pending = false;
+                                current.updated_seq = seq;
+                            }
+                            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Dead);
+                        }
                     } else if matches!(order.state, OrderState::PendingSubmit | OrderState::Unknown)
                     {
                         self.terminate_order(order_id, OrderState::Rejected, seq)?;
@@ -3140,6 +3196,18 @@ impl PerpState {
                 order.reduce_only,
             )
         };
+
+        if order_full {
+            // A full fill supersedes any pending cancel/amend. Retire their
+            // outbox records and release the amend's reserved delta so the
+            // dispatcher cannot retry a cancel for an order the engine no
+            // longer has.
+            self.retire_pending_amend(order_id, seq)?;
+            self.mark_outbox(order_id, OutboxKind::Cancel, OutboxState::Done);
+            if let Some(order) = self.orders.get_mut(&order_id) {
+                order.cancel_pending = false;
+            }
+        }
 
         if reduce_only {
             self.adjust_reduce_reserved(user, instrument, side, Fixed::from_raw(-volume.raw()));

@@ -164,6 +164,16 @@ enum Command {
         #[arg(long)]
         sequence: u64,
     },
+    /// Print one perp order by ledger order id as JSON.
+    Order {
+        #[arg(long)]
+        order_id: u128,
+    },
+    /// Cancel one order; already-terminal orders are an idempotent no-op.
+    Cancel {
+        #[arg(long)]
+        order_id: u128,
+    },
     /// Print one target's close-only gate as JSON.
     TargetStatus {
         #[arg(long, default_value_t = 1)]
@@ -176,8 +186,38 @@ enum Command {
         #[arg(long, default_value = "operator reopen")]
         reason: String,
     },
+    /// Add one Raft learner (follower) to the cluster.
+    AddLearner {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        addr: String,
+        #[arg(long, default_value_t = true)]
+        blocking: bool,
+    },
+    /// Replace the voter set; learners must already be registered.
+    ChangeMembership {
+        #[arg(long = "voter", num_args = 1..)]
+        voters: Vec<u64>,
+        #[arg(long, default_value_t = false)]
+        retain: bool,
+    },
+    /// Transfer leadership to one voter.
+    TransferLeader {
+        #[arg(long)]
+        id: u64,
+    },
+    /// Print local cluster membership as JSON.
+    Cluster,
+    /// Print the canonical state hash and durable counts as JSON.
+    StateDigest,
     /// Print ledger stats as JSON.
     Stats,
+    /// Print the pending outbox page as JSON.
+    PendingOutbox {
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
     /// Print the deterministic asset id for a code.
     AssetId { code: String },
 }
@@ -380,6 +420,14 @@ async fn main() -> Result<()> {
             let order = client.order_by_sequence(target, sequence).await?;
             println!("{}", serde_json::to_string_pretty(&order)?);
         }
+        Command::Order { order_id } => {
+            let order = client.order(order_id).await?;
+            println!("{}", serde_json::to_string_pretty(&order)?);
+        }
+        Command::Cancel { order_id } => {
+            let response = client.cancel_intent(order_id).await?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
         Command::TargetStatus { target } => {
             let status = client.target_status(target).await?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -388,9 +436,33 @@ async fn main() -> Result<()> {
             let response = client.set_target_status(target, false, &reason).await?;
             println!("{}", serde_json::to_string_pretty(&response.outcome)?);
         }
+        Command::AddLearner { id, addr, blocking } => {
+            client.add_learner(id, &addr, blocking).await?;
+            println!("learner {id} added");
+        }
+        Command::ChangeMembership { voters, retain } => {
+            client.change_membership(&voters, retain).await?;
+            println!("voters {voters:?} applied");
+        }
+        Command::TransferLeader { id } => {
+            client.transfer_leader(id).await?;
+            println!("leadership transferred to {id}");
+        }
+        Command::Cluster => {
+            let cluster = client.read_json("cluster").await?;
+            println!("{}", serde_json::to_string_pretty(&cluster)?);
+        }
+        Command::StateDigest => {
+            let digest = client.read_json("state_hash").await?;
+            println!("{}", serde_json::to_string_pretty(&digest)?);
+        }
         Command::Stats => {
             let stats = client.read_json("stats").await?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        Command::PendingOutbox { limit } => {
+            let records = client.pending_outbox(limit).await?;
+            println!("{}", serde_json::to_string_pretty(&records)?);
         }
         Command::AssetId { code } => println!("{}", asset_id(&code)),
     }

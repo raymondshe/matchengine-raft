@@ -25,6 +25,7 @@ use crate::api::pb::OutboxClaimRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::OutboxResponse;
 use crate::api::pb::SequenceRequest;
+use crate::api::pb::StateDigestRequest;
 use crate::api::pb::SubmitBatchRequest;
 use crate::api::pb::SubmitBatchResponse;
 use crate::api::pb::SubmitRequest;
@@ -414,6 +415,33 @@ impl LedgerClient {
                     decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
                 self.note_seq(view.seq);
                 Ok(view)
+            }
+        }
+    }
+
+    /// Canonical logical state digest for backup/restore drills.
+    pub async fn state_digest(
+        &self,
+    ) -> Result<matchengine_raft::store::backup::StateDigest, ClientError> {
+        let request = StateDigestRequest {
+            min_seq: self.last_seq(),
+            leader_only: false,
+        };
+        let mut client = self.read_client().await;
+        match client.get_state_digest(request).await {
+            Ok(response) => {
+                let digest: matchengine_raft::store::backup::StateDigest =
+                    decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                self.note_seq(digest.seq);
+                Ok(digest)
+            }
+            Err(status) => {
+                let mut leader = self.read_leader(status).await?;
+                let response = leader.get_state_digest(request).await?;
+                let digest: matchengine_raft::store::backup::StateDigest =
+                    decode_value(&response.into_inner().payload).map_err(ClientError::Wire)?;
+                self.note_seq(digest.seq);
+                Ok(digest)
             }
         }
     }

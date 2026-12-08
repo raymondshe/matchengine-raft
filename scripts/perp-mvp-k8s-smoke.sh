@@ -13,8 +13,8 @@
 # / any BFF that carries the btcusdt-perp target.
 #
 # Environment: TARGET (default btcusdt-perp), USER_A (101), USER_B (102),
-# COLLATERAL (1000), SEED (1 to seed spot USDT through ledger-cli in the
-# `ledger-ha-0` pod).
+# COLLATERAL (1000), PRICE (60000), SEED (1 to seed spot USDT through ledger-cli
+# in the `ledger-ha-0` pod). PRICE must stay inside the instrument's mark band.
 set -euo pipefail
 
 BASE_URL=${1:-http://orders.match-eu-1.example}
@@ -22,6 +22,8 @@ TARGET=${TARGET:-btcusdt-perp}
 USER_A=${USER_A:-101}
 USER_B=${USER_B:-102}
 COLLATERAL=${COLLATERAL:-1000}
+PRICE=${PRICE:-60000}
+RUN_ID=${RUN_ID:-$(date +%s)}
 API="$BASE_URL/demo/api"
 
 if [ "${SEED:-0}" = "1" ]; then
@@ -36,7 +38,7 @@ wallet_transfer() {
     curl -sS -X POST "$API/wallet/transfer" \
         -H 'Content-Type: application/json' \
         -H 'X-Demo-Action: submit' \
-        -d "{\"user_id\":$1,\"target\":\"$TARGET\",\"direction\":\"$2\",\"amount\":\"$3\",\"client_transfer_id\":\"k8s-smoke-$1-$2-$4\"}"
+        -d "{\"user_id\":$1,\"target\":\"$TARGET\",\"direction\":\"$2\",\"amount\":\"$3\",\"client_transfer_id\":\"k8s-smoke-$RUN_ID-$1-$2-$4\"}"
 }
 
 wait_transfer() {
@@ -69,7 +71,7 @@ place_order() {
     curl -sS -X POST "$API/orders" \
         -H 'Content-Type: application/json' \
         -H 'X-Demo-Action: submit' \
-        -d "{\"side\":\"$side\",\"user_id\":$user,\"target\":\"$TARGET\",\"leverage\":10,\"type\":\"Limit\",\"tif\":\"GTC\",\"price\":\"60000\",\"volume\":\"$volume\",\"volume_unit\":\"base\",\"maker_fee_rate\":\"0\",\"taker_fee_rate\":\"0\",\"reduce_only\":$reduce_only,\"client_order_id\":\"$client_id\"}"
+        -d "{\"side\":\"$side\",\"user_id\":$user,\"target\":\"$TARGET\",\"leverage\":10,\"type\":\"Limit\",\"tif\":\"GTC\",\"price\":\"$PRICE\",\"volume\":\"$volume\",\"volume_unit\":\"base\",\"maker_fee_rate\":\"0\",\"taker_fee_rate\":\"0\",\"reduce_only\":$reduce_only,\"client_order_id\":\"$RUN_ID-$client_id\"}"
 }
 
 place_market_order() {
@@ -81,7 +83,7 @@ place_market_order() {
     curl -sS -X POST "$API/orders" \
         -H 'Content-Type: application/json' \
         -H 'X-Demo-Action: submit' \
-        -d "{\"side\":\"$side\",\"user_id\":$user,\"target\":\"$TARGET\",\"leverage\":10,\"type\":\"Market\",\"tif\":\"IOC\",\"volume\":\"$volume\",\"volume_unit\":\"base\",\"maker_fee_rate\":\"0\",\"taker_fee_rate\":\"0\",\"reduce_only\":$reduce_only,\"client_order_id\":\"$client_id\"}"
+        -d "{\"side\":\"$side\",\"user_id\":$user,\"target\":\"$TARGET\",\"leverage\":10,\"type\":\"Market\",\"tif\":\"IOC\",\"volume\":\"$volume\",\"volume_unit\":\"base\",\"maker_fee_rate\":\"0\",\"taker_fee_rate\":\"0\",\"reduce_only\":$reduce_only,\"client_order_id\":\"$RUN_ID-$client_id\"}"
 }
 
 wait_order_open() {

@@ -1764,6 +1764,57 @@ fn rejected_cancel_keeps_the_resting_order_open() {
 }
 
 #[test]
+fn full_fill_retires_a_pending_cancel() {
+    let mut state = two_user_state();
+    assert!(
+        state
+            .apply(&place(100, 7, OrderSide::Buy, 100, 1, 10, false, 101, 10))
+            .is_ok()
+    );
+    assert!(
+        state
+            .apply(&place(200, 8, OrderSide::Sell, 100, 1, 10, false, 201, 10))
+            .is_ok()
+    );
+    assert!(state.apply(&bind(100, 1)).is_ok());
+    assert!(state.apply(&bind(200, 2)).is_ok());
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpIntent { order_id: 100 })
+            .is_ok()
+    );
+    assert!(state.order_view(100).unwrap().order.cancel_pending);
+
+    let event = fill(1, 1, 2, OrderSide::Buy, 100, 1);
+    assert!(
+        state
+            .apply(&PerpCommand::ApplyPerpEvents {
+                target: 1,
+                engine_id: 1,
+                events: vec![event],
+            })
+            .is_ok()
+    );
+    let view = state.order_view(100).unwrap();
+    assert_eq!(view.order.state, OrderState::Filled);
+    assert!(!view.order.cancel_pending);
+    assert_eq!(view.cancel, Some(OutboxState::Done));
+
+    // A late cancel for the already-filled order is an idempotent no-op and
+    // must not create a new pending outbox record.
+    assert!(
+        state
+            .apply(&PerpCommand::CancelPerpIntent { order_id: 100 })
+            .is_ok()
+    );
+    let view = state.order_view(100).unwrap();
+    assert_eq!(view.order.state, OrderState::Filled);
+    assert!(!view.order.cancel_pending);
+    assert_eq!(view.cancel, Some(OutboxState::Done));
+    state.validate().unwrap();
+}
+
+#[test]
 fn outbox_claims_lease_renew_expire_and_filter_by_target() {
     let mut state = PerpState::default();
     assert!(

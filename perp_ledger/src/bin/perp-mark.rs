@@ -45,6 +45,7 @@ use matchengine_perp_ledger::mark::mock_quotes;
 use matchengine_perp_ledger::mark::okx_quote;
 use matchengine_perp_ledger::mark::parse_quotes;
 use matchengine_perp_ledger::mark::trigger_once;
+use matchengine_perp_ledger::types::InstrumentRiskView;
 use matchengine_raft::order_book::Fixed;
 use serde_json::Value;
 use serde_json::json;
@@ -241,9 +242,6 @@ async fn main() -> anyhow::Result<()> {
     let mut engine = MarkEngine::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_checkpoint_ms = 0u64;
-    let mut last_risk_ms = 0u64;
-    let mut cached_risk: Option<matchengine_perp_ledger::types::InstrumentRiskView> = None;
     // The NATS feed is a latest-value watch: a slow or reconnecting publisher
     // never queues a backlog of stale marks, and a reconnect immediately
     // publishes the current observation.
@@ -251,12 +249,95 @@ async fn main() -> anyhow::Result<()> {
     if let (Some(url), Some(subject)) = (opt.nats_url.clone(), nats_subject.clone()) {
         tokio::spawn(publish_mark_feed(url, subject, nats_rx));
     }
+    // The publisher and the trigger/checkpoint worker are separate tasks: a
+    // 256-conditional burst or a slow ledger RPC must not delay the next mark
+    // tick. The trigger task consumes the latest view from a watch channel and
+    // coalesces intermediate ticks.
+    let (view_tx, view_rx) = watch::channel(None::<MarkView>);
+    let risk_cache = Arc::new(RwLock::new(None::<InstrumentRiskView>));
+    let risk_task = if opt.risk_ms > 0 {
+        let client = client.clone();
+        let cache = risk_cache.clone();
+        let instrument = opt.instrument;
+        let risk_ms = opt.risk_ms;
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(risk_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                match client.instrument_risk(instrument).await {
+                    Ok(risk) => *cache.write().expect("risk cache") = risk,
+                    Err(error) => warn!(%error, "mark risk snapshot failed; keeping the last one"),
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let trigger_task = if opt.trigger || opt.checkpoint_ms > 0 {
+        let client = client.clone();
+        let mut view_rx = view_rx;
+        let instrument = opt.instrument;
+        let trigger = opt.trigger;
+        let trigger_limit = opt.trigger_limit;
+        let checkpoint_ms = opt.checkpoint_ms;
+        let max_age_ms = config.max_age_ms;
+        Some(tokio::spawn(async move {
+            let mut last_checkpoint_ms = 0u64;
+            loop {
+                if view_rx.changed().await.is_err() {
+                    break;
+                }
+                let view = view_rx.borrow_and_update().clone();
+                let Some(view) = view else {
+                    continue;
+                };
+                let now = now_ms();
+                if trigger && view.healthy && view.fresh_at(now, max_age_ms) {
+                    match trigger_once(&client, instrument, &view, trigger_limit).await {
+                        Ok(0) => {}
+                        Ok(triggered) => {
+                            info!(triggered, epoch = view.epoch, "mark conditionals triggered")
+                        }
+                        Err(error) => warn!(%error, "mark trigger pass failed"),
+                    }
+                }
+                if checkpoint_ms > 0
+                    && view.healthy
+                    && now.saturating_sub(last_checkpoint_ms) >= checkpoint_ms
+                {
+                    match client
+                        .set_mark_checkpoint(view.epoch, vec![(instrument, view.checkpoint())])
+                        .await
+                    {
+                        Ok(response) if response.is_ok() => {
+                            last_checkpoint_ms = now;
+                            info!(epoch = view.epoch, "mark checkpoint written");
+                        }
+                        Ok(response) => warn!(
+                            ?response.outcome,
+                            "mark checkpoint rejected; will retry"
+                        ),
+                        Err(error) => warn!(%error, "mark checkpoint failed; will retry"),
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
             _ = tokio::signal::ctrl_c() => {
                 info!("perp mark service shutting down");
                 server.abort();
+                if let Some(task) = &trigger_task {
+                    task.abort();
+                }
+                if let Some(task) = &risk_task {
+                    task.abort();
+                }
                 return Ok(());
             }
         }
@@ -279,14 +360,7 @@ async fn main() -> anyhow::Result<()> {
             quotes.retain(|quote| quote.venue == "binance");
         }
         let mut view = engine.observe(opt.instrument, &quotes, &config, now_ms);
-        if opt.risk_ms > 0 && now_ms.saturating_sub(last_risk_ms) >= opt.risk_ms {
-            match client.instrument_risk(opt.instrument).await {
-                Ok(risk) => cached_risk = risk,
-                Err(error) => warn!(%error, "mark risk snapshot failed; keeping the last one"),
-            }
-            last_risk_ms = now_ms;
-        }
-        if let Some(risk) = &cached_risk {
+        if let Some(risk) = risk_cache.read().expect("risk cache").as_ref() {
             view.open_interest = risk.open_interest;
             view.insurance_balance = risk
                 .insurance
@@ -320,36 +394,7 @@ async fn main() -> anyhow::Result<()> {
             views.insert(view.instrument, view.clone());
         }
         let _ = nats_tx.send(Some(view.clone()));
-
-        if opt.trigger && view.healthy && view.fresh_at(now_ms, config.max_age_ms) {
-            match trigger_once(&client, opt.instrument, &view, opt.trigger_limit).await {
-                Ok(0) => {}
-                Ok(triggered) => {
-                    info!(triggered, epoch = view.epoch, "mark conditionals triggered")
-                }
-                Err(error) => warn!(%error, "mark trigger pass failed"),
-            }
-        }
-
-        if opt.checkpoint_ms > 0
-            && view.healthy
-            && now_ms.saturating_sub(last_checkpoint_ms) >= opt.checkpoint_ms
-        {
-            match client
-                .set_mark_checkpoint(view.epoch, vec![(opt.instrument, view.checkpoint())])
-                .await
-            {
-                Ok(response) if response.is_ok() => {
-                    last_checkpoint_ms = now_ms;
-                    info!(epoch = view.epoch, "mark checkpoint written");
-                }
-                Ok(response) => warn!(
-                    ?response.outcome,
-                    "mark checkpoint rejected; will retry"
-                ),
-                Err(error) => warn!(%error, "mark checkpoint failed; will retry"),
-            }
-        }
+        let _ = view_tx.send(Some(view));
     }
 }
 

@@ -163,11 +163,11 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v14
+  image: matchengine-perp-ledger:arm64-v20
   release:
     wireVersion: 8
     snapshotVersion: 8
-  replicas: 1
+  replicas: 3
   storage:
     className: local-path
     size: 2Gi
@@ -176,7 +176,7 @@ spec:
   spotLedger: ledger-ha
   escrowUser: 4294967295
   asset: USDT
-  walSync: false
+  walSync: true
   markets:
     - symbol: btcusdt-perp
       target: 1
@@ -201,7 +201,7 @@ spec:
     bridge: true
     pollMs: 100
     pageLimit: 128
-    startAtOldest: true
+    startAtOldest: false
     resources:
       requests:
         cpu: 25m
@@ -258,7 +258,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-mark
-          image: matchengine-perp-ledger:arm64-v14
+          image: matchengine-perp-ledger:arm64-v20
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -366,7 +366,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-funding
-          image: matchengine-perp-ledger:arm64-v14
+          image: matchengine-perp-ledger:arm64-v20
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -433,7 +433,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-liquidator
-          image: matchengine-perp-ledger:arm64-v14
+          image: matchengine-perp-ledger:arm64-v20
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:

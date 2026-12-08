@@ -1,6 +1,7 @@
 //! Three-voter perp-ledger HA: the leader-aware client follows a leader kill.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -258,5 +259,103 @@ async fn leader_aware_client_follows_a_three_voter_leader_kill() {
         node.raft_server.shutdown().await;
         node.raft.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(&node.dir);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_voter_scales_to_three_and_survives_a_leader_kill() {
+    let base: u16 = 27_111;
+    let raft_base: u16 = 27_211;
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        nodes.push(open_node(id, base + id as u16, raft_base + id as u16).await);
+    }
+    // Start the existing cell as a single voter, then add the two fresh pods
+    // through the leader's admin RPCs.
+    nodes[0]
+        .raft
+        .initialize(BTreeMap::from([(
+            1,
+            BasicNode::new(format!("127.0.0.1:{}", raft_base + 1)),
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(wait_leader(&nodes, Duration::from_secs(10)).await, 1);
+
+    let api_members: Vec<String> = (1..=3)
+        .map(|id| format!("127.0.0.1:{}", base + id))
+        .collect();
+    let client = PerpLedgerClient::connect_lazy_uris(&api_members).unwrap();
+    assert!(
+        client
+            .submit(&PerpCommand::ConfigureInstrument { spec: instrument() })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        client
+            .credit_collateral(1, 7, 2, Fixed::from_units(1_000))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    for id in [2u64, 3] {
+        let addr = format!("127.0.0.1:{}", raft_base + id as u16);
+        client.add_learner(id, &addr, true).await.unwrap();
+    }
+    client.change_membership(&[1, 2, 3], false).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let voters: BTreeSet<u64> = nodes[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if voters.len() == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "scaled cluster still has {voters:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let leader_id = wait_leader(&nodes, Duration::from_secs(10)).await;
+    let leader_index = nodes
+        .iter()
+        .position(|node| node.id == leader_id)
+        .expect("leader is one of the voters");
+    let leader = nodes.remove(leader_index);
+    leader.api.shutdown().await;
+    leader.raft_server.shutdown().await;
+    leader.raft.shutdown().await.unwrap();
+
+    let second_leader = wait_leader(&nodes, Duration::from_secs(15)).await;
+    assert_ne!(second_leader, leader_id);
+    assert_eq!(
+        client.account(7, 2).await.unwrap().available,
+        Fixed::from_units(1_000)
+    );
+    assert!(
+        client
+            .credit_collateral(2, 8, 2, Fixed::from_units(1_000))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        client.account(8, 2).await.unwrap().available,
+        Fixed::from_units(1_000)
+    );
+
+    for node in nodes {
+        node.api.shutdown().await;
+        node.raft_server.shutdown().await;
+        node.raft.shutdown().await.unwrap();
     }
 }

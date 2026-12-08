@@ -24,7 +24,9 @@ use matchengine_perp_ledger::client::PerpLedgerClient;
 use matchengine_perp_ledger::liquidation::liquidation_decision_id;
 use matchengine_perp_ledger::liquidation::target_volume;
 use matchengine_perp_ledger::mark::MarkHttpClient;
+use matchengine_perp_ledger::submit::MAX_BATCH_COMMANDS;
 use matchengine_perp_ledger::types::InstrumentSpec;
+use matchengine_perp_ledger::types::PerpCommand;
 use matchengine_perp_ledger::types::PerpOutcome;
 use matchengine_raft::order_book::Fixed;
 use tokio::time::MissedTickBehavior;
@@ -82,6 +84,112 @@ struct Opt {
     /// Log proposals without submitting them.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     dry_run: bool,
+}
+
+struct PendingLiquidation {
+    user: u64,
+    health: Fixed,
+    decision_id: u128,
+    notional: Fixed,
+    command: PerpCommand,
+}
+
+/// Submit one collected page as one ledger `Batch` entry. The notional for
+/// every queued decision is reserved before submission and refunded when the
+/// ledger rejects it, so the cell budget remains exact.
+#[allow(clippy::too_many_arguments)]
+async fn submit_pending(
+    client: &PerpLedgerClient,
+    instrument: u32,
+    mark: Fixed,
+    pending: &mut Vec<PendingLiquidation>,
+    submitted: &mut usize,
+    skipped: &mut usize,
+    cell_submitted: &mut usize,
+    notional_left: &mut Option<Fixed>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let commands: Vec<PerpCommand> = pending.iter().map(|item| item.command.clone()).collect();
+    let count = pending.len();
+    match client.submit_batch(&commands).await {
+        Ok(responses) if responses.len() == count => {
+            let mut refund = Fixed::ZERO;
+            for (item, response) in pending.drain(..).zip(responses) {
+                match response.outcome {
+                    PerpOutcome::Liquidation { volume, .. } => {
+                        *submitted += 1;
+                        *cell_submitted += 1;
+                        info!(
+                            instrument,
+                            user = item.user,
+                            volume = %volume,
+                            health = %item.health,
+                            mark = %mark,
+                            decision_id = item.decision_id,
+                            "liquidation started"
+                        );
+                    }
+                    PerpOutcome::Rejected { code } => {
+                        refund += item.notional;
+                        *skipped += 1;
+                        debug!(
+                            instrument,
+                            user = item.user,
+                            code = code.as_str(),
+                            "liquidation deferred"
+                        );
+                    }
+                    other => {
+                        refund += item.notional;
+                        *skipped += 1;
+                        warn!(
+                            instrument,
+                            user = item.user,
+                            ?other,
+                            "unexpected liquidation response"
+                        );
+                    }
+                }
+            }
+            refund_notional(notional_left, refund);
+        }
+        Ok(responses) => {
+            warn!(
+                instrument,
+                expected = count,
+                actual = responses.len(),
+                "liquidation batch response mismatch"
+            );
+            *skipped += count;
+            refund_pending(notional_left, pending);
+        }
+        Err(error) => {
+            warn!(
+                instrument,
+                decisions = count,
+                %error,
+                "liquidation batch submission failed"
+            );
+            *skipped += count;
+            refund_pending(notional_left, pending);
+        }
+    }
+}
+
+fn refund_pending(notional_left: &mut Option<Fixed>, pending: &mut Vec<PendingLiquidation>) {
+    let refund = pending
+        .iter()
+        .fold(Fixed::ZERO, |total, item| total + item.notional);
+    refund_notional(notional_left, refund);
+    pending.clear();
+}
+
+fn refund_notional(notional_left: &mut Option<Fixed>, notional: Fixed) {
+    if let Some(left) = notional_left {
+        *left += notional;
+    }
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -202,12 +310,13 @@ async fn main() -> anyhow::Result<()> {
             };
             let mut submitted = 0usize;
             let mut skipped = 0usize;
+            let mut pending: Vec<PendingLiquidation> = Vec::new();
             for risk in candidates {
-                if submitted >= opt.budget {
+                if submitted + pending.len() >= opt.budget {
                     break;
                 }
-                if opt.cell_budget > 0 && cell_submitted >= opt.cell_budget {
-                    break 'instruments;
+                if opt.cell_budget > 0 && cell_submitted + pending.len() >= opt.cell_budget {
+                    break;
                 }
                 if risk.health > Fixed::from_units(1) {
                     skipped += 1;
@@ -264,65 +373,50 @@ async fn main() -> anyhow::Result<()> {
                     // cannot turn into a once-per-tick retry storm.
                     last_attempt.insert(key, now);
                 }
-                match client
-                    .start_liquidation_auction(
+                // Reserve the notional now; a rejected command refunds it.
+                consume_notional(&mut notional_left, notional);
+                pending.push(PendingLiquidation {
+                    user: risk.user,
+                    health: risk.health,
+                    decision_id,
+                    notional,
+                    command: PerpCommand::StartLiquidationAuction {
                         decision_id,
-                        risk.user,
-                        spec.instrument_id,
-                        position.position.updated_seq,
+                        user: risk.user,
+                        instrument: spec.instrument_id,
+                        position_seq: position.position.updated_seq,
                         volume,
-                        view.epoch,
-                        view.mark,
-                        "mark_price_liquidation",
-                        "perp-liquidator",
-                    )
-                    .await
-                {
-                    Ok(response) => match response.outcome {
-                        PerpOutcome::Liquidation { volume, .. } => {
-                            submitted += 1;
-                            cell_submitted += 1;
-                            consume_notional(&mut notional_left, notional);
-                            info!(
-                                instrument = spec.instrument_id,
-                                user = risk.user,
-                                volume = %volume,
-                                health = %risk.health,
-                                mark = %view.mark,
-                                decision_id,
-                                "liquidation started"
-                            );
-                        }
-                        PerpOutcome::Rejected { code } => {
-                            skipped += 1;
-                            debug!(
-                                instrument = spec.instrument_id,
-                                user = risk.user,
-                                code = code.as_str(),
-                                "liquidation deferred"
-                            );
-                        }
-                        other => {
-                            skipped += 1;
-                            warn!(
-                                instrument = spec.instrument_id,
-                                user = risk.user,
-                                ?other,
-                                "unexpected liquidation response"
-                            );
-                        }
+                        mark_epoch: view.epoch,
+                        mark: view.mark,
+                        reason: "mark_price_liquidation".to_string(),
+                        evidence: "perp-liquidator".to_string(),
                     },
-                    Err(error) => {
-                        skipped += 1;
-                        warn!(
-                            instrument = spec.instrument_id,
-                            user = risk.user,
-                            %error,
-                            "liquidation submission failed"
-                        );
-                    }
+                });
+                if pending.len() >= MAX_BATCH_COMMANDS {
+                    submit_pending(
+                        &client,
+                        spec.instrument_id,
+                        view.mark,
+                        &mut pending,
+                        &mut submitted,
+                        &mut skipped,
+                        &mut cell_submitted,
+                        &mut notional_left,
+                    )
+                    .await;
                 }
             }
+            submit_pending(
+                &client,
+                spec.instrument_id,
+                view.mark,
+                &mut pending,
+                &mut submitted,
+                &mut skipped,
+                &mut cell_submitted,
+                &mut notional_left,
+            )
+            .await;
             if submitted > 0 || skipped > 0 {
                 info!(
                     instrument = spec.instrument_id,
@@ -332,6 +426,9 @@ async fn main() -> anyhow::Result<()> {
                     epoch = view.epoch,
                     "liquidation scan complete"
                 );
+            }
+            if opt.cell_budget > 0 && cell_submitted >= opt.cell_budget {
+                break 'instruments;
             }
         }
         if cell_submitted > 0 || notional_left.is_some_and(|left| left != notional_budget) {
@@ -459,5 +556,16 @@ mod tests {
         assert_eq!(remaining, Some(Fixed::from_units(60)));
         consume_notional(&mut remaining, Fixed::from_units(60));
         assert_eq!(remaining, Some(Fixed::ZERO));
+    }
+
+    #[test]
+    fn refunded_batch_decisions_restore_the_notional_budget() {
+        let mut remaining = Some(Fixed::from_units(100));
+        consume_notional(&mut remaining, Fixed::from_units(30));
+        refund_notional(&mut remaining, Fixed::from_units(30));
+        assert_eq!(remaining, Some(Fixed::from_units(100)));
+        let mut disabled = None;
+        refund_notional(&mut disabled, Fixed::from_units(1));
+        assert!(disabled.is_none());
     }
 }

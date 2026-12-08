@@ -149,6 +149,51 @@ impl LedgerStateMachine {
         self.inner.lock().await.state.clone()
     }
 
+    /// Canonical logical state digest for backup/restore drills.
+    pub async fn state_digest(&self) -> matchengine_raft::store::backup::StateDigest {
+        let state = self.state().await;
+        let stats = state.stats();
+        let hash = state.state_hash().map_or_else(
+            |_| String::new(),
+            |hash| blake3::Hash::from_bytes(hash).to_hex().to_string(),
+        );
+        let counts = std::collections::BTreeMap::from([
+            ("accountRows".to_string(), stats.account_rows as u64),
+            ("holds".to_string(), stats.holds as u64),
+            ("orders".to_string(), stats.orders as u64),
+            ("outbox".to_string(), stats.outbox as u64),
+            ("outboxPending".to_string(), stats.outbox_pending as u64),
+            (
+                "outboxQuarantined".to_string(),
+                stats.outbox_quarantined as u64,
+            ),
+            (
+                "outboxQuarantinedUnbound".to_string(),
+                stats.outbox_quarantined_unbound as u64,
+            ),
+            (
+                "outboxQuarantinedBound".to_string(),
+                stats.outbox_quarantined_bound as u64,
+            ),
+            (
+                "outboxOldestLagSeqs".to_string(),
+                stats.outbox_oldest_lag_seqs,
+            ),
+            (
+                "targetsCloseOnly".to_string(),
+                stats.targets_close_only as u64,
+            ),
+            ("outboxLeases".to_string(), stats.outbox_leases as u64),
+            ("terminalOrders".to_string(), stats.terminal_orders as u64),
+            ("terminalWatermark".to_string(), stats.terminal_watermark),
+        ]);
+        matchengine_raft::store::backup::StateDigest {
+            hash,
+            seq: stats.seq,
+            counts,
+        }
+    }
+
     pub async fn ledger_seq(&self) -> u64 {
         self.inner.lock().await.state.seq()
     }

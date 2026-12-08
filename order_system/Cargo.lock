@@ -1738,6 +1738,7 @@ version = "0.0.16"
 dependencies = [
  "actix-web",
  "async-stream",
+ "blake3",
  "clap",
  "crc32fast",
  "env_logger",
@@ -1754,6 +1755,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "smallvec",
  "tokio",
  "tokio-stream",

@@ -33,7 +33,7 @@ COPY . .
 ARG CARGO_FEATURES=""
 RUN cargo build --manifest-path Cargo.toml --release \
     ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
-    --bin matchengine-raft --bin match_supervisor
+    --bin matchengine-raft --bin match_supervisor --bin raft-backup
 
 FROM debian:bookworm-slim AS runtime
 
@@ -51,6 +51,7 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/matchengine-raft /usr/local/bin/matchengine-raft
 COPY --from=builder /src/target/release/match_supervisor /usr/local/bin/match_supervisor
+COPY --from=builder /src/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp
 USER 10001:10001

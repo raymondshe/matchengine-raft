@@ -512,6 +512,7 @@ fn stamp_request_at(request: &mut MatchEngineRequest, now_ms: u64) {
 /// - `orderbook_spread`: Returns the best ask minus the best bid (`null` if either side is empty)
 /// - `orderbook_sequence`: Returns the current sequence number
 /// - `orderbook_sequance`: Accepted as a legacy spelling of the above
+/// - `state_hash` / `state_digest`: Canonical state hash and durable counts for backup drills
 /// - `marketdata_status`: Market-data feed counters and gate state (`{}` when the feed is off)
 /// - `symbol_config`: This process/cluster's replicated symbol and precision configuration
 /// - `symbol_id`: The one symbol this process/cluster trades
@@ -864,6 +865,12 @@ where
 {
     match key {
         "orderbook_orders" => ReadState::Orders(inner.orders()),
+        "state_hash" | "state_digest" => ReadState::Text(
+            serde_json::to_string(&crate::store::backup::engine_state_digest(
+                &inner.to_content(),
+            ))
+            .unwrap_or_default(),
+        ),
         "orderbook_stops" => ReadState::Orders(inner.orderbook.stops.values().copied().collect()),
         "orderbook_depth" => ReadState::Text(depth_json(inner, 10)),
         "orderbook_spread" => ReadState::Text(

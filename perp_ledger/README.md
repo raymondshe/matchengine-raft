@@ -192,7 +192,12 @@ next build priority.**
   last applied sequence travels as `min_seq` so a lagging follower cannot serve
   stale state. `tests/perp_ha.rs` kills the elected leader of a three-voter
   cluster and proves reads, writes, `ClaimOutbox` and `SubmitBatch` continue
-  through the new leader. `tests/perp_router_ha.rs` extends the same recovery to
+  through the new leader; it also starts one voter, adds two learners through the
+  admin RPCs, changes the voter set and kills the resulting leader. The OrbStack
+  lab runs three perp-ledger voters with `walSync: true`; scale an existing cell
+  with `perp-cli add-learner`/`change-membership`, and delete a voter gracefully
+  (a force delete on the same local-path PVC can start the replacement before the
+  PID-1 process exits and corrupt the WAL). `tests/perp_router_ha.rs` extends the same recovery to
   the D21 router: a two-cell cross-cell fill still applies both clearing postings
   after one cell's cached leader is killed, and a second fill continues through
   the new leader.
@@ -291,7 +296,7 @@ Funding producer and liquidation proposer:
 ```sh
 cargo run --bin perp-funding -- \
   --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
-  --instrument 1 --interval-ms 60000 --settle-on-start --rate 0.01
+  --instrument 1 --interval-ms 60000 --chunk 10000 --settle-on-start --rate 0.01
 
 cargo run --bin perp-liquidator -- \
   --ledger-addr 127.0.0.1:7200 --mark-addr 127.0.0.1:7300 \
@@ -303,12 +308,16 @@ cargo run --bin perp-liquidator -- \
 `--budget` caps new decisions per instrument per scan; `--cell-budget` caps the whole scan across
 instruments and `--notional-budget` caps the quote notional of accepted decisions per scan. The
 notional budget is charged only when a decision is submitted (or counted in `--dry-run`), so a
-rejected/illiquid candidate does not consume it.
+rejected/illiquid candidate does not consume it. Up to 128 decisions are collected into one
+`PerpCommand::Batch` entry per submission; each decision's notional is reserved before the write
+and refunded if the ledger rejects it. `perp-funding` settles 10,000 positions per
+`SettleFundingChunk` by default.
 
 `perp-cli` now exposes `funding`, `funding-settle`, `liquidations`,
 `liquidate` (with `--auction`), `risk-orders`, `backstop`, `insurance`,
-`fund-insurance`, `target-status`, `open-target` and `order-by-sequence` for
-admin/read/demo use. `open-target` clears a replicated
+`fund-insurance`, `target-status`, `open-target`, `order-by-sequence`, `order`,
+`pending-outbox`, `cancel`, `add-learner`, `change-membership`, `transfer-leader`
+and `cluster` for admin/read/demo use. `open-target` clears a replicated
 close-only gate after the ingestor has been fixed/restarted.
 
 Dispatcher (sole engine writer) and ingestor (ordered fills → positions):
@@ -346,6 +355,8 @@ Index/mark service and live trigger worker:
 ```sh
 # Live multi-venue source; publish the latest view to NATS and :7300,
 # checkpoint every minute, trigger mark-based TP/SL conditionals once per second.
+# Publishing, trigger/checkpoint and the --risk-ms snapshot run as separate tasks;
+# one trigger pass batches up to 128 decisions and pages up to eight triggerable pages.
 cargo run --bin perp-mark -- \
   --ledger-addr 127.0.0.1:7200 --instrument 1 --listen 0.0.0.0:7300 \
   --nats-url nats://127.0.0.1:4222 --nats-subject-prefix md.eu-1.perp \

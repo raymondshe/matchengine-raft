@@ -1,5 +1,6 @@
 //! Persistent Raft storage: segmented WAL for the log, snapshots for the state machine.
 
+pub mod backup;
 pub mod config;
 pub mod log_store;
 pub mod state_machine;

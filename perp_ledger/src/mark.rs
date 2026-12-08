@@ -19,11 +19,15 @@
 //! references. Staleness/source quorum/divergence make the view unhealthy;
 //! consumers must refuse risk-increasing orders and triggers in that state.
 
+use std::collections::HashMap;
+
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::fixed::SCALE;
 
 use crate::client::ClientError;
 use crate::client::PerpLedgerClient;
+use crate::submit::MAX_BATCH_COMMANDS;
+use crate::types::PerpCommand;
 use crate::types::PerpOutcome;
 use crate::types::TriggerKind;
 use serde::Deserialize;
@@ -395,6 +399,11 @@ pub fn trigger_decision_id(
     .max(1)
 }
 
+/// Maximum `triggerable` pages one mark pass drains. Each page is capped by
+/// the caller's `--trigger-limit`; the pass stops earlier when a page makes no
+/// progress or is short.
+const MAX_TRIGGER_PAGES: usize = 8;
+
 /// Run one mark-trigger pass over the conditional index.
 ///
 /// The caller owns freshness/source-health policy; this helper only refuses a
@@ -411,64 +420,102 @@ pub async fn trigger_once(
     if !mark.healthy || mark.mark <= Fixed::ZERO {
         return Ok(0);
     }
-    let conditionals = client.triggerable(instrument, mark.mark, limit).await?;
-    let mut triggered = 0;
-    for conditional in conditionals {
-        if conditional.state != "pending" || conditional.trigger_source != "mark" {
-            continue;
+    let mut triggered = 0usize;
+    let mut positions: HashMap<u64, u64> = HashMap::new();
+    // A 256-conditional burst is two 128-command batches. The page loop lets a
+    // larger `--trigger-limit` drain without one RPC per conditional.
+    for _ in 0..MAX_TRIGGER_PAGES {
+        let conditionals = client.triggerable(instrument, mark.mark, limit).await?;
+        if conditionals.is_empty() {
+            break;
         }
-        let Ok(order_id) = conditional.id.parse::<u128>() else {
-            tracing::warn!(
-                conditional = %conditional.id,
-                "mark trigger skipped malformed conditional id"
-            );
-            continue;
-        };
-        let trigger_kind = match conditional.trigger_kind.as_str() {
-            "take_profit" => TriggerKind::TakeProfit,
-            "stop_loss" => TriggerKind::StopLoss,
-            other => {
-                tracing::warn!(
-                    conditional = %conditional.id,
-                    trigger_kind = other,
-                    "mark trigger skipped unsupported trigger kind"
-                );
+        let page_len = conditionals.len();
+        let mut commands = Vec::with_capacity(page_len);
+        for conditional in conditionals {
+            if conditional.state != "pending" || conditional.trigger_source != "mark" {
                 continue;
             }
-        };
-        let position_seq = client
-            .position(conditional.user, instrument)
-            .await?
-            .map_or(0, |view| view.position.updated_seq);
-        let decision_id = trigger_decision_id(instrument, order_id, trigger_kind, mark.epoch);
-        let response = client
-            .trigger_conditional(
+            let Ok(order_id) = conditional.id.parse::<u128>() else {
+                tracing::warn!(
+                    conditional = %conditional.id,
+                    "mark trigger skipped malformed conditional id"
+                );
+                continue;
+            };
+            let trigger_kind = match conditional.trigger_kind.as_str() {
+                "take_profit" => TriggerKind::TakeProfit,
+                "stop_loss" => TriggerKind::StopLoss,
+                other => {
+                    tracing::warn!(
+                        conditional = %conditional.id,
+                        trigger_kind = other,
+                        "mark trigger skipped unsupported trigger kind"
+                    );
+                    continue;
+                }
+            };
+            let position_seq = if let Some(seq) = positions.get(&conditional.user) {
+                *seq
+            } else {
+                let seq = client
+                    .position(conditional.user, instrument)
+                    .await?
+                    .map_or(0, |view| view.position.updated_seq);
+                positions.insert(conditional.user, seq);
+                seq
+            };
+            let decision_id = trigger_decision_id(instrument, order_id, trigger_kind, mark.epoch);
+            commands.push(PerpCommand::TriggerPerpConditional {
                 decision_id,
                 order_id,
                 trigger_kind,
                 position_seq,
-                mark.epoch,
-                mark.mark,
-                "mark_trigger",
-                "perp-mark",
-            )
-            .await?;
-        match response.outcome {
-            PerpOutcome::Triggered { .. } => triggered += 1,
-            PerpOutcome::Rejected { code } => {
-                tracing::debug!(
-                    conditional = order_id,
-                    code = code.as_str(),
-                    "mark trigger deferred"
-                );
-            }
-            other => {
+                mark_epoch: mark.epoch,
+                mark: mark.mark,
+                reason: "mark_trigger".to_string(),
+                evidence: "perp-mark".to_string(),
+            });
+        }
+        if commands.is_empty() {
+            break;
+        }
+        let before = triggered;
+        for chunk in commands.chunks(MAX_BATCH_COMMANDS) {
+            let responses = client.submit_batch(chunk).await?;
+            if responses.len() != chunk.len() {
                 tracing::warn!(
-                    conditional = order_id,
-                    ?other,
-                    "unexpected mark trigger response"
+                    expected = chunk.len(),
+                    actual = responses.len(),
+                    "mark trigger batch response mismatch"
                 );
+                continue;
             }
+            for (command, response) in chunk.iter().zip(responses) {
+                let order_id = match command {
+                    PerpCommand::TriggerPerpConditional { order_id, .. } => *order_id,
+                    _ => continue,
+                };
+                match response.outcome {
+                    PerpOutcome::Triggered { .. } => triggered += 1,
+                    PerpOutcome::Rejected { code } => {
+                        tracing::debug!(
+                            conditional = order_id,
+                            code = code.as_str(),
+                            "mark trigger deferred"
+                        );
+                    }
+                    other => {
+                        tracing::warn!(
+                            conditional = order_id,
+                            ?other,
+                            "unexpected mark trigger response"
+                        );
+                    }
+                }
+            }
+        }
+        if triggered == before || page_len < limit {
+            break;
         }
     }
     Ok(triggered)

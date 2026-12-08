@@ -1802,9 +1802,10 @@ pub struct PerpLedgerServiceSpec {
     pub image: String,
     #[serde(default)]
     pub release: PerpLedgerRelease,
-    /// Voter count. One is the V1 default; 3 is reserved for a leader-aware
-    /// perp client (the current client does not follow ForwardToLeader).
-    /// Even voter counts are rejected.
+    /// Voter count: 1 for the V1 lab default, 3 for a leader-aware HA cell.
+    /// The client follows `ForwardToLeader`; changing this on an existing cell
+    /// still requires `AddLearner`/`ChangeMembership`. Even voter counts are
+    /// rejected.
     #[serde(default = "default_perp_ledger_replicas")]
     pub replicas: u16,
     #[serde(default = "default_ledger_storage")]

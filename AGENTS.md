@@ -197,6 +197,10 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   `<prefix>.mark.<instrument>` over Core NATS (`--nats-url` + `--nats-subject-prefix`) and
   `GET /v1/mark/{instrument}`, and can write the optional coarse `SetMarkCheckpoint` plus
   mark-trigger decisions (`--trigger`); `--probe` prints one normalized sample without a ledger.
+  The 1 s publisher runs separately from the trigger/checkpoint worker and the `--risk-ms`
+  snapshot task, so a slow ledger RPC or a conditional burst cannot delay the next published mark.
+  A trigger pass batches up to 128 `TriggerPerpConditional` commands per ledger entry, reuses one
+  position read per user and pages the triggerable sweep (up to eight pages per pass).
   The OrbStack perp manifest runs live Binance+Gate and reaches Binance through the QuickQ
   host-proxy relay at `host.docker.internal:11003`.
   The published view also carries additive `openInterest`, `insuranceBalance` and `fundingEpoch`
@@ -215,10 +219,13 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   acceptance mapping. The #46f workflow is also landed: `perp-funding` computes
   `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative price-weighted index
   and drives `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep` (resume from
-  `last_chunk+1`; a margin-capped payer shortfall is covered at End); `perp-liquidator` pages
+  `last_chunk+1`; a margin-capped payer shortfall is covered at End); the funding worker defaults
+  to a 10k-position chunk (1M positions = 100 entries per epoch). `perp-liquidator` pages
   `GetLiquidatable`, sizes a partial-first close and submits `StartLiquidationAuction` with a
   deterministic `decision_id`/`mark_epoch`/`position_seq`, under per-instrument (`--budget`),
-  per-cell (`--cell-budget`) and quote-notional (`--notional-budget`) caps. The ledger validates the decision,
+  per-cell (`--cell-budget`) and quote-notional (`--notional-budget`) caps. It coalesces up to 128
+  decisions into one `PerpCommand::Batch` entry, reserving each decision's notional before the
+  write and refunding it when the ledger rejects the decision, so the caps stay exact. The ledger validates the decision,
   caps the IOC to the position size minus the user's working reduce-only volume, computes the
   bankruptcy price and creates the order at the mark band edge plus its outbox record. The
   auction path also creates engine-order ADL counterparties at the bankruptcy price from a
@@ -227,7 +234,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   foregone profit absorbs the deficit, so a matched auction settles at current equity without an
   insurance draw; `perp-liquidator` sweeps unfilled auction orders after `--risk-order-ttl-ms`
   (default 60 s) using the `risk_orders` read and `CancelPerpIntent`. `perp-cli` exposes
-  `liquidate --auction`, `risk-orders` and `backstop`. The simple `StartLiquidation` remains the
+  `liquidate --auction`, `risk-orders`, `backstop`, `pending-outbox`, `order`, `cancel`,
+  `add-learner`, `change-membership`, `transfer-leader` and `cluster`. The simple `StartLiquidation` remains the
   compatibility/test path. A fill still settles at the position's current equity (the decision
   bankruptcy adjusted for any funding or margin change before the fill); an unfilled auction falls
   back to the grouped insurance pool → ADL margin clawback (users without an active ADL order) →
@@ -240,7 +248,12 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   kills the elected leader of a three-voter cluster and proves reads, writes, `ClaimOutbox` and
   `SubmitBatch` continue through the new leader; `tests/perp_router_ha.rs` kills a three-voter
   taker cell's leader after a cross-cell bind and proves the D21 router applies both clearing
-  postings and a second fill through the new leader. The BFF and dispatcher/ingestor remain
+  postings and a second fill through the new leader. The OrbStack lab now runs three perp-ledger
+  voters with `walSync: true` (plus the three-voter engine shard); `perp-cli add-learner`,
+  `change-membership`, `transfer-leader` and `cluster` operate the membership, and a graceful
+  leader delete elects a new leader and the replacement rejoins. Use a graceful delete for a perp
+  voter: a force delete on the same local-path PVC can start the replacement before the PID-1
+  process exits, and two writers corrupt the WAL. The BFF and dispatcher/ingestor remain
   the sole write path. The demo starts both workers and the smoke settles a funding epoch;
   `liquidation_pipeline_closes_at_the_bankruptcy_waterfall` and
   `liquidation_auction_pairs_engine_adl_before_the_book` cover the fallback and the engine ADL
@@ -251,7 +264,10 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   replicated per-outbox leases (`ClaimOutbox`), groups
   a page by engine target, coalesces each target into one engine `Batch` and one ledger `Batch`,
   records its owner `cell` on every bind, and renews/reclaims leases; an accepted amend is confirmed
-  by the ingestor's replicated `Amended` event, so a preceding fill keeps old terms.
+  by the ingestor's replicated `Amended` event, so a preceding fill keeps old terms. A full fill
+  retires any pending cancel/amend outbox record, a terminal cancel is idempotent, and a cancel the
+  engine reports as `Rejected(OrderNotFound)` is settled as terminal so the dispatcher cannot spin
+  on a stale record.
   `PerpIngestorSet` (repeated `--ingest target=addr=engine_id=instrument`) polls many targets in
   one process; repeated `--cell id=ledger_addr` runs the D21 sequence→cell router, which consumes
   each engine stream once, keeps same-cell fills atomic (`ApplyPerpEvents`) and splits cross-cell
@@ -262,7 +278,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   on `127.0.0.1:27700`, the funding/liquidator workers run alongside it and the target carries
   `perpMarkAddr`; `MVP_SMOKE=1`
   runs the full spot→bridge→order→position→withdraw flow and exits. `perp-cli` configures
-  the demo instrument and reads accounts/positions. See `docs/PERPETUAL_MVP.md`.
+  the demo instrument, reads accounts/positions and administers the Raft membership
+  (`add-learner`/`change-membership`/`transfer-leader`). See `docs/PERPETUAL_MVP.md`.
   `scripts/demo-local-mvp.sh` is the no-Kubernetes single-node spot+perp stack: one spot
   symbol and one perp symbol, single-voter ledgers and engines, optional market data and
   terminal; `--smoke` runs `scripts/local-stack-smoke.py`. Ports and the walkthrough are in
@@ -404,6 +421,25 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
 - Each peer gets three explicit gRPC channels: replication, heartbeat and snapshot. `GrpcNetworkFactory` overrides `new_heartbeat_client`/`new_snapshot_client` and each `GrpcNetwork` owns its own lazy channel with a role-specific profile, so a snapshot cannot head-of-line-block a vote. Heartbeat uses 256 KiB stream / 1 MiB connection windows; replication uses 1 MiB / 4 MiB; snapshot uses 1 MiB / 4 MiB with 5 s connect and 10 s / 5 s keepalive.
 - The gRPC server uses 1 MiB HTTP/2 stream windows, 4 MiB connection windows and 5 s / 3 s keepalive; `full_snapshot` uses OpenRaft's configured chunk size rather than a fixed constant.
 - The async WAL prototype (`async-wal` feature) writes the batch and updates the visible log, defers `sync_data` to a Tokio worker and fires `IOFlushed` only after the fsync. Pending entries are served from an in-memory cache; `truncate_after`/`purge` flush pending appends first. It is off by default, requires `--async-wal` plus `RAFT_WAL_FSYNC_MS=0`, and is covered by `test_storage::async_wal_defers_io_flushed_and_recovers_a_lost_tail` and `test_async_wal`.
+- **Backup/verify/restore drill (#45d).** The engine, spot ledger and perp ledger share one
+  node-data contract: `<data-dir>/<prefix>-<id>/{log,snapshot}` plus a canonical logical
+  `StateDigest` JSON `{hash,seq,counts}`. `match_engine::store::backup` (bin
+  `raft-backup create|verify|restore`) captures a stopped node into a SHA-256-checksummed bundle
+  (`backup.json`, `SHA256SUMS`, `data/`), requires `SHA256SUMS` to cover exactly the manifest and
+  data tree, rejects unlisted/extra files, and restores only into a missing/empty scratch
+  directory. Digests: engine `POST /read` body `"state_hash"` (Blake3 over postcard
+  `StateMachineData`), spot `ledger-cli state-digest` (gRPC `GetStateDigest`;
+  `LedgerClient::state_digest`), perp `perp-cli state-digest` (JSON read `state_hash`). Drill
+  tests stop a populated node, back it up, restore into a scratch root and boot a new node:
+  `backup_and_restore_preserve_the_engine_state_digest`,
+  `..._the_ledger_state_digest` and `..._the_perp_state_digest` assert full digest equality
+  (accounts/orders/outbox/cursors included). The control-plane `backup` accepts
+  `--kind shard|ledger|perp-ledger`, selects PVCs by `matching.io/shard` or
+  `app.kubernetes.io/name=match-ledger|match-perp-ledger` +
+  `app.kubernetes.io/instance=<name>`, records `--state-digest @source.json`, and
+  `backup-verify --state-digest @restored.json` compares after a scratch boot; the shard bundle
+  and signed-drill format stay compatible. The lab's `local-path` has no CSI snapshot driver, so
+  the executable evidence is the file-level drill. See `docs/RAFT_BACKUP_RESTORE.md`.
 - Storage uses a hand-written segmented WAL in `src/store/log_store.rs`: `log/NNNNNNNNNN.wal` with an 8-byte `MRFT`+version header, `[len u32 LE][crc32 u32 LE][postcard payload]` records, byte-bounded `write_all` chunks per openraft append batch (one disk lock and one fsync) plus a configurable fsync policy, `pread` reads, and blocking IO on `spawn_blocking`. Recovery walks segments, rejects index gaps and truncates a torn tail. Vote + `last_purged` live in an atomically rewritten `log/state`; `committed` is a WAL record that becomes durable with the next append (no second fsync). `RAFT_WAL_FSYNC_MS` selects the WAL fsync mode: unset = no fsync (default), `0` = every append, `N > 0` = periodic every N ms. `StorageConfig::wal_fsync` / `with_wal_fsync(...)` carries the same setting for library callers; `StorageConfig::max_wal_append_bytes` / `with_max_wal_append_bytes(...)` and `--max-wal-append-bytes` carry the byte cap; `StorageConfig::min_voters` / `with_min_voters(...)` carries the voter floor (default 1 for library callers). Non-every-append modes are not fully durable and use best-effort WAL truncation (first corrupt segment/record/index gap, later segments deleted) so Raft can catch up from peers. See `docs/STORAGE.md` for the recovery contract.
 - Default snapshots are `LogsSinceLast(100_000)` plus a 30-minute timer; `StorageConfig::snapshot_interval` / `--snapshot-interval-ms` tunes it and `0` disables only the timer. `default_raft_config` sets `replication_lag_threshold = 150_000` (above the snapshot policy) and `heartbeat_min_interval = Some(500)` to suppress redundant heartbeats under sustained replication.
 - Storage hot paths: WAL append uses a borrowed encoder, splits writes at `max_wal_append_bytes` under one disk lock/fsync, recovery scans segments sequentially, contiguous reads share one `pread`, snapshot encode/write happens outside the state-machine lock, and snapshot bodies stream through an incremental CRC writer. `docs/PERFORMANCE.md` records the baseline.

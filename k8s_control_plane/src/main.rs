@@ -99,9 +99,16 @@ enum Command {
         )]
         namespace: String,
     },
-    /// Create a volume-snapshot + CRD/etcd backup bundle for one shard.
+    /// Create a volume-snapshot + CRD/etcd backup bundle for one Raft target.
     Backup {
+        /// Shard, ledger service or perp ledger service name.
         shard: String,
+        /// Target kind: `shard` (default), `ledger` or `perp-ledger`.
+        #[arg(long, value_parser = ["shard", "ledger", "perp-ledger"], default_value = "shard")]
+        kind: String,
+        /// Canonical state digest JSON captured before the snapshot, or `@path`.
+        #[arg(long)]
+        state_digest: Option<String>,
         /// Bundle id and manifest id. Defaults to <shard>-<unix-seconds>.
         #[arg(long)]
         id: Option<String>,
@@ -143,6 +150,9 @@ enum Command {
     BackupVerify {
         #[arg(long)]
         input: PathBuf,
+        /// Restored state digest JSON (or `@path`) to compare with the bundle.
+        #[arg(long)]
+        state_digest: Option<String>,
     },
     /// Check the newest uploaded bundle and signed restore drill for freshness.
     BackupStatus {
@@ -403,6 +413,8 @@ async fn main() -> Result<()> {
         }
         Command::Backup {
             shard,
+            kind,
+            state_digest,
             id,
             out,
             mode,
@@ -427,11 +439,18 @@ async fn main() -> Result<()> {
                 .await
                 .map_err(|error| anyhow::anyhow!("open CRD catalog: {error}"))?;
             let catalog = store.snapshot();
-            let shard_spec = catalog
+            let target_kind = match kind.as_str() {
+                "ledger" => backup::BackupTargetKind::Ledger,
+                "perp-ledger" => backup::BackupTargetKind::PerpLedger,
+                _ => backup::BackupTargetKind::Shard,
+            };
+            backup::validate_backup_target(&catalog, target_kind, &shard)?;
+            let configured_destination = catalog
                 .shards
                 .get(&shard)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("unknown shard {shard}"))?;
+                .and_then(|shard| shard.spec.backup.as_ref())
+                .map(|backup| backup.destination.clone())
+                .unwrap_or_default();
             let id = id.unwrap_or_else(|| {
                 format!(
                     "{shard}-{}",
@@ -451,6 +470,7 @@ async fn main() -> Result<()> {
             let snapshot_options = backup::SnapshotOptions {
                 namespace: namespace.clone(),
                 shard: shard.clone(),
+                target: target_kind,
                 backup_id: id.clone(),
                 mode,
                 volume_group_snapshot_class: volume_group_snapshot_class.clone(),
@@ -459,15 +479,21 @@ async fn main() -> Result<()> {
                 verify_image,
                 timeout: Duration::from_secs(timeout_secs),
             };
-            let mut manifest = backup::BackupManifest::new(
+            let mut manifest = backup::BackupManifest::new_for_target(
                 id.clone(),
                 &namespace,
-                &shard_spec,
+                target_kind,
+                &shard,
                 mode,
                 &catalog,
+                &configured_destination,
                 &volume_group_snapshot_class,
                 &volume_snapshot_class,
             );
+            manifest.state = state_digest
+                .as_deref()
+                .map(parse_backup_state_digest)
+                .transpose()?;
             if !crd_only {
                 let snapshots =
                     backup::create_volume_snapshots(&client, &catalog, &snapshot_options).await?;
@@ -488,7 +514,10 @@ async fn main() -> Result<()> {
                 + manifest.counts.deployments
                 + manifest.counts.routes
                 + manifest.counts.market_data_services
-                + manifest.counts.order_systems;
+                + manifest.counts.order_systems
+                + manifest.counts.trading_terminals
+                + manifest.counts.ledger_services
+                + manifest.counts.perp_ledger_services;
             println!(
                 "backup {id}: {} volume(s), {objects} objects, checksums {}",
                 manifest.volumes.len(),
@@ -503,15 +532,27 @@ async fn main() -> Result<()> {
             println!("bundle: {}", out.display());
             Ok(())
         }
-        Command::BackupVerify { input } => {
+        Command::BackupVerify {
+            input,
+            state_digest,
+        } => {
             let bundle = backup::verify_bundle(&input)?;
+            if let Some(value) = state_digest.as_deref() {
+                let restored = parse_backup_state_digest(value)?;
+                backup::compare_state_digest(bundle.manifest.state.as_ref(), &restored)?;
+                println!("state digest matches {}", restored.hash);
+            }
             println!(
-                "verified backup {}: shard {}, {} volume(s), catalog {}",
+                "verified backup {}: {} {}, {} volume(s), catalog {}",
                 bundle.manifest.id,
+                bundle.manifest.target_kind.as_str(),
                 bundle.manifest.shard,
                 bundle.manifest.volumes.len(),
                 bundle.manifest.catalog.sha256
             );
+            if let Some(state) = &bundle.manifest.state {
+                println!("recorded state hash {} seq {}", state.hash, state.seq);
+            }
             Ok(())
         }
         Command::BackupStatus {
@@ -969,6 +1010,16 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
+/// Parse a service state digest from inline JSON or an `@path` file.
+fn parse_backup_state_digest(value: &str) -> Result<backup::BackupStateDigest> {
+    let text = if let Some(path) = value.strip_prefix('@') {
+        fs::read_to_string(path).with_context(|| format!("read state digest {path}"))?
+    } else {
+        value.to_string()
+    };
+    serde_json::from_str(&text).context("parse state digest JSON")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,6 +1056,62 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn backup_cli_accepts_ledger_target_and_state_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "matchengine-state-digest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("digest.json");
+        std::fs::write(&path, r#"{"hash":"abc","seq":7,"counts":{"orders":2}}"#).unwrap();
+        let reference = format!("@{}", path.display());
+        let cli = Cli::try_parse_from([
+            "k8s-control-plane",
+            "backup",
+            "ledger-ha",
+            "--kind",
+            "ledger",
+            "--state-digest",
+            &reference,
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Backup {
+                shard,
+                kind,
+                state_digest,
+                ..
+            } => {
+                assert_eq!(shard, "ledger-ha");
+                assert_eq!(kind, "ledger");
+                let digest = parse_backup_state_digest(state_digest.as_deref().unwrap()).unwrap();
+                assert_eq!(digest.hash, "abc");
+                assert_eq!(digest.seq, 7);
+                assert_eq!(digest.counts["orders"], 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        Cli::try_parse_from([
+            "k8s-control-plane",
+            "backup",
+            "perp-btcusdt",
+            "--kind",
+            "perp-ledger",
+        ])
+        .unwrap();
+        assert!(
+            Cli::try_parse_from(["k8s-control-plane", "backup", "x", "--kind", "database"])
+                .is_err()
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

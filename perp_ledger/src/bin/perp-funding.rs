@@ -51,7 +51,7 @@ struct Opt {
     #[arg(long, default_value_t = 0)]
     interval_ms: u64,
     /// Positions settled per `SettleFundingChunk`.
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = 10_000)]
     chunk: u32,
     /// Worker tick.
     #[arg(long, default_value_t = 250)]

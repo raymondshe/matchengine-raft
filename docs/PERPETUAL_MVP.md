@@ -108,14 +108,24 @@ The OrbStack integration test seeds two spot users, then runs the real BFF:
 
 ```sh
 kubectl apply -f k8s_control_plane/deploy/perp-btcusdt.yaml
-USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
+USER_A=103 USER_B=104 SEED=1 PRICE=47000 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
 ```
+
+`PRICE` must stay inside the instrument's mark band (the live BTC mark is around 47k, so the old
+hardcoded 60k is outside the 5% band); `RUN_ID` namespaces the smoke's client keys.
 
 The smoke output is
 `K8s perp smoke OK: limit+market+reduce-only close; deposit/withdraw complete (flat)`.
-The lab runs one perp-ledger voter. The perp client does not yet follow
-`ForwardToLeader`, so a multi-voter perp cell needs a leader-aware client; the
-CRD emits a warning for `replicas > 1` until that follow-up lands.
+The lab runs three perp-ledger voters with `walSync: true`. A fresh three-voter
+cell initializes directly; an existing cell scales through
+`perp-cli add-learner` / `change-membership` (the CRD warns that the operator
+does not perform the membership change itself). The client follows
+`ForwardToLeader`; the live cell survived a graceful leader delete, and the
+three-voter `perp_ha` test also covers a hard leader kill.
+The live cell was recovered from the v13 crash-loop on `arm64-v20`; a full fill retires a pending
+cancel/amend outbox record, a terminal cancel is idempotent, and the dispatcher treats an engine
+`Rejected(OrderNotFound)` cancel as terminal. The recovery found a stale cancel with ~52M attempts
+and cleared it with `perp-cli cancel`.
 
 The namespace-scoped lab endpoints are:
 
@@ -243,9 +253,9 @@ Without the browser:
   [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md).
 - Wallet and position views in the order desk; `/demo/api/assets`,
   `/demo/api/wallet/transfers` and `/demo/api/perp/positions` for clients.
-- One engine voter and one perp-ledger voter in the lab; the perp ledger has a
-  three-voter leader-kill test, and `PerpLedgerClient` follows the new leader
-  (redirect cache, member fallback and a `min_seq` read barrier). The Kubernetes
+- The engine shard and perp ledger each run three voters in the lab; the perp ledger has a
+  three-voter leader-kill test and a live graceful leader kill, and `PerpLedgerClient` follows the
+  new leader (redirect cache, member fallback and a `min_seq` read barrier). The Kubernetes
   `PerpLedgerService` CRD is implemented. The index/mark service supports live
   Binance/OKX/Bybit fetching, a normalized file and a deterministic mock; the
   lab deployment uses the mock so demo orders stay in band. External-oracle
@@ -254,8 +264,9 @@ Without the browser:
   bankruptcy-price backstop auction, the 100k drill and the latency SLO are
   wired and tested; cross-margin/portfolio shortfall and dynamic curves remain
   later policy slices. See
-  [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md). No TLS/auth. Multi-voter perp cells wait for a leader-aware client; those are V1
-  follow-up slices.
+  [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md). No TLS/auth.
+  Multi-voter perp cells use the leader-aware client; scaling an existing cell
+  still requires the perp admin RPCs.
 - The launcher uses `--wal-sync false` for the two demo ledgers so the local
   stack starts quickly; use the normal fsync configuration for durability or
   crash-recovery evidence. The bridge/recovery tests run with fsync enabled.

@@ -1312,6 +1312,11 @@ where
         }
     }
 
+    /// Canonical logical digest used by the backup/restore drill.
+    pub async fn state_digest(&self) -> crate::store::backup::StateDigest {
+        crate::store::backup::engine_state_digest(&self.to_content().await)
+    }
+
     pub async fn to_content(&self) -> StateMachineData {
         let inner = self.inner.lock().await;
         inner.to_content()

@@ -20,7 +20,9 @@ use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
 use crate::api::pb::AccountRequest;
+use crate::api::pb::AddLearnerRequest;
 use crate::api::pb::AwaitPendingRequest;
+use crate::api::pb::ChangeMembershipRequest;
 use crate::api::pb::CursorRequest;
 use crate::api::pb::OrderRequest;
 use crate::api::pb::OutboxRequest;
@@ -28,6 +30,7 @@ use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
 use crate::api::pb::SubmitBatchRequest;
 use crate::api::pb::SubmitRequest;
+use crate::api::pb::TransferLeaderRequest;
 use crate::api::pb::UserStateRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
@@ -373,6 +376,48 @@ impl PerpLedgerClient {
             .iter()
             .map(|bytes| decode_response(bytes).map_err(ClientError::Wire))
             .collect()
+    }
+
+    /// Add one Raft learner; the call is leader-routed like a write.
+    pub async fn add_learner(
+        &self,
+        id: u64,
+        addr: &str,
+        blocking: bool,
+    ) -> Result<(), ClientError> {
+        let request = AddLearnerRequest {
+            id,
+            addr: addr.to_string(),
+            blocking,
+        };
+        self.with_leader(|mut client| {
+            let request = request.clone();
+            async move { client.add_learner(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Replace the voter set. Learners must already be registered.
+    pub async fn change_membership(&self, voters: &[u64], retain: bool) -> Result<(), ClientError> {
+        let request = ChangeMembershipRequest {
+            voters: voters.to_vec(),
+            retain,
+        };
+        self.with_leader(|mut client| {
+            let request = request.clone();
+            async move { client.change_membership(request).await }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Ask the current leader to transfer leadership to `id`.
+    pub async fn transfer_leader(&self, id: u64) -> Result<(), ClientError> {
+        let request = TransferLeaderRequest { id };
+        self.with_leader(|mut client| async move { client.transfer_leader(request).await })
+            .await?;
+        Ok(())
     }
 
     pub async fn account(&self, user: UserId, asset: u32) -> Result<AccountView, ClientError> {

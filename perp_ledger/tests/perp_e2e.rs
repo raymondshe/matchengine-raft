@@ -56,7 +56,14 @@ fn unique_dir() -> PathBuf {
 }
 
 async fn open() -> Harness {
-    let dir = unique_dir();
+    open_dir(unique_dir(), true).await
+}
+
+async fn open_restored(dir: PathBuf) -> Harness {
+    open_dir(dir, false).await
+}
+
+async fn open_dir(dir: PathBuf, initialize: bool) -> Harness {
     std::fs::create_dir_all(&dir).unwrap();
     let log =
         PerpLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
@@ -72,9 +79,11 @@ async fn open() -> Harness {
     let raft = openraft::Raft::new(1, config, NoopNetworkFactory, log, state_machine.clone())
         .await
         .unwrap();
-    raft.initialize(BTreeMap::from([(1, BasicNode::new("perp-1"))]))
-        .await
-        .unwrap();
+    if initialize {
+        raft.initialize(BTreeMap::from([(1, BasicNode::new("perp-1"))]))
+            .await
+            .unwrap();
+    }
     for _ in 0..200 {
         if raft.metrics().borrow_watched().current_leader == Some(1) {
             break;
@@ -565,4 +574,79 @@ async fn idle_dispatcher_awaits_without_replicating_claims() {
 
     harness.api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_and_restore_preserve_the_perp_state_digest() {
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::ConfigureInstrument { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            PerpCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+            },
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(&mut client, place(10, 7, OrderSide::Buy, 12))
+            .await
+            .is_ok()
+    );
+    let before_value = read_json(&mut client, "state_hash").await;
+    let before: matchengine_raft::store::backup::StateDigest =
+        serde_json::from_value(before_value.clone()).unwrap();
+    let Harness {
+        dir,
+        raft,
+        state_machine,
+        api,
+    } = harness;
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    drop(state_machine);
+
+    let bundle = unique_dir();
+    let restored_dir = unique_dir();
+    let manifest = matchengine_raft::store::backup::create_data_backup(
+        "perp-ledger",
+        &dir,
+        &bundle,
+        Some(before.clone()),
+    )
+    .unwrap();
+    assert_eq!(manifest.state.as_ref(), Some(&before));
+    matchengine_raft::store::backup::verify_data_backup(&bundle).unwrap();
+    matchengine_raft::store::backup::restore_data_backup(&bundle, &restored_dir).unwrap();
+
+    let restored = open_restored(restored_dir.clone()).await;
+    let mut restored_client = LedgerApiClient::connect(format!("http://{}", restored.api.addr))
+        .await
+        .unwrap();
+    let after_value = read_json(&mut restored_client, "state_hash").await;
+    let after: matchengine_raft::store::backup::StateDigest =
+        serde_json::from_value(after_value).unwrap();
+    assert_eq!(after, before, "restored perp state digest differs");
+    restored.api.shutdown().await;
+    restored.raft.shutdown().await.unwrap();
+    drop(restored.state_machine);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bundle);
+    let _ = std::fs::remove_dir_all(&restored_dir);
 }

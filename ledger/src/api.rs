@@ -67,6 +67,8 @@ use pb::OutboxClaimRequest;
 use pb::OutboxRequest;
 use pb::OutboxResponse;
 use pb::SequenceRequest;
+use pb::StateDigestRequest;
+use pb::StateDigestResponse;
 use pb::SubmitBatchRequest;
 use pb::SubmitBatchResponse;
 use pb::SubmitRequest;
@@ -382,6 +384,21 @@ impl LedgerApi for LedgerApiService {
         let mut buffer = Vec::with_capacity(32);
         encode_value(&cursor, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(CursorResponse { payload: buffer }))
+    }
+
+    async fn get_state_digest(
+        &self,
+        request: Request<StateDigestRequest>,
+    ) -> Result<Response<StateDigestResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let digest = self.state_machine.state_digest().await;
+        let mut buffer = Vec::with_capacity(256);
+        encode_value(&digest, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(StateDigestResponse { payload: buffer }))
     }
 
     async fn pending_outbox(

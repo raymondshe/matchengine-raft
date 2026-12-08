@@ -27,6 +27,10 @@ RUN cargo build --release --locked \
     --manifest-path perp_ledger/Cargo.toml \
     --bin perp-ledger --bin perp-dispatcher --bin perp-ingestor --bin perp-bridge --bin perp-cli --bin perp-mark --bin perp-funding --bin perp-liquidator
 
+RUN cargo build --release --locked \
+    --manifest-path match_engine/Cargo.toml \
+    --bin raft-backup
+
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
@@ -47,6 +51,7 @@ COPY --from=builder /src/perp_ledger/target/release/perp-cli /usr/local/bin/perp
 COPY --from=builder /src/perp_ledger/target/release/perp-mark /usr/local/bin/perp-mark
 COPY --from=builder /src/perp_ledger/target/release/perp-funding /usr/local/bin/perp-funding
 COPY --from=builder /src/perp_ledger/target/release/perp-liquidator /usr/local/bin/perp-liquidator
+COPY --from=builder /src/match_engine/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp
 USER 10001:10001

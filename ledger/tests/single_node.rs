@@ -16,6 +16,7 @@ use matchengine_ledger::LedgerRaft;
 use matchengine_ledger::LedgerStateMachine;
 use matchengine_ledger::Outcome;
 use matchengine_ledger::network::NoopNetworkFactory;
+use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
 use openraft::BasicNode;
@@ -1092,4 +1093,136 @@ async fn grpc_ingests_engine_events_and_restores_the_cursor() {
 
     recovered.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_and_restore_preserve_the_ledger_state_digest() {
+    let dir = unique_dir();
+    let harness = open(dir.clone()).await;
+    harness
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("ledger-1"))]))
+        .await
+        .unwrap();
+    wait_for_leader(&harness.raft).await;
+
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::Deposit {
+                user: 7,
+                asset: 2,
+                amount: Fixed::from_units(1_000),
+                external_ref: 1,
+            },
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::PlaceIntent {
+                order_id: 100,
+                client_key: 101,
+                user: 7,
+                target: 1,
+                side: matchengine_ledger::types::OrderSide::Buy,
+                base_asset: 1,
+                quote_asset: 2,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                hold_id: 110,
+                hold_asset: 2,
+                hold_amount: Fixed::from_units(100),
+                engine_order: engine_order(matchengine_ledger::types::OrderSide::Buy, 100, 1),
+            },
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::QuarantineOutbox {
+                order_id: 100,
+                kind: matchengine_ledger::types::OutboxKind::Submit,
+                reason: "backup drill".to_string(),
+            },
+        )
+        .await
+        .is_ok()
+    );
+    // Advance a replicated engine cursor with an unbound lifecycle event: it
+    // carries no postings but is part of the canonical state and must survive.
+    assert!(
+        write(
+            &harness.raft,
+            LedgerCommand::ApplyEngineEvents {
+                target: 1,
+                engine_id: 0,
+                events: vec![matchengine_ledger::types::EngineEvent {
+                    event_id: EventId {
+                        log_index: 9,
+                        ordinal: 0,
+                    },
+                    kind: matchengine_ledger::types::EngineEventKind::Rested,
+                    order_sequence: 999,
+                    counterparty_sequence: None,
+                    previous_sequence: None,
+                    side: matchengine_ledger::types::OrderSide::Buy,
+                    price: Fixed::from_units(100),
+                    volume: Fixed::from_units(1),
+                    notional: Fixed::from_units(100),
+                    taker_fee: Fixed::ZERO,
+                    taker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+                    maker_fee: Fixed::ZERO,
+                    maker_fee_leg: matchengine_ledger::types::FeeLeg::Quote,
+                }],
+            },
+        )
+        .await
+        .is_ok()
+    );
+    let cursor = EventId {
+        log_index: 9,
+        ordinal: 0,
+    };
+    assert_eq!(
+        harness.state_machine.engine_cursor(1, 0).await,
+        Some(cursor),
+        "source cursor was not recorded"
+    );
+    let before = harness.state_machine.state_digest().await;
+    harness.raft.shutdown().await.unwrap();
+    drop(harness);
+
+    let bundle = unique_dir();
+    let restored_dir = unique_dir();
+    let manifest = matchengine_raft::store::backup::create_data_backup(
+        "ledger",
+        &dir,
+        &bundle,
+        Some(before.clone()),
+    )
+    .unwrap();
+    assert_eq!(manifest.state.as_ref(), Some(&before));
+    matchengine_raft::store::backup::verify_data_backup(&bundle).unwrap();
+    matchengine_raft::store::backup::restore_data_backup(&bundle, &restored_dir).unwrap();
+
+    let restored = open(restored_dir.clone()).await;
+    wait_for_leader(&restored.raft).await;
+    let after = restored.state_machine.state_digest().await;
+    assert_eq!(after, before, "restored ledger state digest differs");
+    assert_eq!(
+        restored.state_machine.engine_cursor(1, 0).await,
+        Some(cursor),
+        "restored cursor differs"
+    );
+    restored.raft.shutdown().await.unwrap();
+    drop(restored);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bundle);
+    let _ = std::fs::remove_dir_all(&restored_dir);
 }

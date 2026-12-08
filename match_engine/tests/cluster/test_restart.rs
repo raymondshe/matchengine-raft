@@ -863,3 +863,70 @@ fn event_cursor_reports_retention_gap_across_restart() {
         node.shutdown().await.unwrap();
     });
 }
+
+/// Backup/restore drill: capture a stopped node's `log/` and `snapshot/`
+/// directories into a checksummed bundle, restore them into a fresh storage
+/// root, boot a new node and compare the canonical state digest.
+#[test]
+fn backup_and_restore_preserve_the_engine_state_digest() {
+    C::run(async {
+        let addr = TestAddr::new(21208);
+        let source = TempDir::new("backup-source");
+        let restored_root = TempDir::new("backup-restored");
+        let bundle = TempDir::new("backup-bundle");
+        let bundle_path = bundle.0.join("raft-bundle");
+        let storage = StorageConfig::new(source.0.clone()).with_instance_prefix("backup-drill");
+        let restored_storage =
+            StorageConfig::new(restored_root.0.clone()).with_instance_prefix("backup-drill");
+        let config = test_config(SnapshotPolicy::LogsSinceLast(1_000_000));
+
+        let node = start(addr, &storage, config.clone()).await.unwrap();
+        let client = make_client(addr);
+        client.init().await.unwrap().unwrap();
+        wait_for_leader(&client).await.unwrap();
+        place_orders(&client).await.unwrap();
+        // Persist a snapshot so the bundle really carries `snapshot/current.snap`
+        // plus the WAL tail, not just a replayable log.
+        node.state_machine.persist_snapshot().await.unwrap();
+        let before: serde_json::Value =
+            serde_json::from_str(&client.read(&"state_hash".to_string()).await.unwrap()).unwrap();
+        node.shutdown().await.unwrap();
+
+        let manifest = matchengine_raft::store::backup::create_data_backup(
+            "engine",
+            &storage.node_dir(1),
+            &bundle_path,
+            Some(serde_json::from_value(before.clone()).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(manifest.service, "engine");
+        assert!(
+            manifest
+                .files
+                .iter()
+                .any(|file| file.path == "snapshot/current.snap"),
+            "bundle must contain the persisted snapshot"
+        );
+        matchengine_raft::store::backup::verify_data_backup(&bundle_path).unwrap();
+        matchengine_raft::store::backup::restore_data_backup(
+            &bundle_path,
+            &restored_storage.node_dir(1),
+        )
+        .unwrap();
+
+        let node = start(addr, &restored_storage, config).await.unwrap();
+        let client = make_client(addr);
+        wait_for_leader(&client).await.unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&client.read(&"state_hash".to_string()).await.unwrap()).unwrap();
+        assert_eq!(after, before, "restored engine state digest differs");
+        assert_eq!(
+            "3",
+            client
+                .read(&"orderbook_sequence".to_string())
+                .await
+                .unwrap()
+        );
+        node.shutdown().await.unwrap();
+    });
+}

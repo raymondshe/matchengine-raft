@@ -21,6 +21,7 @@ use matchengine_raft::network::grpc::app::decode_engine_write_result;
 use matchengine_raft::network::grpc::pb::WriteCommand;
 use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
 use matchengine_raft::network::raft_addr_from_http;
+use matchengine_raft::order_book::RejectReason;
 use matchengine_raft::store::MatchEngineRequest;
 use matchengine_raft::store::MatchEngineResponse;
 use tokio::time::sleep;
@@ -623,7 +624,13 @@ fn apply_response(
             }
         }
         OutboxKind::Cancel => {
-            if response.error.is_none() && !has_rejected(response) {
+            if (response.error.is_none() && !has_rejected(response))
+                || cancel_order_missing(response)
+            {
+                // A cancel that the engine no longer knows (typically
+                // `order_not_found` after a fill/cancel/expiry) is terminal:
+                // settle the ledger order and release its hold instead of
+                // re-claiming the outbox record forever.
                 commands.push(crate::types::PerpCommand::CancelPerpOrder {
                     order_id: item.intent.id,
                 });
@@ -738,6 +745,16 @@ fn has_rejected(response: &MatchEngineResponse) -> bool {
         .any(|event| event.kind == MatchEventKind::Rejected)
 }
 
+/// A cancel whose engine order no longer exists is already effectively
+/// cancelled. The engine publishes `Rejected(OrderNotFound)` instead of a
+/// `Cancelled` event, so the dispatcher must settle the ledger intent rather
+/// than retrying the same cancel forever.
+fn cancel_order_missing(response: &MatchEngineResponse) -> bool {
+    response.events.iter().any(|event| {
+        event.kind == MatchEventKind::Rejected && event.reason == Some(RejectReason::OrderNotFound)
+    })
+}
+
 fn place_rejected(response: &MatchEngineResponse) -> bool {
     response.sequence.is_some_and(|sequence| {
         response
@@ -767,4 +784,35 @@ fn terminal_without_fill(response: &MatchEngineResponse, sequence: u64) -> Optio
 /// One-line helper used by the binary for a target mapping.
 pub fn target_map(entries: &[(TargetId, EngineTarget)]) -> HashMap<TargetId, EngineTarget> {
     entries.iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_raft::match_result::MatchEvent;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::Order;
+    use matchengine_raft::order_book::OrderSide;
+
+    fn rejected(reason: RejectReason) -> MatchEngineResponse {
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.sequence = 7;
+        let event = MatchEvent::for_rejected(1, 0, &order, reason);
+        MatchEngineResponse::applied(7, &[event])
+    }
+
+    #[test]
+    fn cancel_order_not_found_settles_the_intent() {
+        assert!(cancel_order_missing(&rejected(RejectReason::OrderNotFound)));
+    }
+
+    #[test]
+    fn other_rejections_are_not_order_not_found() {
+        assert!(!cancel_order_missing(&rejected(RejectReason::InvalidOrder)));
+    }
 }

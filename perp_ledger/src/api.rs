@@ -368,7 +368,31 @@ impl LedgerApi for LedgerApiService {
         self.ensure_read_seq(request.min_seq).await?;
         let parts: Vec<&str> = request.key.split(':').collect();
         let value = match parts.as_slice() {
+            ["cluster"] => {
+                let metrics = self.raft.metrics().borrow_watched().clone();
+                let membership = metrics.membership_config.membership();
+                let voters: BTreeSet<_> = membership.voter_ids().collect();
+                let nodes: Vec<_> = membership
+                    .nodes()
+                    .map(|(id, node)| {
+                        serde_json::json!({
+                            "id": id,
+                            "addr": node.addr,
+                            "voter": voters.contains(id),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "node": metrics.id,
+                    "leader": metrics.current_leader,
+                    "voters": voters,
+                    "nodes": nodes,
+                })
+            }
             ["stats"] => serde_json::json!(self.state_machine.stats().await),
+            ["state_hash"] | ["state_digest"] => {
+                serde_json::json!(self.state_machine.state_digest().await)
+            }
             ["instrument", id] => {
                 let id = id
                     .parse::<u32>()

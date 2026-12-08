@@ -116,19 +116,28 @@ fn instrument(id: u32, target: u64, base: u32, quote: u32) -> InstrumentSpec {
     }
 }
 
-fn order(side: OrderSide, user: u64, price: i128, volume: i128) -> Order {
+fn order_fixed(side: OrderSide, user: u64, price: Fixed, volume: Fixed) -> Order {
     let mut order = Order::new(
         match side {
             OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
             OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
         },
-        Fixed::from_units(price),
-        Fixed::from_units(volume),
+        price,
+        volume,
         0,
     );
     order.symbol_id = 1;
     order.owner_id = Some(user);
     order
+}
+
+fn order(side: OrderSide, user: u64, price: i128, volume: i128) -> Order {
+    order_fixed(
+        side,
+        user,
+        Fixed::from_units(price),
+        Fixed::from_units(volume),
+    )
 }
 
 fn place(
@@ -480,6 +489,43 @@ async fn dispatcher_and_ingestor_turn_a_fill_into_positions() {
             .iter()
             .any(|order| order.price == Fixed::from_units(120)),
         "engine book did not contain the triggered take-profit: {orders:?}"
+    );
+
+    // A 256-conditional burst is drained in two 128-command ledger batches.
+    let qty = Fixed::from_units(1) / Fixed::from_units(1_000);
+    let mut burst = Vec::with_capacity(256);
+    for offset in 0..256u128 {
+        let order_id = 1_000 + offset;
+        burst.push(PerpCommand::PlacePerpConditional {
+            order_id,
+            client_key: order_id,
+            user: 7,
+            instrument: INSTRUMENT,
+            side: OrderSide::Sell,
+            price: Fixed::from_units(115),
+            volume: qty,
+            leverage: 10,
+            reduce_only: false,
+            trigger_kind: matchengine_perp_ledger::types::TriggerKind::TakeProfit,
+            trigger_price: Fixed::from_units(100),
+            trigger_source: matchengine_perp_ledger::types::TriggerSource::Mark,
+            engine_order: order_fixed(OrderSide::Sell, 7, Fixed::from_units(115), qty),
+        });
+    }
+    for chunk in burst.chunks(128) {
+        let responses = perp.submit_batch(chunk).await.unwrap();
+        assert!(
+            responses.iter().all(|response| response.is_ok()),
+            "conditional burst was rejected: {responses:?}"
+        );
+    }
+    let burst_triggered = trigger_once(&perp, INSTRUMENT, &view, 256).await.unwrap();
+    assert_eq!(burst_triggered, 256);
+    assert!(
+        perp.triggerable(INSTRUMENT, view.mark, 300)
+            .await
+            .unwrap()
+            .is_empty()
     );
 
     // Close-only gate: a new place is rejected while cancels continue.

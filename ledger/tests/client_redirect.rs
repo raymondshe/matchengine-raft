@@ -24,6 +24,8 @@ use matchengine_ledger::api::pb::OutboxClaimRequest;
 use matchengine_ledger::api::pb::OutboxRequest;
 use matchengine_ledger::api::pb::OutboxResponse;
 use matchengine_ledger::api::pb::SequenceRequest;
+use matchengine_ledger::api::pb::StateDigestRequest;
+use matchengine_ledger::api::pb::StateDigestResponse;
 use matchengine_ledger::api::pb::SubmitBatchRequest;
 use matchengine_ledger::api::pb::SubmitBatchResponse;
 use matchengine_ledger::api::pb::SubmitRequest;
@@ -86,6 +88,13 @@ impl LedgerApi for Follower {
         &self,
         _request: Request<AccountRequest>,
     ) -> Result<Response<AccountResponse>, Status> {
+        Err(self.redirect())
+    }
+
+    async fn get_state_digest(
+        &self,
+        _request: Request<StateDigestRequest>,
+    ) -> Result<Response<StateDigestResponse>, Status> {
         Err(self.redirect())
     }
 
@@ -236,6 +245,23 @@ impl LedgerApi for Leader {
         )
         .unwrap();
         Ok(Response::new(AccountResponse { payload }))
+    }
+
+    async fn get_state_digest(
+        &self,
+        _request: Request<StateDigestRequest>,
+    ) -> Result<Response<StateDigestResponse>, Status> {
+        let mut payload = Vec::new();
+        encode_value(
+            &matchengine_raft::store::backup::StateDigest {
+                hash: "test-digest".to_string(),
+                seq: 7,
+                counts: Default::default(),
+            },
+            &mut payload,
+        )
+        .unwrap();
+        Ok(Response::new(StateDigestResponse { payload }))
     }
 
     async fn get_order(

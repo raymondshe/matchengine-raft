@@ -77,6 +77,8 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         engine_id: u64,
     },
+    /// Print the canonical state hash and durable counts as JSON.
+    StateDigest,
     /// Compare one engine target's live orders/stops with the ledger's
     /// non-terminal intents and holds. Prints a deterministic JSON report and
     /// exits non-zero when the book is not clean.
@@ -283,6 +285,10 @@ async fn main() -> anyhow::Result<()> {
                 response.outcome
             );
             println!("target {target} is open at seq={}", response.seq);
+        }
+        Command::StateDigest => {
+            let digest = client.state_digest().await?;
+            println!("{}", serde_json::to_string_pretty(&digest)?);
         }
         Command::Cursor { target, engine_id } => {
             let cursor = client.cursor(target, engine_id).await?;

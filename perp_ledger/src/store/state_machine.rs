@@ -150,6 +150,38 @@ impl PerpStateMachine {
         self.state_watch.subscribe()
     }
 
+    /// Canonical logical state digest for backup/restore drills.
+    pub async fn state_digest(&self) -> matchengine_raft::store::backup::StateDigest {
+        let state = self.state().await;
+        let stats = state.stats();
+        let hash = blake3::Hash::from_bytes(state.state_hash())
+            .to_hex()
+            .to_string();
+        let counts = std::collections::BTreeMap::from([
+            ("accounts".to_string(), stats.accounts),
+            ("holds".to_string(), stats.holds),
+            ("instruments".to_string(), stats.instruments),
+            ("positions".to_string(), stats.positions),
+            ("orders".to_string(), stats.orders),
+            ("conditionalOrders".to_string(), stats.conditional_orders),
+            ("decisions".to_string(), stats.decisions),
+            ("bindings".to_string(), stats.bindings),
+            ("pendingOutbox".to_string(), stats.pending_outbox),
+            ("outboxLeases".to_string(), stats.outbox_leases),
+            ("fundingSweeps".to_string(), stats.funding_sweeps),
+            ("insurancePools".to_string(), stats.insurance_pools),
+            ("liquidations".to_string(), stats.liquidations),
+            ("bridgePending".to_string(), stats.bridge_pending),
+            ("bridgeComplete".to_string(), stats.bridge_complete),
+            ("bridgeFailed".to_string(), stats.bridge_failed),
+        ]);
+        matchengine_raft::store::backup::StateDigest {
+            hash,
+            seq: stats.seq,
+            counts,
+        }
+    }
+
     pub async fn stats(&self) -> PerpStats {
         self.inner.lock().await.state.stats()
     }

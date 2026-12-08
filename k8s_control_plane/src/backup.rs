@@ -55,7 +55,78 @@ pub const BACKUP_STATUS_NAMESPACE: &str = "match-control";
 
 const BACKUP_LABEL: &str = "matching.io/backup";
 const SHARD_LABEL: &str = "matching.io/shard";
+const APP_NAME_LABEL: &str = "app.kubernetes.io/name";
+const APP_INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
+const LEDGER_APP_NAME: &str = "match-ledger";
+const PERP_LEDGER_APP_NAME: &str = "match-perp-ledger";
 const DRILL_LABEL: &str = "matching.io/restore-drill";
+
+/// Which Raft service a backup targets. All three services share the same
+/// `log/` + `snapshot/` data layout, so the bundle format is identical; only
+/// the PVC selector and catalog validation differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackupTargetKind {
+    #[default]
+    Shard,
+    Ledger,
+    PerpLedger,
+}
+
+impl BackupTargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shard => "shard",
+            Self::Ledger => "ledger",
+            Self::PerpLedger => "perp-ledger",
+        }
+    }
+}
+
+/// PVC label selector for a target. Engine shards use `matching.io/shard`;
+/// ledger and perp-ledger StatefulSets use the standard app labels emitted by
+/// their renderers.
+pub fn target_label_selector(target: BackupTargetKind, name: &str) -> String {
+    match target {
+        BackupTargetKind::Shard => format!("{SHARD_LABEL}={name}"),
+        BackupTargetKind::Ledger => {
+            format!("{APP_NAME_LABEL}={LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
+        }
+        BackupTargetKind::PerpLedger => {
+            format!("{APP_NAME_LABEL}={PERP_LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
+        }
+    }
+}
+
+fn target_labels(target: BackupTargetKind, name: &str) -> BTreeMap<String, String> {
+    match target {
+        BackupTargetKind::Shard => BTreeMap::from([(SHARD_LABEL.to_string(), name.to_string())]),
+        BackupTargetKind::Ledger => BTreeMap::from([
+            (APP_NAME_LABEL.to_string(), LEDGER_APP_NAME.to_string()),
+            (APP_INSTANCE_LABEL.to_string(), name.to_string()),
+        ]),
+        BackupTargetKind::PerpLedger => BTreeMap::from([
+            (APP_NAME_LABEL.to_string(), PERP_LEDGER_APP_NAME.to_string()),
+            (APP_INSTANCE_LABEL.to_string(), name.to_string()),
+        ]),
+    }
+}
+
+/// Check that the selected target exists in the desired-state catalog.
+pub fn validate_backup_target(
+    catalog: &Catalog,
+    target: BackupTargetKind,
+    name: &str,
+) -> Result<()> {
+    let known = match target {
+        BackupTargetKind::Shard => catalog.shards.contains_key(name),
+        BackupTargetKind::Ledger => catalog.ledger_services.contains_key(name),
+        BackupTargetKind::PerpLedger => catalog.perp_ledger_services.contains_key(name),
+    };
+    known
+        .then_some(())
+        .with_context(|| format!("unknown {} {name}", target.as_str()))
+}
 
 /// One file recorded in a backup bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +170,10 @@ pub struct BackupCounts {
     pub order_systems: usize,
     #[serde(default)]
     pub trading_terminals: usize,
+    #[serde(default)]
+    pub ledger_services: usize,
+    #[serde(default)]
+    pub perp_ledger_services: usize,
 }
 
 impl BackupCounts {
@@ -112,6 +187,8 @@ impl BackupCounts {
             market_data_services: catalog.market_data_services.len(),
             order_systems: catalog.order_systems.len(),
             trading_terminals: catalog.trading_terminals.len(),
+            ledger_services: catalog.ledger_services.len(),
+            perp_ledger_services: catalog.perp_ledger_services.len(),
         }
     }
 }
@@ -148,7 +225,11 @@ pub struct BackupManifest {
     pub id: String,
     pub created_at: u64,
     pub namespace: String,
+    /// Target name: a shard, ledger service or perp ledger service. Kept as
+    /// `shard` so existing bundles and drills remain readable.
     pub shard: String,
+    #[serde(default)]
+    pub target_kind: BackupTargetKind,
     pub mode: BackupMode,
     #[serde(default)]
     pub quiesced: bool,
@@ -164,8 +245,59 @@ pub struct BackupManifest {
     pub catalog: BackupFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etcd: Option<BackupFile>,
+    /// Logical state digest captured from the source service before the
+    /// snapshot. The restore drill compares it with the restored service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<BackupStateDigest>,
     #[serde(default)]
     pub volumes: Vec<VolumeBackup>,
+}
+
+/// Service-supplied logical state digest recorded in the manifest.
+///
+/// This is the exact JSON emitted by the engine (`/read state_hash`), the spot
+/// ledger (`ledger-cli state-digest`) or the perp ledger
+/// (`perp-cli state-digest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStateDigest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service: String,
+    pub hash: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counts: BTreeMap<String, u64>,
+}
+
+/// Compare the digest recorded in a bundle with the restored service digest.
+pub fn compare_state_digest(
+    recorded: Option<&BackupStateDigest>,
+    restored: &BackupStateDigest,
+) -> Result<()> {
+    let recorded = recorded.context("bundle has no recorded state digest")?;
+    if recorded.hash != restored.hash {
+        bail!(
+            "state hash mismatch: bundle {} restored {}",
+            recorded.hash,
+            restored.hash
+        );
+    }
+    if recorded.seq != restored.seq {
+        bail!(
+            "state sequence mismatch: bundle {} restored {}",
+            recorded.seq,
+            restored.seq
+        );
+    }
+    if recorded.counts != restored.counts {
+        bail!(
+            "state counts mismatch: bundle {:?} restored {:?}",
+            recorded.counts,
+            restored.counts
+        );
+    }
+    Ok(())
 }
 
 impl BackupManifest {
@@ -178,23 +310,52 @@ impl BackupManifest {
         volume_group_snapshot_class: &str,
         volume_snapshot_class: &str,
     ) -> Self {
+        let destination = shard
+            .spec
+            .backup
+            .as_ref()
+            .map(|backup| backup.destination.clone())
+            .unwrap_or_default();
+        Self::new_for_target(
+            id,
+            namespace,
+            BackupTargetKind::Shard,
+            &shard.name,
+            mode,
+            catalog,
+            &destination,
+            volume_group_snapshot_class,
+            volume_snapshot_class,
+        )
+    }
+
+    /// Build a manifest for any Raft target. Ledger targets have no shard
+    /// backup schedule, so their configured destination is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_target(
+        id: String,
+        namespace: &str,
+        target_kind: BackupTargetKind,
+        target_name: &str,
+        mode: BackupMode,
+        catalog: &Catalog,
+        configured_destination: &str,
+        volume_group_snapshot_class: &str,
+        volume_snapshot_class: &str,
+    ) -> Self {
         Self {
             format: BACKUP_FORMAT.to_string(),
             id,
             created_at: now_epoch(),
             namespace: namespace.to_string(),
-            shard: shard.name.clone(),
+            shard: target_name.to_string(),
+            target_kind,
             mode,
             quiesced: false,
             volume_group_snapshot: String::new(),
             volume_group_snapshot_class: volume_group_snapshot_class.to_string(),
             volume_snapshot_class: volume_snapshot_class.to_string(),
-            configured_destination: shard
-                .spec
-                .backup
-                .as_ref()
-                .map(|backup| backup.destination.clone())
-                .unwrap_or_default(),
+            configured_destination: configured_destination.to_string(),
             counts: BackupCounts::of(catalog),
             catalog: BackupFile {
                 path: CATALOG_FILE.to_string(),
@@ -202,6 +363,7 @@ impl BackupManifest {
                 bytes: 0,
             },
             etcd: None,
+            state: None,
             volumes: Vec::new(),
         }
     }
@@ -252,7 +414,9 @@ pub struct SnapshotSet {
 
 pub struct SnapshotOptions {
     pub namespace: String,
+    /// Shard, ledger service or perp ledger service name.
     pub shard: String,
+    pub target: BackupTargetKind,
     pub backup_id: String,
     pub mode: BackupMode,
     pub volume_group_snapshot_class: String,
@@ -1471,9 +1635,7 @@ pub async fn create_volume_snapshots(
     catalog: &Catalog,
     options: &SnapshotOptions,
 ) -> Result<SnapshotSet> {
-    if !catalog.shards.contains_key(&options.shard) {
-        bail!("unknown shard {}", options.shard);
-    }
+    validate_backup_target(catalog, options.target, &options.shard)?;
     if options.mode == BackupMode::VolumeGroup
         && options.volume_group_snapshot_class.trim().is_empty()
     {
@@ -1483,14 +1645,10 @@ pub async fn create_volume_snapshots(
         bail!("logical backups are not implemented; use volume snapshots or an engine replay");
     }
 
-    let pvcs = list_shard_pvcs(client, &options.namespace, &options.shard).await?;
+    let selector = target_label_selector(options.target, &options.shard);
+    let pvcs = list_target_pvcs(client, &options.namespace, &selector).await?;
     if pvcs.is_empty() {
-        bail!(
-            "no PVCs with {}={} in namespace {}",
-            SHARD_LABEL,
-            options.shard,
-            options.namespace
-        );
+        bail!("no PVCs with {selector} in namespace {}", options.namespace);
     }
     let (volume_group_snapshot, mut volumes) = match options.mode {
         BackupMode::VolumeGroup => {
@@ -1531,15 +1689,14 @@ pub async fn create_volume_snapshots(
     })
 }
 
-async fn list_shard_pvcs(
+async fn list_target_pvcs(
     client: &Client,
     namespace: &str,
-    shard: &str,
+    selector: &str,
 ) -> Result<Vec<PersistentVolumeClaim>> {
     let api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
-    let selector = format!("{SHARD_LABEL}={shard}");
     let pvcs = api
-        .list(&ListParams::default().labels(&selector))
+        .list(&ListParams::default().labels(selector))
         .await
         .with_context(|| format!("list PVCs with {selector}"))?;
     Ok(pvcs.items)
@@ -1552,22 +1709,22 @@ async fn create_group_snapshot(
 ) -> Result<(String, Vec<VolumeBackup>)> {
     let name = dns_name(&format!("vg-{}", options.backup_id));
     let api = group_snapshot_api(client, &options.namespace);
+    let source_labels = target_labels(options.target, &options.shard);
     let mut spec = json!({
-        "source": { "selector": { "matchLabels": { SHARD_LABEL: options.shard } } }
+        "source": { "selector": { "matchLabels": source_labels } }
     });
     if !options.volume_group_snapshot_class.trim().is_empty() {
         spec["volumeGroupSnapshotClassName"] = json!(options.volume_group_snapshot_class);
     }
+    let mut labels = source_labels;
+    labels.insert(BACKUP_LABEL.to_string(), label_value(&options.backup_id));
     let object: DynamicObject = serde_json::from_value(json!({
         "apiVersion": "groupsnapshot.storage.k8s.io/v1alpha1",
         "kind": "VolumeGroupSnapshot",
         "metadata": {
             "name": name,
             "namespace": options.namespace,
-            "labels": {
-                SHARD_LABEL: options.shard,
-                BACKUP_LABEL: label_value(&options.backup_id),
-            },
+            "labels": labels,
         },
         "spec": spec,
     }))?;
@@ -1623,16 +1780,15 @@ async fn create_per_volume_snapshots(
         if !options.volume_snapshot_class.trim().is_empty() {
             spec["volumeSnapshotClassName"] = json!(options.volume_snapshot_class);
         }
+        let mut labels = target_labels(options.target, &options.shard);
+        labels.insert(BACKUP_LABEL.to_string(), label_value(&options.backup_id));
         let object: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "snapshot.storage.k8s.io/v1",
             "kind": "VolumeSnapshot",
             "metadata": {
                 "name": name,
                 "namespace": options.namespace,
-                "labels": {
-                    SHARD_LABEL: options.shard,
-                    BACKUP_LABEL: label_value(&options.backup_id),
-                },
+                "labels": labels,
             },
             "spec": spec,
         }))?;
@@ -2270,6 +2426,168 @@ mod tests {
             sha256_bytes(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn backup_target_selectors_follow_service_labels() {
+        assert_eq!(
+            target_label_selector(BackupTargetKind::Shard, "fx-eu-01"),
+            "matching.io/shard=fx-eu-01"
+        );
+        assert_eq!(
+            target_label_selector(BackupTargetKind::Ledger, "ledger-ha"),
+            "app.kubernetes.io/name=match-ledger,app.kubernetes.io/instance=ledger-ha"
+        );
+        assert_eq!(
+            target_label_selector(BackupTargetKind::PerpLedger, "perp-btcusdt"),
+            "app.kubernetes.io/name=match-perp-ledger,app.kubernetes.io/instance=perp-btcusdt"
+        );
+        assert_eq!(
+            target_labels(BackupTargetKind::Shard, "fx-eu-01"),
+            BTreeMap::from([("matching.io/shard".to_string(), "fx-eu-01".to_string())])
+        );
+        assert_eq!(
+            target_labels(BackupTargetKind::Ledger, "ledger-ha")
+                .get("app.kubernetes.io/name")
+                .map(String::as_str),
+            Some("match-ledger")
+        );
+        assert_eq!(
+            target_labels(BackupTargetKind::PerpLedger, "perp-btcusdt")
+                .get("app.kubernetes.io/name")
+                .map(String::as_str),
+            Some("match-perp-ledger")
+        );
+    }
+
+    #[test]
+    fn backup_target_validation_uses_the_matching_catalog_map() {
+        use crate::model::{
+            LedgerRelease, LedgerService, LedgerServiceSpec, PerpLedgerRelease, PerpLedgerService,
+            PerpLedgerServiceSpec, StorageSpec,
+        };
+        let mut catalog = demo_catalog();
+        let shard = catalog.shards.keys().next().unwrap().clone();
+        assert!(validate_backup_target(&catalog, BackupTargetKind::Shard, &shard).is_ok());
+        assert!(validate_backup_target(&catalog, BackupTargetKind::Ledger, &shard).is_err());
+        assert!(validate_backup_target(&catalog, BackupTargetKind::PerpLedger, &shard).is_err());
+
+        catalog.ledger_services.insert(
+            "ledger-ha".to_string(),
+            LedgerService {
+                name: "ledger-ha".to_string(),
+                namespace: "match-eu-1".to_string(),
+                spec: LedgerServiceSpec {
+                    cell: "eu-1".to_string(),
+                    image: "matchengine-ledger:test".to_string(),
+                    release: LedgerRelease::default(),
+                    replicas: 3,
+                    storage: StorageSpec {
+                        class_name: "local-path".to_string(),
+                        size: "1Gi".to_string(),
+                    },
+                    api_port: 7100,
+                    instance_prefix: "ledger".to_string(),
+                    targets: Vec::new(),
+                    workers: Default::default(),
+                    wal_fsync_ms: None,
+                    console_host: String::new(),
+                    resources: None,
+                    paused: false,
+                },
+                status: Default::default(),
+            },
+        );
+        catalog.perp_ledger_services.insert(
+            "perp-btcusdt".to_string(),
+            PerpLedgerService {
+                name: "perp-btcusdt".to_string(),
+                namespace: "match-eu-1".to_string(),
+                spec: PerpLedgerServiceSpec {
+                    cell: "eu-1".to_string(),
+                    image: "matchengine-perp-ledger:test".to_string(),
+                    release: PerpLedgerRelease::default(),
+                    replicas: 3,
+                    storage: StorageSpec {
+                        class_name: "local-path".to_string(),
+                        size: "1Gi".to_string(),
+                    },
+                    api_port: 7200,
+                    instance_prefix: "perp".to_string(),
+                    spot_ledger: "ledger-ha".to_string(),
+                    escrow_user: 1,
+                    asset: "USDT".to_string(),
+                    wal_sync: true,
+                    snapshot_logs: 10_000,
+                    snapshot_interval_ms: 0,
+                    max_snapshot_bytes: 1 << 20,
+                    markets: Vec::new(),
+                    workers: Default::default(),
+                    resources: None,
+                    paused: false,
+                },
+                status: Default::default(),
+            },
+        );
+        assert!(validate_backup_target(&catalog, BackupTargetKind::Ledger, "ledger-ha").is_ok());
+        assert!(
+            validate_backup_target(&catalog, BackupTargetKind::PerpLedger, "perp-btcusdt").is_ok()
+        );
+        assert!(
+            validate_backup_target(&catalog, BackupTargetKind::Ledger, "perp-btcusdt").is_err()
+        );
+    }
+
+    #[test]
+    fn state_digest_is_recorded_and_compared() {
+        let dir = temp_dir("backup-state-digest");
+        let catalog = demo_catalog();
+        let shard = catalog.shards.values().next().unwrap().clone();
+        let mut manifest = BackupManifest::new(
+            "state-digest".to_string(),
+            "match-eu-1",
+            &shard,
+            BackupMode::VolumeGroup,
+            &catalog,
+            "vg-class",
+            "snap-class",
+        );
+        let digest = BackupStateDigest {
+            service: "engine".to_string(),
+            hash: "abc123".to_string(),
+            seq: 7,
+            counts: BTreeMap::from([("openOrders".to_string(), 2)]),
+        };
+        manifest.state = Some(digest.clone());
+        write_bundle(&dir, &catalog, manifest, None, false).unwrap();
+
+        let loaded = read_bundle(&dir).unwrap();
+        assert_eq!(loaded.manifest.state.as_ref(), Some(&digest));
+        compare_state_digest(loaded.manifest.state.as_ref(), &digest).unwrap();
+
+        let mut wrong_hash = digest.clone();
+        wrong_hash.hash = "def456".to_string();
+        assert!(
+            compare_state_digest(loaded.manifest.state.as_ref(), &wrong_hash)
+                .unwrap_err()
+                .to_string()
+                .contains("state hash mismatch")
+        );
+        let mut wrong_count = digest.clone();
+        wrong_count.counts.insert("openOrders".to_string(), 3);
+        assert!(
+            compare_state_digest(loaded.manifest.state.as_ref(), &wrong_count)
+                .unwrap_err()
+                .to_string()
+                .contains("state counts mismatch")
+        );
+        assert!(
+            compare_state_digest(None, &digest)
+                .unwrap_err()
+                .to_string()
+                .contains("no recorded state digest")
+        );
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

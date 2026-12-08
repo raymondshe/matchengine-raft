@@ -787,7 +787,7 @@ fn validate_perp_ledger_services(catalog: &Catalog, report: &mut Report) {
             report.warn(
                 "perp_ledger_service_replicas",
                 object,
-                "the perp client does not yet follow ForwardToLeader; a multi-voter cell needs a leader-aware client, so the V1 lab runs one voter",
+                "a multi-voter cell is supported by the leader-aware client; scaling an existing cell still requires AddLearner/ChangeMembership",
             );
         }
         if service.spec.api_port < 1024 || service.spec.api_port == u16::MAX {
