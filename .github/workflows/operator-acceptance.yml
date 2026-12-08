@@ -1,0 +1,65 @@
+name: Operator acceptance
+
+# The acceptance harness mutates a live Kubernetes lab (creates shards, rolls
+# images, exercises NATS). GitHub-hosted runners have no cluster, so this job
+# targets the self-hosted OrbStack lab runner. Register a runner carrying the
+# `orbstack` label, or run the same commands manually on the lab host.
+#
+# `render` is read-only; the `run` phase creates prefixed resources and removes
+# them on exit unless `--keep` is passed.
+
+on:
+  schedule:
+    # Nightly after the fuzz job; keep it off the top-of-hour busy period.
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+    inputs:
+      phases:
+        description: Comma-separated acceptance phases
+        default: containers,leader,roll,stopstart,supervisor,reserved,migration,adoption,nats
+      keep:
+        description: Keep prefixed resources for inspection
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: [self-hosted, macOS, orbstack]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Verify the lab cluster
+        run: |
+          set -eu
+          kubectl get nodes
+          kubectl -n match-eu-1 get service match-manager
+          kubectl -n match-control get deployment match-operator
+
+      - name: Render checks (read-only)
+        run: ./scripts/operator-acceptance.sh render
+
+      - name: Run acceptance matrix
+        env:
+          MATCHENGINE_ACCEPTANCE_IMAGE: ${{ vars.MATCHENGINE_ACCEPTANCE_IMAGE || 'matchengine-raft:k8s-nats-arm64-v12' }}
+          MATCHENGINE_ACCEPTANCE_MARKETDATA_IMAGE: ${{ vars.MATCHENGINE_ACCEPTANCE_MARKETDATA_IMAGE || 'matchengine-marketdata:history-arm64-v31' }}
+          MATCHENGINE_ACCEPTANCE_NATS_URL: ${{ vars.MATCHENGINE_ACCEPTANCE_NATS_URL || 'nats://nats.match-eu-1.svc.cluster.local:4222' }}
+        run: |
+          set -eu
+          args=(run --phases "${{ inputs.phases || 'containers,leader,roll,stopstart,supervisor,reserved,migration,adoption,nats' }}")
+          if [ "${{ inputs.keep || false }}" = "true" ]; then
+            args+=(--keep)
+          fi
+          ./scripts/operator-acceptance.sh "${args[@]}"
+
+      - name: Upload acceptance logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: operator-acceptance-${{ github.run_id }}
+          path: ${{ runner.temp }}/operator-acceptance.*/**
+          if-no-files-found: ignore
+          retention-days: 14

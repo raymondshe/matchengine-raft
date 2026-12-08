@@ -930,9 +930,15 @@ pod replacements, quorum-safe readiness and manager 0/33/66/100 percentages), st
 book continuity, supervisor zero-impact add/stop/start with child PID continuity, reserved
 create/drop, migration with a non-overlapping `raftIdOffset` and rollback, and brownfield adoption
 without recreating the StatefulSet, PVCs or pods. `cleanup` removes every acceptance CR, workload
-and retained PVC. The full eight-phase run against the OrbStack demo passed in 889s on
-`operator-v78`; the harness also found the rollout defects now covered by the serialization gate in
-the **Shard rolls** bullet.
+and retained PVC. The rollout candidate is the pure `decide_shard_rollout`; unit tests pin the
+terminating-pod, replacement-ready, non-running/non-leader/leader order, unsafe-pod skip and release
+block invariants.
+
+The full nine-phase matrix passed in 705s on `operator-v141`/engine `k8s-nats-arm64-v12`. Cleanup
+prunes the acceptance feed groups the manager adds to every market-data service, and the NATS probe
+uses a Service port-forward so a market-data image does not need `curl` in its runtime. A nightly
+`.github/workflows/operator-acceptance.yml` job runs `render` plus the full matrix on a self-hosted
+OrbStack runner.
 
 The crate is standalone (`[workspace]` in its `Cargo.toml`) but has a dedicated
 `k8s-control-plane` job in `.github/workflows/ci.yml` that runs fmt, Clippy and

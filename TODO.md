@@ -116,8 +116,9 @@ are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D
 
 **Working order.** The platform is the base. Perpetual markets remain the strategic product path,
 and the V1 perp slice is landed: this round finishes the near-done platform security/rollout work
-(#14a, #11, #20a, #7a-#7c), then the perp router scale (#46p), feed correctness (#13a), large-book
-read allocations (#43b) and the signed exchange API (#37g). Perpetual pieces
+(#14a, #20a, #7a-#7c), then the perp router scale (#46p), feed correctness (#13a), large-book read
+allocations (#43b), the signed exchange API (#37g) and the storage-engine decision (#43c).
+Perpetual pieces
 still outrank not-started platform work when they are on the next vertical slice. The full piece
 backlog is below the table; after each round, promote the next pieces and re-rank. Parent IDs stay
 stable (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece
@@ -143,8 +144,9 @@ gates: they stay in the queue but do not count as progress in this lab.
 were moved to History. The 2026-12-07 cleanup closed #14b, #14c, #37a, #37e, #37f, #39a, #39d,
 #39e, #41b, #41e, #41f, #41g, #43a, #45c, #45e, #45f, #45g, #46b–#46e, #46h–#46k and #46f; the
 2026-12-08 batch closed #45d (shared backup/restore drill), #37b (per-target ingestor lease/HPA),
-#46o (perp status/metrics, HTTP probes and SIGTERM drain) and #37c (live 202-handoff and ledger
-zero-sum probe), and re-ranked the top 10. #46c is
+#46o (perp status/metrics, HTTP probes and SIGTERM drain), #37c (live 202-handoff and ledger
+zero-sum probe) and #11 (pure rollout decision, invariant tests and the nightly acceptance matrix),
+and re-ranked the top 10. #46c is
 code-complete for V1 (external multi-vantage oracle evidence remains lab-limited); #46g retains its
 product-depth/scale slice. The 2026-12-07 perp services audit added #46l–#46p for the remaining
 read/dispatcher/worker/status/router work; #46l–#46o are complete and #46p remains in the top 10.
@@ -154,20 +156,20 @@ largest item and only partly reproducible on one host.
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
 | 1 | #14a | #14 | P1 | Security/Ops | Correlation IDs | open | yes | Manager-edge request id in logs/audit/response headers and end-to-end traceability; CSP/nonce and the cross-origin guard are in History (#14c). |
-| 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the nine phases in disposable CI or nightly. |
-| 3 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
-| 4 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and most workflows have no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
-| 5 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
-| 6 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 7 | #46p | #46 | P2 | Scale/Perf | Perp router/ingestor scale | open | yes | Isolate a stalled target in the 256-target chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat. |
-| 8 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 9 | #43b | #43 | P1 | Scale/Perf | Allocation-bounded console and read paths for large books | open | yes | Add a fixed allocation cap for a large-book console read and the related read paths; re-measure after the 1M-account fixture. |
-| 10 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
+| 2 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
+| 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and most workflows have no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
+| 4 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
+| 5 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
+| 6 | #46p | #46 | P2 | Scale/Perf | Perp router/ingestor scale | open | yes | Isolate a stalled target in the 256-target chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat. |
+| 7 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
+| 8 | #43b | #43 | P1 | Scale/Perf | Allocation-bounded console and read paths for large books | open | yes | Add a fixed allocation cap for a large-book console read and the related read paths; re-measure after the 1M-account fixture. |
+| 9 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
+| 10 | #43c | #43 | P1 | Scale/Storage | Storage-engine decision spike | open | yes | Compare a RocksDB state machine with TiKV/TiDB as the system of record; record a design/benchmark note and a go/no-go. |
 
-Behind the top 10: **#20b/#20c** once #20a lands; the remaining #43 storage/partitioning row
-(**#43c** storage-engine spike, **#43d** 1M-account soak, **#43e** user-range migration); **#18b**
-aggregate capacity; **#41d** 1M-account gRPC benchmark; **#23/#33** feed parity/lifecycle; then the
-**#38/#40** projection/authorization production gates. #39b's HPA
+Behind the top 10: **#20b/#20c** once #20a lands; the remaining #43 partitioning row
+(**#43d** 1M-account soak, **#43e** user-range migration); **#18b** aggregate capacity; **#41d**
+1M-account gRPC benchmark; **#23/#33** feed parity/lifecycle; then the **#38/#40**
+projection/authorization production gates. #39b's HPA
 is rendered; only a live CPU-scale drill remains. #18a's soak harness shipped (History); re-scope
 its local source/read-deadline residual before promoting it. #41a still gates large-state runs.
 #46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1, and #46g HA is
@@ -184,7 +186,6 @@ acceptance) keep their severity but cannot be fully verified on the single-host 
 
 | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---|---|---|---|---|---|---|
-| #11 | P1 | Functional | Rollout invariants and acceptance automation | open | yes | Extract the rollout-candidate decision into a pure function, test one terminating pod/replacement-ready/no-skip invariants, then run the nine-phase `scripts/operator-acceptance.sh` in disposable CI or nightly. |
 | #2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
 | #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; production identity/mTLS is #1. A 3-pod lab is feasible; the current cell is single-node. |
 | #15 | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. Metric emission/Prometheus exposure are in History. |
@@ -369,6 +370,19 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   entries there.
 
 ## History
+
+- **2026-12-08 — rollout invariants and acceptance automation (#11).** Extracted the shard rollout
+  candidate decision from `rollout_shards` into the pure `decide_shard_rollout` over a
+  `RolloutPod` view. Unit tests pin the terminating-pod gate, replacement-ready gate (with the
+  new-container exception), non-running → non-leader → leader ordering, unsafe-pod skip without
+  ending the roll, and the release-block/empty-stale cases. The acceptance harness now prunes the
+  acceptance feed groups the manager adds to every market-data service during cleanup, probes the
+  NATS MarketDataService through a Service port-forward (so the distroless history image does not
+  need `curl`), sizes acceptance processes at 32Mi/25m for a shared single-node lab, and defaults to
+  the current engine/history images. Added `.github/workflows/operator-acceptance.yml`, a nightly
+  (and manual) `render` + full-matrix run on a self-hosted OrbStack runner. Live on OrbStack:
+  `render` passed, and the full nine-phase matrix passed in 705s on `operator-v141`/engine
+  `k8s-nats-arm64-v12` after the two harness fixes; all paused demo services were restored.
 
 - **2026-12-08 — live 202-handoff and ledger zero-sum probe (#37c).** Added the `ledger-probe`
   binary and the per-request `wait_ms` placement override. The probe places a tiny far-from-market

@@ -16,6 +16,9 @@
 #   scripts/operator-acceptance.sh cleanup [options]
 #
 # Run `scripts/operator-acceptance.sh --help` for the full option list.
+#
+# Nightly automation is .github/workflows/operator-acceptance.yml; it targets a
+# self-hosted OrbStack runner because the harness needs a live cluster.
 
 set -euo pipefail
 
@@ -37,8 +40,8 @@ LOCAL_PORT=18099
 MANAGER_OVERRIDE=
 PREFIX=acc
 BASE_PORT=26200
-IMAGE=${MATCHENGINE_ACCEPTANCE_IMAGE:-matchengine-raft:k8s-nats-arm64-v1}
-MARKETDATA_IMAGE=${MATCHENGINE_ACCEPTANCE_MARKETDATA_IMAGE:-matchengine-marketdata:aeron-arm64-v7}
+IMAGE=${MATCHENGINE_ACCEPTANCE_IMAGE:-matchengine-raft:k8s-nats-arm64-v12}
+MARKETDATA_IMAGE=${MATCHENGINE_ACCEPTANCE_MARKETDATA_IMAGE:-matchengine-marketdata:history-arm64-v31}
 NATS_URL=${MATCHENGINE_ACCEPTANCE_NATS_URL:-}
 TIMEOUT=900
 ROLL_TIMEOUT=900
@@ -633,7 +636,7 @@ shard_body() { # name mode port
             release:{wireVersion:7,snapshotVersion:11,mixedVersionSafe:false},
             storage:{className:"local-path",size:"1Gi"},
             defaultProcessResources:{
-                requests:{cpu:"50m",memory:"64Mi"},
+                requests:{cpu:"25m",memory:"32Mi"},
                 limits:{cpu:"500m",memory:"512Mi"}},
             raft:{walFsync:{mode:"every"},readPolicy:"local_lease",
                   snapshot:{everyMinutes:30}},
@@ -1022,9 +1025,33 @@ cleanup_market_data() {
     done
 }
 
+cleanup_market_data_feed_groups() {
+    local name patch symbols
+    symbols=$(printf '%s\n' "$SYM_C1" "$SYM_SUP" "$SYM_SUP2" "$SYM_MIG" "$SYM_ADOPT" |
+        jq -R . | jq -s .)
+    for name in $(k get marketdataservice -o json 2>/dev/null |
+        jq -r '.items[].metadata.name' || true); do
+        patch=$(k get marketdataservice "$name" -o json 2>/dev/null |
+            jq -c --argjson acc "$symbols" '
+                {
+                  spec: {
+                    feedGroups: ((.spec.feedGroups // []) |
+                      map(.symbols = ((.symbols // []) |
+                        map(select(. as $s | $acc | index($s) == null)))) |
+                      map(select((.symbols // []) | length > 0))),
+                    symbols: ((.spec.symbols // []) |
+                      map(select(. as $s | $acc | index($s) == null)))
+                  }
+                }' 2>/dev/null || true)
+        [ -n "$patch" ] || continue
+        k patch marketdataservice "$name" --type=merge -p "$patch" >/dev/null 2>&1 || true
+    done
+}
+
 cleanup_all() {
     local shard name
     cleanup_market_data
+    cleanup_market_data_feed_groups
     for shard in "$SHARD_C1" "$SHARD_SUP" "$SHARD_RES" "$SHARD_M1" "$SHARD_M2" "$SHARD_ADOPT"; do
         cleanup_shard "$shard"
     done
@@ -1939,6 +1966,28 @@ market_data_pod() { # service
     k get pods -l "matching.io/market-data=$1" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
 }
 
+market_data_http() { # service path [curl args...]
+    local service=$1 path=$2 local_port=$((NATS_WS_PORT + 1)) body
+    shift 2
+    kubectl -n "$NAMESPACE" port-forward "svc/$service" "$local_port:$NATS_WS_PORT"         >/dev/null 2>&1 &
+    local pf=$!
+    local deadline=$((SECONDS + 20))
+    while :; do
+        if body=$(curl -sS -m 5 "$@" "http://127.0.0.1:$local_port$path" 2>/dev/null); then
+            break
+        fi
+        if ((SECONDS >= deadline)); then
+            kill "$pf" 2>/dev/null || true
+            wait "$pf" 2>/dev/null || true
+            fail "port-forward $service:$NATS_WS_PORT did not become reachable"
+        fi
+        sleep 0.2
+    done
+    kill "$pf" 2>/dev/null || true
+    wait "$pf" 2>/dev/null || true
+    printf '%s' "$body"
+}
+
 wait_market_data_ready() { # service symbol [timeout]
     local service=$1 symbol=$2 timeout=${3:-$TIMEOUT}
     local start=$SECONDS phase ready
@@ -2021,9 +2070,7 @@ phase_nats() {
 
     pod=$(market_data_pod "$NATS_SERVICE")
     [ -n "$pod" ] || fail "$NATS_SERVICE has no pod"
-    ip=$(k get pod "$pod" -o jsonpath='{.status.podIP}')
-    assert_eq "$(kubectl -n "$NAMESPACE" exec "$pod" -c market-data -- \
-        curl -sS -m 5 -o /dev/null -w '%{http_code}' "http://$ip:$NATS_WS_PORT/ready")" \
+    assert_eq "$(market_data_http "$NATS_SERVICE" "/ready" -o /dev/null -w '%{http_code}')" \
         "200" "$NATS_SERVICE /ready returns 200"
 
     # Restart the market-data pod and prove it re-subscribes and asks the
@@ -2047,9 +2094,7 @@ phase_nats() {
         sleep 2
     done
     ok "$NATS_SERVICE re-subscribed after its pod restart"
-    ip=$(k get pod "$pod" -o jsonpath='{.status.podIP}')
-    metrics=$(kubectl -n "$NAMESPACE" exec "$pod" -c market-data -- \
-        curl -sS -m 5 "http://$ip:$NATS_WS_PORT/metrics")
+    metrics=$(market_data_http "$NATS_SERVICE" "/metrics")
     assert_eq "$(jq -r --arg symbol "$SYM_C1" '.symbols[$symbol].snapshot_seen // false' <<<"$metrics")" \
         "true" "$NATS_SERVICE received a fresh snapshot after restart"
     assert_eq "$(jq -r --arg symbol "$SYM_C1" '.symbols[$symbol].ready // false' <<<"$metrics")" \

@@ -2886,6 +2886,99 @@ fn pod_requests(pod: &Pod) -> (u64, u64) {
         .unwrap_or_default()
 }
 
+/// One pod as the rollout decision sees it. The caller resolves Kubernetes
+/// status, the target revision, quorum safety and leadership before deciding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RolloutPod {
+    name: String,
+    ordinal: u8,
+    revision: Option<String>,
+    terminating: bool,
+    ready: bool,
+    running: bool,
+    new_containers_starting: bool,
+    leader: bool,
+    removal_safe: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShardRolloutDecision {
+    /// Nothing to do.
+    None,
+    /// A pod from the previous action is still terminating; deleting another
+    /// pod can take a second voter down in the same window.
+    WaitForTerminating,
+    /// A replacement pod from the target revision exists but is not Ready yet.
+    WaitForReplacement,
+    /// The release compatibility gate refuses the roll.
+    Blocked,
+    /// A quorum-safe leader is the next stale pod; hand off first.
+    TransferLeader { pod: String },
+    /// A quorum-safe (or non-running) stale pod can be deleted now.
+    Delete { pod: String },
+}
+
+/// Pure rollout-candidate decision.
+///
+/// The invariants are:
+/// - never delete while any rollout pod is terminating;
+/// - never delete while a target-revision replacement is not Ready (unless the
+///   only unready containers are newly added processes that are still starting);
+/// - consider every stale pod (no skips), replacing non-running pods first,
+///   then non-leaders, then higher ordinals;
+/// - hold a leader until its removal is quorum-safe and leadership is handed
+///   off, and skip a stale pod whose removal would break a quorum.
+fn decide_shard_rollout(
+    update_revision: &str,
+    pods: &[RolloutPod],
+    release_blocked: bool,
+) -> ShardRolloutDecision {
+    if pods.iter().any(|pod| pod.terminating) {
+        return ShardRolloutDecision::WaitForTerminating;
+    }
+    let waiting_for_ready = pods.iter().any(|pod| {
+        !pod.terminating
+            && pod.revision.as_deref() == Some(update_revision)
+            && !pod.ready
+            && !pod.new_containers_starting
+    });
+    if waiting_for_ready {
+        return ShardRolloutDecision::WaitForReplacement;
+    }
+    let mut outdated: Vec<&RolloutPod> = pods
+        .iter()
+        .filter(|pod| !pod.terminating && pod.revision.as_deref() != Some(update_revision))
+        .collect();
+    if outdated.is_empty() {
+        return ShardRolloutDecision::None;
+    }
+    if release_blocked {
+        return ShardRolloutDecision::Blocked;
+    }
+    // Non-running first (they hold no process and can block the controller),
+    // then non-leaders, then higher StatefulSet ordinals.
+    outdated.sort_by_key(|pod| (pod.running, pod.leader, std::cmp::Reverse(pod.ordinal)));
+    for pod in outdated {
+        if !pod.running {
+            return ShardRolloutDecision::Delete {
+                pod: pod.name.clone(),
+            };
+        }
+        if !pod.removal_safe {
+            continue;
+        }
+        if pod.leader {
+            return ShardRolloutDecision::TransferLeader {
+                pod: pod.name.clone(),
+            };
+        }
+        return ShardRolloutDecision::Delete {
+            pod: pod.name.clone(),
+        };
+    }
+    ShardRolloutDecision::None
+}
+
 async fn rollout_shards(
     client: &Client,
     catalog: &Catalog,
@@ -2947,135 +3040,91 @@ async fn rollout_shards(
             })
             .map(|deployment| deployment.spec.symbol_ref.as_str())
             .collect();
-        // Serialize the roll at the pod level. A terminating pod still counts as healthy in
-        // the observation until it disappears, so deleting a second outdated pod in the same
-        // window can take a second voter down before the replacement is ready. Wait for the
-        // in-flight pod to terminate, then for its replacement to become Ready.
-        if pods
-            .items
-            .iter()
-            .any(|pod| pod.metadata.deletion_timestamp.is_some())
-        {
-            info!(
-                shard = %shard.name,
-                "waiting for the in-flight rollout pod to terminate"
-            );
-            continue;
-        }
-        let waiting_for_ready = pods.items.iter().any(|pod| {
-            pod.metadata.deletion_timestamp.is_none()
-                && pod
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|labels| labels.get("controller-revision-hash"))
-                    .is_some_and(|revision| revision == &update_revision)
-                && !pod_ready(pod)
-                && !new_containers_are_starting(pod, &unformed)
-        });
-        if waiting_for_ready {
-            info!(
-                shard = %shard.name,
-                "waiting for the rollout replacement to become ready"
-            );
-            continue;
-        }
-        let mut outdated: Vec<&Pod> = pods
-            .items
-            .iter()
-            .filter(|pod| {
-                pod.metadata.deletion_timestamp.is_none()
-                    && pod
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|labels| labels.get("controller-revision-hash"))
-                        .is_none_or(|revision| revision != &update_revision)
-            })
-            .collect();
-        if outdated.is_empty() {
-            continue;
-        }
-        if let Some(block) = release_block_for_pods(shard, &stateful_set, &pods.items) {
-            warn!(
-                shard = %shard.name,
-                reason = %block.reason,
-                message = %block.message,
-                "containers rollout blocked by release compatibility"
-            );
-            outcome.release_blocks.insert(shard.name.clone(), block);
-            continue;
-        }
         let leader_pods: BTreeSet<&str> = active
             .iter()
             .filter_map(|deployment| observations.get(&deployment.name))
             .filter_map(|observation| observation.leader_pod_name.as_deref())
             .collect();
-        // Replace pods that are not running first: they hold no live process and a Pending
-        // old-revision pod otherwise blocks the StatefulSet from ever starting the new one.
-        // Among running pods, prefer non-leaders and then higher ordinals (StatefulSet order).
-        outdated.sort_by_key(|pod| {
-            let running = pod_running(pod);
-            let leader = pod
-                .metadata
-                .name
-                .as_deref()
-                .is_some_and(|name| leader_pods.contains(name));
-            (
-                running,
-                leader,
-                std::cmp::Reverse(pod_index(pod).unwrap_or(0)),
-            )
-        });
-        let mut candidate = None;
-        let mut transferred = 0;
-        for pod in &outdated {
-            let Some(name) = pod.metadata.name.as_deref() else {
-                continue;
-            };
-            // A non-running pod holds no live engine, so replacing it cannot reduce a
-            // healthy count. It must be replaced even when a newly added process has not
-            // reached quorum anywhere yet; otherwise the add roll deadlocks on a Pending pod.
-            if !pod_running(pod) {
-                candidate = Some((pod, name));
-                break;
-            }
-            if !processes_tolerate_removal(shard, &active, observations, pod) {
-                continue;
-            }
-            if leader_pods.contains(name) {
-                // Hand off only a pod whose removal is already quorum-safe; deleting it
-                // happens on the next reconcile so the new leader can settle first.
-                transferred += transfer_leaders(&http, shard, &active, observations, name).await;
-                break;
-            }
-            candidate = Some((pod, name));
-            break;
-        }
-        if transferred > 0 {
-            outcome.actions += transferred;
-        }
-        let Some((_, candidate_name)) = candidate else {
-            continue;
-        };
-
-        match Api::<Pod>::namespaced(client.clone(), namespace)
-            .delete(candidate_name, &DeleteParams::default())
-            .await
-        {
-            Ok(_) => {
-                outcome.actions += 1;
+        let release_block = release_block_for_pods(shard, &stateful_set, &pods.items);
+        let rollout_pods: Vec<RolloutPod> = pods
+            .items
+            .iter()
+            .filter_map(|pod| {
+                let name = pod.metadata.name.clone()?;
+                let running = pod_running(pod);
+                let leader = leader_pods.contains(name.as_str());
+                Some(RolloutPod {
+                    name,
+                    ordinal: pod_index(pod).unwrap_or(0),
+                    revision: pod
+                        .metadata
+                        .labels
+                        .as_ref()
+                        .and_then(|labels| labels.get("controller-revision-hash"))
+                        .cloned(),
+                    terminating: pod.metadata.deletion_timestamp.is_some(),
+                    ready: pod_ready(pod),
+                    running,
+                    new_containers_starting: new_containers_are_starting(pod, &unformed),
+                    leader,
+                    removal_safe: !running
+                        || processes_tolerate_removal(shard, &active, observations, pod),
+                })
+            })
+            .collect();
+        match decide_shard_rollout(&update_revision, &rollout_pods, release_block.is_some()) {
+            ShardRolloutDecision::None => {}
+            ShardRolloutDecision::WaitForTerminating => {
                 info!(
                     shard = %shard.name,
-                    pod = %candidate_name,
-                    revision = %update_revision,
-                    "deleted one outdated pod for shard rollout"
+                    "waiting for the in-flight rollout pod to terminate"
                 );
             }
-            Err(kube::Error::Api(error)) if error.code == 404 => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("delete outdated pod {namespace}/{candidate_name}"));
+            ShardRolloutDecision::WaitForReplacement => {
+                info!(
+                    shard = %shard.name,
+                    "waiting for the rollout replacement to become ready"
+                );
+            }
+            ShardRolloutDecision::Blocked => {
+                if let Some(block) = release_block {
+                    warn!(
+                        shard = %shard.name,
+                        reason = %block.reason,
+                        message = %block.message,
+                        "containers rollout blocked by release compatibility"
+                    );
+                    outcome.release_blocks.insert(shard.name.clone(), block);
+                }
+            }
+            ShardRolloutDecision::TransferLeader { pod } => {
+                // Hand off only a pod whose removal is already quorum-safe; deleting it
+                // happens on the next reconcile so the new leader can settle first.
+                let transferred = transfer_leaders(&http, shard, &active, observations, &pod).await;
+                if transferred > 0 {
+                    outcome.actions += transferred;
+                }
+            }
+            ShardRolloutDecision::Delete { pod } => {
+                match Api::<Pod>::namespaced(client.clone(), namespace)
+                    .delete(&pod, &DeleteParams::default())
+                    .await
+                {
+                    Ok(_) => {
+                        outcome.actions += 1;
+                        info!(
+                            shard = %shard.name,
+                            pod = %pod,
+                            revision = %update_revision,
+                            "deleted one outdated pod for shard rollout"
+                        );
+                    }
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("delete outdated pod {namespace}/{pod}"));
+                    }
+                }
             }
         }
     }
@@ -5688,6 +5737,156 @@ mod tests {
                 && condition.status == "False"
                 && condition.reason.as_deref() == Some("CapacityBlocked")
         }));
+    }
+
+    fn decision_pod(
+        name: &str,
+        ordinal: u8,
+        revision: &str,
+        running: bool,
+        ready: bool,
+        leader: bool,
+        removal_safe: bool,
+    ) -> RolloutPod {
+        RolloutPod {
+            name: name.to_string(),
+            ordinal,
+            revision: Some(revision.to_string()),
+            terminating: false,
+            ready,
+            running,
+            new_containers_starting: false,
+            leader,
+            removal_safe,
+        }
+    }
+
+    #[test]
+    fn rollout_waits_for_terminating_then_for_the_replacement() {
+        let old = "old";
+        let new = "new";
+        let mut pods = vec![
+            decision_pod("fx-eu-01-3", 3, new, true, true, false, true),
+            decision_pod("fx-eu-01-2", 2, old, true, true, false, true),
+        ];
+        pods[1].terminating = true;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::WaitForTerminating
+        );
+
+        pods[1].terminating = false;
+        pods[0].ready = false;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::WaitForReplacement,
+            "a not-ready target-revision pod must hold the next deletion"
+        );
+
+        // A newly added process is allowed to finish forming its quorum while
+        // the roll continues; a crash loop still holds it.
+        pods[0].new_containers_starting = true;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-2".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn rollout_replaces_non_running_then_non_leaders_then_the_leader() {
+        let old = "old";
+        let new = "new";
+        let mut pods = vec![
+            decision_pod("fx-eu-01-3", 3, old, true, true, true, true),
+            decision_pod("fx-eu-01-2", 2, old, true, true, false, true),
+            decision_pod("fx-eu-01-1", 1, old, false, false, false, true),
+        ];
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-1".to_string()
+            },
+            "a non-running stale pod must be replaced before a running one"
+        );
+
+        pods.remove(2);
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-2".to_string()
+            },
+            "non-leaders must be replaced before the leader"
+        );
+
+        pods.remove(1);
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::TransferLeader {
+                pod: "fx-eu-01-3".to_string()
+            }
+        );
+
+        // The next reconcile sees the leader flag gone and deletes the pod.
+        pods[0].leader = false;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-3".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn rollout_skips_an_unsafe_pod_without_skipping_the_roll() {
+        let old = "old";
+        let new = "new";
+        let mut pods = vec![
+            decision_pod("fx-eu-01-2", 2, old, true, true, false, false),
+            decision_pod("fx-eu-01-1", 1, old, true, true, false, true),
+            decision_pod("fx-eu-01-0", 0, old, true, true, true, true),
+        ];
+        // Ordinal 2 is considered first but its removal would break quorum;
+        // ordinal 1 is the next safe non-leader.
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::Delete {
+                pod: "fx-eu-01-1".to_string()
+            }
+        );
+
+        pods.remove(1);
+        // The unsafe follower is still skipped, so the safe leader is handed
+        // off instead of silently ending the roll.
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::TransferLeader {
+                pod: "fx-eu-01-0".to_string()
+            }
+        );
+
+        pods[1].removal_safe = false;
+        assert_eq!(
+            decide_shard_rollout(new, &pods, false),
+            ShardRolloutDecision::None,
+            "no safe candidate is a hold, not a deletion"
+        );
+    }
+
+    #[test]
+    fn rollout_blocks_on_release_incompatibility_only_with_stale_pods() {
+        let old = "old";
+        let new = "new";
+        let pods = vec![decision_pod("fx-eu-01-0", 0, old, true, true, false, true)];
+        assert_eq!(
+            decide_shard_rollout(new, &pods, true),
+            ShardRolloutDecision::Blocked
+        );
+        assert_eq!(
+            decide_shard_rollout(new, &[], true),
+            ShardRolloutDecision::None
+        );
     }
 
     #[test]

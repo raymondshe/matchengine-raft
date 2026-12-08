@@ -1464,6 +1464,13 @@ touches the demo fleet. Everything it creates is removed on exit unless `--keep`
 ./scripts/operator-acceptance.sh cleanup
 ```
 
+The harness sizes acceptance processes at 32Mi/25m so the matrix fits beside the demo fleet on a
+single-node lab; the limits stay at 512Mi/500m. Cleanup also removes the acceptance feed groups the
+manager adds to every existing MarketDataService. The NATS phase uses a Service port-forward for its
+HTTP checks, so it works with distroless/history market-data images that do not include `curl`.
+`.github/workflows/operator-acceptance.yml` runs `render` and the full matrix nightly on a
+self-hosted OrbStack runner.
+
 Phases and evidence:
 
 | Phase | What it proves |
