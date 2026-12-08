@@ -32,11 +32,12 @@ trading terminal and Kubernetes control plane; each has its own Raft ledger, ord
 risk model. Every state change is observable: replay the log, dump a snapshot, reproduce a fill, or
 watch the book live in the operational console.
 
-**This page:** [Perpetual](#perpetual-service) · [Spot](#spot-service) · [Shared foundation](#shared-foundation-for-both-services) ·
-[Architecture](#architecture) · [Quick start](#quick-start) · [Security](#security-and-deployment-boundary) ·
-[Performance](#performance) · [Documentation](#documentation-and-testing).
+**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 🧱 [Shared foundation](#shared-foundation-for-both-services) ·
+🏗️ [Architecture](#architecture) · 🚀 [Quick start](#quick-start) · 🔐 [Security](#security-and-deployment-boundary) ·
+📊 [Performance](#performance) · 📚 [Documentation](#documentation-and-testing).
 
-## Two services, one platform
+<a name="two-services-one-platform"></a>
+## 🌐 Two services, one platform
 
 | | ♾️ **Perpetual service** | 💱 **Spot service** |
 |---|---|---|
@@ -53,7 +54,8 @@ The **Perpetual service is the primary product path**; the spot service is the b
 foundation and the reference implementation of ledger-only order entry. Both run the same engine
 binary and the same market-data/terminal/control-plane stack.
 
-## Perpetual service
+<a name="perpetual-service"></a>
+## ♾️ Perpetual service
 
 The perpetual service is a complete, isolated-margin perpetual exchange vertical slice. It owns
 collateral, positions and risk in a **separate Raft group** from spot, so perp traffic, snapshots,
@@ -238,7 +240,8 @@ Design: [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) ·
 [mark price](./docs/MARK_PRICE.md) ·
 [liquidation and funding](./docs/LIQUIDATION_AND_FUNDING.md).
 
-## Spot service
+<a name="spot-service"></a>
+## 💱 Spot service
 
 The spot service is the balance-owning foundation: a deterministic matching engine per symbol, a
 separate Raft ledger for balances/holds/order intents, and a ledger-only order-entry contract. It is
@@ -323,7 +326,8 @@ ledger-backed wallet.*
 - Next: **#37g** signed exchange API, **#38** PostgreSQL projection and reconciliation, **#40**
   scoped auth/withdrawals, **#43** large-account storage/partitioning.
 
-## Shared foundation for both services
+<a name="shared-foundation-for-both-services"></a>
+## 🧱 Shared foundation for both services
 
 Everything below is shared by the spot and perpetual services. The services differ in their ledger,
 order intent type and risk model, not in the matching/market-data/operations foundation.
@@ -399,7 +403,8 @@ view. Order entry goes through the BFF; the browser never calls engine `/write`.
 *The manager GUI: shard catalog, placement/validation, per-shard release/capacity gates, backup
 status, upgrades and engine-console links, alongside market-data, order-system and terminal views.*
 
-## Architecture
+<a name="architecture"></a>
+## 🏗️ Architecture
 
 This project extends the
 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv) with persistent
@@ -407,15 +412,15 @@ storage, a gRPC transport and a live market-data path. Each service is a set of 
 groups: one group per spot symbol engine, one per perpetual symbol engine, one spot ledger group and
 one perp ledger group (plus per-cell groups when the D21 router is sharded).
 
-<p align="center"><strong>Overall spot/perp architecture</strong></p>
+<p align="center"><strong>🏗️ Overall spot/perp architecture</strong></p>
 
 <p align="center">
-  <a href="./docs/matchengine-raft-architecture.html"><img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft overall architecture: ledger-only order entry, ledger and symbol Raft groups, and the market-data plane" width="1000"></a>
+  <a href="./docs/matchengine-raft-spot-perp.html"><img src="./docs/matchengine-raft-spot-perp.png" alt="matchengine-raft spot and perpetual platform: shared order BFF, separate spot and perp Raft ledgers and engines, NATS market-data bus, market-data service and TDengine, and the Kubernetes control plane" width="1000"></a>
 </p>
 
-<p align="center"><em>Order entry is ledger-only; the outbox dispatcher is the sole engine writer; the ledger and each symbol engine run their own Raft group.</em></p>
+<p align="center"><em>Spot and perpetual run separate Raft ledgers and symbol engines; the outbox dispatcher is the sole engine writer, and NATS carries engine and mark frames to the market-data plane. 🖼️ <a href="./docs/matchengine-raft-spot-perp.html">Open the interactive diagram</a>.</em></p>
 
-<p align="center"><strong>Runtime architecture</strong></p>
+<p align="center"><strong>⚙️ Runtime architecture</strong></p>
 
 <p align="center">
   <a href="./docs/matchengine-raft-runtime.html"><img src="./docs/matchengine-raft-runtime.png" alt="Three-voter match engine runtime with order-desk and market-data tiers" width="1000"></a>
@@ -437,7 +442,8 @@ as soon as the reservation is durable; on the perp path it commits a `PlacePerpI
 reserved. The ledger APIs coalesce concurrent submits, and the outbox dispatcher (replicated
 claim/lease) is the only engine writer.
 
-## Quick start
+<a name="quick-start"></a>
+## 🚀 Quick start
 
 The fastest way to see the whole system is the laptop demo: one script starts the ledgers, engines,
 BFF, market data and terminal, and the simulators keep both books moving.
@@ -495,7 +501,8 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 See [the simulator and resource-footprint guide](docs/RUNBOOK.md#spot-and-perpetual-simulators) for
 the ladder, position and `ps`/`top` options.
 
-## Security and deployment boundary
+<a name="security-and-deployment-boundary"></a>
+## 🔐 Security and deployment boundary
 
 The HTTP API and the gRPC listener (HTTP port + 1000, Raft, `MatchEngineApi` and events) are
 **plaintext and unauthenticated by design**. This is an internal matching platform, not an
@@ -523,7 +530,8 @@ Malformed JSON and invalid fields return `400`; oversized bodies return `413`. T
 `client_order_id` dedupe map retains at most 262,144 records, so the key bound also bounds its
 memory.
 
-## Performance
+<a name="performance"></a>
+## 📊 Performance
 
 Headline numbers from the reference machine (Apple M4, Rust 1.93.1, release bench profile). Book-only
 rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback voters with WAL fsync
@@ -612,7 +620,7 @@ to amortize the fsync. Do not use the 10 ms fsync mode, 1 ms batch linger, 1,024
 payload/purge settings, async WAL or thin LTO; none beat the defaults. See
 [production configuration decisions](./docs/PERFORMANCE.md#production-configuration-decisions-2026-11-08).
 
-## Observability UI
+## 🔭 Observability UI
 
 One Grafana dashboard covers Raft and market-data rates, scrape health, alerts, operator
 reconcile/rollout counters and perp worker health. A `ledger-probe` Deployment also exercises the
@@ -625,7 +633,8 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 
 ![Grafana lab observability dashboard](./docs/grafana-observability.png)
 
-## Documentation and testing
+<a name="documentation-and-testing"></a>
+## 📚 Documentation and testing
 
 **Service overviews**
 - [Perpetual service](./perp_ledger/README.md) — ledger, margin/risk, mark, funding, liquidation/ADL, router, bridge, API and commands.
@@ -667,7 +676,7 @@ cargo test --manifest-path ledger/Cargo.toml
 cargo test --manifest-path perp_ledger/Cargo.toml --locked
 ```
 
-## Contact and credits
+## 🤝 Contact and credits
 
 - Google Chat: [rshen.sy@gmail.com](https://chat.google.com/u/0/dm/rshen.sy@gmail.com)
 - This project is a fork from
@@ -675,7 +684,7 @@ cargo test --manifest-path perp_ledger/Cargo.toml --locked
   [OpenRaft](https://github.com/datafuselabs/openraft) project.
 - Special thanks to the Databend community and Zhang Yanpo for their support.
 
-## License
+## 📄 License
 
 MIT — see [`LICENSE`](./LICENSE).
 

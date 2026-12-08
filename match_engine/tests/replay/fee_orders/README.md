@@ -1,9 +1,9 @@
-# Fee deduction replay
+# 💸 Fee deduction replay
 
 This case drives `examples/replay_orders.rs` with maker/taker fee rates and
 compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains nine requests under the default BTC/USDT symbol and
 `Received` fee-asset policy: buyer fees settle in base, seller fees in quote.
@@ -27,13 +27,13 @@ The maker fee uses the resting order's `maker_fee_rate`; the taker fee uses the
 incoming order's `taker_fee_rate`. An order's other rate is not used for that
 fill. Fees are exact at 18 decimals, and negative rates are rebates.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds ten events: five rests and five fills. The fills
 cover positive maker and taker fees, a maker rebate, a taker rebate, both fee
 assets under the `Received` policy, and a zero-rate fill.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/fee_orders/run.sh

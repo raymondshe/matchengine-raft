@@ -1,9 +1,9 @@
-# FOK order replay
+# ✅ FOK order replay
 
 This case drives `examples/replay_orders.rs` with fill-or-kill limit orders and
 compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains seven requests:
 
@@ -22,12 +22,12 @@ partially fills; an unfillable order leaves the book untouched.
 The FOK preflight counts visible and hidden iceberg depth. This case uses plain
 limit orders so the reachable volume is easy to read from the file.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds eight events: three rests, three fills and two
 `rejected` events with reason `fok_unfillable`.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/fok_orders/run.sh

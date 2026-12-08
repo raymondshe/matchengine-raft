@@ -1,9 +1,9 @@
-# Stop-limit order replay
+# 🛑 Stop-limit order replay
 
 This case drives `examples/replay_orders.rs` with stop-limit orders and compares
 the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains twelve requests:
 
@@ -29,14 +29,14 @@ A stop-limit child is bounded by its limit price, so it can fill only the part
 of the book at or inside that limit. Whatever it cannot execute is cancelled;
 the child never rests.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds seventeen events: five rests, five ordinary
 fills, two `triggered` events, two child fills, two child `cancelled` events
 and one `rejected` event. The two triggered children show both a partial fill
 and a full cancellation.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/stop_limit_orders/run.sh

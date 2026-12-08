@@ -24,7 +24,7 @@ user-range routing and D19 portfolio-margin exploration.
 
 *Interactive [architecture diagram](../docs/perp-ha.html) — HA modes are shown on each component.*
 
-## Service map
+## 🗺️ Service map
 
 The service is one product slice over the shared Raft platform:
 
@@ -43,7 +43,7 @@ The service is one product slice over the shared Raft platform:
 | **Market data / terminal** | Book, trades, public `markPrice`, funding/risk panels and TP/SL UI | [`market_data_system/`](../market_data_system/README.md) · [`trading_terminal/`](../trading_terminal/README.md) |
 | **Control plane** | `PerpLedgerService`, dedicated engine shard, workers, rollouts, HTTP probes and `/metrics` scrape | [`k8s_control_plane/`](../k8s_control_plane/README.md) |
 
-## Lifecycle at a glance
+## 🔄 Lifecycle at a glance
 
 ```text
 spot USDT
@@ -81,7 +81,7 @@ position + margin + entry/realized/unrealized PnL
 - **Bridge:** spot user → escrow → perp collateral (deposit) and the reverse (withdraw), every leg
   idempotent and crash-resumable.
 
-## The perp ledger
+## ♾️ The perp ledger
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
   perp state machine with its own snapshot schema (`MRPPSNAP`, v8), CRC,
@@ -275,7 +275,7 @@ position + margin + entry/realized/unrealized PnL
   `--cell cell=ledger_addr` mappings the same binary runs the D21
   `PerpRouter`/`RouterSet` instead of a single-cell ingestor.
 
-## Commands
+## ⌨️ Commands
 
 ```text
 Noop
@@ -320,7 +320,8 @@ side of a routed page: each posting has its own event id/role/fee, the cursor is
 page-aligned, and at most one posting per cell per engine event is applied
 (duplicates are skipped).
 
-## Run
+<a name="run"></a>
+## 🚀 Run
 
 For a running laptop demo that includes the spot ledger, engines, BFF, terminal and the spot/perp
 simulators, see
@@ -567,7 +568,8 @@ bridge_backing:<asset>
 outbox:<limit>
 ```
 
-## Verify
+<a name="verify"></a>
+## ✅ Verify
 
 ```sh
 cargo test
@@ -617,7 +619,7 @@ At 1M positions the per-user `positions_view` measured ~2 µs,
 i.e. well under 1% of a one-second apply window; the per-user conditional/transfer
 indexes keep those reads O(rows), not O(cell).
 
-## Next slices (priority order)
+## 🧭 Next slices (priority order)
 
 1. **#46p — router/ingestor scale (top priority).** Isolate a stalled target in the 256-target
    chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune router bindings by the

@@ -1,9 +1,9 @@
-# Market order replay
+# 🛒 Market order replay
 
 This case drives `examples/replay_orders.rs` with market orders and compares the
 generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains ten requests:
 
@@ -21,14 +21,14 @@ Market orders ignore their own price, execute at the maker's price and never
 rest. Whatever they cannot execute is reported as `cancelled`; the cancelled
 event keeps the market order's own price (`0`).
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds thirteen events: five rests, six fills and two
 cancelled remainders. The fills cover a two-level sweep, a two-level sweep of
 the bid side, a residual single-unit fill and a partial fill that leaves a
 cancelled remainder.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/market_orders/run.sh

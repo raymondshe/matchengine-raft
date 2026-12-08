@@ -1,10 +1,10 @@
-# Quote-asset fee replay
+# 💱 Quote-asset fee replay
 
 This case drives `examples/replay_orders.rs` with an ETF/fiat symbol that
 settles both sides' fees in the quote asset, and compares the generated match
 events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains four requests:
 
@@ -25,14 +25,14 @@ An ETF/equity base forces quote fees: both `taker_fee_asset` and
 orders keep `requested_volume`/`requested_volume_unit` for audit while the
 resting order is normalized to base.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds four events: one initial rest, one fill plus the
 normalized remainder rest, and one fill against that remainder. The comparison
 ignores `event_id.log_index`, so the `ConfigureSymbol` entry does not need to
 match a fixed index.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/fee_quote_orders/run.sh

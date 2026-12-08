@@ -31,11 +31,11 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 订单生命周期和风险模型。每一次状态变化都可观察：重放日志、导出快照、复现成交，或在运维控制台里
 实时查看订单簿。
 
-**本页导航：** [永续](#永续服务) · [现货](#现货服务) · [共享基础](#两套服务共用的基础) ·
-[架构](#架构) · [快速开始](#快速开始) · [安全边界](#安全与部署边界) ·
-[性能](#性能) · [文档](#文档与测试)。
+**🧭 本页导航：** ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) · 🧱 [共享基础](#两套服务共用的基础) ·
+🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) · 🔐 [安全边界](#安全与部署边界) ·
+📊 [性能](#性能) · 📚 [文档](#文档与测试)。
 
-## 两套服务，一套平台
+## 🌐 两套服务，一套平台
 
 | | ♾️ **永续服务** | 💱 **现货服务** |
 |---|---|---|
@@ -51,7 +51,8 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 **永续服务是主产品路径**；现货服务是资产基础，也是 ledger-only 下单的参考实现。两者运行同一个
 引擎二进制、同一套行情/终端/控制平面。
 
-## 永续服务
+<a name="永续服务"></a>
+## ♾️ 永续服务
 
 永续服务是一套完整的逐仓保证金永续合约垂直链路。抵押、仓位和风险保存在与现货**独立的 Raft
 group** 中，因此永续流量、快照、wire 升级和故障不会影响现货余额。USDT 只能通过幂等、可断点恢复的
@@ -216,7 +217,8 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 [mark price](./docs/MARK_PRICE.md) ·
 [liquidation 与 funding](./docs/LIQUIDATION_AND_FUNDING.md)。
 
-## 现货服务
+<a name="现货服务"></a>
+## 💱 现货服务
 
 现货服务是资产基础：每个 symbol 一个确定性撮合引擎、一个独立的 Raft 账本管理余额/冻结/订单 intent，
 以及 ledger-only 下单契约。它已完整实现并端到端验证，包括三投票 failover、精确手续费结算、对账和
@@ -294,7 +296,8 @@ maker/taker 手续费。
 - 下一步：**#37g** 签名交易所 API、**#38** PostgreSQL 投影与对账、**#40** 细粒度鉴权/提现、
   **#43** 大账户存储/分区。
 
-## 两套服务共用的基础
+<a name="两套服务共用的基础"></a>
+## 🧱 两套服务共用的基础
 
 以下组件由现货和永续服务共用。两套服务的区别在账本、订单 intent 类型和风险模型，不在撮合、行情和
 运维基础。
@@ -361,22 +364,23 @@ WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot 
 *管理 GUI：shard 目录、放置/校验、每个 shard 的 release/capacity 门禁、备份状态、升级和引擎
 控制台链接，以及行情、下单系统和终端视图。*
 
-## 架构
+<a name="架构"></a>
+## 🏗️ 架构
 
 本项目扩展了 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv)，
 增加了持久化存储、gRPC 传输和实时行情链路。每套服务由多个独立 Raft group 组成：每个现货 symbol
 引擎一个、每个永续 symbol 引擎一个、一个现货账本 group 和一个永续账本 group（D21 router 分片时
 还有按 cell 的 group）。
 
-<p align="center"><strong>现货/永续总体架构</strong></p>
+<p align="center"><strong>🏗️ 现货/永续总体架构</strong></p>
 
 <p align="center">
-  <a href="./docs/matchengine-raft-architecture.html"><img src="./docs/matchengine-raft-architecture.png" alt="matchengine-raft 总体架构" width="1000"></a>
+  <a href="./docs/matchengine-raft-spot-perp.html"><img src="./docs/matchengine-raft-spot-perp.png" alt="matchengine-raft 现货与永续平台：共享下单 BFF、独立的现货/永续 Raft 账本与引擎、NATS 行情总线、行情服务与 TDengine，以及 Kubernetes 控制平面" width="1000"></a>
 </p>
 
-<p align="center"><em>ledger-only 下单、outbox dispatcher 作为唯一引擎写入者、账本与每个 symbol 引擎各自运行 Raft group。</em></p>
+<p align="center"><em>现货与永续各自运行独立的 Raft 账本和 symbol 引擎；outbox dispatcher 是唯一引擎写入者，NATS 把引擎与 mark 帧送到行情层。🖼️ <a href="./docs/matchengine-raft-spot-perp.html">打开交互图</a>。</em></p>
 
-<p align="center"><strong>运行时架构</strong></p>
+<p align="center"><strong>⚙️ 运行时架构</strong></p>
 
 <p align="center">
   <a href="./docs/matchengine-raft-runtime.html"><img src="./docs/matchengine-raft-runtime.png" alt="三投票撮合引擎运行时、下单台和行情层" width="1000"></a>
@@ -394,7 +398,8 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 `PlacePerpIntent` 预留保证金后返回。账本 API 合并并发 submit，outbox dispatcher（复制 claim/lease）
 是唯一引擎写入者。
 
-## 快速开始
+<a name="快速开始"></a>
+## 🚀 快速开始
 
 最快的方式是笔记本 demo：一个脚本启动账本、引擎、BFF、行情和终端，模拟器让两个订单簿持续变化。
 
@@ -449,7 +454,8 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 ladder、仓位和 `ps`/`top` 选项见
 [模拟器与资源占用指南](./docs/RUNBOOK.md#spot-and-perpetual-simulators)。
 
-## 安全与部署边界
+<a name="安全与部署边界"></a>
+## 🔐 安全与部署边界
 
 HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 events）按设计是**明文且
 无鉴权**的。这是内部撮合平台，不是面向公网的网关：只绑定 loopback 或可信私网，防火墙封闭两个端口，
@@ -472,7 +478,8 @@ HTTP API 和 gRPC 监听器（HTTP 端口 + 1000、Raft、`MatchEngineApi` 和 e
 非法 JSON/字段返回 `400`，超大 body 返回 `413`。复制的 `client_order_id` 去重表最多保留 262,144
 条，key 上限同时限制内存。
 
-## 性能
+<a name="性能"></a>
+## 📊 性能
 
 参考机器（Apple M4，Rust 1.93.1，release bench profile）的头条数据。仅订单簿的行不含 HTTP、Raft 和
 WAL；复制行使用四个进程内 loopback voter 且关闭 WAL fsync。方法、分位数、持久化模式和注意事项见
@@ -547,7 +554,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 默认值。见
 [生产配置决策](./docs/PERFORMANCE.md#production-configuration-decisions-2026-11-08)。
 
-## 可观测性界面
+## 🔭 可观测性界面
 
 一个 Grafana dashboard 覆盖 Raft 和行情速率、scrape 健康、告警、operator reconcile/rollout 计数和
 永续 worker 健康。`ledger-probe` Deployment 每 60 秒验证 BFF 202 handoff 和账本
@@ -559,7 +566,8 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 
 ![Grafana 实验室可观测性 dashboard](./docs/grafana-observability.png)
 
-## 文档与测试
+<a name="文档与测试"></a>
+## 📚 文档与测试
 
 **服务概览**
 - [永续服务](./perp_ledger/README.md) — 账本、保证金/风险、mark、funding、liquidation/ADL、router、bridge、API 和命令。
@@ -601,14 +609,14 @@ cargo test --manifest-path ledger/Cargo.toml
 cargo test --manifest-path perp_ledger/Cargo.toml --locked
 ```
 
-## 联系方式与致谢
+## 🤝 联系方式与致谢
 
 - Google Chat: [rshen.sy@gmail.com](https://chat.google.com/u/0/dm/rshen.sy@gmail.com)
 - 本项目 fork 自 OpenRaft 项目的
   [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv)。
 - 特别感谢 Databend 社区和 Zhang Yanpo 的支持。
 
-## License
+## 📄 License
 
 MIT — 见 [`LICENSE`](./LICENSE)。
 

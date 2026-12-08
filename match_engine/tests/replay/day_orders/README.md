@@ -1,9 +1,9 @@
-# Day order replay
+# 📅 Day order replay
 
 This case drives `examples/replay_orders.rs` with good-for-the-day limit orders
 and compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains six requests:
 
@@ -19,13 +19,13 @@ and compares the generated match events with `expected-events.jsonl`.
 The state machine never reads a clock: the close and the purge timestamp travel
 in the request, so every replica expires the same orders.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds six events: three rests, two `expired` events for
 the Day orders, and one `cancelled` event for the surviving GTC bid. The
 `day_close_ms: null` purge produces no events.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/day_orders/run.sh

@@ -17,7 +17,7 @@ book, recent trades and the `1s` chart view. The `1m`/`5m`/… views and the
 `GET /md/klines` endpoint (see `../docs/trading-terminal-history.png`); the bars
 are lab/demo data, not exchange history.
 
-## Architecture — frontend/backend separation
+## 🏗️ Architecture — frontend/backend separation
 
 This is a **pure frontend project**: React + TypeScript with its own
 `package.json` and Vite build. There is no Rust here, no crate dependency, and
@@ -48,7 +48,7 @@ Upstreams resolve at request time through `resolver ${DNS_UPSTREAM}` (the
 cluster DNS ClusterIP injected by the manifest), so the terminal pod can start
 before or after either backend.
 
-## Reused logic
+## ♻️ Reused logic
 
 The client logic is ported from the two existing WebUIs rather than
 reinvented:
@@ -181,7 +181,7 @@ are not folded into `BarStore` once history has seeded the chart; before that
 (or when history is unavailable) they still seed the derived bars. The fast
 single-symbol stream remains live-only, matching Binance's `<symbol>@trade`.
 
-## Development
+## 💻 Development
 
 ```sh
 cd trading_terminal
@@ -194,7 +194,7 @@ npm run build        # dist/
 For the complete local spot+perp stack and the simulator commands, see
 [the bare-metal demo](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
 
-## Deploy (OrbStack lab)
+## ☸️ Deploy (OrbStack lab)
 
 ```sh
 npm run build                                     # or let Docker build it
@@ -218,7 +218,7 @@ can be rolled with `POST /api/v1/trading-terminals/{name}/upgrade` using the man
 terminal with `kubectl`; do not apply it while a `TradingTerminal` CR is active, and do not add the
 `deploy/terminal` component to an overlay that relies on the operator.
 
-## Notes
+## 📝 Notes
 
 - The spot freeze/estimate panel is a demo estimate from the order-system BFF;
   the engine holds no balances. For a perp target the margin estimate is the

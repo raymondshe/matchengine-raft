@@ -1,9 +1,9 @@
-# Iceberg order replay
+# 🧊 Iceberg order replay
 
 This case drives `examples/replay_orders.rs` with iceberg limit orders and
 compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains eight requests:
 
@@ -25,14 +25,14 @@ The second iceberg at 101 is intentionally left untouched to show that a better
 priced iceberg with hidden depth keeps priority. Cancel and expiry always
 report `open_volume`, not just the visible tranche.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds nine events: three rests (each showing only the
 visible tranche), three fills, two `cancelled` events and one `expired` event.
 The fill against the first iceberg is split into a 3-unit and a 2-unit print
 because the taker consumed a full tranche and part of the refilled one.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/iceberg_orders/run.sh

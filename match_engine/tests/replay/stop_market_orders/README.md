@@ -1,9 +1,9 @@
-# Stop-market order replay
+# ⛔ Stop-market order replay
 
 This case drives `examples/replay_orders.rs` with stop-market orders and
 compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains nine requests:
 
@@ -26,14 +26,14 @@ compares the generated match events with `expected-events.jsonl`.
 A stop is elected only by a new trade. A stop the last trade already crosses is
 refused on entry rather than executed immediately. The child never rests.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds twelve events: two rests, two ordinary fills, two
 `triggered` events, two child fills, two child `cancelled` events, one
 `rejected` event and one later rest. The parking entries themselves produce no
 events.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/stop_market_orders/run.sh

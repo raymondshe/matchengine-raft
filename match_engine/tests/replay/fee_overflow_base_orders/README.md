@@ -1,11 +1,11 @@
-# Fee overflow with an exact base fee replay
+# 🧮 Fee overflow with an exact base fee replay
 
 This case drives `examples/replay_orders.rs` with a fill whose quote notional
 cannot be represented at the scale-18 fixed-point range, while one of its fees
 still can. It pins the rule that an overflow error names only the unavailable
 field.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains two requests on the default BTC/USDT symbol (the
 `Received` fee policy):
@@ -17,7 +17,7 @@ field.
 The fill's notional is 10^21, which does not fit the scale-18 `i128`
 representation.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds two events: the maker rest and the fill.
 
@@ -35,7 +35,7 @@ A zero fee is only a real zero when its code is absent. Here `taker_fee` is
 exact while `maker_fee` is unavailable, even though both are zero or nonzero in
 the same fill.
 
-## Run
+## 🚀 Run
 
 ```bash
 ./tests/replay/fee_overflow_base_orders/run.sh

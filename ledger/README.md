@@ -16,7 +16,7 @@ batching, the claim/lease dispatcher as the sole engine writer, ordered engine-e
 settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation and
 the shared backup/restore drill (wire **v6**, snapshot **v7**).
 
-## Spot service map
+## 🗺️ Spot service map
 
 | Piece | What it does | Where |
 |---|---|---|
@@ -28,7 +28,7 @@ the shared backup/restore drill (wire **v6**, snapshot **v7**).
 | **Market data / terminal** | Book, trades, history and the spot trading UI/wallet | [`market_data_system/`](../market_data_system/README.md) · [`trading_terminal/`](../trading_terminal/README.md) |
 | **Control plane** | `LedgerService`, ingestor/dispatcher workers, probes and rollouts | [`k8s_control_plane/`](../k8s_control_plane/README.md) |
 
-## Spot order lifecycle
+## 🔄 Spot order lifecycle
 
 ```text
 BFF PlaceIntent ──► ledger Raft entry: reserve worst-case hold + order intent + submit outbox
@@ -47,7 +47,7 @@ A positive `--order-wait-ms` opts back into waiting for the bind. The engine rec
 not hold balances: the ledger freezes the trading asset before the engine write and settles exact
 maker/taker fees from that freeze.
 
-## What it is
+## 🏦 What it is
 
 The matching engine is balance-agnostic: it matches orders and reports exact fills and fees but
 holds no accounts, freezes or balances. `matchengine-ledger` is the separate authority that owns
@@ -62,7 +62,7 @@ them:
 - a binary internal API (`Submit`, `SubmitBatch`, `GetAccount`, `GetOrder`, `GetOrders`, `GetOrderBySequence`, `GetCursor`,
   `PendingOutbox`, `AwaitPending`, `ClaimOutbox`) and a node binary.
 
-## Scale-out
+## 📈 Scale-out
 
 The v1 ledger is one Raft cell. The scale-out axis is a **user-range cell**: one Raft group per
 contiguous user range, paired with the order-system BFF shard for the same range. A fill between
@@ -70,7 +70,7 @@ cells is two idempotent postings, each consuming a pre-trade hold, with a per-ce
 and a projector reconciliation. Do not shard the trading ledger by asset or symbol; see
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
 
-## Where it fits
+## 🧩 Where it fits
 
 [![Order system, clearing and match engine — ledger integration](../docs/order-clearing-engine.png)](../docs/order-clearing-engine.html)
 
@@ -90,7 +90,7 @@ implemented. A separate clearing policy service and the PostgreSQL projector rem
 The demo order desk enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled
 estimate-only path.
 
-## Order intent lifecycle
+## 📝 Order intent lifecycle
 
 `PlaceIntent` is one Raft entry: it validates the order shape, moves the worst-case freeze from
 `available` to `held`, creates an `OrderIntent` and appends a `Submit` outbox record. A retry with
@@ -136,7 +136,7 @@ A fill that arrives while an amend is pending is rejected with `amend_pending`; 
 the page and retries after `ConfirmAmend`. This is the one deliberate ordering constraint in the
 slice.
 
-## Engine event ingestion
+## 📥 Engine event ingestion
 
 `src/ingest.rs` is the bridge from the engine event log to the ledger. It reads pages in
 `(log_index, ordinal)` order over the binary gRPC `StreamEvents` RPC (or the JSON `/events` API),
@@ -183,7 +183,7 @@ the postings, so a crash cannot advance the cursor without settling the page.
   dispatcher/outbox owns a matching intent). A fill for an unknown sequence still blocks; it is
   never silently applied.
 
-## Current slice
+## ✅ Current slice
 
 - `LedgerTypeConfig` for OpenRaft 0.10.
 - Fixed-width command/response fields; the command enum is `Clone` rather than `Copy` because
@@ -320,7 +320,8 @@ an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `Trans
 status listener and the 3/5-voter profiles are implemented; the Raft `read_index`/lease read policy
 remains a throughput optimization.
 
-## Run
+<a name="run"></a>
+## 🚀 Run
 
 For the complete laptop exchange (engines, both ledgers, BFF, market data, terminal and
 simulators), see
@@ -381,7 +382,7 @@ The crash/eviction acceptance matrix (submission/event eviction, ledger restart 
 close-only/quarantine, dispatcher crash between engine write and bind, and archive resync) is in
 [`docs/LEDGER_RECOVERY_MATRIX.md`](../docs/LEDGER_RECOVERY_MATRIX.md).
 
-## Scaling and durable storage
+## 💾 Scaling and durable storage
 
 The current state machine is in-memory and snapshots the full state. That is suitable for the demo
 and single-cell lab but not for millions of accounts or hundreds of assets. See
@@ -389,7 +390,7 @@ and single-cell lab but not for millions of accounts or hundreds of assets. See
 RocksDB option under the existing Raft, the TiKV/TiDB stateless-ledger option, cross-Region 2PC,
 retention/admission and the migration plan; tracked as TODO #43.
 
-## Account owners and the external boundary
+## 🔐 Account owners and the external boundary
 
 The ledger is double-entry: for every asset, the sum of all account rows is zero. An
 `AccountOwner` is one side of that chart:
@@ -408,7 +409,7 @@ buckets and the fee account. The state machine validates that each asset sums to
 user available/held bucket is negative. The console hides `external`/`fee`/`suspense` rows by
 default and exposes them through the **Internal accounts** toggle.
 
-## Memory sizing and startup replay
+## 🧠 Memory sizing and startup replay
 
 The ledger is in-memory: it decodes the latest snapshot, then replays the retained WAL tail at
 startup. A 512 MiB voter limit is enough for a small demo but OOMs once the log and intent/outbox
@@ -433,7 +434,7 @@ single-client placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8
 from 241 to 465 orders/s in the short sweep, with no CPU throttling (see
 `docs/ORDER_SYSTEM_BENCH.md`).
 
-## Kubernetes lab deployment
+## ☸️ Kubernetes lab deployment
 
 `k8s_control_plane/deploy/ledger-service.yaml` is the OrbStack lab `LedgerService`:
 three `ledger-ha` voters (API 7100, Raft 7101, status 7102, one `local-path` PVC per voter), one
@@ -563,7 +564,7 @@ and rejoin path is covered deterministically by the 3-voter partition test.
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and
 response. The local baseline is recorded in the implementation doc §8.4.
 
-## Compatibility
+## 🔌 Compatibility
 
 The wire envelope is now 6 and snapshots are v7 (v6/v5/v4 snapshots still load). A v7
 snapshot is not readable by older voters: upgrade every voter before a v7 leader writes a
@@ -592,14 +593,14 @@ complete engine order payload to the intent, so a data directory written by the 
 slice is rejected. Wipe the ledger `--data-dir` when moving a development node across this change.
 There is no mixed wire-version cluster support yet.
 
-## Dependency pins
+## 📌 Dependency pins
 
 OpenRaft `0.10.2` is pinned exactly, together with `openraft-rt = "=0.10.2"`,
 `openraft-rt-tokio = "=0.10.2"` and `openraft-legacy = { version = "=0.10.2", features = ["serde"] }`.
 The runtime and legacy crates must stay on the same release as the core crate; the 0.10.x
 sub-crates are not mix-and-match.
 
-## Layout
+## 🗂️ Layout
 
 ```text
 src/types.rs                 command/response/error/order-intent/event types

@@ -1,9 +1,9 @@
-# IOC order replay
+# ⚡ IOC order replay
 
 This case drives `examples/replay_orders.rs` with immediate-or-cancel limit
 orders and compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains six requests:
 
@@ -17,13 +17,13 @@ orders and compares the generated match events with `expected-events.jsonl`.
 The case covers a partial IOC fill, an IOC with no liquidity, an IOC whose
 limit does not cross, and an IOC that consumes a resting bid.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds eight events: two rests, two fills and four
 cancelled remainders. IOC orders never rest; every unfilled remainder is
 reported as `cancelled` with the volume that could not execute.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/ioc_orders/run.sh

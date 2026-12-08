@@ -1,9 +1,9 @@
-# GTD order replay
+# ⏳ GTD order replay
 
 This case drives `examples/replay_orders.rs` with good-'til-date limit orders
 and compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains five requests:
 
@@ -19,13 +19,13 @@ does not depend on the wall clock. The explicit `PurgeExpired` requests carry
 the timestamps through the Raft log, making expiry deterministic on every
 replica. Bids are evicted before asks.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds five events: two rests, one `rejected` with
 reason `gtd_already_expired`, and two `expired` events carrying the still-open
 volume. The before-deadline purge produces no events.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/gtd_orders/run.sh

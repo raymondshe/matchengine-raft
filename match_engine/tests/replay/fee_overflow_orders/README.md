@@ -1,10 +1,10 @@
-# Fee overflow replay
+# 💥 Fee overflow replay
 
 This case drives `examples/replay_orders.rs` with a fill whose notional cannot
 be represented at the scale-18 fixed-point range, and compares the generated
 match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains three requests:
 
@@ -27,12 +27,12 @@ The quote policy makes both fees depend on the overflowing notional, so both
 are zeroed together. A fill carrying these error codes must not be treated as
 having real zero notional or fees; the codes name the unavailable fields.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds two events: the maker rest and the overflowing
 fill. Price and volume remain exact; only the quote-derived fields are zeroed.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/fee_overflow_orders/run.sh

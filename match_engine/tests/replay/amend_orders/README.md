@@ -1,9 +1,9 @@
-# Amend replay
+# ✏️ Amend replay
 
 This case drives `examples/replay_orders.rs` with amend requests and compares
 the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains twelve requests:
 
@@ -31,12 +31,12 @@ Same-price volume reductions keep time priority; price changes and volume
 increases re-queue under a new sequence. Crossing amendments are refused rather
 than matched.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds twelve events: two rests, three `amended` events,
 three `rejected` events, one iceberg rest and three `cancelled` events.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/amend_orders/run.sh

@@ -18,13 +18,14 @@ security boundary and benchmark headline table.
 ## 🏗️ Architecture
 
 <p align="center">
-  <a href="../docs/matchengine-raft-architecture.html"><img src="../docs/matchengine-raft-architecture.png" alt="matchengine-raft overall architecture" width="1000"></a>
+  <a href="../docs/matchengine-raft-spot-perp.html"><img src="../docs/matchengine-raft-spot-perp.png" alt="matchengine-raft spot and perpetual platform architecture" width="1000"></a>
 </p>
 
 The overall architecture: order entry is ledger-only; the **Outbox dispatcher** is the sole engine
-writer; the **Symbol engine** is the Raft group on the right, one symbol per process. The
-[interactive architecture diagram](../docs/matchengine-raft-architecture.html) is source-linked and
-also shows the ledger, order-desk and market-data planes.
+writer; each **Symbol engine** is its own Raft group, one symbol per process. The
+[interactive spot/perp architecture diagram](../docs/matchengine-raft-spot-perp.html) is
+source-linked and also shows the separate spot and perpetual ledgers, the collateral bridge, the
+NATS market-data bus, the market-data/TDengine plane and the Kubernetes control plane.
 
 ## 🚀 Build and run
 

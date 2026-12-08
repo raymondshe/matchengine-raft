@@ -1,9 +1,9 @@
-# Regular limit-order replay
+# 🎯 Regular limit-order replay
 
 This test drives `examples/replay_orders.rs` with a small regular limit-order
 scenario and compares the generated match events with a reference file.
 
-## Files
+## 📁 Files
 
 - `orders.jsonl` — five `Place` requests:
   1. Buy 1 @ 100
@@ -23,7 +23,7 @@ scenario and compares the generated match events with a reference file.
 - `run.sh` — starts an in-process node, replays the orders in batches of two,
   and compares the generated JSONL with `expected-events.jsonl`.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/limit_orders/run.sh

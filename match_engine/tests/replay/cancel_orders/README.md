@@ -1,9 +1,9 @@
-# Cancel replay
+# 🚫 Cancel replay
 
 This case drives `examples/replay_orders.rs` with cancel requests and compares
 the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains ten requests:
 
@@ -26,13 +26,13 @@ so it cannot be exercised through this replay harness. That guard is covered by
 `tests/cluster/test_symbols.rs`; the state machine still rejects a wrong symbol
 for entries that bypass the edge.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds eight events: three rests, four `cancelled`
 events and one fill. The no-op cancel and the stop-parking entry produce no
 events.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/cancel_orders/run.sh

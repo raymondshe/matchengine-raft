@@ -1,9 +1,9 @@
-# Post-only order replay
+# 🧲 Post-only order replay
 
 This case drives `examples/replay_orders.rs` with post-only limit orders and
 compares the generated match events with `expected-events.jsonl`.
 
-## Scenario
+## 🎬 Scenario
 
 `orders.jsonl` contains six requests:
 
@@ -19,13 +19,13 @@ compares the generated match events with `expected-events.jsonl`.
 Post-only orders never take liquidity. They either rest in full or are refused
 outright; nothing partially executes.
 
-## Expected events
+## 📋 Expected events
 
 `expected-events.jsonl` holds seven events: three rests, two `rejected` events
 with reason `post_only_would_cross`, and two fills. The fills show that a
 post-only order that rests can still be a maker.
 
-## Run
+## 🚀 Run
 
 ```shell
 ./tests/replay/post_only_orders/run.sh
