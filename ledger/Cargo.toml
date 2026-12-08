@@ -7,6 +7,10 @@ publish = false
 
 [workspace]
 
+[[bin]]
+name = "ledger-probe"
+path = "src/bin/ledger_probe.rs"
+
 [dependencies]
 anyhow = "1"
 async-stream = "0.3.6"

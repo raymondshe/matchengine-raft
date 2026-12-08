@@ -1,0 +1,101 @@
+# Synthetic live integrity probe for the spot ledger and order BFF (#37c).
+#
+# It places a tiny far-from-market order through the BFF with wait_ms=1 to
+# force the 202 handoff timeout, polls the durable intent to open, cancels it,
+# and sums every ledger account row per asset to assert user + clearing = 0.
+# Results are exposed on :9100/metrics for Prometheus.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-probe
+  namespace: match-observability
+  labels:
+    app.kubernetes.io/name: match-ledger-probe
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-ledger-probe
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-ledger-probe
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ledger-probe
+          image: matchengine-ledger:arm64-v48
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/ledger-probe"]
+          args:
+            - --bff-url
+            - http://orders.match-eu-1.svc.cluster.local:24300
+            - --ledger-console-url
+            - http://ledger-ha-console.match-eu-1.svc.cluster.local:7102
+            - --target
+            - eurusd
+            - --user
+            - "1"
+            - --price
+            - "0.50000"
+            - --volume
+            - "0.01"
+            - --interval-secs
+            - "60"
+            - --timeout-ms
+            - "10000"
+            - --listen
+            - 0.0.0.0:9100
+          ports:
+            - name: metrics
+              containerPort: 9100
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-probe
+  namespace: match-observability
+  labels:
+    app.kubernetes.io/name: match-ledger-probe
+spec:
+  selector:
+    app.kubernetes.io/name: match-ledger-probe
+  ports:
+    - name: metrics
+      port: 9100
+      targetPort: metrics

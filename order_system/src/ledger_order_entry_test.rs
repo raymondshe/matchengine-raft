@@ -110,6 +110,7 @@ fn ticket(client_order_id: &str) -> PlaceTicket {
         maker_fee_rate: Fixed::ZERO,
         taker_fee_rate: Fixed::ZERO,
         client_order_id: Some(client_order_id.to_string()),
+        wait_ms: None,
     }
 }
 
@@ -433,6 +434,34 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
 
     let _ = shutdown_tx.send(());
     dispatcher_task.await.unwrap();
+
+    // A per-request `wait_ms` forces the 202 handoff timeout branch: the
+    // intent is durable, the dispatcher is stopped, and the BFF returns the
+    // status URL instead of failing or writing the engine itself.
+    let mut timeout_ticket = ticket("flow-202-timeout");
+    timeout_ticket.wait_ms = Some(50);
+    let started = std::time::Instant::now();
+    let outcome = app.place(timeout_ticket).await.unwrap();
+    let elapsed = started.elapsed();
+    match outcome {
+        PlaceOutcome::Pending(pending) => {
+            assert_eq!(pending.state, "pending_submit");
+            assert!(
+                pending.status_url.contains("/demo/api/orders/"),
+                "{}",
+                pending.status_url
+            );
+            assert!(
+                elapsed >= Duration::from_millis(50),
+                "wait returned after {elapsed:?}"
+            );
+        }
+        PlaceOutcome::Accepted(result) => panic!(
+            "a 50 ms wait with no dispatcher must return 202, got state={:?} sequence={:?}",
+            result.state, result.sequence
+        ),
+    }
+
     engine.shutdown().await.unwrap();
     api.shutdown().await;
     raft.shutdown().await.unwrap();

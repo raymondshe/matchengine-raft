@@ -482,6 +482,25 @@ in the lab). Console actions are leader-forwarded, so a load-balanced Service ma
 the Ingress and NetworkPolicy admit the `ingress-nginx` namespace. The lab URL is
 `http://ledger.match-eu-1.example/console/`.
 
+The `ledger-probe` binary is the live integrity probe (#37c). It places a tiny far-from-market
+order through the order BFF with `wait_ms: 0` (the per-request override of `--order-wait-ms`), which
+returns the BFF's immediate 202 handoff, polls the durable intent until it is open, cancels it, and
+sums every user and internal/clearing row from the console snapshot to assert `Σ user + clearing =
+0` per asset. It exposes `ledger_probe_handoff_ok`, `ledger_probe_zero_sum_ok`,
+`ledger_probe_asset_imbalance{asset}`, `ledger_probe_last_run_timestamp_seconds` and related
+counters on `--listen` (default `0.0.0.0:9100`); `/live` stays 200 while `/health` turns 503 on a
+failed or stale check. `deploy/ledger-probe.yaml` is the lab Deployment and
+`LedgerHandoffProbeFailed`/`LedgerClearingImbalance`/`LedgerProbeStale` are the alerts.
+
+```sh
+cargo run --bin ledger-probe -- --once \
+  --bff-url http://127.0.0.1:24300 \
+  --ledger-console-url http://127.0.0.1:7102
+
+# Continuous mode with Prometheus metrics:
+cargo run --bin ledger-probe -- --interval-secs 60 --listen 0.0.0.0:9100
+```
+
 The order system enables enforcement per target: the `OrderSystem` CR target carries `ledgerAddr`
 (`ledger-ha.<namespace>.svc.cluster.local:7100`) and a stable `ledgerTarget`, and the renderer
 copies both into `targets.json`. The same `ledgerTarget` must appear in the ingestor's `--target`

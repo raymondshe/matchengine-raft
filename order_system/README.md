@@ -117,7 +117,9 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
   BFF).
 - `--order-wait-ms`: optional wait for the dispatcher to bind a mutation (default `0`). `0` returns
   as soon as the ledger intent is durable; a positive value waits up to that deadline for the
-  engine sequence and `202`s on timeout.
+  engine sequence and `202`s on timeout. A placement can override it per request with the optional
+  `wait_ms` body field (`0..=300000`); the live `ledger-probe` uses `wait_ms: 1` to force and verify
+  the timeout path.
 - User-ID ranges are no longer enforced in the process. Deployments are stateless and any replica
   serves any user; per-user state would live in a sharded store (design-level, see
   `docs/GATEWAY_ROUTING.md`).
@@ -241,7 +243,8 @@ dispatcher is the sole engine writer; it submits with the deterministic `intent:
 confirms or rejects in the ledger. Placement ends at the durable reservation: the BFF returns
 `202 Accepted` with `intent_id` and `status_url` without waiting for the engine write. Poll
 `GET /demo/api/orders/{intent_id}?target=<target>` until the ledger reports a terminal or open
-state. `--order-wait-ms N` opts into waiting up to N ms for the bound result. Retry with the same
+state. `--order-wait-ms N` opts into waiting up to N ms for the bound result; a request body may
+override it with `wait_ms`. Retry with the same
 `client_order_id`; never use a new key after a durable reserve. The ledger event ingestor must be
 running because it applies ordered fills and terminal cancel events, and the ledger `dispatcher`
 drains a committed intent if the BFF dies.

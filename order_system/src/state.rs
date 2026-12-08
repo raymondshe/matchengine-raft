@@ -1175,6 +1175,7 @@ impl EngineBackend {
             maker_fee_rate: ticket.maker_fee_rate,
             taker_fee_rate: ticket.taker_fee_rate,
             client_order_id: ticket.client_order_id.clone(),
+            wait_ms: None,
         };
         let order = order_ticket.build_order(symbol.symbol_id)?;
         perp.guard_order(&spec, &order, ticket.reduce_only).await?;
@@ -1421,6 +1422,15 @@ impl EngineBackend {
     }
 
     async fn place_ledger(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        let order_wait = match ticket.wait_ms {
+            Some(ms) if ms <= 300_000 => Duration::from_millis(ms),
+            Some(_) => {
+                return Err(ApiError::bad_request(
+                    "wait_ms must be 0..=300000 milliseconds",
+                ));
+            }
+            None => self.order_wait,
+        };
         let product = self.product;
         let leverage = ticket.leverage.unwrap_or(1);
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
@@ -1478,7 +1488,7 @@ impl EngineBackend {
         // observes the replicated bind/reject through `GetOrder`; a timeout is
         // a `202`, never a second engine write.
         if self.order_entry == OrderEntryMode::Ledger {
-            if self.order_wait.is_zero() {
+            if order_wait.is_zero() {
                 // Placement is the durable reservation. The dispatcher's engine
                 // write and the ingestor's settlement are execution, so the
                 // ticket returns without waiting for either.
@@ -1489,10 +1499,7 @@ impl EngineBackend {
                     "the intent is durable; the dispatcher submits it asynchronously",
                 ));
             }
-            let view = match ledger
-                .wait_for_submit(intent.order_id, self.order_wait)
-                .await
-            {
+            let view = match ledger.wait_for_submit(intent.order_id, order_wait).await {
                 Ok(view) => view,
                 Err(error) => {
                     // The intent and hold are committed; a read failure must
@@ -3463,6 +3470,11 @@ pub struct PlaceTicket {
     pub taker_fee_rate: Fixed,
     #[serde(default)]
     pub client_order_id: Option<String>,
+    /// Per-request opt-in wait for the ledger dispatcher bind. Overrides the
+    /// process-wide `--order-wait-ms`; a timed-out wait returns HTTP 202 with
+    /// the durable intent status URL. Capped at 300 s.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
 }
 
 impl PlaceTicket {

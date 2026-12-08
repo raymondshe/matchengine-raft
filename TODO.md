@@ -56,8 +56,8 @@ validates the pair, requires it on every target when `spec.requireLedger` is set
 `match-ledger` to the shard gRPC port. The 2026-12-02 OrbStack integration test passed with the
 active engine shards, ledger and BFF: exact holds, fills, cancels, balances and cursor across a
 ledger restart. The lab runs engine `k8s-nats-arm64-v12`, ledger `arm64-v46` (wire 6), BFF
-`arm64-v44`, perp ledger `arm64-v23` (three voters), market-data `history-arm64-v25`, terminal `arm64-v12` and
-control plane `operator-v141`; all six
+`arm64-v45`, ledger probe `arm64-v48`, perp ledger `arm64-v23` (three voters), market-data
+`history-arm64-v25`, terminal `arm64-v12` and control plane `operator-v141`; all six
 desk symbols (btcusdt 11, eurusd 12, gbpusd 13, eurgbp 14,
 nzdusd 15, eurchf 16) are ledger-enforced on packed/supervisor shards, with the dispatcher
 claim/lease, ledger follower reads and engine follower reads/event streams implemented. The
@@ -115,9 +115,9 @@ ADL, the bankruptcy-price backstop auction, the 100k drill and a published laten
 are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D21 is implemented.
 
 **Working order.** The platform is the base. Perpetual markets remain the strategic product path,
-and the V1 perp slice is landed: this round closes the ledger integrity probes (#37c), then finishes
-the near-done platform security/rollout work (#14a, #11, #20a, #7a-#7c), then the perp router scale
-(#46p), feed correctness (#13a) and large-book read allocations (#43b). Perpetual pieces
+and the V1 perp slice is landed: this round finishes the near-done platform security/rollout work
+(#14a, #11, #20a, #7a-#7c), then the perp router scale (#46p), feed correctness (#13a), large-book
+read allocations (#43b) and the signed exchange API (#37g). Perpetual pieces
 still outrank not-started platform work when they are on the next vertical slice. The full piece
 backlog is below the table; after each round, promote the next pieces and re-rank. Parent IDs stay
 stable (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece
@@ -142,8 +142,9 @@ gates: they stay in the queue but do not count as progress in this lab.
 **Implementation-status audit (2026-12-08).** The queue contains only open work; completed pieces
 were moved to History. The 2026-12-07 cleanup closed #14b, #14c, #37a, #37e, #37f, #39a, #39d,
 #39e, #41b, #41e, #41f, #41g, #43a, #45c, #45e, #45f, #45g, #46b–#46e, #46h–#46k and #46f; the
-2026-12-08 batch closed #45d (shared backup/restore drill), #37b (per-target ingestor lease/HPA) and
-#46o (perp status/metrics, HTTP probes and SIGTERM drain), and re-ranked the top 10. #46c is
+2026-12-08 batch closed #45d (shared backup/restore drill), #37b (per-target ingestor lease/HPA),
+#46o (perp status/metrics, HTTP probes and SIGTERM drain) and #37c (live 202-handoff and ledger
+zero-sum probe), and re-ranked the top 10. #46c is
 code-complete for V1 (external multi-vantage oracle evidence remains lab-limited); #46g retains its
 product-depth/scale slice. The 2026-12-07 perp services audit added #46l–#46p for the remaining
 read/dispatcher/worker/status/router work; #46l–#46o are complete and #46p remains in the top 10.
@@ -152,16 +153,16 @@ largest item and only partly reproducible on one host.
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
-| 1 | #37c | #37 | P1 | Integrity | Live 202-timeout and `Σ user + clearing = 0` probes | open | yes | The ledger-only path is the default. Force the BFF 202 handoff timeout and the per-cell clearing balance invariant against the live cell, with alerts; unit/cluster coverage exists but the live/alerting probe does not. |
-| 2 | #14a | #14 | P1 | Security/Ops | Correlation IDs | open | yes | Manager-edge request id in logs/audit/response headers and end-to-end traceability; CSP/nonce and the cross-origin guard are in History (#14c). |
-| 3 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the nine phases in disposable CI or nightly. |
-| 4 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
-| 5 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and most workflows have no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
-| 6 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
-| 7 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 8 | #46p | #46 | P2 | Scale/Perf | Perp router/ingestor scale | open | yes | Isolate a stalled target in the 256-target chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat. |
-| 9 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 10 | #43b | #43 | P1 | Scale/Perf | Allocation-bounded console and read paths for large books | open | yes | Add a fixed allocation cap for a large-book console read and the related read paths; re-measure after the 1M-account fixture. |
+| 1 | #14a | #14 | P1 | Security/Ops | Correlation IDs | open | yes | Manager-edge request id in logs/audit/response headers and end-to-end traceability; CSP/nonce and the cross-origin guard are in History (#14c). |
+| 2 | #11 | — | P1 | Functional | Rollout invariants and acceptance automation | open | yes | `scripts/operator-acceptance.sh` exists; extract the pure rollout-candidate decision, add terminating-pod/replacement-ready/no-skip tests and run the nine phases in disposable CI or nightly. |
+| 3 | #20a | #20 | P1 | Ops | Automated incompatible-upgrade drill | open | yes | One command for backup/drain/stop/apply/restart/verify/re-enable. #45d's verified bundle/restore and the live #37d matrix are the primitives; #20b/#20c follow. |
+| 4 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and most workflows have no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
+| 5 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
+| 6 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
+| 7 | #46p | #46 | P2 | Scale/Perf | Perp router/ingestor scale | open | yes | Isolate a stalled target in the 256-target chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat. |
+| 8 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
+| 9 | #43b | #43 | P1 | Scale/Perf | Allocation-bounded console and read paths for large books | open | yes | Add a fixed allocation cap for a large-book console read and the related read paths; re-measure after the 1M-account fixture. |
+| 10 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
 
 Behind the top 10: **#20b/#20c** once #20a lands; the remaining #43 storage/partitioning row
 (**#43c** storage-engine spike, **#43d** 1M-account soak, **#43e** user-range migration); **#18b**
@@ -272,9 +273,8 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 - **#40c (open)** — Dual-control adjustments and hash-chained audit. Done when the chain verifies and a single-actor adjustment is refused.
 
 **#37 — order-system/clearing hardening (P1)**
-- **#37c (open)** — Live 202-timeout and `Σ user + clearing = 0` probes. Done when both run against the lab cell and alert on failure.
 - **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
-- Completed #37a/#37b/#37d/#37e/#37f are in History.
+- Completed #37a/#37b/#37c/#37d/#37e/#37f are in History.
 
 **#39 — ledger Raft/Kubernetes hardening (P1)**
 - **#39b (open; HPA rendered)** — Clearing-tier HPA: the Deployment/HPA is rendered (min 1, max `ingestorMaxReplicas`, CPU). Remaining is a live CPU-driven scale/soak proving settlement semantics are unchanged.
@@ -369,6 +369,22 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   entries there.
 
 ## History
+
+- **2026-12-08 — live 202-handoff and ledger zero-sum probe (#37c).** Added the `ledger-probe`
+  binary and the per-request `wait_ms` placement override. The probe places a tiny far-from-market
+  `eurusd` buy through the BFF with `wait_ms: 0` (the immediate 202 handoff), polls the durable
+  intent until open, cancels it, and sums every user plus internal/clearing account row from
+  `ledger-ha-console` to assert `Σ user + clearing = 0` per asset. It exposes
+  `ledger_probe_handoff_ok`, `ledger_probe_zero_sum_ok`, `ledger_probe_asset_imbalance{asset}`,
+  `ledger_probe_handoff_latency_ms`, `ledger_probe_last_run_timestamp_seconds` and related counters;
+  `/live` is liveness and `/health` fails readiness until both checks pass. The
+  `deploy/ledger-probe.yaml` Deployment/Service runs in `match-observability`, the `ledger-probe`
+  Prometheus job scrapes it, and `LedgerProbeDown` (2 m), `LedgerHandoffProbeFailed` (5 m),
+  `LedgerClearingImbalance` (1 m) and `LedgerProbeStale` (5 m) alert on failures. The
+  ledger-order-entry test forces the positive timeout branch with `wait_ms: 50` and the dispatcher
+  stopped. Live OrbStack: BFF `arm64-v45`, probe `arm64-v48`, handoff 202 + bind in 5 ms with the
+  cancel verified, seven assets all zero, Prometheus target `up`, and the four new alerts loaded; a
+  bad BFF/console `--once` run exits 1 with `handoffOk`/`zeroSumOk` false.
 
 - **2026-12-08 — perp status/metrics, HTTP probes and SIGTERM drain (#46o).** `perp-ledger
   --status-addr` (env `PERP_STATUS_ADDR`) now serves read-only `/health`, `/ready` and `/metrics`:

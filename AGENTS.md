@@ -91,7 +91,13 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   the per-target Lease sleeps for `--idle-wait-ms` before rechecking instead of busy-looping.
   `ledger-cli` is the boundary/admin CLI (`deposit`, `seed`, `account`, `cursor`, `reconcile`,
   `close-target`, `open-target`, `resync`, `init`, `add-learner`, `change-membership`,
-  `transfer-leader`, and `account --min-seq`). `reconcile` compares engine open orders/stops with
+  `transfer-leader`, and `account --min-seq`). `ledger-probe` is the live integrity probe: it places
+  a tiny order through the BFF with `wait_ms: 0` for the immediate 202 handoff, cancels it, and
+  sums every user plus internal/clearing account row to assert `Σ user + clearing = 0`; it exposes
+  `ledger_probe_handoff_ok`/`ledger_probe_zero_sum_ok`/`ledger_probe_asset_imbalance` on
+  `--listen` (default 9100). `deploy/ledger-probe.yaml` is the lab Deployment and
+  `LedgerProbeDown`/`LedgerHandoffProbeFailed`/`LedgerClearingImbalance`/`LedgerProbeStale` are the Prometheus alerts.
+  `reconcile` compares engine open orders/stops with
   non-terminal ledger intents/holds and exits non-zero on an orphan, stale intent, term/owner or
   hold mismatch; `--engine` accepts `host:port` or an `http://` URI and derives the gRPC port by
   adding 1000. `resync --archive <events_bridge.jsonl>` replays the durable archive from

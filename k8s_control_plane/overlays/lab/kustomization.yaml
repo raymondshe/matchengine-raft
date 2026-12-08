@@ -7,6 +7,7 @@ resources:
   - ../../deploy
   - ../../deploy/cell
   - ../../deploy/ledger-service.yaml
+  - ../../deploy/ledger-probe.yaml
 images:
   # Current locally built images for this fix pass.
   - name: matchengine-k8s-control-plane

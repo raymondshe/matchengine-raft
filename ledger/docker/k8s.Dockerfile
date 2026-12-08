@@ -24,7 +24,7 @@ COPY ledger ./ledger
 
 RUN cargo build --release --locked \
     --manifest-path ledger/Cargo.toml \
-    --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli
+    --bin ledger --bin ingestor --bin dispatcher --bin ledger-cli --bin ledger-probe
 
 RUN cargo build --release --locked \
     --manifest-path match_engine/Cargo.toml \
@@ -46,6 +46,7 @@ COPY --from=builder /src/ledger/target/release/ledger /usr/local/bin/ledger
 COPY --from=builder /src/ledger/target/release/ingestor /usr/local/bin/ingestor
 COPY --from=builder /src/ledger/target/release/dispatcher /usr/local/bin/dispatcher
 COPY --from=builder /src/ledger/target/release/ledger-cli /usr/local/bin/ledger-cli
+COPY --from=builder /src/ledger/target/release/ledger-probe /usr/local/bin/ledger-probe
 COPY --from=builder /src/match_engine/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp

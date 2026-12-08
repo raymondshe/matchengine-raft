@@ -157,6 +157,24 @@ scrapes the status listener directly (text exposition, no JSON bridge). Metrics 
 Scraping all three voters is intentional: each exposes the same replicated state and a per-pod
 label makes a stale member visible.
 
+### Ledger integrity probe
+
+`deploy/ledger-probe.yaml` runs a synthetic probe in `match-observability` (included by the lab
+overlay). Every 60 s it places a tiny far-from-market `eurusd` buy through the order BFF with
+`wait_ms: 0`, the immediate ledger-only 202 handoff, polls the durable intent until it is
+open, cancels it, then reads `ledger-ha-console:7102/console/api/ledger` and sums every user and internal
+(external/clearing) row per asset. It exposes:
+
+- `ledger_probe_handoff_ok` — 1 when the 202 + status URL + bind/cancel cycle succeeded;
+- `ledger_probe_zero_sum_ok` and `ledger_probe_asset_imbalance{asset="<id>"}` — the double-entry
+  invariant;
+- `ledger_probe_last_run_timestamp_seconds`, `ledger_probe_runs_total`,
+  `ledger_probe_errors_total` and `ledger_probe_handoff_latency_ms`.
+
+The `ledger-probe` Prometheus job scrapes it; `LedgerProbeDown` (2 m), `LedgerHandoffProbeFailed` (5 m),
+`LedgerClearingImbalance` (1 m) and `LedgerProbeStale` (5 m) alert on failures. `/live` is always
+200 so a failing probe is not restarted in a loop; `/health` turns 503 until both checks pass.
+
 ### Perp-ledger scrape
 
 The `PerpLedgerService` renderer adds the same scrape annotations to every perp voter, using
@@ -173,7 +191,9 @@ All perp binaries drain on SIGTERM, so a voter roll does not wait out the 30 s g
 `prometheus-rules` ConfigMap defines `BridgeScrapeFailed`, `MarketDataGap`,
 `MarketDataSymbolNotReady`, `OperatorLeaderless`, `OperatorReconcileFailures`,
 `OperatorSlowReconcile`, `EngineLeaderMissing`, `LedgerNoLeader`, `LedgerTargetCloseOnly`,
-`LedgerOutboxQuarantined`, `LedgerOutboxLag`, `PerpLedgerNoLeader` and `PerpLedgerOutboxBacklog`.
+`LedgerOutboxQuarantined`, `LedgerOutboxLag`, `LedgerHandoffProbeFailed`,
+`LedgerClearingImbalance`, `LedgerProbeStale`, `PerpLedgerNoLeader` and
+`PerpLedgerOutboxBacklog`.
 `LedgerTargetCloseOnly` aggregates across voters so a replicated close-only gate produces one alert,
 not one per replica. HPA health itself has no Prometheus rule here: it is checked directly with
 `kubectl get hpa` because `metrics-server` does not expose HPA status as Prometheus samples in this

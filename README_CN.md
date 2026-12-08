@@ -46,7 +46,7 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 | **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 |
 | **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 |
 | **启动** | `./scripts/demo-perp-mvp.sh` 或 `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` 或 `./scripts/demo-pair.sh` |
-| **下一步** | [#46p router 规模](./TODO.md)、user-range 路由、D19 | #37c 实时完整性探针、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
+| **下一步** | [#46p router 规模](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
 
 **永续服务是主产品路径**；现货服务是资产基础，也是 ledger-only 下单的参考实现。两者运行同一个
 引擎二进制、同一套行情/终端/控制平面。
@@ -291,8 +291,8 @@ maker/taker 手续费。
   follower redirect、备份/恢复 digest 一致、引擎集群恢复和重放。
 - 实验室已落地：六个 ledger-enforced symbol、3 投票 `ledger-ha`、按 target Lease + HPA、follower
   read、实时 `#37d` HTTP 写保护/leader kill/ingestor restart 矩阵和 `ledger-cli reconcile` clean。
-- 下一步：**#37c** 实时 202-timeout 和 `Σ user + clearing = 0` 探针、**#38** PostgreSQL 投影与对账、
-  **#40** 细粒度鉴权/提现、**#43** 大账户存储/分区。
+- 下一步：**#37g** 签名交易所 API、**#38** PostgreSQL 投影与对账、**#40** 细粒度鉴权/提现、
+  **#43** 大账户存储/分区。
 
 ## 两套服务共用的基础
 
@@ -550,7 +550,9 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 ## 可观测性界面
 
 一个 Grafana dashboard 覆盖 Raft 和行情速率、scrape 健康、告警、operator reconcile/rollout 计数和
-永续 worker 健康。实验室栈是
+永续 worker 健康。`ledger-probe` Deployment 每 60 秒验证 BFF 202 handoff 和账本
+`Σ user + clearing = 0` 不变量；`LedgerProbeDown`、`LedgerHandoffProbeFailed`、`LedgerClearingImbalance` 和
+`LedgerProbeStale` 在失败时告警。实验室栈是
 [`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus/) 加上引擎/行情
 `/metrics` 的 JSON→text bridge。安装、验证和其他视图见
 [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md)。

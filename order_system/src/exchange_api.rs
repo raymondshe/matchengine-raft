@@ -573,6 +573,7 @@ pub(crate) async fn place_inner(
         maker_fee_rate: Fixed::ZERO,
         taker_fee_rate: Fixed::ZERO,
         client_order_id: Some(client_order_id.clone()),
+        wait_ms: None,
     };
     let outcome = app.place(ticket).await?;
     match outcome {

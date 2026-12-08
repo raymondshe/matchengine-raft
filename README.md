@@ -47,7 +47,7 @@ watch the book live in the operational console.
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk |
 | **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting |
 | **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` |
-| **Next** | [#46p router scale](./TODO.md), user-range routing, D19 | #37c live integrity probes, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale |
+| **Next** | [#46p router scale](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale |
 
 The **Perpetual service is the primary product path**; the spot service is the balance-owning
 foundation and the reference implementation of ledger-only order entry. Both run the same engine
@@ -320,8 +320,8 @@ ledger-backed wallet.*
 - Landed in the lab: six ledger-enforced symbols, 3-voter `ledger-ha`, per-target Lease + HPA,
   follower reads, the live `#37d` HTTP-write guard/leader-kill/ingestor-restart matrix and the
   `ledger-cli reconcile` clean check.
-- Next: **#37c** live 202-timeout and `Σ user + clearing = 0` probes, **#38** PostgreSQL projection
-  and reconciliation, **#40** scoped auth/withdrawals, **#43** large-account storage/partitioning.
+- Next: **#37g** signed exchange API, **#38** PostgreSQL projection and reconciliation, **#40**
+  scoped auth/withdrawals, **#43** large-account storage/partitioning.
 
 ## Shared foundation for both services
 
@@ -615,7 +615,10 @@ payload/purge settings, async WAL or thin LTO; none beat the defaults. See
 ## Observability UI
 
 One Grafana dashboard covers Raft and market-data rates, scrape health, alerts, operator
-reconcile/rollout counters and perp worker health. The lab stack is
+reconcile/rollout counters and perp worker health. A `ledger-probe` Deployment also exercises the
+BFF's 202 handoff and asserts the ledger's `Σ user + clearing = 0` invariant every 60 s;
+`LedgerProbeDown`, `LedgerHandoffProbeFailed`, `LedgerClearingImbalance` and `LedgerProbeStale` alert on failures. The
+lab stack is
 [`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus/) plus the
 JSON→text bridge for engine/market-data `/metrics`. Installation, verification and the other views
 are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).

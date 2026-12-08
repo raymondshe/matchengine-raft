@@ -111,6 +111,24 @@ data:
             target_label: pod
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
             target_label: instance_name
+      - job_name: ledger-probe
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-observability]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-ledger-probe
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
       - job_name: match-events-archive
         kubernetes_sd_configs:
           - role: pod
@@ -210,6 +228,38 @@ data:
               severity: critical
             annotations:
               summary: "Perp ledger cell has no Raft leader"
+          - alert: LedgerProbeDown
+            expr: up{job="ledger-probe"} == 0
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The ledger integrity probe target is down"
+              description: "Prometheus cannot scrape the ledger-probe pod; check its Deployment, image and NetworkPolicy."
+          - alert: LedgerHandoffProbeFailed
+            expr: ledger_probe_handoff_ok == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "The BFF 202 handoff probe is failing"
+              description: "A synthetic order did not receive 202 + a durable intent, or the intent did not reach open/cancel within the deadline."
+          - alert: LedgerClearingImbalance
+            expr: ledger_probe_asset_imbalance > 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Ledger asset {{ $labels.asset }} does not sum to zero"
+              description: "Σ user + clearing is nonzero; double-entry accounting is broken or a snapshot is inconsistent."
+          - alert: LedgerProbeStale
+            expr: time() - ledger_probe_last_run_timestamp_seconds > 300
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The ledger integrity probe has not completed a cycle"
+              description: "The probe pod is down, wedged, or cannot reach the BFF/ledger console."
           - alert: PerpLedgerOutboxBacklog
             expr: max(perp_pending_outbox) > 10000
             for: 5m

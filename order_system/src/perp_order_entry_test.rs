@@ -143,6 +143,7 @@ fn ticket(client_order_id: &str) -> PlaceTicket {
         maker_fee_rate: Fixed::ZERO,
         taker_fee_rate: Fixed::ZERO,
         client_order_id: Some(client_order_id.to_string()),
+        wait_ms: None,
     }
 }
 

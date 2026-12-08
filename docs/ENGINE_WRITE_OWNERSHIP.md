@@ -16,7 +16,10 @@ order entry, the BFF talks to the ledger only:
 5. The BFF returns `202 Accepted` with the intent location as soon as the durable intent exists.
    The dispatcher's engine write and the ingestor's settlement are **execution**, not placement;
    a client that needs the engine sequence synchronously opts into waiting with
-   `--order-wait-ms`.
+   `--order-wait-ms`. A single placement may override it with the optional `wait_ms` body field
+   (0..=300000); the synthetic `ledger-probe` uses `wait_ms: 0` for the live 202 path; the
+   ledger-order-entry test uses `wait_ms: 50` with the dispatcher stopped to force the positive
+   timeout branch.
 
 This is the **single-writer** path: one durable engine writer, and placement is the reservation.
 
