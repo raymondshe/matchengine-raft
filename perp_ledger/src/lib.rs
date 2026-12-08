@@ -4,7 +4,7 @@
 //! perp order intents/outbox, funding/insurance state and mark checkpoints.
 //! The funding producer and the mark-price liquidation/insurance/ADL workflow
 //! live here too (#46f). It is a separate Raft group from the spot ledger
-//! (wire v7 / snapshot v6) and the spot ledger is untouched.
+//! (wire v8 / snapshot v8) and the spot ledger is untouched.
 //!
 //! Implemented: instruments, collateral accounts/holds, idempotent bridge
 //! credit/debit, perp intents + submit/cancel/amend outbox, ordered engine-event
@@ -30,6 +30,7 @@ pub mod liquidation;
 pub mod mark;
 pub mod network;
 pub mod state;
+pub mod status;
 pub mod store;
 pub mod submit;
 pub mod types;
@@ -72,3 +73,30 @@ pub use crate::store::state_machine::PerpStateMachine as LedgerStateMachine;
 pub use crate::types::PerpCommand as LedgerCommand;
 pub use crate::types::PerpOutcome as LedgerOutcome;
 pub use crate::types::PerpResponse as LedgerResponse;
+
+/// Resolves on SIGINT or SIGTERM, so a perp binary running as PID 1 drains on
+/// a Kubernetes roll instead of waiting for the 30 s grace period.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::SignalKind;
+        use tokio::signal::unix::signal;
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "SIGTERM handler unavailable; waiting for SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

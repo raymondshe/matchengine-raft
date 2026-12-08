@@ -1,9 +1,18 @@
 # ⚡ match_engine
 
-The Rust engine crate of the [Matchengine Raft](../README.md) project. It owns the replicated order
-book, WAL/snapshots, gRPC Raft transport, event log and market-data feed. The engine is deliberately
-balance-agnostic: the separate [`ledger/`](../ledger/README.md) service owns balances and holds.
-See the [root README](../README.md) for the six-project overview, demos, Kubernetes control plane,
+**Shared foundation for the [Perpetual](../README.md#perpetual-service) and
+[Spot](../README.md#spot-service) services.** The engine is the Raft-replicated, deterministic
+matching core both services run: it owns the replicated order book, WAL/snapshots, gRPC Raft
+transport, event log and market-data feed. It is deliberately balance-agnostic: the
+[spot ledger](../ledger/README.md) and [perp ledger](../perp_ledger/README.md) own balances, holds or
+margin, and settlement.
+
+| Service | Engine role |
+|---|---|
+| ♾️ **Perpetual** | Executes perp limit/market/reduce-only orders; fills feed the perp ingestor and the position/margin core |
+| 💱 **Spot** | Executes spot orders; fills feed the spot ingestor and hold/fee settlement |
+
+See the [root README](../README.md) for the two-service overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
 ## 🏗️ Architecture

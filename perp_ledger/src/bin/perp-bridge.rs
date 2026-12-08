@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
             );
             worker
                 .run_until(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                    matchengine_perp_ledger::shutdown_signal().await;
                 })
                 .await;
             let stats = worker.stats();

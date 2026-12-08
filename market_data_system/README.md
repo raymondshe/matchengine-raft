@@ -1,8 +1,15 @@
 # 📡 Market-data system
 
+> **Shared service:** the market-data plane for both [Spot](../README.md#spot-service) and
+> [Perpetual](../README.md#perpetual-service). It serves the spot book/trades/history and the public
+> perp `markPrice`/index/funding stream.
+
 A standalone service that consumes the engine's deterministic market-data feed
 and serves **Binance-style WebSocket streams**. It is a separate process and
-crate; the engine's matching, Raft and storage paths are untouched.
+crate; the engine's matching, Raft and storage paths are untouched. Perpetual
+targets add the mark-price stream: the service subscribes to `perp-mark` over
+NATS (HTTP `/v1/mark/{id}` is the fallback) and serves `<symbol>@markPrice` with
+mark/index/funding and source health.
 
 One instance can serve **several instruments**. Each symbol has its own feed
 source and shadow state; the WebSocket hub is shared, and a connection owns one

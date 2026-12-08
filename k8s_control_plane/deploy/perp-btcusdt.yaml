@@ -163,7 +163,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-perp-ledger:arm64-v20
+  image: matchengine-perp-ledger:arm64-v23
   release:
     wireVersion: 8
     snapshotVersion: 8
@@ -258,7 +258,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-mark
-          image: matchengine-perp-ledger:arm64-v20
+          image: matchengine-perp-ledger:arm64-v23
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -366,7 +366,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-funding
-          image: matchengine-perp-ledger:arm64-v20
+          image: matchengine-perp-ledger:arm64-v23
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -433,7 +433,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: perp-liquidator
-          image: matchengine-perp-ledger:arm64-v20
+          image: matchengine-perp-ledger:arm64-v23
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:

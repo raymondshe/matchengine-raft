@@ -252,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = matchengine_perp_ledger::shutdown_signal() => {
                 info!("liquidation worker shutting down");
                 return Ok(());
             }

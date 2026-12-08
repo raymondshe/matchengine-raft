@@ -272,7 +272,7 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   one process; repeated `--cell id=ledger_addr` runs the D21 sequence→cell router, which consumes
   each engine stream once, keeps same-cell fills atomic (`ApplyPerpEvents`) and splits cross-cell
   fills into one idempotent `ApplyPerpPostings` per cell with a page-aligned cursor.
-  The perp-ledger binary can bootstrap instruments from the mounted `--bootstrap-instruments` JSON on the elected leader, and the Kubernetes `PerpLedgerService` CRD renders that ConfigMap plus the perp workers. The V1 MVP launcher is `scripts/demo-perp-mvp.sh`: it starts the spot ledger, perp
+  The perp-ledger binary can bootstrap instruments from the mounted `--bootstrap-instruments` JSON on the elected leader, and the Kubernetes `PerpLedgerService` CRD renders that ConfigMap plus the perp workers. `perp-ledger --status-addr` (env `PERP_STATUS_ADDR`) serves read-only `/health`, `/ready` and `/metrics` (Raft/state/submit/await counters, pending outbox/leases, funding/insurance/liquidation/bridge gauges); the renderer adds the status container port, HTTP probes, scrape annotations and the observability NetworkPolicy rule, and every perp binary drains on SIGTERM as well as SIGINT. Metrics are scraped by the `match-perp-ledger` job and shown on the lab Grafana dashboard. The V1 MVP launcher is `scripts/demo-perp-mvp.sh`: it starts the spot ledger, perp
   ledger, BTC/USDT engine, dispatcher, ingestor, bridge and demo BFF, seeds users 1/2,
   and exposes wallet deposit/withdraw + perp positions in the order desk; the mark worker runs
   on `127.0.0.1:27700`, the funding/liquidator workers run alongside it and the target carries

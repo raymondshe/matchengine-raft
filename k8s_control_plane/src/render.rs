@@ -3936,6 +3936,10 @@ impl PerpLedgerCtx<'_> {
         self.service.spec.api_port.saturating_add(1)
     }
 
+    fn status_port(&self) -> u16 {
+        self.service.spec.api_port.saturating_add(2)
+    }
+
     fn headless(&self) -> String {
         format!("{}-headless", self.name())
     }
@@ -4001,6 +4005,7 @@ fn perp_ledger_services(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
     let labels = labels_value(&perp_ledger_meta_labels(ctx));
     let api = ctx.api_port();
     let raft = ctx.raft_port();
+    let status = ctx.status_port();
     vec![
         json!({
             "apiVersion": "v1",
@@ -4017,6 +4022,7 @@ fn perp_ledger_services(ctx: &PerpLedgerCtx<'_>) -> Vec<Value> {
                 "ports": [
                     { "name": "api", "port": api, "targetPort": "api" },
                     { "name": "raft", "port": raft, "targetPort": "raft" },
+                    { "name": "status", "port": status, "targetPort": "status" },
                 ],
             },
         }),
@@ -4058,6 +4064,7 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
     let selector = labels_value(&perp_ledger_selector(ctx));
     let api = ctx.api_port();
     let raft = ctx.raft_port();
+    let status = ctx.status_port();
     json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -4075,6 +4082,7 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                     "ports": [
                         { "port": api, "protocol": "TCP" },
                         { "port": raft, "protocol": "TCP" },
+                        { "port": status, "protocol": "TCP" },
                     ],
                 },
                 {
@@ -4091,6 +4099,10 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                 {
                     "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-risk" } } }],
                     "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
                 },
             ],
         },
@@ -4151,6 +4163,7 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
     let resources = perp_ledger_resources(ctx);
     let api = ctx.api_port();
     let raft = ctx.raft_port();
+    let status = ctx.status_port();
     let replicas = if ctx.service.spec.paused {
         0
     } else {
@@ -4170,7 +4183,7 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
         " \\\n  --wal-sync false".to_string()
     };
     let script = format!(
-        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
+        "set -eu\nmembers=\"{members}\"\nset -- --id \"${{POD_ORDINAL}}\" \\\n  --api-addr 0.0.0.0:{api} \\\n  --raft-addr 0.0.0.0:{raft} \\\n  --status-addr 0.0.0.0:{status} \\\n  --data-dir /data \\\n  --instance-prefix {prefix} \\\n  --bootstrap-instruments /etc/perp/instruments.json \\\n  --snapshot-logs {snapshot_logs} \\\n  --snapshot-interval-ms {snapshot_interval_ms} \\\n  --max-snapshot-bytes {max_snapshot_bytes} \\\n  --members \"${{members}}\"{wal_sync}\nif [ \"${{POD_ORDINAL}}\" = \"0\" ]; then\n  set -- \"$@\" --init\nfi\nexec /usr/local/bin/perp-ledger \"$@\"",
         prefix = ctx.service.spec.instance_prefix,
         snapshot_logs = ctx.service.spec.snapshot_logs,
         snapshot_interval_ms = ctx.service.spec.snapshot_interval_ms,
@@ -4198,7 +4211,9 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
                 "metadata": {
                     "labels": template_labels,
                     "annotations": {
-                        "prometheus.io/scrape": "false",
+                        "prometheus.io/scrape": "true",
+                        "prometheus.io/port": status.to_string(),
+                        "prometheus.io/path": "/metrics",
                     },
                 },
                 "spec": {
@@ -4247,21 +4262,22 @@ fn perp_ledger_stateful_set(ctx: &PerpLedgerCtx<'_>) -> Value {
                         "ports": [
                             { "name": "api", "containerPort": api },
                             { "name": "raft", "containerPort": raft },
+                            { "name": "status", "containerPort": status },
                         ],
                         "startupProbe": {
-                            "tcpSocket": { "port": "api" },
+                            "httpGet": { "path": "/health", "port": "status" },
                             "initialDelaySeconds": 2,
                             "periodSeconds": 5,
                             "timeoutSeconds": 3,
                             "failureThreshold": 120
                         },
                         "readinessProbe": {
-                            "tcpSocket": { "port": "api" },
+                            "httpGet": { "path": "/ready", "port": "status" },
                             "initialDelaySeconds": 2,
                             "periodSeconds": 2,
                         },
                         "livenessProbe": {
-                            "tcpSocket": { "port": "api" },
+                            "httpGet": { "path": "/health", "port": "status" },
                             "initialDelaySeconds": 5,
                             "periodSeconds": 10,
                             "failureThreshold": 6,
@@ -7889,5 +7905,85 @@ mod tests {
         let error = render_ledger_service(&broken, "ledger-ha", None).unwrap_err();
         assert_eq!(error.issues[0].code, "ledger_service_image");
         assert!(error.issues[0].message.contains("whitespace"));
+    }
+
+    #[test]
+    fn perp_ledger_renders_http_status_probes_and_scrape_annotations() {
+        use crate::model::LedgerService;
+        use crate::model::PerpLedgerService;
+
+        let mut catalog = demo_catalog();
+        let ledger: LedgerService = serde_json::from_value(json!({
+            "name": "ledger-ha",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-ledger:test",
+                "replicas": 3
+            }
+        }))
+        .unwrap();
+        catalog.ledger_services.insert(ledger.name.clone(), ledger);
+        let service: PerpLedgerService = serde_json::from_value(json!({
+            "name": "perp-btcusdt",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-perp-ledger:test",
+                "replicas": 3,
+                "spotLedger": "ledger-ha",
+                "markets": [{"symbol": "btcusdt", "target": 31, "instrument": 1}]
+            }
+        }))
+        .unwrap();
+        catalog
+            .perp_ledger_services
+            .insert(service.name.clone(), service);
+
+        let objects = render_perp_ledger_service(&catalog, "perp-btcusdt", None).unwrap();
+        let sts = object(&objects, "StatefulSet");
+        let container = &sts["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(container["startupProbe"]["httpGet"]["path"], "/health");
+        assert_eq!(container["readinessProbe"]["httpGet"]["path"], "/ready");
+        assert_eq!(container["readinessProbe"]["httpGet"]["port"], "status");
+        assert_eq!(container["livenessProbe"]["httpGet"]["path"], "/health");
+        let ports = container["ports"].as_array().unwrap();
+        assert!(ports.iter().any(|port| port["name"] == "status"));
+        assert_eq!(
+            ports.iter().find(|port| port["name"] == "status").unwrap()["containerPort"],
+            7202
+        );
+        let annotations = &sts["spec"]["template"]["metadata"]["annotations"];
+        assert_eq!(annotations["prometheus.io/scrape"], "true");
+        assert_eq!(annotations["prometheus.io/port"], "7202");
+        assert_eq!(annotations["prometheus.io/path"], "/metrics");
+        let script = container["args"][0].as_str().unwrap();
+        assert!(script.contains("--status-addr 0.0.0.0:7202"), "{script}");
+
+        let headless = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Service" && object["metadata"]["name"] == "perp-btcusdt-headless"
+            })
+            .expect("headless service");
+        assert!(
+            headless["spec"]["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|port| port["name"] == "status" && port["port"] == 7202)
+        );
+
+        let policy = object(&objects, "NetworkPolicy");
+        let observability = policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                    == "match-observability"
+                    && rule["ports"][0]["port"] == 7202
+            });
+        assert!(observability, "{policy}");
     }
 }

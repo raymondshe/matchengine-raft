@@ -193,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
             set.cursors()
         );
         set.run_until(async {
-            let _ = tokio::signal::ctrl_c().await;
+            matchengine_perp_ledger::shutdown_signal().await;
         })
         .await;
         let stats = set.stats();
@@ -247,7 +247,7 @@ async fn main() -> anyhow::Result<()> {
             set.cursors()
         );
         set.run_until(async {
-            let _ = tokio::signal::ctrl_c().await;
+            matchengine_perp_ledger::shutdown_signal().await;
         })
         .await;
         let stats = set.stats();
@@ -298,7 +298,7 @@ async fn main() -> anyhow::Result<()> {
     );
     ingestor
         .run_until(async {
-            let _ = tokio::signal::ctrl_c().await;
+            matchengine_perp_ledger::shutdown_signal().await;
         })
         .await;
     let stats = ingestor.stats();

@@ -1,9 +1,51 @@
-# matchengine-ledger
+# 💱 Spot service — asset ledger
 
-Internal, Raft-replicated asset ledger for the order system. This is an early
-implementation of the design in
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) and the plan in
-[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md).
+> **Top-level service:** Spot · **Shared peers:** [Perpetual](../README.md#perpetual-service) ·
+> [matching engine](../match_engine/README.md) · [market data](../market_data_system/README.md) ·
+> [order entry](../order_system/README.md) · [trading terminal](../trading_terminal/README.md) ·
+> [control plane](../k8s_control_plane/README.md)
+
+The Spot service is the balance-owning side of the exchange. This crate (`matchengine-ledger`) is its
+core Raft ledger: it owns balances, holds, order intents and settlement, and it is the authority the
+spot order path writes before the matching engine sees an order. The perpetual service has its own
+[`perp_ledger`](../perp_ledger/README.md); the two ledgers are separate Raft groups and roll
+independently.
+
+**Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
+batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
+settlement, three-voter failover, follower reads, per-target ingestor Lease/HPA, reconciliation and
+the shared backup/restore drill (wire **v6**, snapshot **v7**).
+
+## Spot service map
+
+| Piece | What it does | Where |
+|---|---|---|
+| **Spot ledger** | Accounts/holds, deposits/withdrawals, order intents/outbox, settlement, snapshots | this README |
+| **`dispatcher`** | Outbox recovery worker and sole engine writer; replicated claim/lease | this README |
+| **`ingestor`** | Ordered engine-event consumer; applies fills/lifecycle and advances the cursor | this README |
+| **Order entry BFF** | Ledger-only spot placement, cancel/amend, wallet, freeze estimates and events | [`order_system/`](../order_system/README.md) |
+| **Matching engine** | Executes the spot order and reports exact fills/fees | [`match_engine/`](../match_engine/README.md) |
+| **Market data / terminal** | Book, trades, history and the spot trading UI/wallet | [`market_data_system/`](../market_data_system/README.md) · [`trading_terminal/`](../trading_terminal/README.md) |
+| **Control plane** | `LedgerService`, ingestor/dispatcher workers, probes and rollouts | [`k8s_control_plane/`](../k8s_control_plane/README.md) |
+
+## Spot order lifecycle
+
+```text
+BFF PlaceIntent ──► ledger Raft entry: reserve worst-case hold + order intent + submit outbox
+      │ returns 202 with intent id/status URL
+      ▼
+dispatcher (sole engine writer; replicated claim/lease)
+      └─ engine Batch: Place/Cancel/Amend
+               └─ BindOrder / reject / expire
+      ▼
+ingestor: engine StreamEvents in (log_index, ordinal) order
+      └─ ApplyEngineEvents / SettleBatch: release hold, debit/credit, maker/taker fees
+```
+
+The BFF returns `202` as soon as the reservation is durable; execution is a later, observable step.
+A positive `--order-wait-ms` opts back into waiting for the bind. The engine records fees but does
+not hold balances: the ledger freezes the trading asset before the engine write and settles exact
+maker/taker fees from that freeze.
 
 ## What it is
 
@@ -40,12 +82,13 @@ clearing ───────────────► ledger SettleFill/Sett
                          └──► async PostgreSQL projection (next)
 ```
 
-The order system should call the ledger for `PlaceIntent`/cancel/amend and read balances from it;
-clearing should submit idempotent settlement instructions. The current slice implements the order
-intent/outbox state machine, fills, engine event ingestion, batch settlement, Raft transport/API and
-snapshots; an out-of-process recovery dispatcher is implemented, while dispatcher claim/lease, a
-clearing policy service and the PostgreSQL projector are the next milestones. The demo order desk can enable spot enforcement with
-`--ledger-addr`; without it, it keeps the labelled estimate-only path.
+The order system calls the ledger for `PlaceIntent`/cancel/amend and reads balances from it;
+clearing submits idempotent settlement instructions. The order intent/outbox state machine, fills,
+engine-event ingestion, batch settlement, Raft transport/API, snapshots, the claim/lease dispatcher,
+per-target ingestor Lease/HPA, follower reads, reconciliation and the shared backup/restore drill are
+implemented. A separate clearing policy service and the PostgreSQL projector remain next milestones.
+The demo order desk enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled
+estimate-only path.
 
 ## Order intent lifecycle
 

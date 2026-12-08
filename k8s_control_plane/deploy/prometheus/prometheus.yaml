@@ -91,6 +91,26 @@ data:
             target_label: __address__
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
+      - job_name: match-perp-ledger
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-eu-1]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-perp-ledger
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
+            target_label: instance_name
       - job_name: match-events-archive
         kubernetes_sd_configs:
           - role: pod
@@ -183,6 +203,21 @@ data:
               severity: critical
             annotations:
               summary: "Ledger cell has no Raft leader"
+          - alert: PerpLedgerNoLeader
+            expr: max(perp_raft_has_leader) == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Perp ledger cell has no Raft leader"
+          - alert: PerpLedgerOutboxBacklog
+            expr: max(perp_pending_outbox) > 10000
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Perp ledger outbox has a large pending backlog"
+              description: "The dispatcher is not draining pending submit/cancel/amend records."
           - alert: LedgerTargetCloseOnly
             expr: max(ledger_targets_close_only) > 0
             for: 1m

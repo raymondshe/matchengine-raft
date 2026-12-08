@@ -199,6 +199,11 @@ impl PerpLedgerClient {
         )
     }
 
+    /// A failed attempt may be retried against another member/election round.
+    fn retryable(status: &tonic::Status) -> bool {
+        Self::is_transport(status) || status.code() == Code::FailedPrecondition
+    }
+
     /// Returns the `(leader-id, leader-addr)` metadata from a redirect.
     pub fn leader_hint(status: &tonic::Status) -> (Option<u64>, Option<String>) {
         let id = status
@@ -236,66 +241,86 @@ impl PerpLedgerClient {
     }
 
     /// Runs one request against the cached leader or the member set, following
-    /// one redirect/transport fallback. Used by both writes and reads.
+    /// a redirect hint and retrying transient precondition/transport errors.
+    ///
+    /// A hint can be stale: the node that advertised it may have lost
+    /// leadership or died between the hint and the follow-up call. In that
+    /// case the client clears the cached leader and falls back to the member
+    /// set instead of surfacing the first `not leader` status. The deadline is
+    /// deliberately longer than one election round so a CI runner under load
+    /// does not turn a normal post-kill election into a client failure.
     async fn with_leader<T, F, Fut>(&self, mut call: F) -> Result<T, ClientError>
     where
         F: FnMut(LedgerApiClient<Channel>) -> Fut,
         Fut: std::future::Future<Output = Result<T, tonic::Status>>,
     {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut backoff_ms = 25u64;
+        let mut last_error: Option<ClientError> = None;
+
+        // Try the cached leader first, then fall through to the member set.
         if let Some(client) = self.cached_leader().await {
             match call(client).await {
                 Ok(value) => return Ok(value),
                 Err(status) => {
-                    let follow = status.code() == Code::FailedPrecondition;
                     self.clear_leader().await;
-                    if follow && Self::is_not_leader(&status) {
-                        let leader = self.redirect_leader(status).await?;
-                        return call(leader).await.map_err(ClientError::Status);
-                    }
-                    if !follow && !Self::is_transport(&status) {
+                    if !Self::retryable(&status) {
                         return Err(ClientError::Status(status));
+                    }
+                    if Self::is_not_leader(&status) {
+                        match self.redirect_leader(status.clone()).await {
+                            Ok(leader) => match call(leader).await {
+                                Ok(value) => return Ok(value),
+                                Err(status) => {
+                                    self.clear_leader().await;
+                                    if !Self::retryable(&status) {
+                                        return Err(ClientError::Status(status));
+                                    }
+                                    last_error = Some(ClientError::Status(status));
+                                }
+                            },
+                            Err(error) => last_error = Some(error),
+                        }
+                    } else {
+                        last_error = Some(ClientError::Status(status));
                     }
                 }
             }
         }
 
-        let mut last_error;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut backoff_ms = 25u64;
         loop {
-            let mut saw_precondition = false;
-            let mut pass_error = None;
             for _ in 0..self.members.len() {
                 let client = self.next_seed();
                 match call(client).await {
                     Ok(value) => return Ok(value),
                     Err(status) => {
                         if Self::is_not_leader(&status) {
-                            let leader = self.redirect_leader(status).await?;
-                            return call(leader).await.map_err(ClientError::Status);
-                        }
-                        if status.code() == Code::FailedPrecondition {
-                            // A follower can briefly report "not leader" before
-                            // it has observed the new leader. Try the next
-                            // member, then retry the set after a short backoff.
-                            saw_precondition = true;
-                            pass_error = Some(ClientError::Status(status));
-                            continue;
-                        }
-                        if !Self::is_transport(&status) {
+                            match self.redirect_leader(status.clone()).await {
+                                Ok(leader) => match call(leader).await {
+                                    Ok(value) => return Ok(value),
+                                    Err(status) => {
+                                        self.clear_leader().await;
+                                        if !Self::retryable(&status) {
+                                            return Err(ClientError::Status(status));
+                                        }
+                                        last_error = Some(ClientError::Status(status));
+                                    }
+                                },
+                                Err(error) => last_error = Some(error),
+                            }
+                        } else if Self::retryable(&status) {
+                            last_error = Some(ClientError::Status(status));
+                        } else {
                             return Err(ClientError::Status(status));
                         }
-                        pass_error = Some(ClientError::Status(status));
                     }
                 }
             }
-            last_error = pass_error;
-            if saw_precondition && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(800);
-                continue;
+            if tokio::time::Instant::now() >= deadline {
+                break;
             }
-            break;
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(800);
         }
         Err(last_error.unwrap_or_else(|| {
             ClientError::Transport("perp ledger member set is empty".to_string())

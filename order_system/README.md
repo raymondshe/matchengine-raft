@@ -1,4 +1,7 @@
-# 🧾 Demo order desk
+# 🧾 Order entry — Spot and Perpetual
+
+> **Shared service:** one stateless order-entry BFF for both [Spot](../README.md#spot-service) and
+> [Perpetual](../README.md#perpetual-service) targets.
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
 process** in `order_system/`; the engine binary is not modified. See
@@ -18,8 +21,8 @@ The demo has two pieces:
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
   console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 
-**Next priority: perpetual.** The BFF is already dual-ledger: a spot target uses `ledgerAddr`,
-a perpetual target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
+**Dual-service by default.** The BFF is dual-ledger: a spot target uses `ledgerAddr`, a perpetual
+target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
 A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
 "inline"` migration fallback. The perp ledger's #46d position/margin core (isolated margin, PnL,
@@ -35,8 +38,9 @@ panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfer
 `GET /demo/api/state` now carries the same positions, conditionals and transfers from one cached
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
-[`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). Next: the index/mark service,
-liquidation/ADL and the perp control-plane flow (#46g).
+[`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
+conditional TP/SL and the perp control-plane flow are landed; the next perp work is the #46o ops
+slice (health/metrics/SIGTERM) and #46p router scale.
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses

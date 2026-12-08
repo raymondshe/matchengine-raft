@@ -1,37 +1,87 @@
-# Perpetual ledger
+# ♾️ Perpetual service
 
-The perp ledger is a separate OpenRaft group from the spot ledger. It owns
-perp collateral, positions, perp order intents/outbox, mark checkpoints,
-funding sweeps, insurance-pool registration, the TP/SL decision log and
-engine-order liquidation/ADL with a bankruptcy-price backstop auction. The spot
-ledger remains untouched; USDT moves only through the idempotent collateral
-bridge.
+> **Top-level service:** Perpetual · **Shared peers:** [Spot](../README.md#spot-service) ·
+> [matching engine](../match_engine/README.md) · [market data](../market_data_system/README.md) ·
+> [order entry](../order_system/README.md) · [trading terminal](../trading_terminal/README.md) ·
+> [control plane](../k8s_control_plane/README.md)
 
-**Status:** foundation + BFF integration + the dispatcher/ingestor vertical
-slice + the position/margin core (#46d) + the #46e dispatcher/ingestor hardening
-(leases, per-target coalescing, multi-target ingestor, amend, mark-based TP/SL
-decision log and the D21 sequence→cell router) + the #46b collateral bridge +
-the #46c index/mark service and live trigger worker + the #46f funding producer,
-liquidation/insurance/ADL workflow, engine-order ADL, backstop auction, 100k
-drill and published latency SLO are landed. The BFF reserves
-perp margin through the ledger and returns a durable pending result;
-`perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered
-engine events, so fills update positions. The core tracks isolated position
-margin, realized and unrealized PnL, liquidation prices, a per-instrument risk
-index, bounded funding sweeps and grouped insurance pools. `perp-bridge` moves
-USDT between the spot escrow and perp collateral with a replicated transfer
-table and reconciliation gate. `perp-mark` aggregates Binance/OKX/Bybit/Gate.io (or a
-normalized file/mock), publishes the three-reference mark, writes the optional
-coarse checkpoint and runs the mark-trigger loop. The BFF wallet transfer,
-positions panel, conditional entry and the auction are in the V1 MVP; the next
-slices are user-range routing and deeper HA/scale (#46g). **Perpetual remains the
-next build priority.**
+The Perpetual service is a complete USDT-margined linear perpetual exchange. A separate Raft ledger
+owns collateral, positions and risk; a mark/funding/liquidation pipeline manages the market; and a
+dispatcher→engine→ingestor path turns perp intents into positions. USDT moves between the spot and
+perp ledgers only through an idempotent collateral bridge, so the two services roll and fail
+independently.
+
+**Status:** the V1 vertical slice is landed and lab-exercised — the position/margin core (#46d), the
+dispatcher/ingestor hardening with leases, per-target coalescing, multi-target ingest, amend and the
+D21 sequence→cell router (#46e), the collateral bridge (#46b), the live index/mark service and
+trigger worker (#46c), and funding, liquidation/insurance/ADL, engine-order ADL, the backstop auction,
+the 100k drill and the published latency SLO (#46f). The perp operations gap is closed: the ledger
+serves `/health`, `/ready` and `/metrics`, the renderer wires HTTP probes and scrape annotations, and
+every perp binary drains on SIGTERM. The next slice is router/ingestor scale (#46p), followed by
+user-range routing and D19 portfolio-margin exploration.
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 
 *Interactive [architecture diagram](../docs/perp-ha.html) — HA modes are shown on each component.*
 
-## What is implemented
+## Service map
+
+The service is one product slice over the shared Raft platform:
+
+| Piece | What it does | Where |
+|---|---|---|
+| **Perp ledger** | Raft state machine: instruments, USDT collateral/holds, positions, isolated margin, funding, insurance, conditionals, liquidation/ADL, bridge transfers and bindings | this README |
+| **`perp-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by engine target and coalesces one engine `Batch` + one ledger `Batch` | this README · [run](#run) |
+| **`perp-ingestor`** | Ordered fill/lifecycle ingestion; `PerpIngestorSet` covers many targets and the D21 `PerpRouter` splits cross-cell fills into idempotent postings | this README · [run](#run) |
+| **`perp-mark`** | Multi-venue index/mark, NATS publisher, optional checkpoint and live TP/SL trigger worker | this README · [mark price](../docs/MARK_PRICE.md) |
+| **`perp-funding`** | Funding-rate producer and chunked sweep driver | this README · [liquidation and funding](../docs/LIQUIDATION_AND_FUNDING.md) |
+| **`perp-liquidator`** | Liquidation auction proposer with exact per-instrument/cell/notional budgets | this README · [liquidation and funding](../docs/LIQUIDATION_AND_FUNDING.md) |
+| **`perp-bridge`** | Spot escrow ↔ perp collateral worker with reconciliation and the `bridge_not_backed` gate | this README · [perpetual MVP](../docs/PERPETUAL_MVP.md) |
+| **`perp-cli`** | Read/admin CLI for instruments, accounts, positions, funding, liquidations, risk orders, backstop and membership | this README |
+| **Order entry BFF** | Reserves perp margin via `PlacePerpIntent`, returns a durable pending intent and exposes wallet/positions/risk | [`order_system/`](../order_system/README.md) |
+| **Matching engine** | Executes the perp order as a normal limit/market/reduce-only engine order | [`match_engine/`](../match_engine/README.md) |
+| **Market data / terminal** | Book, trades, public `markPrice`, funding/risk panels and TP/SL UI | [`market_data_system/`](../market_data_system/README.md) · [`trading_terminal/`](../trading_terminal/README.md) |
+| **Control plane** | `PerpLedgerService`, dedicated engine shard, workers, rollouts, HTTP probes and `/metrics` scrape | [`k8s_control_plane/`](../k8s_control_plane/README.md) |
+
+## Lifecycle at a glance
+
+```text
+spot USDT
+   │ perp-bridge deposit (idempotent, replicated transfer table)
+   ▼
+perp collateral ── PlacePerpIntent (reserve isolated margin + submit outbox)
+   │                         │
+   │                         ├─ perp-dispatcher (sole engine writer; ClaimOutbox lease)
+   │                         │    └─ engine Batch (limit/market, reduce-only, amend)
+   │                         │         └─ BindPerpOrder
+   │                         ▼
+   │                  perp-ingestor / D21 router (ordered fills)
+   │                         └─ ApplyPerpEvents / ApplyPerpPostings
+   ▼
+position + margin + entry/realized/unrealized PnL
+   ├─ perp-mark ──► mark/index, price band, TP/SL triggers
+   ├─ perp-funding ──► cumulative funding index, 10k-position chunks
+   └─ perp-liquidator ──► auction, engine-order ADL, insurance backstop
+```
+
+- **Margin:** isolated per `(user, instrument)`; a fill moves the order hold into position margin,
+  partial close releases margin proportionally and full close releases the entire claim. Reduce-only
+  cannot flip the position, and sibling reduce-only volume is reserved through a derived index.
+- **Risk:** mark-based price bands and a stale/unhealthy mark gate; `bridge_not_backed` blocks new
+  risk while the spot escrow is short; cancels and reductions continue.
+- **PnL:** price-weighted entry, realized/unrealized PnL, liquidation price from the
+  maintenance-margin tier, incremental open interest and position counts.
+- **Funding:** `clamp(venue_rate + interest, ±cap) * interval / 8h`, cumulative price-weighted index,
+  resumable `BeginFundingSweep`/`SettleFundingChunk`/`EndFundingSweep`.
+- **Liquidation:** partial-first auction at the mark band edge, engine-order ADL counterparties at the
+  bankruptcy price, an insurance-vault backstop for residual, and an insurance → ADL → socialized-loss
+  waterfall.
+- **TP/SL:** mark-triggered conditional orders with bounded, idempotent decisions carrying
+  `mark_epoch`/`mark`/`position_seq`.
+- **Bridge:** spot user → escrow → perp collateral (deposit) and the reverse (withdraw), every leg
+  idempotent and crash-resumable.
+
+## The perp ledger
 
 - **Raft/WAL/snapshot:** the optimized `matchengine-raft` `LogStore` plus a
   perp state machine with its own snapshot schema (`MRPPSNAP`, v8), CRC,
@@ -283,6 +333,7 @@ cargo run --bin perp-ledger -- \
   --id 1 \
   --api-addr 127.0.0.1:7200 \
   --raft-addr 127.0.0.1:7201 \
+  --status-addr 127.0.0.1:7202 \
   --data-dir /tmp/matchengine-perp-ledger \
   --init
 ```
@@ -290,6 +341,23 @@ cargo run --bin perp-ledger -- \
 A follower redirect derives the leader API port as `raft_port - --api-port-offset`;
 the offset defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7201 → API 7200,
 100 for a same-host Raft 7200/API 7100 layout). Explicit `0` keeps the uniform API-port fallback.
+
+### Status, metrics and shutdown
+
+`--status-addr` (env `PERP_STATUS_ADDR`) serves the internal HTTP status listener:
+
+| Path | Meaning |
+|---|---|
+| `/health` | 200 while the Raft core is running; 503 after it stops. Liveness probe. |
+| `/ready` | 200 only with a running core, a known leader and an applied state machine; 503 on a leaderless or stopped node. Readiness probe. |
+| `/metrics` | Prometheus text: Raft term/log/applied/snapshot/leader/voters, quorum-ack and leader-contact age, state `seq`, accounts/holds/instruments/positions/orders/conditionals/decisions/bindings, pending outbox/leases, funding sweeps, insurance pools, liquidations, bridge pending/complete/failed, and the submit/await-pending counters. |
+
+The listener is read-only and internal-only; it does not expose the spot ledger console or any write
+action. The Kubernetes renderer adds the status port, HTTP startup/readiness/liveness probes and the
+`prometheus.io` scrape annotations to the `PerpLedgerService` StatefulSet, and the operator/NetworkPolicy
+admits the observability namespace to it. All perp binaries now drain on SIGTERM as well as SIGINT, so
+a pod roll exits promptly instead of waiting out `terminationGracePeriodSeconds`; the ledger stops the
+status listener, aborts the snapshot timer and shuts Raft down before exiting.
 
 Funding producer and liquidation proposer:
 
@@ -505,6 +573,7 @@ outbox:<limit>
 cargo test
 cargo test --test perp_ha            # 3-voter leader kill + leader-aware client
 cargo test --test perp_router_ha     # cross-cell router + perp-cell leader kill
+cargo test --test status             # /health, /ready, /metrics and the SIGTERM drain
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench --bench positions
@@ -535,7 +604,7 @@ hashing and lease renew/expiry/target-filter behavior.
 the derived-index restore, canonical state hash, bounded/wide liquidation
 queries, a 10,000-position funding chunk, fill apply p50/p99 and a 100,000-position
 mass-crash drill. On the development host the fill apply path measured p50
-0.67 µs / p99 0.75 µs; the mixed 100k drill accepted 50,000 auction decisions
+~0.75 µs / p99 ~1.6 µs; the mixed 100k drill accepted 50,000 auction decisions
 plus 50,000 engine ADL decisions in ~0.24-0.29 s (p99 ~12-18 µs) and the all-long drill
 accepted 100,000 decisions (no ADL counterparties) in ~0.25 s (p99 ~6 µs). `PERP_SLO_CHECK=1 ... -- --check`
 enforces the published p99 ≤ 50 µs and drain ≤ 2 s limits; override with
@@ -550,10 +619,13 @@ indexes keep those reads O(rows), not O(cell).
 
 ## Next slices (priority order)
 
-1. **Perp product depth** — user-range shard routing, per-cell read budgets and
-   portfolio-margin exploration (#46g). The leader-aware client, the three-voter
-   leader-kill drill, the cross-cell router leader-kill drill and the liquidator
-   decision/notional budgets are landed; conditional entry/TP-SL, the risk panels
-   and public risk fields are landed.
-2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and
-   insurance/socialized-loss governance remain later policy slices.
+1. **#46p — router/ingestor scale (top priority).** Isolate a stalled target in the 256-target
+   chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune router bindings by the
+   replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep
+   page p99 flat and a stalled target does not close the others.
+2. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
+   portfolio-margin gap (D19) and compliance. The leader-aware client, three-voter leader-kill drill,
+   cross-cell router leader-kill drill and liquidator decision/notional budgets are landed;
+   conditional entry/TP-SL, risk panels and public risk fields are landed.
+3. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and insurance/socialized-loss
+   governance remain later policy slices.

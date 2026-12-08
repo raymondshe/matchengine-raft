@@ -1,5 +1,10 @@
 # ☸️ Kubernetes control plane (reference demo)
 
+> **Shared deployment plane:** renders and operates both the
+> [Spot](../README.md#spot-service) and [Perpetual](../README.md#perpetual-service) services —
+> `LedgerService` for spot, `PerpLedgerService` for perpetual, plus the shared engine, market-data,
+> order-system and terminal CRDs.
+
 Reference implementation of the design in
 [`docs/KUBERNETES_CONTROL_PLANE.md`](../docs/KUBERNETES_CONTROL_PLANE.md): the CRD-shaped
 catalog, preflight validation, Kubernetes manifest rendering, and the operator's reconcile
@@ -54,16 +59,61 @@ k8s_control_plane/
 └── examples/          demo ShardBundle JSON files
 ```
 
+## 💱 Spot ledger service
 
-## 🧾 Ledger service
-
-The asset ledger in [`ledger/`](../ledger/README.md) is a separate stateful Raft workload: a fixed
-3/5-voter StatefulSet with per-voter PVCs, a PDB and anti-affinity, plus stateless ledger API/BFF/
-clearing tiers that can use HPA. It is intentionally **not** part of the current engine-shard
-renderer or CRD set; a `Ledger` workload/CRD and its bootstrap/membership reconciliation are the
-next control-plane integration. The HPA/PDB contract and manifest sketch are in
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §11.5 and
+`LedgerService` renders the spot ledger cell independently of the engine shards: a fixed 3/5-voter
+StatefulSet with per-voter PVCs, API/Raft/status Services, PDB, anti-affinity and NetworkPolicy,
+plus optional ingestor/dispatcher Deployments and a per-target ingestor Lease/HPA. The manager
+exposes `GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpoints and
+`GET /api/v1/images?ledgerService={name}`, with a **ledger** GUI view. `spec.consoleHost` adds an
+Ingress to the embedded ledger console; the operator rolls stale voters followers-first and waits for
+each replacement to become Ready. See [`ledger/README.md`](../ledger/README.md) and
 [`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md).
+
+## ♾️ Perpetual ledger service
+
+`PerpLedgerService` deploys an isolated-margin perp cell independently of the
+spot ledger. It references a dedicated-symbol engine shard through
+`spec.markets[].symbol`, a spot `LedgerService` through `spec.spotLedger`, and
+renders:
+
+- a `perp-ledger` StatefulSet with an API Service, headless Service, PDB,
+  NetworkPolicy and one PVC per voter;
+- a `bootstrap` ConfigMap mounted at `/etc/perp/instruments.json`, which the
+  elected leader applies idempotently;
+- optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments;
+- the standalone perp market manifest also runs `perp-mark`, `perp-funding` and
+  `perp-liquidator` Deployments; the mark service and the risk workers are
+  admitted to the ledger API by the rendered `match-perp-mark`/`match-perp-risk`
+  NetworkPolicy rules.
+
+`PerpLedgerClient` is leader-aware: it follows and caches `leader-addr`, falls back across a member
+set and sends the last applied sequence as `min_seq`. The lab runs three voters with `walSync: true`;
+scale a cell with `perp-cli add-learner`/`change-membership` and delete a voter gracefully (a force
+delete on the same local-path PVC can start the replacement before PID 1 exits and corrupt the WAL).
+Each voter also exposes `/health`, `/ready` and `/metrics` on `apiPort + 2`; the renderer adds HTTP
+startup/readiness/liveness probes, Prometheus scrape annotations and the observability
+NetworkPolicy rule. All perp binaries drain on SIGTERM, so a voter roll does not wait out the grace
+period.
+
+The manager API is `GET/POST /api/v1/perp-ledger-services`, with
+`GET .../{name}`, `GET .../{name}/manifests`, `POST .../{name}/upgrade` and
+`GET /api/v1/images?perpLedgerService={name}`. The lab manifest
+[`deploy/perp-btcusdt.yaml`](./deploy/perp-btcusdt.yaml) creates a complete
+BTC/USDT market (dedicated `me-perp-btcusdt` shard, perp ledger, NATS market
+data; the shared `orders` BFF and shared terminal carry the perp target):
+
+```sh
+kubectl apply -f deploy/perp-btcusdt.yaml
+USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
+```
+
+The smoke script drives the real BFF: spot seed, collateral deposit, limit and
+market fills, a reduce-only close and a withdrawal. The namespace hosts are
+`http://terminal.match-eu-1.example/` (shared spot/perp terminal),
+`http://console.match-eu-1.example/` (manager/API),
+`http://orders.match-eu-1.example/demo/` (shared spot/perp BFF) and
+`ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
 
 ## 🚀 Quick start
 
@@ -151,46 +201,6 @@ production overlay uses `deploy/tdengine-ha.yaml` (three dnodes/mnodes, per-dnod
 PodDisruptionBudget, NetworkPolicy) and enforces restricted Pod Security; the lab keeps the
 single-dnode `emptyDir` profile. Backup Secrets are templated as `*.yaml.example` and wired by
 `scripts/install-control-plane.sh`; `scripts/backup-local-lab.sh` remains the lab shortcut.
-
-## ♾️ Perpetual ledger service
-
-`PerpLedgerService` deploys an isolated-margin perp cell independently of the
-spot ledger. It references a dedicated-symbol engine shard through
-`spec.markets[].symbol`, a spot `LedgerService` through `spec.spotLedger`, and
-renders:
-
-- a `perp-ledger` StatefulSet with an API Service, headless Service, PDB,
-  NetworkPolicy and one PVC per voter;
-- a `bootstrap` ConfigMap mounted at `/etc/perp/instruments.json`, which the
-  elected leader applies idempotently;
-- optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments.
-- the standalone perp market manifest also runs `perp-mark`, `perp-funding` and
-  `perp-liquidator` Deployments; the mark service and the risk workers are
-  admitted to the ledger API by the rendered `match-perp-mark`/`match-perp-risk`
-  NetworkPolicy rules.
-
-The V1 perp client does not follow `ForwardToLeader`, so the lab uses
-`replicas: 1`; the CRD warns when a multi-voter cell is requested and that
-requires a leader-aware client first.
-
-The manager API is `GET/POST /api/v1/perp-ledger-services`, with
-`GET .../{name}`, `GET .../{name}/manifests`, `POST .../{name}/upgrade` and
-`GET /api/v1/images?perpLedgerService={name}`. The lab manifest
-[`deploy/perp-btcusdt.yaml`](./deploy/perp-btcusdt.yaml) creates a complete
-BTC/USDT market (dedicated `me-perp-btcusdt` shard, perp ledger, NATS market
-data; the shared `orders` BFF and shared terminal carry the perp target):
-
-```sh
-kubectl apply -f deploy/perp-btcusdt.yaml
-USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match-eu-1.example
-```
-
-The smoke script drives the real BFF: spot seed, collateral deposit, limit and
-market fills, a reduce-only close and a withdrawal. The namespace hosts are
-`http://terminal.match-eu-1.example/` (shared spot/perp terminal),
-`http://console.match-eu-1.example/` (manager/API),
-`http://orders.match-eu-1.example/demo/` (shared spot/perp BFF) and
-`ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
 
 ## 🧩 CRD-backed desired state
 
@@ -950,7 +960,7 @@ crate on Rust 1.89.
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
   CRD backup/restore and the scheduled CRD drill are implemented and tested.
-- The ledger service is not rendered yet; it needs its own StatefulSet/Service/PVC/PDB and bootstrap path. See §11.5 of the asset-ledger design.
+- The spot and perp ledgers are rendered as `LedgerService`/`PerpLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c), perp HTTP status/probes (#46o) and user-range routing (#46g).
 - No authentication or authorization. The real manager and operator sit behind the platform's
   SSO and RBAC; the public engine edge remains plaintext behind the gateway.
 - The demo audit log is in-memory. Production audit belongs in an append-only store, not etcd.

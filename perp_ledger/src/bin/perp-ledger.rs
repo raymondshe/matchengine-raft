@@ -30,6 +30,9 @@ struct Opt {
     /// Raft peer transport listen address.
     #[arg(long, default_value = "127.0.0.1:7201")]
     raft_addr: SocketAddr,
+    /// Optional HTTP status/metrics listen address, for example `0.0.0.0:7202`.
+    #[arg(long, env = "PERP_STATUS_ADDR")]
+    status_addr: Option<SocketAddr>,
     /// Leader API port = leader Raft port - this offset. Omit to use the local
     /// `raft_addr.port() - api_addr.port()` (1 for Kubernetes Raft 7201/API
     /// 7200; 100 for same-host Raft 7200/API 7100). `0` keeps the uniform
@@ -189,12 +192,21 @@ async fn main() -> anyhow::Result<()> {
     )
     .await
     .context("serve perp ledger API")?;
+    let status_server = match opt.status_addr {
+        Some(addr) => Some(
+            matchengine_perp_ledger::status::spawn(raft.clone(), state_machine.clone(), addr)
+                .await
+                .context("serve perp ledger status")?,
+        ),
+        None => None,
+    };
 
     println!(
-        "perp-ledger id={} api={} raft={} data={} snapshot_interval={}ms max_snapshot={}B",
+        "perp-ledger id={} api={} raft={} status={:?} data={} snapshot_interval={}ms max_snapshot={}B",
         opt.id,
         api_server.addr,
         raft_server.addr,
+        status_server.as_ref().map(|server| server.addr),
         node_dir.display(),
         opt.snapshot_interval_ms,
         opt.max_snapshot_bytes
@@ -250,14 +262,29 @@ async fn main() -> anyhow::Result<()> {
         ));
     }
 
-    tokio::signal::ctrl_c().await.context("wait for Ctrl-C")?;
+    matchengine_perp_ledger::shutdown_signal().await;
+    let shutdown_started = std::time::Instant::now();
     println!("perp-ledger shutting down");
+    // A dispatcher/ingestor channel, a scrape keep-alive or a peer's
+    // AppendStream must not hold the process open for the whole termination
+    // grace period. Signal graceful shutdown, then cap each wait; the Raft
+    // shutdown below is the durable drain.
+    if let Some(status) = status_server {
+        let _ = tokio::time::timeout(Duration::from_millis(250), status.shutdown()).await;
+    }
     if let Some(task) = snapshot_task {
         task.abort();
     }
-    api_server.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_millis(250), api_server.shutdown()).await;
+    let raft_started = std::time::Instant::now();
     raft.shutdown().await.context("shutdown Raft")?;
-    raft_server.shutdown().await;
+    let raft_ms = raft_started.elapsed().as_millis();
+    let _ = tokio::time::timeout(Duration::from_millis(250), raft_server.shutdown()).await;
+    println!(
+        "perp-ledger stopped in {}ms (raft {}ms)",
+        shutdown_started.elapsed().as_millis(),
+        raft_ms
+    );
     Ok(())
 }
 

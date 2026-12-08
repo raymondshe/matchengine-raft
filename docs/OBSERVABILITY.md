@@ -157,19 +157,33 @@ scrapes the status listener directly (text exposition, no JSON bridge). Metrics 
 Scraping all three voters is intentional: each exposes the same replicated state and a per-pod
 label makes a stale member visible.
 
+### Perp-ledger scrape
+
+The `PerpLedgerService` renderer adds the same scrape annotations to every perp voter, using
+`statusPort = apiPort + 2` (7202 in the lab). The `match-perp-ledger` Prometheus job discovers pods
+labelled `app.kubernetes.io/name=match-perp-ledger` and scrapes the read-only status listener.
+Metrics include `perp_raft_has_leader`, `perp_raft_last_applied`, `perp_state_seq`,
+`perp_positions`, `perp_pending_outbox`, `perp_outbox_leases`, `perp_liquidations`,
+`perp_bridge_pending`, `perp_submit_*` and `perp_await_pending_*`. The same listener backs the HTTP
+startup/readiness/liveness probes: `/ready` is 503 without a known leader or applied state machine.
+All perp binaries drain on SIGTERM, so a voter roll does not wait out the 30 s grace period.
+
 ### Alerts and dashboard
 
 `prometheus-rules` ConfigMap defines `BridgeScrapeFailed`, `MarketDataGap`,
 `MarketDataSymbolNotReady`, `OperatorLeaderless`, `OperatorReconcileFailures`,
 `OperatorSlowReconcile`, `EngineLeaderMissing`, `LedgerNoLeader`, `LedgerTargetCloseOnly`,
-`LedgerOutboxQuarantined` and `LedgerOutboxLag`. `LedgerTargetCloseOnly` aggregates across voters
-so a replicated close-only gate produces one alert, not one per replica. HPA health itself has no
-Prometheus rule here: it is checked directly with `kubectl get hpa` because
-`metrics-server` does not expose HPA status as Prometheus samples in this lab.
+`LedgerOutboxQuarantined`, `LedgerOutboxLag`, `PerpLedgerNoLeader` and `PerpLedgerOutboxBacklog`.
+`LedgerTargetCloseOnly` aggregates across voters so a replicated close-only gate produces one alert,
+not one per replica. HPA health itself has no Prometheus rule here: it is checked directly with
+`kubectl get hpa` because `metrics-server` does not expose HPA status as Prometheus samples in this
+lab.
 
 The provisioned Grafana dashboard covers leader counts, bridge scrape
 failures, gap rate, Raft last-log index, market-data message rate, operator
-reconcile/rollout rate and reconcile duration.
+reconcile/rollout rate and reconcile duration, plus perp-ledger leader/
+readiness, pending outbox, positions, bridge pending, submit rate and state
+progress.
 
 ### Log shipping
 

@@ -1,9 +1,16 @@
 # ⚡ match_engine
 
-[Matchengine Raft](../README_CN.md) 项目的 Rust 引擎 crate，负责复制订单簿、WAL/快照、gRPC Raft
-传输、事件日志和行情 feed。引擎刻意不持有余额：独立的 [`ledger/`](../ledger/README.md) 服务负责
-资产与冻结。六项目总览、演示、Kubernetes 控制平面、安全边界和性能总表见
-[根 README](../README_CN.md)。
+**共享基础**：同时服务 [永续](../README_CN.md#永续服务) 和 [现货](../README_CN.md#现货服务)。
+它是两套服务共用的 Raft 复制、确定性撮合核心，负责复制订单簿、WAL/快照、gRPC Raft 传输、事件日志
+和行情 feed。引擎刻意不持有余额：[现货账本](../ledger/README.md) 与
+[永续账本](../perp_ledger/README.md) 分别负责余额、冻结或保证金与结算。
+
+| 服务 | 引擎职责 |
+|---|---|
+| ♾️ **永续** | 执行永续限价/市价/reduce-only 订单；成交进入永续 ingestor 和仓位/保证金核心 |
+| 💱 **现货** | 执行现货订单；成交进入现货 ingestor 和冻结/手续费结算 |
+
+两套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
 
 ## 🏗️ 架构
 

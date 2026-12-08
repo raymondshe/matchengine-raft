@@ -1,4 +1,7 @@
-# Trading terminal
+# 🖥️ Trading terminal
+
+> **Shared UI:** one SPA with a **Spot / Perpetual** switch for both
+> [services](../README.md#two-services-one-platform).
 
 A Binance-style spot **and perpetual** trading terminal for the matchengine
 fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,

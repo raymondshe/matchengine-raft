@@ -329,7 +329,7 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = ticker.tick() => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = matchengine_perp_ledger::shutdown_signal() => {
                 info!("perp mark service shutting down");
                 server.abort();
                 if let Some(task) = &trigger_task {
