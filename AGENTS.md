@@ -93,7 +93,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   `close-target`, `open-target`, `resync`, `init`, `add-learner`, `change-membership`,
   `transfer-leader`, and `account --min-seq`). `reconcile` compares engine open orders/stops with
   non-terminal ledger intents/holds and exits non-zero on an orphan, stale intent, term/owner or
-  hold mismatch. `resync --archive <events_bridge.jsonl>` replays the durable archive from
+  hold mismatch; `--engine` accepts `host:port` or an `http://` URI and derives the gRPC port by
+  adding 1000. `resync --archive <events_bridge.jsonl>` replays the durable archive from
   the replicated cursor (or `--after log_index:ordinal`), dedupes lines and validates every event
   through the live-ingestor conversion. The archive sidecar image is
   `match_engine/docker/events_bridge.Dockerfile`; `k8s_control_plane/deploy/event-archives.yaml`

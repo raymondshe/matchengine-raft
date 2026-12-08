@@ -51,6 +51,38 @@ after (`restartCount` 0) and logged no `poll failed` or retention warnings. User
 `client::tests::leader_cache_survives_a_redirect_but_not_a_transport_failure` pins the cache
 behavior.
 
+## Lab matrix (2026-12-08)
+
+The OrbStack cell ran the full `#37d` matrix on ledger `arm64-v45` (then `arm64-v46`), BFF
+`arm64-v43`, operator `operator-v140` and engine `k8s-nats-arm64-v12`:
+
+- **HTTP guard.** `SymbolShard.spec.httpWrites: false` was set on the four ledger-enforced shards
+  (`fx-eu-01`, `fx-sup-01`, `me-btcusdt`, `me-perp-btcusdt`). Every engine container carries
+  `MATCHENGINE_HTTP_WRITES=0`; JSON `POST /write` returned `403 HTTP order writes are disabled;
+  use the gRPC MatchEngineApi` on all three `me-btcusdt` pods while the BFF placed, filled and
+  cancelled through gRPC.
+- **BFF place/fill/cancel.** Users 9101/9102 traded `btcusdt`. A 0.1 BTC maker bid at 50,000 was
+  filled for 0.04 BTC by an IOC sell; the remaining 0.06 was cancelled and its hold released. A
+  second 0.1 BTC bid at 50,000 then filled 0.03 BTC; after cancelling a separate 0.05 BTC bid at
+  49,000 the ledger account matched exactly (BTC 1.07, USDT 93,000 available / 3,500 held, the
+  remaining 0.07 BTC of the 50,000 bid), and cancelling that remainder released the last hold.
+- **Graceful leader delete.** Deleting `ledger-ha-1` (leader) with the normal grace period during
+  a resting maker order moved the leader to `ledger-ha-2`; the in-flight taker and new maker
+  intents still applied.
+- **Hard leader kill.** Force-deleting `ledger-ha-2` (`--grace-period=0 --force`) during a
+  place/fill burst preserved both in-flight `PlaceIntent`s: the 0.02 BTC taker filled and the new
+  0.05 BTC maker rested. `ledger-cli reconcile` reported clean, and the BFF, dispatcher and
+  ingestor kept `restartCount` 0.
+- **Ingestor restart/reconnect.** Deleting `ledger-ha-ingestor-11` together with two engine voters
+  made the new ingestor resume at cursor `9407:0`, stall and reconnect through quorum loss, then
+  apply a 0.01 BTC fill and advance to `9411:0`. The earlier image roll logged the initial
+  `EventsStatus` retry attempts 1 and 2 before starting at the tail, exercising the 100 ms → 2 s
+  backoff.
+- **Reconcile URI fix.** `ledger-cli reconcile --engine http://...` exposed that
+  `raft_addr_from_http` kept the scheme in the host. The helper now strips `http://`/`https://`
+  and one trailing slash (unit-tested); the v46 roll reconciled the live cell cleanly with the
+  documented URI form.
+
 ## Boundaries
 
 - The dispatcher-crash case simulates the crash by writing the deterministic `intent:<id>` order

@@ -141,9 +141,10 @@ async fn wait_leader(nodes: &[Node], timeout: Duration) -> u64 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(leader) = current_leader(nodes)
-            && nodes
-                .iter()
-                .any(|node| node.id == leader && node.raft.metrics().borrow_watched().id == leader)
+            && nodes.iter().any(|node| {
+                node.id == leader
+                    && node.raft.metrics().borrow_watched().current_leader == Some(leader)
+            })
         {
             return leader;
         }

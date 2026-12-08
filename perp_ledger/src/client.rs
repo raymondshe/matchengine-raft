@@ -256,9 +256,12 @@ impl PerpLedgerClient {
             }
         }
 
-        let mut last_error = None;
-        for pass in 0..5u32 {
-            last_error = None;
+        let mut last_error;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut backoff_ms = 25u64;
+        loop {
+            let mut saw_precondition = false;
+            let mut pass_error = None;
             for _ in 0..self.members.len() {
                 let client = self.next_seed();
                 match call(client).await {
@@ -272,21 +275,21 @@ impl PerpLedgerClient {
                             // A follower can briefly report "not leader" before
                             // it has observed the new leader. Try the next
                             // member, then retry the set after a short backoff.
-                            last_error = Some(ClientError::Status(status));
+                            saw_precondition = true;
+                            pass_error = Some(ClientError::Status(status));
                             continue;
                         }
                         if !Self::is_transport(&status) {
                             return Err(ClientError::Status(status));
                         }
-                        last_error = Some(ClientError::Status(status));
+                        pass_error = Some(ClientError::Status(status));
                     }
                 }
             }
-            if let Some(ClientError::Status(status)) = &last_error
-                && status.code() == Code::FailedPrecondition
-                && pass < 4
-            {
-                tokio::time::sleep(Duration::from_millis(25 * u64::from(pass + 1))).await;
+            last_error = pass_error;
+            if saw_precondition && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(800);
                 continue;
             }
             break;
