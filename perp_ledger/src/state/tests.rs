@@ -899,7 +899,7 @@ fn reduce_only_trigger_requires_the_current_position_sequence() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
             })
             .is_ok()
     );
@@ -977,7 +977,7 @@ fn reduce_only_fill_cannot_flip_the_position() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
             })
             .is_ok()
     );
@@ -1007,7 +1007,7 @@ fn reduce_only_fill_cannot_flip_the_position() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 4, 5, OrderSide::Sell, 100, 2)],
+                events: std::sync::Arc::new(vec![fill(2, 4, 5, OrderSide::Sell, 100, 2)]),
             })
             .is_ok()
     );
@@ -1017,7 +1017,7 @@ fn reduce_only_fill_cannot_flip_the_position() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(3, 3, 5, OrderSide::Sell, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(3, 3, 5, OrderSide::Sell, 100, 1)]),
             })
             .outcome,
         PerpOutcome::Rejected {
@@ -1059,7 +1059,7 @@ fn mark_checkpoint_sweeps_out_of_band_risk_but_not_reduce_only_orders() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
             })
             .is_ok()
     );
@@ -1196,7 +1196,7 @@ fn reduce_only_reservations_block_concurrent_over_close() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)]),
             })
             .is_ok()
     );
@@ -1683,7 +1683,7 @@ fn amended_event_confirms_pending_terms_and_moves_the_sequence() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![event],
+                events: std::sync::Arc::new(vec![event]),
             })
             .is_ok()
     );
@@ -1751,7 +1751,7 @@ fn rejected_cancel_keeps_the_resting_order_open() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![rejected],
+                events: std::sync::Arc::new(vec![rejected]),
             })
             .is_ok()
     );
@@ -1791,7 +1791,7 @@ fn full_fill_retires_a_pending_cancel() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![event],
+                events: std::sync::Arc::new(vec![event]),
             })
             .is_ok()
     );
@@ -1928,7 +1928,7 @@ fn margin_lifecycle_moves_hold_to_position_and_releases_on_close() {
     let response = state.apply(&PerpCommand::ApplyPerpEvents {
         target: 1,
         engine_id: 1,
-        events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+        events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
     });
     assert!(response.is_ok(), "{response:?}");
 
@@ -1965,7 +1965,7 @@ fn margin_lifecycle_moves_hold_to_position_and_releases_on_close() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)]),
             })
             .is_ok()
     );
@@ -2016,7 +2016,7 @@ fn partial_close_releases_proportional_margin_and_realizes_pnl() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)]),
             })
             .is_ok()
     );
@@ -2042,7 +2042,7 @@ fn partial_close_releases_proportional_margin_and_realizes_pnl() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell, 110, 1)]),
             })
             .is_ok()
     );
@@ -2071,7 +2071,7 @@ fn partial_close_releases_proportional_margin_and_realizes_pnl() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(3, 5, 6, OrderSide::Sell, 90, 1)],
+                events: std::sync::Arc::new(vec![fill(3, 5, 6, OrderSide::Sell, 90, 1)]),
             })
             .is_ok()
     );
@@ -2143,7 +2143,7 @@ fn full_close_releases_the_entire_position_margin() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy)]),
             })
             .is_ok()
     );
@@ -2166,7 +2166,7 @@ fn full_close_releases_the_entire_position_margin() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell)]),
             })
             .is_ok()
     );
@@ -2197,7 +2197,7 @@ fn flip_replaces_entry_margin_and_funding_basis() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
             })
             .is_ok()
     );
@@ -2229,7 +2229,7 @@ fn flip_replaces_entry_margin_and_funding_basis() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell, 110, 2)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell, 110, 2)]),
             })
             .is_ok()
     );
@@ -2275,7 +2275,7 @@ fn price_improvement_tops_up_margin_from_available() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 2, 1, OrderSide::Sell, 110, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 2, 1, OrderSide::Sell, 110, 1)]),
             })
             .is_ok()
     );
@@ -2622,7 +2622,7 @@ fn closing_between_sweeps_settles_accrued_funding_on_the_closed_quantity() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 1)]),
             })
             .is_ok()
     );
@@ -2655,7 +2655,7 @@ fn closing_between_sweeps_settles_accrued_funding_on_the_closed_quantity() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell, 100, 1)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell, 100, 1)]),
             })
             .is_ok()
     );
@@ -2729,7 +2729,7 @@ fn deterministic_replay_reproduces_the_state_hash() {
                 .apply(&PerpCommand::ApplyPerpEvents {
                     target: 1,
                     engine_id: 1,
-                    events: vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)],
+                    events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 100, 2)]),
                 })
                 .is_ok()
         );
@@ -3423,7 +3423,7 @@ fn unbound_lifecycle_events_advance_the_cursor_but_unbound_fills_block() {
     let response = state.apply(&PerpCommand::ApplyPerpEvents {
         target: 1,
         engine_id: 1,
-        events: vec![cancelled],
+        events: std::sync::Arc::new(vec![cancelled]),
     });
     match response.outcome {
         PerpOutcome::Ingested {
@@ -3445,7 +3445,7 @@ fn unbound_lifecycle_events_advance_the_cursor_but_unbound_fills_block() {
     let response = state.apply(&PerpCommand::ApplyPerpEvents {
         target: 1,
         engine_id: 1,
-        events: vec![fill],
+        events: std::sync::Arc::new(vec![fill]),
     });
     assert!(matches!(
         response.outcome,
@@ -5359,7 +5359,7 @@ fn partial_liquidation_fill_then_cancel_rearms_for_the_remainder() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Sell, 89, 4)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Sell, 89, 4)]),
             })
             .is_ok()
     );
@@ -5387,7 +5387,7 @@ fn partial_liquidation_fill_then_cancel_rearms_for_the_remainder() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![PerpEvent {
+                events: std::sync::Arc::new(vec![PerpEvent {
                     event_id: EventId {
                         log_index: 2,
                         ordinal: 0,
@@ -5402,7 +5402,7 @@ fn partial_liquidation_fill_then_cancel_rearms_for_the_remainder() {
                     notional: Fixed::ZERO,
                     taker_fee: Fixed::ZERO,
                     maker_fee: Fixed::ZERO,
-                }],
+                }]),
             })
             .is_ok()
     );
@@ -5531,7 +5531,7 @@ fn market_orders_fill_at_the_engine_price_and_top_up_margin() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(1, 1, 2, OrderSide::Buy, 105, 1)],
+                events: std::sync::Arc::new(vec![fill(1, 1, 2, OrderSide::Buy, 105, 1)]),
             })
             .is_ok()
     );
@@ -5589,7 +5589,7 @@ fn market_orders_fill_at_the_engine_price_and_top_up_margin() {
             .apply(&PerpCommand::ApplyPerpEvents {
                 target: 1,
                 engine_id: 1,
-                events: vec![fill(2, 3, 4, OrderSide::Sell, 95, 1)],
+                events: std::sync::Arc::new(vec![fill(2, 3, 4, OrderSide::Sell, 95, 1)]),
             })
             .is_ok()
     );
@@ -6298,6 +6298,40 @@ fn outbox_index_tracks_amend_and_target_filters() {
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].kind, OutboxKind::Amend);
     assert!(state.claim_outbox(1, 1_000_000, 1_000, 10, &[2]).is_empty());
+    state.validate().unwrap();
+}
+
+#[test]
+fn binding_page_reports_the_replicated_eviction_watermark() {
+    let mut state = two_user_state();
+    assert_eq!(state.binding_watermark(), 0);
+    for order_id in 10u128..13 {
+        assert!(
+            state
+                .apply(&place(
+                    order_id,
+                    7,
+                    OrderSide::Buy,
+                    100,
+                    1,
+                    10,
+                    false,
+                    order_id,
+                    order_id as u64,
+                ))
+                .is_ok()
+        );
+        assert!(state.apply(&bind(order_id, (order_id - 9) as u64)).is_ok());
+    }
+    assert_eq!(state.binding_watermark(), 0);
+    assert_eq!(state.bindings_since(0, 8192).len(), 3);
+
+    state.prune_bindings_to(1);
+    let page = state.binding_page(0, 8192);
+    assert_eq!(page.watermark, 2);
+    assert_eq!(page.bindings.len(), 1);
+    assert_eq!(page.bindings[0].engine_sequence, 3);
+    assert_eq!(state.bindings_since(0, 8192), page.bindings);
     state.validate().unwrap();
 }
 

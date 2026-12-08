@@ -850,7 +850,7 @@ impl PerpLedgerClient {
         &self,
         target: TargetId,
         engine_id: u64,
-        events: Vec<crate::types::PerpEvent>,
+        events: std::sync::Arc<Vec<crate::types::PerpEvent>>,
     ) -> Result<PerpResponse, ClientError> {
         self.submit(&PerpCommand::ApplyPerpEvents {
             target,
@@ -1235,6 +1235,18 @@ impl PerpLedgerClient {
     ) -> Result<Vec<crate::types::RouterBinding>, ClientError> {
         let value = self
             .read_json(&format!("bindings:{after_seq}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
+    }
+
+    /// One retained binding page plus its replicated watermark.
+    pub async fn binding_page(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<crate::types::BindingPage, ClientError> {
+        let value = self
+            .read_json(&format!("bindings_page:{after_seq}:{limit}"))
             .await?;
         serde_json::from_value(value).map_err(|error| ClientError::Decode(error.to_string()))
     }

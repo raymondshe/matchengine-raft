@@ -1799,7 +1799,7 @@ async fn ping_is_answered_and_binary_frames_are_rejected() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
         .await
         .expect("connect");
-    ws.send(Message::Ping(vec![7])).await.unwrap();
+    ws.send(Message::Ping(vec![7].into())).await.unwrap();
     loop {
         let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
@@ -1816,7 +1816,9 @@ async fn ping_is_answered_and_binary_frames_are_rejected() {
         }
     }
 
-    ws.send(Message::Binary(vec![1, 2, 3])).await.unwrap();
+    ws.send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
     let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
         .await
         .expect("close timed out")

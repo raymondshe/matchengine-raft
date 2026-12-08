@@ -269,6 +269,65 @@ async fn read() -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn read_page() -> anyhow::Result<()> {
+    let (node, client, dir) = start_node("read-page").await?;
+    let started = Instant::now();
+    preload(&client, PRELOAD_ORDERS).await?;
+    println!(
+        "read-page setup: {PRELOAD_ORDERS} orders in {:?}",
+        started.elapsed()
+    );
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let url = format!("http://{ADDR}/read");
+    let keys = [
+        "orderbook_bids:200",
+        "orderbook_asks:200",
+        "orderbook_stops_page:18446744073709551615:200",
+        "orderbook_orders_page:18446744073709551615:200",
+        "orderbook_counts",
+        "orderbook_depth:200",
+    ];
+    let reader_count = 2usize;
+    let reads_per_reader = 10usize;
+    let mut readers = Vec::with_capacity(reader_count);
+    for _ in 0..reader_count {
+        let http = http.clone();
+        let url = url.clone();
+        readers.push(tokio::spawn(async move {
+            let mut latencies = Vec::with_capacity(reads_per_reader);
+            let mut bytes = 0usize;
+            for _ in 0..reads_per_reader {
+                let started = Instant::now();
+                for key in keys {
+                    let response = http.post(&url).json(&key).send().await?;
+                    bytes += response.bytes().await?.len();
+                }
+                latencies.push(started.elapsed());
+            }
+            Ok::<_, anyhow::Error>((latencies, bytes))
+        }));
+    }
+
+    let mut read_latencies = Vec::with_capacity(reader_count * reads_per_reader);
+    let mut read_bytes = 0usize;
+    for reader in readers {
+        let (latencies, bytes) = reader.await??;
+        read_latencies.extend(latencies);
+        read_bytes += bytes;
+    }
+    summarize("bounded console reads", read_latencies);
+    let polls = reader_count * reads_per_reader;
+    println!(
+        "bounded read bytes: {read_bytes} total, {} per poll",
+        read_bytes / polls
+    );
+
+    node.shutdown().await?;
+    std::fs::remove_dir_all(&dir).ok();
+    Ok(())
+}
+
 async fn snapshot() -> anyhow::Result<()> {
     let (node, client, dir) = start_node("snapshot").await?;
     let started = Instant::now();
@@ -318,9 +377,10 @@ async fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("duplicate") => duplicate().await,
         Some("read") => read().await,
+        Some("read-page") => read_page().await,
         Some("snapshot") => snapshot().await,
         _ => {
-            eprintln!("usage: p0_bench duplicate|read|snapshot");
+            eprintln!("usage: p0_bench duplicate|read|read-page|snapshot");
             Ok(())
         }
     }

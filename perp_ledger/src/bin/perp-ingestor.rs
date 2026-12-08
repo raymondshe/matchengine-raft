@@ -53,6 +53,9 @@ struct Opt {
     /// Maximum target loops polled concurrently in multi-target mode.
     #[arg(long, default_value_t = 256)]
     max_inflight: usize,
+    /// Maximum router cell writes applied concurrently for one page.
+    #[arg(long, default_value_t = 16)]
+    cell_concurrency: usize,
     /// Start at the oldest retained event instead of the current tail when no
     /// persisted cursor exists.
     #[arg(long)]
@@ -115,6 +118,10 @@ async fn main() -> anyhow::Result<()> {
     );
     anyhow::ensure!(opt.poll_ms <= 1000, "--poll-ms must be 0..=1000");
     anyhow::ensure!(opt.max_inflight > 0, "--max-inflight must be positive");
+    anyhow::ensure!(
+        (1..=256).contains(&opt.cell_concurrency),
+        "--cell-concurrency must be 1..=256"
+    );
     let ledger =
         PerpLedgerClient::connect_lazy_uri(&opt.ledger_addr).context("build perp ledger client")?;
 
@@ -178,7 +185,8 @@ async fn main() -> anyhow::Result<()> {
                 opt.page_limit,
                 Duration::from_millis(opt.poll_ms),
             )
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            .with_cell_concurrency(opt.cell_concurrency);
             router
                 .start(!opt.start_at_oldest)
                 .await
@@ -187,9 +195,10 @@ async fn main() -> anyhow::Result<()> {
         }
         let mut set = RouterSet::new(routers).with_max_inflight(opt.max_inflight);
         println!(
-            "perp router: cells={} targets={} cursors={:?}",
+            "perp router: cells={} targets={} cell_concurrency={} cursors={:?}",
             cells.len(),
             set.len(),
+            opt.cell_concurrency,
             set.cursors()
         );
         set.run_until(async {
@@ -198,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
         .await;
         let stats = set.stats();
         println!(
-            "perp router stopped: pages={} events={} applied={} postings={} cross_cell={} failures={} unbound_retries={} halted={}",
+            "perp router stopped: pages={} events={} applied={} postings={} cross_cell={} failures={} unbound_retries={} bindings_pruned={} halted={}",
             stats.pages,
             stats.events,
             stats.events_applied,
@@ -206,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
             stats.cross_cell,
             stats.failures,
             stats.unbound_retries,
+            stats.bindings_pruned,
             stats.halted
         );
         return Ok(());

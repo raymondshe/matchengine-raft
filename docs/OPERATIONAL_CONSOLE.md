@@ -529,7 +529,9 @@ reference for the implementation; it is not production code.
 | Actions | new `/console/api/actions/*` endpoints |
 
 The console must not call `/read orderbook_orders` on a large book; it is a full snapshot and can
-produce a very large response. Scalar keys only in the first version.
+produce a very large response. Use the bounded 200-row pages
+(`orderbook_orders_page`/`..._by_owner`, `orderbook_bids/asks`, `orderbook_order`, or
+`orderbook_counts`) if order detail is added. Scalar keys only in the first version.
 
 ## 9. Security
 

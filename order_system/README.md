@@ -39,8 +39,10 @@ panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfer
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
-conditional TP/SL and the perp control-plane flow are landed; the next perp work is the #46o ops
-slice (health/metrics/SIGTERM) and #46p router scale.
+conditional TP/SL, the perp control-plane flow, the #46o operations slice and #46p router scale are
+landed; #46g product depth continues. The next product build priority is **options**
+([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)), which will add a chain-aware ticket and
+positions/exercise views to this BFF.
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
 process trades exactly one symbol, and the pair script's Spot EUR/USD uses
@@ -157,9 +159,9 @@ may lag.
    immediate events. The ticket previews the estimated freeze before submit; clicking an order
    shows the estimated freeze plus the maker/taker deliveries, fees and funding rule, or the
    perpetual leverage, position, notional, margin and fee.
-3. **Full book** — press **Refresh full book** to load the active product's resting orders,
-   aggregated price levels and parked stops, with each order's estimated freeze. This is a manual
-   debug view; it is not part of the 1 s poll.
+3. **Full book** — press **Refresh full book** to load the active product's best-price rows,
+   aggregated price levels and parked stops (each response is capped at 200 rows), with each
+   order's estimated freeze. This is a manual debug view; it is not part of the 1 s poll.
 4. **Events** — follow the active backend's replicated `/events` cursor, filter by kind/side/order,
    click an event for its raw JSON, pause/resume, and reset the cursor. Cursors are stored per
    product, node and symbol. A retained-window gap is reported instead of silently skipped.

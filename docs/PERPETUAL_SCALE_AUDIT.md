@@ -203,6 +203,13 @@ the per-cell queue-age budget remain open.
 - The oracle service computes marks for 1,000–5,000 symbols from multiple sources. It must be
   sharded by symbol group and publish one batch/epoch per cell; a single process/source loop is a
   bottleneck.
+
+**Update 2026-12-08:** #46p landed the multi-target isolation: each target has its own tick loop
+behind a shared `--max-inflight` semaphore, router pages honor up to 1,000 events, independent
+cells apply with `--cell-concurrency` (default 16), and `bindings_page` carries the replicated
+binding watermark for local-map pruning. The 100-target × 500-event routing fixture reports
+sub-millisecond p99 (about 0.3–0.4 ms) at both 1 and 10 cells, and a 250 ms stalled target does not
+delay later targets. Per-cell queue-age budgets and oracle sharding remain open.
 - The perp outbox needs a per-target claimable index (like the spot ledger's pending page), not a
   global scan: 1,000 targets × thousands of pending records cannot be filtered per dispatch loop.
 - The control plane already designs for ~2,000 symbols/8,000 processes/100 packed shards, but

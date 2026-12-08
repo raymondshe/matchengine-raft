@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -31,6 +30,8 @@ use matchengine_perp_ledger::types::TriggerKind;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::network::api::OrderCounts;
+use matchengine_raft::network::api::OrderPage;
 use matchengine_raft::network::grpc::app::EngineWriteResult;
 use matchengine_raft::order_book::DepthLevel;
 use matchengine_raft::order_book::Fixed;
@@ -60,7 +61,9 @@ use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
 use crate::perp_flow::PerpEnforcement;
 
-pub const MAX_STATE_ORDERS: usize = 200;
+pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_READ_PAGE;
+/// Bound the number of per-user state snapshots held by one BFF target.
+const MAX_STATE_CACHE_ENTRIES: usize = 256;
 pub const DEFAULT_EVENTS_LIMIT: usize = 500;
 pub const SCHEMA_VERSION: u8 = 3;
 static NEXT_WALLET_REF: AtomicU64 = AtomicU64::new(1);
@@ -75,7 +78,6 @@ const PERPETUAL_POLICY_HINT: &str =
 /// A 1 Hz desk poll must not clone the whole engine book on every request.
 /// 250 ms is short enough that an external fill is visible on the next poll,
 /// while concurrent/consecutive pollers share one full-book read.
-const BOOK_CACHE_TTL: Duration = Duration::from_millis(250);
 /// Full desk-state snapshot TTL. Client polls at ~1 Hz should all read the
 /// same cached snapshot; a successful write invalidates it immediately.
 const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
@@ -205,15 +207,8 @@ pub struct TargetsFile {
     pub targets: Vec<TargetSpec>,
 }
 
-/// Cached full-book snapshot shared by the desk pollers.
-struct CachedBook {
-    fetched_at: Instant,
-    orders: Arc<Vec<Order>>,
-    stops: Arc<Vec<Order>>,
-}
-
-/// Full (all-user) snapshot for one engine target. Held centrally in the BFF,
-/// refreshed at most once per second, and filtered per user at response time.
+/// One bounded (per-user or legacy all-user) state snapshot for an engine
+/// target. Refreshed at most once per second per user/depth view.
 struct CachedState {
     fetched_at: Instant,
     state: EngineState,
@@ -275,11 +270,9 @@ pub struct EngineBackend {
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
     /// that backend's sequence. The engine has no leverage field.
     leverages: Mutex<HashMap<u64, u32>>,
-    /// Shared, short-lived snapshot of the full resting book. Both `/state`
-    /// and `/book` read through this so a poller storm costs one engine read.
-    book_cache: AsyncMutex<Option<CachedBook>>,
-    /// Full all-user snapshot per depth, shared by every client of this engine.
-    state_cache: AsyncMutex<HashMap<usize, CachedState>>,
+    /// Per-user (or legacy all-user) snapshot per depth, shared by every client
+    /// of this engine. Each entry is already bounded to the display page.
+    state_cache: AsyncMutex<HashMap<(usize, Option<u64>), CachedState>>,
     /// Highest write log index this BFF observed. Reads from a follower wait
     /// for this index so the post-write refresh is not served from stale state.
     min_applied: AtomicU64,
@@ -360,7 +353,6 @@ impl EngineBackend {
             ledger,
             perp,
             leverages: Mutex::new(HashMap::new()),
-            book_cache: AsyncMutex::new(None),
             state_cache: AsyncMutex::new(HashMap::new()),
             min_applied: AtomicU64::new(0),
         }
@@ -449,32 +441,10 @@ impl EngineBackend {
             .insert(sequence, leverage);
     }
 
-    /// Returns the full resting book, refreshing it at most once per TTL.
-    /// The async lock is held across the engine read so concurrent pollers
-    /// queue behind one fetch instead of each cloning the whole book.
-    async fn read_book_cached(&self) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
-        let mut cache = self.book_cache.lock().await;
-        if let Some(cached) = cache.as_ref()
-            && cached.fetched_at.elapsed() < BOOK_CACHE_TTL
-        {
-            return Ok((cached.orders.clone(), cached.stops.clone()));
-        }
-        let orders = Arc::new(self.read_json::<Vec<Order>>("orderbook_orders").await?);
-        let stops = Arc::new(self.read_json::<Vec<Order>>("orderbook_stops").await?);
-        *cache = Some(CachedBook {
-            fetched_at: Instant::now(),
-            orders: orders.clone(),
-            stops: stops.clone(),
-        });
-        Ok((orders, stops))
-    }
-
     /// Called after every accepted write so the desk never shows a stale own
     /// order for longer than the engine's own read-after-write visibility.
     async fn invalidate_caches(&self) {
-        // Lock order must match `state()` (state_cache first, then book_cache).
         self.state_cache.lock().await.clear();
-        *self.book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
             perp.clear_user_state_cache().await;
         }
@@ -509,20 +479,22 @@ impl EngineBackend {
             .collect()
     }
 
-    /// Returns a cached all-user snapshot filtered to one user. All clients of
-    /// this engine share a single refresh per second; the engine never sees
-    /// per-client polling traffic.
+    /// Returns a cached bounded snapshot for one user (or the legacy all-user
+    /// view). Each user/depth view refreshes at most once per second; the state
+    /// cache is capped so per-client polling cannot grow without bound.
     async fn state(&self, depth: usize, user_id: Option<u64>) -> Result<EngineState, ApiError> {
-        let key = depth.clamp(1, 200);
+        let depth = depth.clamp(1, 200);
+        let key = (depth, user_id);
         let state = {
-            // Held across the fetch so concurrent pollers queue behind one refresh.
+            // Held across the fetch so concurrent pollers for the same view
+            // queue behind one refresh.
             let mut cache = self.state_cache.lock().await;
             if let Some(cached) = cache.get(&key)
                 && cached.fetched_at.elapsed() < STATE_CACHE_TTL
             {
                 cached.state.clone()
             } else {
-                let state = self.fetch_state(key).await?;
+                let state = self.fetch_state(depth, user_id).await?;
                 cache.insert(
                     key,
                     CachedState {
@@ -530,12 +502,19 @@ impl EngineBackend {
                         state: state.clone(),
                     },
                 );
+                if cache.len() > MAX_STATE_CACHE_ENTRIES {
+                    let oldest = cache
+                        .iter()
+                        .min_by_key(|(_, cached)| cached.fetched_at)
+                        .map(|(key, _)| *key);
+                    if let Some(key) = oldest {
+                        cache.remove(&key);
+                    }
+                }
                 state
             }
         };
-        // Filtering and freeze computation happen outside the cache lock so
-        // pollers do not serialize on CPU work.
-        Ok(state.for_user(user_id))
+        Ok(state)
     }
 
     /// Ledger-backed balances for the terminal wallet. A target without a
@@ -620,9 +599,29 @@ impl EngineBackend {
         }
     }
 
-    async fn fetch_state(&self, depth: usize) -> Result<EngineState, ApiError> {
+    async fn fetch_state(
+        &self,
+        depth: usize,
+        user_id: Option<u64>,
+    ) -> Result<EngineState, ApiError> {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let (orders, stops) = self.read_book_cached().await?;
+        let orders_key = match user_id {
+            Some(owner) => format!(
+                "orderbook_orders_by_owner:{owner}:{}:{MAX_STATE_ORDERS}",
+                u64::MAX
+            ),
+            None => format!("orderbook_orders_page:{}:{MAX_STATE_ORDERS}", u64::MAX),
+        };
+        let stops_key = match user_id {
+            Some(owner) => format!(
+                "orderbook_stops_by_owner:{owner}:{}:{MAX_STATE_ORDERS}",
+                u64::MAX
+            ),
+            None => format!("orderbook_stops_page:{}:{MAX_STATE_ORDERS}", u64::MAX),
+        };
+        let order_page: OrderPage = self.read_json(&orders_key).await?;
+        let stop_page: OrderPage = self.read_json(&stops_key).await?;
+        let depth_state: BookDepth = self.read_json(&format!("orderbook_depth:{depth}")).await?;
         let sequence: u64 = self
             .read_text("orderbook_sequence")
             .await?
@@ -643,15 +642,13 @@ impl EngineBackend {
         let leader_id = status.leader_id;
         let leader_addr = (!status.leader_addr.is_empty()).then_some(status.leader_addr);
 
-        let mut all_orders = self.desk_orders(orders.as_slice(), &symbol);
-        let all_stops = self.desk_orders(stops.as_slice(), &symbol);
+        let all_orders = self.desk_orders(order_page.orders.as_slice(), &symbol);
+        let all_stops = self.desk_orders(stop_page.orders.as_slice(), &symbol);
+        // The bounded display page is also the freeze-estimate unit. Ledger
+        // balances remain the authority when enforcement is enabled.
         let freeze = freeze_state(&all_orders, &all_stops);
-
-        // Keep the full all-user list in the cache. Per-user filtering and the
-        // 200-row display cap are applied by `for_user` at response time.
-        all_orders.sort_by_key(|entry| entry.order.sequence);
-        let orders_total = all_orders.len();
-        let stops_total = all_stops.len();
+        let orders_total = usize::try_from(order_page.total).unwrap_or(usize::MAX);
+        let stops_total = usize::try_from(stop_page.total).unwrap_or(usize::MAX);
 
         Ok(EngineState {
             node: NodeState {
@@ -676,18 +673,18 @@ impl EngineBackend {
                 spread,
                 last_trade_price,
                 depth: DepthState {
-                    bids: depth_from_orders(orders.as_slice(), OrderSide::Buy, depth),
-                    asks: depth_from_orders(orders.as_slice(), OrderSide::Sell, depth),
+                    bids: depth_state.bids,
+                    asks: depth_state.asks,
                 },
             },
             orders: OrdersState {
                 total: orders_total,
-                truncated: false,
+                truncated: order_page.has_more,
                 items: all_orders,
             },
             stops: OrdersState {
                 total: stops_total,
-                truncated: false,
+                truncated: stop_page.has_more,
                 items: all_stops,
             },
             freeze,
@@ -706,28 +703,35 @@ impl EngineBackend {
     }
 
     pub async fn book(&self, limit: usize) -> Result<FullBookResponse, ApiError> {
-        let (orders, stops) = self.read_book_cached().await?;
+        let limit = limit.clamp(1, MAX_STATE_ORDERS);
         let sequence: u64 = self
             .read_text("orderbook_sequence")
             .await?
             .parse()
             .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))?;
-
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let all_orders = self.desk_orders(orders.as_slice(), &symbol);
-        let all_stops = self.desk_orders(stops.as_slice(), &symbol);
-        let freeze = freeze_state(&all_orders, &all_stops);
+        let bids_page: Vec<Order> = self.read_json(&format!("orderbook_bids:{limit}")).await?;
+        let asks_page: Vec<Order> = self.read_json(&format!("orderbook_asks:{limit}")).await?;
+        let stops_page: OrderPage = self
+            .read_json(&format!("orderbook_stops_page:{}:{limit}", u64::MAX))
+            .await?;
+        let counts: OrderCounts = self.read_json("orderbook_counts").await?;
+        let depth_state: BookDepth = self.read_json("orderbook_depth:200").await?;
 
-        let mut bids: Vec<DeskOrder> = all_orders
-            .iter()
-            .filter(|entry| entry.order.side == OrderSide::Buy)
-            .cloned()
-            .collect();
-        let mut asks: Vec<DeskOrder> = all_orders
-            .iter()
-            .filter(|entry| entry.order.side == OrderSide::Sell)
-            .cloned()
-            .collect();
+        let all_orders = self.desk_orders(bids_page.as_slice(), &symbol);
+        let all_asks = self.desk_orders(asks_page.as_slice(), &symbol);
+        let all_stops = self.desk_orders(stops_page.orders.as_slice(), &symbol);
+        let freeze = freeze_state(
+            &{
+                let mut combined = all_orders.clone();
+                combined.extend(all_asks.iter().cloned());
+                combined
+            },
+            &all_stops,
+        );
+
+        let mut bids = all_orders;
+        let mut asks = all_asks;
         bids.sort_by(|a, b| {
             b.order
                 .price
@@ -740,12 +744,13 @@ impl EngineBackend {
                 .cmp(&b.order.price)
                 .then(a.order.sequence.cmp(&b.order.sequence))
         });
-        let bids_total = bids.len();
-        let asks_total = asks.len();
-        let stops_total = all_stops.len();
-        bids.truncate(limit);
-        asks.truncate(limit);
-        let stops: Vec<DeskOrder> = all_stops.into_iter().take(limit).collect();
+        let bids_total = usize::try_from(counts.bids).unwrap_or(usize::MAX);
+        let asks_total = usize::try_from(counts.asks).unwrap_or(usize::MAX);
+        let stops_total = usize::try_from(counts.stops).unwrap_or(usize::MAX);
+        let truncated = counts.bids > bids.len() as u64
+            || counts.asks > asks.len() as u64
+            || counts.stops > all_stops.len() as u64;
+        let stops = all_stops;
 
         Ok(FullBookResponse {
             schema_version: SCHEMA_VERSION,
@@ -761,12 +766,11 @@ impl EngineBackend {
             asks,
             stops,
             depth: DepthState {
-                bids: depth_from_orders(orders.as_slice(), OrderSide::Buy, usize::MAX),
-                asks: depth_from_orders(orders.as_slice(), OrderSide::Sell, usize::MAX),
+                bids: depth_state.bids,
+                asks: depth_state.asks,
             },
             freeze,
-            truncated: limit != usize::MAX
-                && (limit < bids_total || limit < asks_total || limit < stops_total),
+            truncated,
         })
     }
 
@@ -1840,12 +1844,10 @@ impl EngineBackend {
     }
 
     async fn ensure_order_owner(&self, sequence: u64, user_id: u64) -> Result<(), ApiError> {
-        let orders: Vec<Order> = self.read_json("orderbook_orders").await?;
-        let stops: Vec<Order> = self.read_json("orderbook_stops").await?;
-        if let Some(order) = orders
-            .iter()
-            .chain(stops.iter())
-            .find(|order| order.sequence == sequence)
+        let order: Option<Order> = self
+            .read_json(&format!("orderbook_order:{sequence}"))
+            .await?;
+        if let Some(order) = order
             && order.owner_id != Some(user_id)
         {
             return Err(ApiError::conflict(
@@ -2942,6 +2944,7 @@ fn freeze_state(orders: &[DeskOrder], stops: &[DeskOrder]) -> FreezeState {
 /// resting orders, whose `volume` is already the *visible* tranche: `rest()`
 /// moves any iceberg reserve into `hidden_volume`. Summing `volume` here is
 /// therefore the visible depth and must not subtract `hidden_volume` again.
+#[cfg(test)]
 fn depth_from_orders(orders: &[Order], side: OrderSide, levels: usize) -> Vec<DepthLevel> {
     if levels == 0 {
         return Vec::new();
@@ -3091,6 +3094,7 @@ impl EngineState {
     /// Returns a copy containing only the requested user's orders and stops,
     /// with the freeze estimate recomputed for that subset and the display cap
     /// applied. `None` keeps the legacy all-user desk view.
+    #[cfg(test)]
     fn for_user(mut self, user_id: Option<u64>) -> Self {
         if let Some(owner) = user_id {
             self.orders

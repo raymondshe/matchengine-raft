@@ -624,6 +624,16 @@ impl LedgerApi for LedgerApiService {
                     .clamp(1, 8192);
                 serde_json::json!(self.state_machine.bindings_since(after, limit).await)
             }
+            ["bindings_page", after, limit] => {
+                let after = after
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid binding cursor"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 8192);
+                serde_json::json!(self.state_machine.binding_page(after, limit).await)
+            }
             ["posting", target, log_index, ordinal] => {
                 let target = target
                     .parse::<TargetId>()

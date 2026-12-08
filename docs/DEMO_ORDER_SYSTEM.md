@@ -150,17 +150,20 @@ mark price, funding, liquidation and the open decisions — is
 - `POST /write` accepts a `MatchEngineRequest` and returns the OpenRaft `ClientWriteResponse`.
   `POST /write_batch` accepts 1–128 non-nested requests in one entry.
 - `POST /read` takes a JSON string key and returns a JSON **string** (structured values are
-  double-encoded). Relevant keys: `symbol_config`, `orderbook_orders`, `orderbook_stops`,
-  `orderbook_depth[:N]`, `orderbook_sequence`, `orderbook_spread`,
+  double-encoded). Relevant keys: `symbol_config`, `orderbook_orders`/`orderbook_stops` (legacy
+  full reads), `orderbook_orders_page[:before:limit]`,
+  `orderbook_orders_by_owner[:owner:before:limit]`, the stop equivalents,
+  `orderbook_bids[:limit]`/`orderbook_asks[:limit]`, `orderbook_order[:sequence]`,
+  `orderbook_counts`, `orderbook_depth[:N]`, `orderbook_sequence`, `orderbook_spread`,
   `orderbook_last_trade_price`, `marketdata_status`.
-- `POST /read orderbook_orders` returns every resting order, but `orderbook_depth[:N]` is capped at
-  200 levels. The standalone desk's debug `/demo/api/book` view computes full depth from the full
-  order list.
-- `/demo/api/state` caches the complete **all-user** snapshot of each target engine for one second
-  and returns a copy to every poller. The terminal sends `user_id`; the BFF filters the cached
-  orders/stops by `owner_id` and recomputes that user's freeze, so each client sees only its own
-  orders rather than the full ledger. One order-system instance therefore reads each engine at
-  most once per second regardless of client count; a write invalidates the cache.
+- The paged/read-side keys cap a response at 200 orders. `orderbook_depth[:N]` caps at 200 levels.
+  The standalone desk's `/demo/api/book` view reads the best-price side pages and cached depth
+  instead of cloning the full book; it sets `truncated` when the counts exceed the page.
+- `/demo/api/state` caches a **per-user** page (200 orders and 200 stops) per depth for one second,
+  so a poll never copies the whole book. The terminal sends `user_id` and the engine read is
+  filtered by `owner_id`. The cache holds at most 256 user/depth views per target; a write
+  invalidates the cache. `freeze` is computed from the returned page; ledger balances remain the
+  authority when enforcement is enabled.
 - `GET /demo/api/assets?target=&user_id=` returns ledger balances as
   `{ schema_version, target, user_id, enforced, ledger, source_target, balances: [{ asset, free, locked }] }`.
   `free` is the ledger available bucket and `locked` is held for orders; the values are exact
@@ -700,9 +703,9 @@ the panel polls until `complete` or `failed`. The V1 stack is launched by
   offers a Spot-only dropdown and disables the Perpetual entry. `GET /demo/api/backends` returns the
   same `{spot, perpetual}` object without touching an engine.
 - `depth` defaults to 20 and is capped at 200.
-- `orders.items` is capped (for example 200, sorted by sequence) with `total` and `truncated`. The
-  demo fetches the full `orderbook_orders` read over gRPC and caps it after parsing; `stops`
-  is likewise capped. The full-book endpoint returns the uncapped list.
+- `orders.items` is capped at 200 (newest-first) with `total` and `truncated`. The
+  demo fetches `orderbook_orders_by_owner` (or the all-user page when `user_id` is omitted) and
+  `orderbook_stops_by_owner`; it never fetches the full book for the 1 s state poll.
 - Each `orders.items`/`stops.items` entry is
   `{ "order": Order, "product": "spot"|"perpetual", "leverage"?: 1..100, "economics": OrderEconomics|null }`.
   `leverage` is omitted for spot. The nesting keeps the engine `Order` shape unchanged;
@@ -778,16 +781,15 @@ debug view:
 ```
 
 - `product` defaults to `spot` and selects the backend; the response never mixes two books.
-- Full by default: every resting order, every aggregated price level and every parked stop. The
+- Bounded by `limit` (default and hard cap 200): best-price rows for each side, up to 200 parked
+  stops, counts from `orderbook_counts`, and aggregated depth from `orderbook_depth:200`. The
   order objects include `hidden_volume` and `display_volume` so iceberg reserves are inspectable,
   and each entry carries the same `{order, economics}` shape and `freeze` aggregate as `/state`.
-- Fetches the complete `orderbook_orders` and `orderbook_stops` reads over gRPC and
-  computes aggregated depth in the demo process. It is a debug view, not the engine's capped
-  `orderbook_depth` read.
-- This endpoint is **manual-refresh only** and is never part of the 1 s state poll. The UI warns
-  that large books can be slow and pages the table client-side.
-- An optional `limit` query parameter exists for constrained clients; the response then sets
-  `truncated: true`. The demo UI requests the full set.
+- Reads `orderbook_bids`, `orderbook_asks`, `orderbook_stops_page`, `orderbook_counts` and
+  `orderbook_depth:200`; it never clones the full book. `truncated` is true when a count exceeds
+  the returned rows; `freeze` covers the returned page.
+- This endpoint is **manual-refresh only** and is never part of the 1 s state poll. The UI pages
+  the table client-side.
 
 ### 7.3 Events endpoint
 

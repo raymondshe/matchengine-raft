@@ -68,11 +68,11 @@ name = "raft-backup"
 path = "src/bin/raft_backup.rs"
 
 [dependencies]
-actix-web = "4.18.1"
+actix-web = "4.22.0"
 async-stream = "0.3.6"
-clap = { version = "4.6.7", features = ["derive", "env"] }
-crc32fast = "1.5.3"
-env_logger = "0.11.11"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crc32fast = "1.5.6"
+env_logger = "0.11.12"
 # Stable 0.10 released after the alpha.37 pin. Pin the exact release until a
 # deliberate upgrade; the transport converts AppendResult explicitly.
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
@@ -86,9 +86,9 @@ openraft-legacy = { version = "=0.10.2", features = ["serde"] }
 futures = "0.3.34"
 i256 = "0.2.5"
 libc = "0.2.191"
-postcard = { version = "1.1.3", features = ["use-std"] }
-blake3 = "1"
-sha2 = "0.10"
+postcard = { version = "1.2.0", features = ["use-std"] }
+blake3 = "1.8.9"
+sha2 = "0.11.3"
 # Optional Aeron transport for the market-data feed. Pinned to 0.2.13: 0.2.14+
 # uses `std::hint::cold_path`, which is unstable on the project MSRV toolchain.
 rusteron-client = { version = "=0.2.13", default-features = false, features = ["static"], optional = true }
@@ -96,11 +96,11 @@ rusteron-media-driver = { version = "=0.2.13", default-features = false, feature
 # Direct NATS fallback for the market-data feed. Core NATS only; TLS/JetStream
 # can be enabled by turning on the crate's TLS features later.
 async-nats = { version = "0.53.0", default-features = false, optional = true }
-prost = "0.14.4"
+prost = "0.14.6"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
-smallvec = { version = "1.15", features = ["serde"] }
+serde_json = "1.0.157"
+smallvec = { version = "1.16.6", features = ["serde"] }
 tokio = { version = "1.54.1", default-features = false, features = ["sync", "net", "io-util", "io-std", "fs", "macros", "rt", "rt-multi-thread", "time", "tracing", "process", "signal"] }
 tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
 tonic = "0.14.9"
@@ -109,7 +109,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 libc = "0.2.191"
 maplit = "1.0.2"
 sled = "0.34.7"

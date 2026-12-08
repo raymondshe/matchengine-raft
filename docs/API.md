@@ -189,8 +189,16 @@ batches, nested batches, oversized batches and duplicate idempotency keys across
 `/read`, `/linearizable_read` and `/follower_read` accept a JSON string key naming a view of the
 order book:
 
-- `orderbook_orders` - all orders resting in the book as a JSON array
-- `orderbook_stops` - the stop orders parked off the book, in admission order
+- `orderbook_orders` / `orderbook_stops` - legacy full reads (every resting order / parked stop)
+- `orderbook_orders_page:<before>:<limit>` - newest-first page of resting orders; `before` is the
+  exclusive sequence upper bound and `limit` is capped at 200. Returns
+  `{orders, next_before, has_more, total}`.
+- `orderbook_orders_by_owner:<owner>:<before>:<limit>` - the same page filtered to one `owner_id`
+- `orderbook_stops_page:<before>:<limit>` /
+  `orderbook_stops_by_owner:<owner>:<before>:<limit>` - the parked-stop equivalents
+- `orderbook_bids:<limit>` / `orderbook_asks:<limit>` - best-price-first side rows, capped at 200
+- `orderbook_order:<sequence>` - one resting or parked order, or `null`
+- `orderbook_counts` - `{bids, asks, stops}` without cloning the book
 - `orderbook_last_trade_price` - the last trade price (`null` before the first trade), which elects stops
 - `orderbook_depth` - aggregated visible depth for the top 10 price levels per side
   (`orderbook_depth:N` selects another count, capped at 200)
@@ -198,11 +206,15 @@ order book:
 - `marketdata_status` - market-data feed counters and gate state (`{}` when the feed is off)
 - `orderbook_sequence` - the order sequence counter (`orderbook_sequance` is accepted as a legacy
   alias)
+- `state_hash` / `state_digest` - canonical state digest and durable counts
 - `symbol_config` - this process/cluster's replicated symbol and precision configuration
 - `symbol_id` - the one symbol this process/cluster trades
 - `submission:<client_order_id>` - the retained idempotency record for a keyed placement, or
   `null`. Records for orders still resting or parked are pinned; terminal records follow the
   bounded submission window. The ledger dispatcher uses this to recover a stale Submit.
+
+The paged reads keep one response bounded to at most **200 orders**; the full legacy reads remain
+for compatibility and diagnostics, not for console polling.
 
 Prices and quantities are stored internally as exact 18-scale fixed-point integers. JSON accepts
 either decimal strings or legacy numbers; match events, `/read` and the market-data feed emit

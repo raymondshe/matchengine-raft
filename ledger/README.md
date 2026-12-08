@@ -9,7 +9,8 @@ The Spot service is the balance-owning side of the exchange. This crate (`matche
 core Raft ledger: it owns balances, holds, order intents and settlement, and it is the authority the
 spot order path writes before the matching engine sees an order. The perpetual service has its own
 [`perp_ledger`](../perp_ledger/README.md); the two ledgers are separate Raft groups and roll
-independently.
+independently. Options are the next product build priority and will use a separate options ledger,
+not this spot schema (see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)).
 
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and

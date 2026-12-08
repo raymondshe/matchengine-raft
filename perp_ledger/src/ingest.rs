@@ -6,10 +6,10 @@
 //! persisted engine cursor make a restart/retry safe.
 //!
 //! One process can run a single target or a [`PerpIngestorSet`] of many
-//! targets. Each target keeps its own persisted cursor; the set bounds the
-//! number of concurrent long-poll loops. The event page is retried while a
-//! just-placed sequence is waiting for the dispatcher's bind, then the page
-//! advances only after the ledger accepts it.
+//! targets. Each target keeps its own persisted cursor and runs its own tick
+//! loop behind a shared semaphore, so a target waiting for a dispatcher bind
+//! cannot stall another target. The event page is retried while a just-placed
+//! sequence is unbound, then the page advances only after the ledger accepts it.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -17,6 +17,7 @@ use std::fmt;
 use std::time::Duration;
 
 use futures::Future;
+use futures::StreamExt;
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::match_result::MatchEvent;
 use matchengine_raft::match_result::MatchEventKind;
@@ -259,14 +260,18 @@ impl PerpIngestor {
         }
         self.stats.pages += 1;
         self.stats.events += page.events.len() as u64;
-        let events: Vec<PerpEvent> = page.events.iter().map(to_perp_event).collect();
+        let events = std::sync::Arc::new(page.events.iter().map(to_perp_event).collect::<Vec<_>>());
+        // One command per page: every unbound retry reuses this shared page
+        // instead of cloning the events. `submit` encodes the command once per
+        // attempt and the leader retry only clones the encoded bytes.
+        let command = PerpCommand::ApplyPerpEvents {
+            target: self.target,
+            engine_id: self.engine_id,
+            events,
+        };
         let mut grace = UNBOUND_GRACE;
         loop {
-            match self
-                .ledger
-                .apply_events(self.target, self.engine_id, events.clone())
-                .await
-            {
+            match self.ledger.submit(&command).await {
                 Ok(response) => match response.outcome {
                     PerpOutcome::Ingested {
                         applied, skipped, ..
@@ -378,8 +383,57 @@ pub fn parse_target(value: &str) -> Result<(TargetId, u64, u32), String> {
     Ok((target, engine_id, instrument))
 }
 
-/// The ingestor verifies that the configured target matches the replicated
-/// instrument before consuming events.
+/// Runs an iterator of futures with at most `max_inflight` pending at once,
+/// refilling a slot whenever one completes. Unlike chunked `join_all`, a future
+/// that waits (for example a target in its unbound grace window) does not hold
+/// back futures behind it.
+async fn run_bounded<I, F, T>(mut items: I, max_inflight: usize)
+where
+    I: Iterator<Item = F>,
+    F: Future<Output = T>,
+{
+    let max_inflight = max_inflight.max(1);
+    let mut pending = futures::stream::FuturesUnordered::new();
+    for _ in 0..max_inflight {
+        let Some(item) = items.next() else {
+            break;
+        };
+        pending.push(item);
+    }
+    while pending.next().await.is_some() {
+        if let Some(item) = items.next() {
+            pending.push(item);
+        }
+    }
+}
+
+/// Runs one target's tick loop with a shared permit budget. Each target has
+/// its own loop, so a target sleeping in its unbound grace never blocks another
+/// target's next tick; the semaphore still bounds long-poll calls in flight.
+async fn run_slot_loop<T, F>(
+    item: &mut T,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    work: F,
+) where
+    F: for<'a> Fn(&'a mut T) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+{
+    loop {
+        let permit = tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => break,
+            permit = permits.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => break,
+            _ = work(item) => {}
+        }
+        drop(permit);
+    }
+}
+
 /// Runs many per-target ingestors in one process. Each target keeps its own
 /// persisted cursor and engine connection; ticks are bounded so a 1,000-target
 /// process does not open 1,000 simultaneous long-poll calls in one burst.
@@ -439,21 +493,39 @@ impl PerpIngestorSet {
     }
 
     pub async fn tick_all(&mut self) {
-        let max_inflight = self.max_inflight;
-        for chunk in self.ingestors.chunks_mut(max_inflight) {
-            futures::future::join_all(chunk.iter_mut().map(|ingestor| ingestor.tick())).await;
-        }
+        // A target waiting out its unbound grace occupies one slot, not the
+        // whole 256-target chunk.
+        run_bounded(
+            self.ingestors.iter_mut().map(|ingestor| ingestor.tick()),
+            self.max_inflight,
+        )
+        .await;
     }
 
     pub async fn run_until<F>(&mut self, shutdown: F)
     where
         F: Future<Output = ()>,
     {
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => break,
-                _ = self.tick_all() => {}
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(self.max_inflight));
+        let mut tasks = tokio::task::JoinSet::new();
+        for mut ingestor in self.ingestors.drain(..) {
+            let permits = std::sync::Arc::clone(&permits);
+            let stop = stop_rx.clone();
+            tasks.spawn(async move {
+                run_slot_loop(&mut ingestor, permits, stop, |ingestor| {
+                    Box::pin(ingestor.tick())
+                })
+                .await;
+                ingestor
+            });
+        }
+        shutdown.await;
+        let _ = stop_tx.send(true);
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(ingestor) => self.ingestors.push(ingestor),
+                Err(error) => warn!(%error, "perp ingestor target task panicked"),
             }
         }
     }
@@ -477,6 +549,7 @@ pub struct RouterStats {
     pub skipped: u64,
     pub failures: u64,
     pub unbound_retries: u64,
+    pub bindings_pruned: u64,
     pub halted: bool,
 }
 
@@ -533,17 +606,21 @@ fn posting_for(
 /// caller can wait out the dispatcher's bind race.
 fn route_page(
     events: &[PerpEvent],
-    bindings: &HashMap<u64, u32>,
+    bindings: &HashMap<u64, crate::types::RouterBinding>,
 ) -> Result<BTreeMap<u32, Vec<RouterOp>>, u64> {
     let mut ops: BTreeMap<u32, Vec<RouterOp>> = BTreeMap::new();
     for event in events {
         match event.kind {
             PerpEventKind::Fill => {
-                let taker = *bindings
+                let taker = bindings
                     .get(&event.order_sequence)
+                    .map(|binding| binding.cell)
                     .ok_or(event.order_sequence)?;
                 let maker_sequence = event.counterparty_sequence.ok_or(event.order_sequence)?;
-                let maker = *bindings.get(&maker_sequence).ok_or(maker_sequence)?;
+                let maker = bindings
+                    .get(&maker_sequence)
+                    .map(|binding| binding.cell)
+                    .ok_or(maker_sequence)?;
                 if taker == maker {
                     push_event(&mut ops, taker, *event);
                 } else {
@@ -578,7 +655,10 @@ fn route_page(
                 } else {
                     return Err(event.order_sequence);
                 };
-                let cell = *bindings.get(&sequence).ok_or(sequence)?;
+                let cell = bindings
+                    .get(&sequence)
+                    .map(|binding| binding.cell)
+                    .ok_or(sequence)?;
                 let mut posting = posting_for(
                     event,
                     sequence,
@@ -589,8 +669,9 @@ fn route_page(
                 push_posting(&mut ops, cell, posting);
             }
             _ => {
-                let cell = *bindings
+                let cell = bindings
                     .get(&event.order_sequence)
+                    .map(|binding| binding.cell)
                     .ok_or(event.order_sequence)?;
                 let posting = posting_for(
                     event,
@@ -623,7 +704,7 @@ fn router_commands(
             RouterOp::Events(events) => commands.push(PerpCommand::ApplyPerpEvents {
                 target,
                 engine_id,
-                events,
+                events: std::sync::Arc::new(events),
             }),
             RouterOp::Postings(postings) => {
                 posted += postings.len();
@@ -672,10 +753,14 @@ pub struct PerpRouter {
     poll: Duration,
     unbound_grace: Duration,
     unbound_retry: Duration,
+    cell_concurrency: usize,
     cursor: Option<EventId>,
     cell_cursors: Vec<Option<EventId>>,
     binding_cursors: Vec<u64>,
-    bindings: HashMap<u64, u32>,
+    bindings: HashMap<u64, crate::types::RouterBinding>,
+    /// Per-cell append order of retained bindings, used to prune the map by
+    /// the replicated watermark without scanning every binding each tick.
+    binding_log: Vec<std::collections::VecDeque<crate::types::RouterBinding>>,
     stats: RouterStats,
 }
 
@@ -702,19 +787,24 @@ impl PerpRouter {
                 )));
             }
         }
+        let cell_count = seen.len();
         Ok(Self {
             engine,
-            page_limit: page_limit.clamp(1, 64),
+            page_limit: page_limit.clamp(1, 1000),
             cells,
             target,
             engine_id,
             poll,
             unbound_grace: UNBOUND_GRACE,
             unbound_retry: UNBOUND_RETRY,
+            cell_concurrency: 16,
             cursor: None,
-            cell_cursors: vec![None; seen.len()],
-            binding_cursors: vec![0; seen.len()],
+            cell_cursors: vec![None; cell_count],
+            binding_cursors: vec![0; cell_count],
             bindings: HashMap::new(),
+            binding_log: (0..cell_count)
+                .map(|_| std::collections::VecDeque::new())
+                .collect(),
             stats: RouterStats::default(),
         })
     }
@@ -729,6 +819,17 @@ impl PerpRouter {
             .min(self.unbound_grace)
             .max(Duration::from_millis(1));
         self
+    }
+
+    /// Bounds how many cell writes one routed page may issue concurrently.
+    pub fn with_cell_concurrency(mut self, concurrency: usize) -> Self {
+        self.cell_concurrency = concurrency.clamp(1, 256);
+        self
+    }
+
+    /// The effective engine page limit after clamping.
+    pub fn page_limit(&self) -> usize {
+        self.page_limit
     }
 
     pub fn stats(&self) -> RouterStats {
@@ -785,23 +886,49 @@ impl PerpRouter {
             loop {
                 let page = self.cells[index]
                     .ledger
-                    .bindings_since(self.binding_cursors[index], 8192)
+                    .binding_page(self.binding_cursors[index], 8192)
                     .await?;
-                if page.is_empty() {
-                    break;
-                }
-                for binding in &page {
+                let watermark = page.watermark;
+                let page_len = page.bindings.len();
+                for binding in page.bindings {
                     self.binding_cursors[index] = self.binding_cursors[index].max(binding.seq);
                     if binding.target == self.target {
-                        self.bindings.insert(binding.engine_sequence, binding.cell);
+                        self.bindings.insert(binding.engine_sequence, binding);
+                        self.binding_log[index].push_back(binding);
                     }
                 }
-                if page.len() < 8192 {
+                let pruned = self.prune_bindings(index, watermark);
+                self.stats.bindings_pruned =
+                    self.stats.bindings_pruned.saturating_add(pruned as u64);
+                // Never re-read a range the replicated ledger has evicted.
+                self.binding_cursors[index] = self.binding_cursors[index].max(watermark);
+                if page_len == 0 || page_len < 8192 {
                     break;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Drops local bindings at or below the retained window watermark. A
+    /// per-cell append log keeps this O(pruned) instead of scanning the map.
+    fn prune_bindings(&mut self, index: usize, watermark: u64) -> usize {
+        let mut pruned = 0;
+        while let Some(front) = self.binding_log[index].front().copied() {
+            if front.seq > watermark {
+                break;
+            }
+            self.binding_log[index].pop_front();
+            if self
+                .bindings
+                .get(&front.engine_sequence)
+                .is_some_and(|binding| binding.seq == front.seq)
+            {
+                self.bindings.remove(&front.engine_sequence);
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     pub async fn run_until(&mut self, shutdown: impl Future<Output = ()>) {
@@ -858,17 +985,17 @@ impl PerpRouter {
         let Some(page_cursor) = page.next_after.or(page.last_event_id).or(self.cursor) else {
             return;
         };
-        let events: Vec<PerpEvent> = page.events.iter().map(to_perp_event).collect();
+        let events = std::sync::Arc::new(page.events.iter().map(to_perp_event).collect::<Vec<_>>());
         let mut grace = self.unbound_grace;
         loop {
             let ops = if self.cells.len() == 1 {
                 let mut ops = BTreeMap::new();
-                for event in &events {
+                for event in events.iter() {
                     push_event(&mut ops, self.cells[0].cell, *event);
                 }
                 Ok(ops)
             } else {
-                route_page(&events, &self.bindings)
+                route_page(events.as_slice(), &self.bindings)
             };
             let ops = match ops {
                 Ok(ops) => ops,
@@ -891,8 +1018,7 @@ impl PerpRouter {
                 }
             };
 
-            let mut rejection = None;
-            let mut transport_failure = None;
+            let mut work = Vec::with_capacity(self.cells.len());
             for (index, cell) in self.cells.iter().enumerate() {
                 if self.cell_cursors[index].is_some_and(|cursor| cursor > page_cursor) {
                     // This cell applied the page before a crash and is now
@@ -905,7 +1031,32 @@ impl PerpRouter {
                     page_cursor,
                     ops.get(&cell.cell).cloned().unwrap_or_default(),
                 );
-                match cell.ledger.submit_batch(&commands).await {
+                work.push((index, cell.cell, commands, posted));
+            }
+
+            // Cells are independent Raft groups. Apply a page with bounded
+            // concurrency instead of serializing every cell; a slow cell does
+            // not delay the others. A partial success is safe because each
+            // cell command is idempotent and its cursor records the page.
+            let concurrency = self.cell_concurrency.min(work.len().max(1));
+            let mut results = Vec::with_capacity(work.len());
+            let mut stream = Box::pin(
+                futures::stream::iter(work.into_iter().map(|(index, cell, commands, posted)| {
+                    let ledger = self.cells[index].ledger.clone();
+                    async move { (index, cell, posted, ledger.submit_batch(&commands).await) }
+                }))
+                .buffer_unordered(concurrency),
+            );
+            while let Some(result) = stream.next().await {
+                results.push(result);
+            }
+            drop(stream);
+            results.sort_by_key(|(index, _, _, _)| *index);
+
+            let mut rejection = None;
+            let mut transport_failure = None;
+            for (index, cell, posted, result) in results {
+                match result {
                     Ok(responses) => {
                         self.stats.postings += posted as u64;
                         for response in &responses {
@@ -916,14 +1067,17 @@ impl PerpRouter {
                             }
                         }
                         if let Some(code) = page_rejection(&responses) {
-                            rejection = Some((cell.cell, code));
-                            break;
+                            if rejection.is_none() {
+                                rejection = Some((cell, code));
+                            }
+                            continue;
                         }
                         self.cell_cursors[index] = Some(page_cursor);
                     }
                     Err(error) => {
-                        transport_failure = Some((cell.cell, error));
-                        break;
+                        if transport_failure.is_none() {
+                            transport_failure = Some((cell, error));
+                        }
                     }
                 }
             }
@@ -951,7 +1105,7 @@ impl PerpRouter {
                 return;
             }
             if self.cells.len() > 1 {
-                self.stats.cross_cell += events
+                let cross_cell = events
                     .iter()
                     .filter(|event| event.kind == PerpEventKind::Fill)
                     .filter(|event| {
@@ -960,6 +1114,7 @@ impl PerpRouter {
                         })
                     })
                     .count() as u64;
+                self.stats.cross_cell += cross_cell;
             }
             self.stats.events_applied += events.len() as u64;
             self.cursor = Some(page_cursor);
@@ -996,7 +1151,7 @@ impl RouterSet {
     pub fn new(routers: Vec<PerpRouter>) -> Self {
         Self {
             routers,
-            max_inflight: 64,
+            max_inflight: 256,
         }
     }
 
@@ -1032,6 +1187,7 @@ impl RouterSet {
             total.skipped = total.skipped.saturating_add(stats.skipped);
             total.failures = total.failures.saturating_add(stats.failures);
             total.unbound_retries = total.unbound_retries.saturating_add(stats.unbound_retries);
+            total.bindings_pruned = total.bindings_pruned.saturating_add(stats.bindings_pruned);
             total.halted |= stats.halted;
         }
         total
@@ -1045,26 +1201,42 @@ impl RouterSet {
     }
 
     pub async fn tick_all(&mut self) {
-        let max_inflight = self.max_inflight;
-        for chunk in self.routers.chunks_mut(max_inflight) {
-            futures::future::join_all(chunk.iter_mut().map(|router| router.tick())).await;
-        }
+        // Same slot-refill contract as the single-cell ingestor set.
+        run_bounded(
+            self.routers.iter_mut().map(|router| router.tick()),
+            self.max_inflight,
+        )
+        .await;
     }
 
     pub async fn run_until<F>(&mut self, shutdown: F)
     where
         F: Future<Output = ()>,
     {
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => break,
-                _ = self.tick_all() => {}
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(self.max_inflight));
+        let mut tasks = tokio::task::JoinSet::new();
+        for mut router in self.routers.drain(..) {
+            let permits = std::sync::Arc::clone(&permits);
+            let stop = stop_rx.clone();
+            tasks.spawn(async move {
+                run_slot_loop(&mut router, permits, stop, |router| Box::pin(router.tick())).await;
+                router
+            });
+        }
+        shutdown.await;
+        let _ = stop_tx.send(true);
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(router) => self.routers.push(router),
+                Err(error) => warn!(%error, "perp router target task panicked"),
             }
         }
     }
 }
 
+/// The ingestor verifies that the configured target matches the replicated
+/// instrument before consuming events.
 pub async fn verify_instrument(
     ledger: &PerpLedgerClient,
     instrument: u32,
@@ -1119,9 +1291,174 @@ mod tests {
         }
     }
 
+    fn binding(engine_sequence: u64, cell: u32) -> crate::types::RouterBinding {
+        crate::types::RouterBinding {
+            target: 1,
+            engine_sequence,
+            order_id: u128::from(engine_sequence),
+            user: 7,
+            cell,
+            seq: engine_sequence,
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_slots_refill_around_a_stalled_target() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let start = Instant::now();
+        let completions = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..4 {
+            let permits = Arc::clone(&permits);
+            let stop = stop_rx.clone();
+            let completions = Arc::clone(&completions);
+            tasks.spawn(async move {
+                let mut value = index;
+                run_slot_loop(&mut value, permits, stop, move |_: &mut usize| {
+                    let completions = Arc::clone(&completions);
+                    Box::pin(async move {
+                        if index == 0 {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        completions
+                            .lock()
+                            .unwrap()
+                            .push((index, start.elapsed().as_millis()));
+                    })
+                })
+                .await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let observed = completions.lock().unwrap().clone();
+        assert!(
+            observed
+                .iter()
+                .any(|(index, elapsed)| *index != 0 && *elapsed < 200),
+            "later targets waited for the stalled target: {observed:?}"
+        );
+        let _ = stop_tx.send(true);
+        while tasks.join_next().await.is_some() {}
+    }
+
+    #[test]
+    fn ten_cells_hundred_targets_keep_page_routing_flat() {
+        use std::time::Instant;
+
+        const TARGETS: usize = 100;
+        const EVENTS: usize = 500;
+        const PAGES: usize = 10;
+
+        fn measure(cells: u32) -> Duration {
+            let mut targets = Vec::with_capacity(TARGETS);
+            for _ in 0..TARGETS {
+                let mut bindings = HashMap::new();
+                for sequence in 1..=EVENTS as u64 {
+                    bindings.insert(sequence, binding(sequence, (sequence as u32 - 1) % cells));
+                }
+                targets.push(bindings);
+            }
+            let events: Vec<PerpEvent> = (1..=EVENTS as u64)
+                .map(|sequence| {
+                    event(
+                        PerpEventKind::Cancelled,
+                        sequence,
+                        None,
+                        PerpSide::Sell,
+                        0,
+                        0,
+                    )
+                })
+                .collect();
+
+            // Warm the BTreeMap/allocator path before timing either shape.
+            for bindings in &targets {
+                let _ = route_page(&events, bindings).unwrap();
+            }
+            let mut durations = Vec::with_capacity(TARGETS * PAGES);
+            for _ in 0..PAGES {
+                for bindings in &targets {
+                    let start = Instant::now();
+                    let ops = route_page(&events, bindings).unwrap();
+                    assert_eq!(ops.len(), cells as usize);
+                    durations.push(start.elapsed());
+                }
+            }
+            durations.sort_unstable();
+            durations[(durations.len() as f64 * 0.99) as usize - 1]
+        }
+
+        let one_cell = measure(1);
+        let ten_cells = measure(10);
+        println!(
+            "router_scale targets={TARGETS} events={EVENTS} pages={} one_cell_p99={one_cell:?} ten_cells_p99={ten_cells:?}",
+            TARGETS * PAGES
+        );
+        assert!(
+            ten_cells < Duration::from_millis(5),
+            "10-cell/100-target page routing p99 was {ten_cells:?}"
+        );
+        assert!(
+            ten_cells <= one_cell * 5 + Duration::from_millis(1),
+            "10-cell routing grew from {one_cell:?} to {ten_cells:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_raises_the_page_limit_to_the_engine_cap() {
+        let engine = EngineEvents::connect("127.0.0.1:1").unwrap();
+        let ledger = PerpLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        let router = PerpRouter::new(
+            engine,
+            vec![RouterCell { cell: 10, ledger }],
+            1,
+            1,
+            500,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(router.page_limit(), 500);
+        assert_eq!(router.with_cell_concurrency(0).cell_concurrency, 1);
+    }
+
+    #[tokio::test]
+    async fn router_prunes_bindings_at_or_below_the_replicated_watermark() {
+        let engine = EngineEvents::connect("127.0.0.1:1").unwrap();
+        let ledger = PerpLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        let mut router = PerpRouter::new(
+            engine,
+            vec![RouterCell { cell: 10, ledger }],
+            1,
+            1,
+            500,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        let mut old = binding(1, 10);
+        old.seq = 1;
+        let mut new = binding(2, 10);
+        new.seq = 2;
+        router.bindings.insert(1, old);
+        router.bindings.insert(2, new);
+        router.binding_log[0].push_back(old);
+        router.binding_log[0].push_back(new);
+
+        assert_eq!(router.prune_bindings(0, 1), 1);
+        assert!(!router.bindings.contains_key(&1));
+        assert!(router.bindings.contains_key(&2));
+        assert_eq!(router.binding_log[0].len(), 1);
+    }
+
     #[test]
     fn same_cell_fill_stays_an_atomic_event_page() {
-        let bindings = HashMap::from([(1, 10), (2, 10)]);
+        let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 10))]);
         let ops = route_page(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 1, 2)],
             &bindings,
@@ -1136,7 +1473,7 @@ mod tests {
 
     #[test]
     fn cross_cell_fill_becomes_one_posting_per_cell() {
-        let bindings = HashMap::from([(1, 10), (2, 20)]);
+        let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 20))]);
         let ops = route_page(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 1, 2)],
             &bindings,
@@ -1173,7 +1510,7 @@ mod tests {
         // and `bind_order` removes the old mapping. The router must use the new
         // sequence once it is visible, otherwise the cell rejects the posting as
         // an unknown sequence.
-        let bindings = HashMap::from([(1, 10), (2, 10)]);
+        let bindings = HashMap::from([(1, binding(1, 10)), (2, binding(2, 10))]);
         let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
         amended.previous_sequence = Some(1);
         let ops = route_page(&[amended], &bindings).unwrap();
@@ -1188,7 +1525,7 @@ mod tests {
 
     #[test]
     fn amend_falls_back_to_the_old_sequence_before_the_rebind() {
-        let bindings = HashMap::from([(1, 10)]);
+        let bindings = HashMap::from([(1, binding(1, 10))]);
         let mut amended = event(PerpEventKind::Amended, 2, None, PerpSide::Buy, 0, 0);
         amended.previous_sequence = Some(1);
         let ops = route_page(&[amended], &bindings).unwrap();
@@ -1200,7 +1537,7 @@ mod tests {
 
     #[test]
     fn unbound_fill_reports_the_missing_sequence() {
-        let bindings = HashMap::from([(1, 10)]);
+        let bindings = HashMap::from([(1, binding(1, 10))]);
         let error = route_page(
             &[event(PerpEventKind::Fill, 1, Some(2), PerpSide::Buy, 0, 0)],
             &bindings,
@@ -1211,7 +1548,7 @@ mod tests {
 
     #[test]
     fn lifecycle_event_routes_to_the_owning_cell() {
-        let bindings = HashMap::from([(9, 20)]);
+        let bindings = HashMap::from([(9, binding(9, 20))]);
         let ops = route_page(
             &[event(
                 PerpEventKind::Cancelled,

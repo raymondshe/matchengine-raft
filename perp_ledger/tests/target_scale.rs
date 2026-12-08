@@ -144,7 +144,7 @@ fn thousand_targets_claim_bind_and_advance_their_own_cursors() {
         let response = state.apply(&PerpCommand::ApplyPerpEvents {
             target,
             engine_id: 1,
-            events: vec![PerpEvent {
+            events: std::sync::Arc::new(vec![PerpEvent {
                 event_id: EventId {
                     log_index: u64::from(instrument),
                     ordinal: 0,
@@ -159,7 +159,7 @@ fn thousand_targets_claim_bind_and_advance_their_own_cursors() {
                 notional: Fixed::ZERO,
                 taker_fee: Fixed::ZERO,
                 maker_fee: Fixed::ZERO,
-            }],
+            }]),
         });
         assert!(
             matches!(response.outcome, PerpOutcome::Ingested { applied: 1, .. }),

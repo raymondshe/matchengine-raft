@@ -48,6 +48,11 @@ bottleneck; measure with the high-concurrency sweep before deciding.
 → `StateMachineStore::orders`). JSON serialisation already happens after release, and `p0_bench read`
 measures the writer/read contention with 100k orders and 8 writers.
 
+**Update 2026-12-08 (#43b):** console/BFF polling uses the new 200-row paged reads
+(`orderbook_orders_page`/`..._by_owner`, side rows, `orderbook_order` and `orderbook_counts`), so the
+clone under the mutex is bounded. The full `orderbook_orders`/`orderbook_stops` keys remain
+diagnostic-only; `p0_bench read-page` measures the bounded path.
+
 A shadow/copy-on-read view could remove the clone, but it is only safe for local `/read`:
 `/linearizable_read`, `/events` and gRPC `StreamEvents` must keep reading the authoritative state.
 Open only after `p0_bench read` shows a real bottleneck.

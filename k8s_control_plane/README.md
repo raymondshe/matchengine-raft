@@ -447,10 +447,11 @@ The operator also drives the engine lifecycle once the workload exists:
   shard with `maxUnavailable: 0` and one surge pod. No Raft quorum or leader transfer is involved.
   Targets can be **spot** (`ledgerAddr`/`ledgerTarget`) or **perpetual**
   (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), so one order-system deployment carries both
-  products. `requireLedger` validates the matching pair per product. **Perpetual is the next build
-  priority**: the perp ledger foundation, BFF dual-ledger path, dispatcher/ingestor slice, position/
-  margin core, bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP are
-  landed; risk hardening and the perp risk UI are next.
+  products. `requireLedger` validates the matching pair per product. The perpetual V1 slice is
+  landed: ledger foundation, BFF dual-ledger path, dispatcher/ingestor, position/margin core,
+  bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP. **Options are the
+  next build priority** ([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening
+  and the perp risk UI continue alongside.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally

@@ -8,6 +8,17 @@ fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,
 collateral bridge and a positions panel, deployed to the OrbStack cluster as a
 static React SPA behind nginx.
 
+**Options are the next product build priority.** The chain view, Greeks/payoff, option ticket and
+exercise/positions history will extend this SPA; see the
+[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md).
+
+**First-run star gate.** The SPA opens with a blocking dialog that asks the visitor to star
+[`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub. The
+dialog cannot be dismissed until the visitor opens the repository and confirms; the confirmation is
+stored in `localStorage` under `matchengine-terminal-starred`. GitHub does not expose star
+verification from a public browser session without OAuth, so this is an explicit local
+acknowledgement rather than a server-side check.
+
 ![Spot trading terminal with order book, trade tape and live candles](../docs/trading-terminal-spot.png)
 
 The screenshot is the live OrbStack lab at
@@ -198,11 +209,11 @@ For the complete local spot+perp stack and the simulator commands, see
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v40 .
+docker build -t matchengine-trading-terminal:arm64-v44 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v40","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v44","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

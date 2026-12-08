@@ -1,3 +1,6 @@
+use std::cmp::Ordering;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::HashSet;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -65,6 +68,8 @@ static FOLLOWER_HTTP: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::Once
 pub const MAX_CLIENT_ORDER_ID_BYTES: usize = 128;
 /// Maximum accepted `/read` key length in bytes.
 pub const MAX_READ_KEY_BYTES: usize = 128;
+/// Hard cap on one bounded order-book page or one book-side read.
+pub const MAX_ORDER_READ_PAGE: usize = 200;
 /// Maximum number of sub-requests in one `/write_batch` entry.
 pub const MAX_BATCH_REQUESTS: usize = 128;
 
@@ -504,8 +509,14 @@ fn stamp_request_at(request: &mut MatchEngineRequest, now_ms: u64) {
 /// leader has been elected.
 ///
 /// Supported keys:
-/// - `orderbook_orders`: Returns all orders resting in the book as JSON
-/// - `orderbook_stops`: Returns the parked stop orders as JSON
+/// - `orderbook_orders` / `orderbook_stops`: Legacy full JSON arrays
+/// - `orderbook_orders_page:<before>:<limit>`: Newest-first bounded page
+///   (`limit` is capped at [`MAX_ORDER_READ_PAGE`])
+/// - `orderbook_orders_by_owner:<owner>:<before>:<limit>`: Same page filtered by owner
+/// - `orderbook_stops_page:<before>:<limit>` / `orderbook_stops_by_owner:<owner>:<before>:<limit>`
+/// - `orderbook_bids:<limit>` / `orderbook_asks:<limit>`: Best-price-first side rows
+/// - `orderbook_order:<sequence>`: One resting or parked order, or `null`
+/// - `orderbook_counts`: `{bids, asks, stops}` without cloning the book
 /// - `orderbook_last_trade_price`: Returns the last trade price (`null` before the first trade)
 /// - `orderbook_depth`: Aggregated visible depth for the top 10 levels per side;
 ///   `orderbook_depth:N` selects another level count (capped at 200)
@@ -837,10 +848,180 @@ pub async fn follower_read(
     Ok(Json(Ok(value.into_json())))
 }
 
+/// One bounded order-book page. `next_before` is the exclusive upper bound
+/// for the next page and `total` is the number of matching orders in the book.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderPage {
+    pub orders: Vec<Order>,
+    pub next_before: Option<u64>,
+    pub has_more: bool,
+    pub total: u64,
+}
+
+/// Counts for the book headers without cloning any order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderCounts {
+    pub bids: u64,
+    pub asks: u64,
+    pub stops: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageCandidate(Order);
+
+impl PartialEq for PageCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.sequence == other.0.sequence
+    }
+}
+
+impl Eq for PageCandidate {}
+
+impl PartialOrd for PageCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PageCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.sequence.cmp(&other.0.sequence)
+    }
+}
+
+/// Newest-first bounded page over resting orders. The heap retains only the
+/// requested page size, so allocation is independent of the book size.
+fn order_page<C>(
+    inner: &StateMachineStoreInner<C>,
+    owner: Option<u64>,
+    before: u64,
+    limit: usize,
+) -> OrderPage
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    let limit = limit.clamp(1, MAX_ORDER_READ_PAGE);
+    let mut page: BinaryHeap<Reverse<PageCandidate>> = BinaryHeap::with_capacity(limit);
+    let mut total = 0u64;
+    for order in inner
+        .orderbook
+        .bids
+        .values()
+        .chain(inner.orderbook.asks.values())
+    {
+        if order.sequence >= before || owner.is_some_and(|owner| order.owner_id != Some(owner)) {
+            continue;
+        }
+        total += 1;
+        let candidate = Reverse(PageCandidate(*order));
+        if page.len() < limit {
+            page.push(candidate);
+        } else if page
+            .peek()
+            .is_some_and(|current| candidate.0.0.sequence > current.0.0.sequence)
+        {
+            page.pop();
+            page.push(candidate);
+        }
+    }
+    let mut orders: Vec<Order> = page.into_iter().map(|candidate| candidate.0.0).collect();
+    orders.sort_by_key(|order| Reverse(order.sequence));
+    let next_before = orders.last().map(|order| order.sequence);
+    OrderPage {
+        has_more: total > orders.len() as u64,
+        total,
+        next_before,
+        orders,
+    }
+}
+
+/// Newest-first bounded page over parked stops.
+fn stop_page<C>(
+    inner: &StateMachineStoreInner<C>,
+    owner: Option<u64>,
+    before: u64,
+    limit: usize,
+) -> OrderPage
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    let limit = limit.clamp(1, MAX_ORDER_READ_PAGE);
+    let mut orders = Vec::with_capacity(limit);
+    let mut total = 0u64;
+    for order in inner
+        .orderbook
+        .stops
+        .range(..before)
+        .rev()
+        .map(|(_, order)| order)
+    {
+        if owner.is_some_and(|owner| order.owner_id != Some(owner)) {
+            continue;
+        }
+        total += 1;
+        if orders.len() < limit {
+            orders.push(*order);
+        }
+    }
+    let next_before = orders.last().map(|order| order.sequence);
+    OrderPage {
+        has_more: total > orders.len() as u64,
+        total,
+        next_before,
+        orders,
+    }
+}
+
+fn side_orders<C>(
+    inner: &StateMachineStoreInner<C>,
+    side: crate::order_book::OrderSide,
+    limit: usize,
+) -> Vec<Order>
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    let limit = limit.clamp(1, MAX_ORDER_READ_PAGE);
+    match side {
+        crate::order_book::OrderSide::Buy => {
+            inner.orderbook.bids.values().take(limit).copied().collect()
+        }
+        crate::order_book::OrderSide::Sell => {
+            inner.orderbook.asks.values().take(limit).copied().collect()
+        }
+    }
+}
+
+fn find_order<C>(inner: &StateMachineStoreInner<C>, sequence: u64) -> Option<Order>
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    inner.orderbook.stops.get(&sequence).copied().or_else(|| {
+        inner
+            .orderbook
+            .bids
+            .values()
+            .chain(inner.orderbook.asks.values())
+            .find(|order| order.sequence == sequence)
+            .copied()
+    })
+}
+
+fn order_counts<C>(inner: &StateMachineStoreInner<C>) -> OrderCounts
+where
+    C: openraft::RaftTypeConfig<D = MatchEngineRequest, R = MatchEngineResponse>,
+{
+    OrderCounts {
+        bids: inner.orderbook.bids.len() as u64,
+        asks: inner.orderbook.asks.len() as u64,
+        stops: inner.orderbook.stops.len() as u64,
+    }
+}
+
 /// An owned read result, so JSON serialization can happen after the
 /// state-machine lock is released.
 pub(crate) enum ReadState {
     Orders(Vec<Order>),
+    Page(OrderPage),
     Text(String),
 }
 
@@ -848,6 +1029,7 @@ impl ReadState {
     pub(crate) fn into_json(self) -> String {
         match self {
             ReadState::Orders(orders) => serde_json::to_string(&orders).unwrap_or_default(),
+            ReadState::Page(page) => serde_json::to_string(&page).unwrap_or_default(),
             ReadState::Text(text) => text,
         }
     }
@@ -872,6 +1054,106 @@ where
             .unwrap_or_default(),
         ),
         "orderbook_stops" => ReadState::Orders(inner.orderbook.stops.values().copied().collect()),
+        "orderbook_counts" => {
+            ReadState::Text(serde_json::to_string(&order_counts(inner)).unwrap_or_default())
+        }
+        _ if key.starts_with("orderbook_orders_page:") => {
+            let mut parts = key
+                .strip_prefix("orderbook_orders_page:")
+                .unwrap_or_default()
+                .split(':');
+            let before = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(u64::MAX);
+            let limit = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Page(order_page(inner, None, before, limit))
+        }
+        _ if key.starts_with("orderbook_orders_by_owner:") => {
+            let mut parts = key
+                .strip_prefix("orderbook_orders_by_owner:")
+                .unwrap_or_default()
+                .split(':');
+            let owner = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let before = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(u64::MAX);
+            let limit = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Page(order_page(inner, Some(owner), before, limit))
+        }
+        _ if key.starts_with("orderbook_stops_page:") => {
+            let mut parts = key
+                .strip_prefix("orderbook_stops_page:")
+                .unwrap_or_default()
+                .split(':');
+            let before = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(u64::MAX);
+            let limit = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Page(stop_page(inner, None, before, limit))
+        }
+        _ if key.starts_with("orderbook_stops_by_owner:") => {
+            let mut parts = key
+                .strip_prefix("orderbook_stops_by_owner:")
+                .unwrap_or_default()
+                .split(':');
+            let owner = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let before = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(u64::MAX);
+            let limit = parts
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Page(stop_page(inner, Some(owner), before, limit))
+        }
+        _ if key.starts_with("orderbook_bids:") => {
+            let limit = key
+                .strip_prefix("orderbook_bids:")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Orders(side_orders(inner, crate::order_book::OrderSide::Buy, limit))
+        }
+        _ if key.starts_with("orderbook_asks:") => {
+            let limit = key
+                .strip_prefix("orderbook_asks:")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(MAX_ORDER_READ_PAGE);
+            ReadState::Orders(side_orders(
+                inner,
+                crate::order_book::OrderSide::Sell,
+                limit,
+            ))
+        }
+        _ if key.starts_with("orderbook_order:") => {
+            let sequence = key
+                .strip_prefix("orderbook_order:")
+                .and_then(|value| value.parse().ok());
+            ReadState::Text(
+                match sequence.and_then(|sequence| find_order(inner, sequence)) {
+                    Some(order) => serde_json::to_string(&order).unwrap_or_default(),
+                    None => "null".to_string(),
+                },
+            )
+        }
         "orderbook_depth" => ReadState::Text(depth_json(inner, 10)),
         "orderbook_spread" => ReadState::Text(
             inner
@@ -942,6 +1224,7 @@ where
 mod tests {
     use super::*;
     use crate::MatchEngineTypeConfig;
+    use crate::order_book::Fixed;
     use crate::order_book::Order;
     use crate::order_book::OrderSide;
     use crate::order_book::SymbolConfig;
@@ -993,6 +1276,109 @@ mod tests {
             serde_json::from_str(&read_state(&inner, "symbol_config")).unwrap();
         assert_eq!(SymbolConfig::default(), config);
         assert_eq!("", read_state(&inner, "symbol_config:9"));
+    }
+
+    #[test]
+    fn bounded_pages_cap_a_large_book_read() {
+        let mut inner = StateMachineStoreInner::<MatchEngineTypeConfig>::default();
+        for index in 0..500u64 {
+            let mut order = Order::new(
+                OrderSide::Buy,
+                Fixed::from_units(1_000 - index as i128),
+                Fixed::from_units(1),
+                0,
+            );
+            order.owner_id = Some(if index < 250 { 7 } else { 8 });
+            inner.orderbook.execute_order(&mut order);
+        }
+
+        let first: OrderPage = serde_json::from_str(&read_state(
+            &inner,
+            &format!("orderbook_orders_page:{}:10", u64::MAX),
+        ))
+        .unwrap();
+        assert_eq!(first.orders.len(), 10);
+        assert_eq!(first.total, 500);
+        assert!(first.has_more);
+        let cursor = first.next_before.expect("page cursor");
+        let second: OrderPage = serde_json::from_str(&read_state(
+            &inner,
+            &format!("orderbook_orders_page:{cursor}:10"),
+        ))
+        .unwrap();
+        assert_eq!(second.orders.len(), 10);
+        assert!(second.orders.iter().all(|order| order.sequence < cursor));
+
+        let owner: OrderPage = serde_json::from_str(&read_state(
+            &inner,
+            &format!("orderbook_orders_by_owner:7:{}:10", u64::MAX),
+        ))
+        .unwrap();
+        assert_eq!(owner.total, 250);
+        assert_eq!(owner.orders.len(), 10);
+        assert!(owner.orders.iter().all(|order| order.owner_id == Some(7)));
+
+        let counts: OrderCounts =
+            serde_json::from_str(&read_state(&inner, "orderbook_counts")).unwrap();
+        assert_eq!(counts.bids, 500);
+        assert_eq!(counts.asks, 0);
+
+        let side: Vec<Order> =
+            serde_json::from_str(&read_state(&inner, "orderbook_bids:999")).unwrap();
+        assert_eq!(side.len(), MAX_ORDER_READ_PAGE);
+        assert_eq!(
+            side[0].price,
+            inner.orderbook.bids.values().next().unwrap().price
+        );
+    }
+
+    #[test]
+    fn stop_pages_cap_parked_orders() {
+        let mut inner = StateMachineStoreInner::<MatchEngineTypeConfig>::default();
+        for index in 0..3u64 {
+            let mut stop = Order::new(
+                OrderSide::Sell,
+                Fixed::from_units(90 - index as i128),
+                Fixed::from_units(1),
+                0,
+            );
+            stop.stop_price = Fixed::from_units(110 + index as i128);
+            stop.owner_id = Some(7);
+            inner.orderbook.execute_order(&mut stop);
+        }
+        assert_eq!(inner.orderbook.stops.len(), 3);
+
+        let page: OrderPage = serde_json::from_str(&read_state(
+            &inner,
+            &format!("orderbook_stops_page:{}:2", u64::MAX),
+        ))
+        .unwrap();
+        assert_eq!(page.orders.len(), 2);
+        assert_eq!(page.total, 3);
+        assert!(page.has_more);
+        let owner: OrderPage = serde_json::from_str(&read_state(
+            &inner,
+            &format!("orderbook_stops_by_owner:7:{}:2", u64::MAX),
+        ))
+        .unwrap();
+        assert_eq!(owner.total, 3);
+        let sequence = page.orders[0].sequence;
+        let order: Order =
+            serde_json::from_str(&read_state(&inner, &format!("orderbook_order:{sequence}")))
+                .unwrap();
+        assert_eq!(order.sequence, sequence);
+        assert!(order.stop_price > Fixed::ZERO);
+    }
+
+    #[test]
+    fn single_order_read_finds_a_resting_sequence() {
+        let inner = book();
+        let sequence = inner.orderbook.bids.values().next().unwrap().sequence;
+        let order: Order =
+            serde_json::from_str(&read_state(&inner, &format!("orderbook_order:{sequence}")))
+                .unwrap();
+        assert_eq!(order.sequence, sequence);
+        assert_eq!(read_state(&inner, "orderbook_order:999999"), "null");
     }
 
     #[test]

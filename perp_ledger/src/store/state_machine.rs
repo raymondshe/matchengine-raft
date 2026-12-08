@@ -31,6 +31,7 @@ use crate::state::CanonicalState;
 use crate::state::CanonicalStateV6;
 use crate::state::PerpState;
 use crate::types::AccountView;
+use crate::types::BindingPage;
 use crate::types::ConditionalOrder;
 use crate::types::DecisionRecord;
 use crate::types::FundingState;
@@ -430,6 +431,10 @@ impl PerpStateMachine {
             .await
             .state
             .bindings_since(after_seq, limit)
+    }
+
+    pub async fn binding_page(&self, after_seq: u64, limit: usize) -> BindingPage {
+        self.inner.lock().await.state.binding_page(after_seq, limit)
     }
 
     pub async fn posting_applied(&self, target: TargetId, log_index: u64, ordinal: u32) -> bool {
@@ -855,7 +860,7 @@ mod tests {
                 .apply(&PerpCommand::ApplyPerpEvents {
                     target: 1,
                     engine_id: 1,
-                    events: vec![fill],
+                    events: std::sync::Arc::new(vec![fill]),
                 })
                 .is_ok()
         );

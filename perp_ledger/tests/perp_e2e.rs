@@ -328,7 +328,7 @@ async fn perp_ledger_commits_collateral_intent_fill_and_reads_position() {
         PerpCommand::ApplyPerpEvents {
             target: 1,
             engine_id: 1,
-            events: vec![fill],
+            events: std::sync::Arc::new(vec![fill]),
         },
     )
     .await;

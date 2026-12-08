@@ -17,8 +17,10 @@ D21 sequence→cell router (#46e), the collateral bridge (#46b), the live index/
 trigger worker (#46c), and funding, liquidation/insurance/ADL, engine-order ADL, the backstop auction,
 the 100k drill and the published latency SLO (#46f). The perp operations gap is closed: the ledger
 serves `/health`, `/ready` and `/metrics`, the renderer wires HTTP probes and scrape annotations, and
-every perp binary drains on SIGTERM. The next slice is router/ingestor scale (#46p), followed by
-user-range routing and D19 portfolio-margin exploration.
+every perp binary drains on SIGTERM. Router/ingestor scale (#46p) is landed; the next work is
+user-range routing and D19 portfolio-margin exploration. **Options are the next product build
+priority** across the platform (see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); perp
+work continues alongside.
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 
@@ -229,7 +231,8 @@ position + margin + entry/realized/unrealized PnL
 - **Read surface:** account, order, position(s), positions for a user,
   instrument, mark, risk (with optional mark), instrument risk (mark/funding/
   insurance/open interest/position count), liquidation candidates, conditional
-  order, decision (JSON-safe ids), triggerable page (JSON-safe ids), target status, router bindings, posting
+  order, decision (JSON-safe ids), triggerable page (JSON-safe ids), target status, router bindings and
+  `bindings_page` (retained page plus watermark), posting
   idempotency, bridge transfer, pending transfers, bridge stats, bridge
   liability/backing, funding, funding sweep, insurance, pending outbox and
   stats through `LedgerApi.Read`.
@@ -274,6 +277,21 @@ position + margin + entry/realized/unrealized PnL
   unbound sequence within a bind grace. With repeated
   `--cell cell=ledger_addr` mappings the same binary runs the D21
   `PerpRouter`/`RouterSet` instead of a single-cell ingestor.
+- **Ingestor/router scale (#46p):** `PerpIngestorSet` and `RouterSet` run one
+  tick loop per target behind a shared `--max-inflight` permit budget, so one
+  target waiting out its 5 s unbound grace does not hold back another target. A routed page honors
+  `--page-limit` up to 1,000 (the former 64-page clamp is gone), applies
+  independent cells with bounded `--cell-concurrency` (default 16), and reads
+  `bindings_page:<after_seq>:<limit>` so each refresh carries the replicated
+  binding watermark. Local sequence→cell entries at or below that watermark are
+  pruned in append order, not by scanning the whole map. `ApplyPerpEvents` carries
+  an `Arc<Vec<PerpEvent>>` and the single-cell ingestor builds one command per
+  page, so unbound retries reuse the page; the postcard field shape is unchanged
+  and a compatibility test pins it. The 100-target × 500-event routing fixture
+  measures sub-millisecond p99 (about **0.3–0.4 ms**) at both 1 and 10 cells
+  (`ten_cells_hundred_targets_keep_page_routing_flat`); the slot scheduler test
+  proves a 250 ms stalled target no longer delays later targets
+  (`bounded_slots_refill_around_a_stalled_target`).
 
 ## ⌨️ Commands
 
@@ -417,7 +435,9 @@ cargo run --bin perp-ingestor -- \
 Start the ingestor before placing the first perp order, or pass
 `--start-at-oldest`; without a persisted cursor the default starts at the
 engine tail. Dispatcher `--worker-id`/`--lease-ms` tune the replicated claim and
-`--cell` sets the owner cell recorded on every bind.
+`--cell` sets the owner cell recorded on every bind. Multi-target runs use
+`--max-inflight` (default 256) to refill target slots as they finish; router runs
+add `--cell-concurrency` (default 16) for bounded per-page cell writes.
 
 Index/mark service and live trigger worker:
 
@@ -557,6 +577,7 @@ triggerable:<instrument>:<mark>:<limit>
 triggerable:<instrument>:<mark>:<cursor>:<limit>
 target:<target>
 bindings:<after_seq>:<limit>
+bindings_page:<after_seq>:<limit>
 posting:<target>:<log_index>:<ordinal>
 bridge:<transfer_id>
 bridges:pending:<limit>
@@ -621,13 +642,12 @@ indexes keep those reads O(rows), not O(cell).
 
 ## 🧭 Next slices (priority order)
 
-1. **#46p — router/ingestor scale (top priority).** Isolate a stalled target in the 256-target
-   chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune router bindings by the
-   replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep
-   page p99 flat and a stalled target does not close the others.
-2. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
+The next product build priority is **options** ([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); the
+perp-specific slices below continue alongside it.
+
+1. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
    portfolio-margin gap (D19) and compliance. The leader-aware client, three-voter leader-kill drill,
    cross-cell router leader-kill drill and liquidator decision/notional budgets are landed;
    conditional entry/TP-SL, risk panels and public risk fields are landed.
-3. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and insurance/socialized-loss
+2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and insurance/socialized-loss
    governance remain later policy slices.

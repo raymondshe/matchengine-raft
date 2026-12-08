@@ -22,7 +22,7 @@
 [![永续 wire/snapshot v8](https://img.shields.io/badge/%E6%B0%B8%E7%BB%AD%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![WAL fsync: 可配置](https://img.shields.io/badge/WAL%20fsync-%E5%8F%AF%E9%85%8D%E7%BD%AE-blue.svg)](./docs/zh-CN/STORAGE.md)
 
-**两套交易所服务——现货（Spot）与永续（Perpetual）——共用一套 Raft 复制撮合平台。**
+**两套交易所服务——现货（Spot）与永续（Perpetual）——共用一套 Raft 复制撮合平台。期权（Options）是下一个重点建设方向。**
 
 <sub>[English README](./README.md)</sub>
 
@@ -31,7 +31,7 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 订单生命周期和风险模型。每一次状态变化都可观察：重放日志、导出快照、复现成交，或在运维控制台里
 实时查看订单簿。
 
-**🧭 本页导航：** ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) · 🧱 [共享基础](#两套服务共用的基础) ·
+**🧭 本页导航：** ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) · 📈 [期权](#期权下一个重点) · 🧱 [共享基础](#两套服务共用的基础) ·
 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) · 🔐 [安全边界](#安全与部署边界) ·
 📊 [性能](#性能) · 📚 [文档](#文档与测试)。
 
@@ -46,10 +46,22 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 | **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 |
 | **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 |
 | **启动** | `./scripts/demo-perp-mvp.sh` 或 `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` 或 `./scripts/demo-pair.sh` |
-| **下一步** | [#46p router 规模](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
+| **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
 
-**永续服务是主产品路径**；现货服务是资产基础，也是 ledger-only 下单的参考实现。两者运行同一个
-引擎二进制、同一套行情/终端/控制平面。
+**永续服务是主产品路径**，**期权（Options）是下一个重点建设方向**：建议先做欧式、现金交割的
+单腿合约，复用同一套引擎、行情和控制平面，并使用独立的 options ledger。现货服务是资产基础，
+也是 ledger-only 下单的参考实现。功能清单、复用映射和开放决策见
+[`docs/OPTIONS_SYSTEM_SURVEY.md`](./docs/OPTIONS_SYSTEM_SURVEY.md)。
+
+<a name="期权下一个重点"></a>
+### 📈 期权——下一个重点建设方向
+
+期权是永续 V1 之后的下一个产品。调研建议先做一个标的、稳定币计价和结算的欧式现金交割单腿
+合约，采用独立的 options ledger，以及在一个 Raft group 中承载多个合约订单簿的 family engine。
+定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性执行。组合单/RFQ、
+美式行权、实物交割和组合保证金明确放在后续阶段。
+
+[功能清单、设计原则、复用映射与开放决策 O1–O12 →](./docs/OPTIONS_SYSTEM_SURVEY.md)
 
 <a name="永续服务"></a>
 ## ♾️ 永续服务
@@ -576,6 +588,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 - [永续设计](./docs/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、bridge 和开放决策。
 - [永续规模审计](./docs/PERPETUAL_SCALE_AUDIT.md) — 数千 symbol、约 1M 仓位、WAL/快照和分片计算。
 - [永续行业笔记](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit 机制和来源。
+- [期权调研](./docs/OPTIONS_SYSTEM_SURVEY.md) — 下一个产品优先级：功能清单、设计原则、复用映射和开放决策 O1–O12。
 - [Mark price](./docs/MARK_PRICE.md) — 公式、来源策略、错误码和示例。
 - [Liquidation 与 funding](./docs/LIQUIDATION_AND_FUNDING.md) — auction、ADL、insurance、socialized loss 和 funding sweep。
 - [账本恢复矩阵](./docs/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离和 resync 场景。

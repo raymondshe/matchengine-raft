@@ -22,7 +22,8 @@
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
-**Two exchange services — Spot and Perpetual — on one Raft-replicated matching platform.**
+**Two exchange services — Spot and Perpetual — on one Raft-replicated matching platform.
+Options are the next build priority.**
 
 <sub>[中文 README](./README_CN.md)</sub>
 
@@ -32,7 +33,7 @@ trading terminal and Kubernetes control plane; each has its own Raft ledger, ord
 risk model. Every state change is observable: replay the log, dump a snapshot, reproduce a fill, or
 watch the book live in the operational console.
 
-**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 🧱 [Shared foundation](#shared-foundation-for-both-services) ·
+**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 📈 [Options](#options-next-priority) · 🧱 [Shared foundation](#shared-foundation-for-both-services) ·
 🏗️ [Architecture](#architecture) · 🚀 [Quick start](#quick-start) · 🔐 [Security](#security-and-deployment-boundary) ·
 📊 [Performance](#performance) · 📚 [Documentation](#documentation-and-testing).
 
@@ -48,11 +49,26 @@ watch the book live in the operational console.
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk |
 | **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting |
 | **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` |
-| **Next** | [#46p router scale](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale |
+| **Next** | [#46g product depth](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale |
 
-The **Perpetual service is the primary product path**; the spot service is the balance-owning
-foundation and the reference implementation of ledger-only order entry. Both run the same engine
-binary and the same market-data/terminal/control-plane stack.
+The **Perpetual service is the primary product path**, and **options are the next build priority**:
+the recommended first shape is European, cash-settled, single-leg contracts on the same engine,
+market-data and control-plane foundation, with a separate options ledger. The spot service is the
+balance-owning foundation and the reference implementation of ledger-only order entry. See the
+[options survey](./docs/OPTIONS_SYSTEM_SURVEY.md) for the feature inventory, reuse map and open
+decisions.
+
+<a name="options-next-priority"></a>
+### 📈 Options — the next build priority
+
+Options are the next product after the landed perpetual V1 slice. The survey recommends starting
+with European, cash-settled, single-leg contracts on one underlying, quoted and settled in a
+stablecoin, a separate options ledger, and a contract-family engine that keeps many contract books
+in one Raft group. Pricing, IV/Greeks and marks stay off-ledger; expiry, auto-exercise and cash
+settlement are deterministic ledger operations. Combos/RFQ, American exercise, physical delivery
+and portfolio margin are deliberately later phases.
+
+[Feature inventory, design principles, reuse map and open decisions O1–O12 →](./docs/OPTIONS_SYSTEM_SURVEY.md)
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
@@ -643,6 +659,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Perpetual design](./docs/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and open decisions.
 - [Perpetual scale audit](./docs/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
 - [Perpetual industry notes](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
+- [Options survey](./docs/OPTIONS_SYSTEM_SURVEY.md) — next product priority: feature inventory, design principles, reuse map and open decisions O1–O12.
 - [Mark price](./docs/MARK_PRICE.md) — formula, source policy, error codes and worked example.
 - [Liquidation and funding](./docs/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.
 - [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.

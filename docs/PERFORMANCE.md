@@ -30,7 +30,7 @@ cargo bench --bench feed_load     # market-data feed at 50k/500k fills/s
 cargo bench --manifest-path market_data_system/Cargo.toml --bench ws_fanout -- --clients 64 --updates 10000 --rate 20000  # WebSocket fan-out
 cargo bench --bench storage       # WAL append/read/recovery
 RAFT_WAL_FSYNC_MS=0 MATCHENGINE_ASYNC_WAL=1 cargo bench --features async-wal --bench storage  # prototype async WAL
-cargo bench --bench p0_bench -- duplicate|read|snapshot  # P0 lock/scan A/B
+cargo bench --bench p0_bench -- duplicate|read|read-page|snapshot  # P0 lock/scan A/B
 cargo bench --bench book_replay   # book-only sweeps, deep cancels and BBO advances
 cargo bench --bench book_replay -- --matrix  # occupancy scenario matrix: static/normal/wide-swing/flash-crash
 cargo bench --bench replay_mix    # realistic add/cancel/amend/stop/iceberg replay with per-op percentiles
@@ -71,6 +71,7 @@ its scope.
 | `storage` | WAL append/read/reopen with 20k real order entries and 512 KiB segments; optional `async-wal` prototype | State machine, Raft, HTTP | Closed-loop, 100-entry batches | `Instant` | Five runs per mode; no tail study; async variance is high |
 | `p0_bench duplicate` | State-machine duplicate-retry lookup over a 262k-event window | HTTP, Raft, WAL | 200 retries after one setup | `Instant`; mean/p50/p99/max | Single run; a single scheduling outlier moves the mean |
 | `p0_bench read` | In-process node `/read orderbook_orders` with 100k orders and 8 concurrent writers | Cross-node replication; client-side parsing beyond bytes received | 2 readers x 10 large reads, writers in flight | `Instant`; read/write p50/p99/max | Single run; allocator/HTTP buffers affect peak RSS |
+| `p0_bench read-page` | Six bounded console reads (`orderbook_bids/asks:200`, stops/orders page, counts and depth:200) over the same 100k-order node | Cross-node replication; client JSON parsing | 2 readers x 10 polls | `Instant`; p50/p99/max and response bytes | Single run; allocation is capped at 200 rows per response |
 | `p0_bench snapshot` | `persist_snapshot` encode/write/fsync for 100k orders while 8 writers run | Raft snapshot shipping; cross-node replication | 8 writers, snapshot on the main benchmark task | `Instant`; writer p50/p99/max and snapshot duration | Single run; encode/fsync dominated |
 
 Timer source is `std::time::Instant` throughout; there is no `rdtsc` or assumed CPU frequency.
@@ -153,7 +154,8 @@ round trip plus follower fsyncs to reduce these numbers.
 | Fsync every 100 ms | 9,495 writes/s vs 9,648 disabled; still lossy and no four-voter guard | not selected; use only with four voters and an accepted 100 ms loss window |
 | Per-level bucket book | 2.00x sweep/3.27x cancel, but 0.88x sparse amend and 0.94x depth; BBO advance 1.04x | keep the current book; prototype only, no sparse fast path |
 | Arena allocator (`bumpalo`) | 79-88% worse single-operation latency in the external review | keep inline buffers; do not adopt |
-| Full-book `/read orderbook_orders` under load | p99 134 ms, 1.49 GiB peak RSS | use `orderbook_depth:N`; keep full-book reads off the hot path |
+| Full-book `/read orderbook_orders` under load | p99 134 ms, 1.49 GiB peak RSS | legacy/diagnostic only; use the 200-row paged/side reads for console polling |
+| Bounded console read (`p0_bench read-page`, 100k orders) | 308,766 bytes/poll, p50 11.95 ms / p99 16.38 ms for six reads | fixed 200-row pages; per-user pages cached by the BFF |
 | Unbounded market-data queue | the 2M fills/s overload test relies on drops + `GAP` | keep the bounded 8,192 queue |
 
 ### Rules of thumb
@@ -191,6 +193,14 @@ The `p0_bench read` peak is a warning about large `/read` responses, not a per-o
 per-design A/B; measure each design in a dedicated process before using memory as an adoption
 criterion. For per-order sizing, use the workload's own measured RSS delta or a dedicated
 allocation profile; do not infer it from these whole-process peaks.
+
+The bounded read path (#43b) caps a page at `MAX_ORDER_READ_PAGE = 200` and exposes
+`orderbook_orders_page`/`..._by_owner`, stop pages, best-price `orderbook_bids`/`asks`,
+`orderbook_order:<sequence>`, `orderbook_counts` and the existing capped `orderbook_depth:N`.
+The order BFF now uses per-user pages for `/demo/api/state` and side pages for
+`/demo/api/book` instead of cloning the full book. `p0_bench read-page` measured 20 polls at
+p50 11.95 ms / p99 16.38 ms and 308,766 bytes/poll on the 100k-order fixture; the old full read
+was 4.8 MB per response and 1.49 GiB peak RSS. The 1M-account fixture/soak remains #43d.
 
 ## Order-book microbenchmarks
 
@@ -1054,9 +1064,10 @@ Implementation status: the gRPC API now has `ReadLinearizable` and leader-anchor
 non-leader `engineMembers` address for periodic state/book polls, passing the last successful write's
 log index as the barrier and falling back to the leader. The ledger client mirrors the policy with
 `LedgerReadMode::PreferFollower` and a `min_seq` watermark: the BFF wallet poll can be served by a
-voter, while order-status and cancel/amend sequence resolution stay leader-pinned. The remaining
-work is a dedicated state-poll load measurement (leader/follower CPU and apply p99) and any tuning
-it justifies.
+voter, while order-status and cancel/amend sequence resolution stay leader-pinned. The 1 s desk
+state poll now uses the bounded per-user pages from #43b instead of cloning the full book; the
+remaining work is a dedicated state-poll load measurement (leader/follower CPU and apply p99) and
+any tuning it justifies.
 
 ### OpenRaft minimal benchmark comparison (2026-11-08)
 
@@ -1223,7 +1234,7 @@ batch rest 3.19 allocs/entry).
 
 ### P0 optimization A/B (2026-10-31)
 
-`cargo bench --bench p0_bench -- duplicate|read|snapshot` compares the P0
+`cargo bench --bench p0_bench -- duplicate|read|read-page|snapshot` compares the P0
 state-machine changes with the last pre-P0 commit. Both runs use the same
 multi-threaded benchmark runtime, so the runtime flavor is not a variable.
 
@@ -1760,7 +1771,7 @@ async-WAL productionization remains. See
 
 - The P0 changes (items 2-6) are covered by the existing unit/integration suite
   plus `duplicate_response_reports_evicted_events`. The dedicated A/B above uses
-  `cargo bench --bench p0_bench -- duplicate|read|snapshot`.
+  `cargo bench --bench p0_bench -- duplicate|read|read-page|snapshot`.
 - The binary now uses the multi-threaded runtime; compare
   `cargo bench --bench e2e` p50/p99 and `cargo bench --bench feed_load` with the
   previous single-thread baseline when a direct before/after is needed. Actix

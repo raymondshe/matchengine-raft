@@ -15,6 +15,10 @@ margin, and settlement.
 See the [root README](../README.md) for the two-service overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
+**Options are the next build priority.** The engine will need a contract-family layer (many contract
+books in one Raft group) and option-specific validation; the
+[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md) covers the recommended shape and reuse map.
+
 ## 🏗️ Architecture
 
 <p align="center">

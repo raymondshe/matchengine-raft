@@ -9,7 +9,9 @@ and serves **Binance-style WebSocket streams**. It is a separate process and
 crate; the engine's matching, Raft and storage paths are untouched. Perpetual
 targets add the mark-price stream: the service subscribes to `perp-mark` over
 NATS (HTTP `/v1/mark/{id}` is the fallback) and serves `<symbol>@markPrice` with
-mark/index/funding and source health.
+mark/index/funding and source health. The next product priority, options, will
+add a bounded chain/IV/Greeks read model and option metadata on the same
+service; see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md).
 
 One instance can serve **several instruments**. Each symbol has its own feed
 source and shadow state; the WebSocket hub is shared, and a connection owns one

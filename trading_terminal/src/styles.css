@@ -1041,3 +1041,155 @@ body {
   .contract-strip { flex-wrap: wrap; row-gap: 5px; column-gap: 18px; }
   .contract-health { margin-left: 0; }
 }
+
+/* ---------- mandatory GitHub star gate ---------- */
+
+.star-gate {
+  width: min(460px, calc(100vw - 32px));
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: 12px/1.45 var(--sans);
+  overflow: visible;
+}
+
+.star-gate::backdrop {
+  background: rgba(5, 7, 10, 0.82);
+  backdrop-filter: blur(6px);
+}
+
+.star-gate-card {
+  position: relative;
+  overflow: hidden;
+  padding: 34px 32px 26px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background:
+    radial-gradient(420px 180px at 50% -40px, rgba(240, 185, 11, 0.18), transparent 70%),
+    linear-gradient(180deg, #1b1f26 0%, var(--panel) 100%);
+  box-shadow:
+    0 32px 90px rgba(0, 0, 0, 0.6),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+  text-align: center;
+}
+
+.star-gate-icon {
+  width: 54px;
+  height: 54px;
+  margin: 0 auto 14px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(240, 185, 11, 0.28);
+  border-radius: 16px;
+  background: rgba(240, 185, 11, 0.12);
+  color: var(--accent);
+  font-size: 28px;
+  line-height: 1;
+}
+
+.star-gate-kicker {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.star-gate h1 {
+  margin: 9px 0 10px;
+  font: 700 22px/1.2 var(--sans);
+  letter-spacing: -0.02em;
+}
+
+.star-gate-copy {
+  max-width: 340px;
+  margin: 0 auto;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.star-gate-copy strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.star-gate-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  margin: 22px 0 10px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #111;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  transition: filter 150ms ease, transform 150ms ease;
+}
+
+.star-gate-primary:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.star-gate-primary:focus-visible,
+.star-gate-confirm:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.star-gate-confirm {
+  width: 100%;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: 600 12px/1.2 var(--sans);
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease;
+}
+
+.star-gate-confirm:hover:not(:disabled) {
+  border-color: var(--muted);
+  background: var(--panel-3);
+}
+
+.star-gate-confirm:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.star-gate-footnote {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .star-gate[open] .star-gate-card {
+    animation: star-gate-in 180ms ease-out;
+  }
+  .star-gate[open]::backdrop {
+    animation: star-gate-fade 180ms ease-out;
+  }
+}
+
+@keyframes star-gate-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes star-gate-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

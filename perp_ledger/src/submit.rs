@@ -466,7 +466,7 @@ mod tests {
         let events = LedgerCommand::ApplyPerpEvents {
             target: 1,
             engine_id: 1,
-            events: Vec::new(),
+            events: std::sync::Arc::new(Vec::new()),
         };
         assert_eq!(command_weight(&events), 1);
 

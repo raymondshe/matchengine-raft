@@ -15,4 +15,4 @@ images:
     newTag: operator-v138
   - name: matchengine-trading-terminal
     newName: matchengine-trading-terminal
-    newTag: arm64-v43
+    newTag: arm64-v44

@@ -467,7 +467,7 @@ fn main() {
         let response = funded.apply(&PerpCommand::ApplyPerpEvents {
             target: 1,
             engine_id: 1,
-            events: vec![event],
+            events: std::sync::Arc::new(vec![event]),
         });
         samples.push(started.elapsed());
         assert!(response.is_ok(), "{response:?}");

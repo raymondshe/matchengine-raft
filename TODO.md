@@ -92,8 +92,11 @@ Perpetual/position-management design: `docs/PERPETUAL_DESIGN.md` (#46); D1 is de
 (separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range sharding and D18 is
 the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. D4/D6/D8 are
 recorded at MVP scope and #46f is complete.
+Options survey for the later planning round (feature inventory, design principles, reuse map and
+open decisions O1–O12): `docs/OPTIONS_SYSTEM_SURVEY.md`.
 
-**Perpetual baseline (2026-12-06).** The perpetual layer is now the **top build priority**. The
+**Perpetual baseline (2026-12-06).** The perpetual V1 layer is landed, and **options are the next
+product build priority** ([survey](./docs/OPTIONS_SYSTEM_SURVEY.md)). The
 foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v7):
 instruments, USDT collateral accounts/holds, idempotent bridge credit/debit, perp intents/outbox,
 ordered `ApplyPerpEvents`, mark checkpoints, snapshots and gRPC. The #46d position/margin core is
@@ -114,12 +117,12 @@ Funding, liquidation, insurance and ADL now have a full workflow (#46f), includi
 ADL, the bankruptcy-price backstop auction, the 100k drill and a published latency SLO. D4/D6/D8
 are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D21 is implemented.
 
-**Working order.** The platform is the base. Perpetual markets remain the strategic product path,
-and the V1 perp slice is landed: this round finishes the near-done platform security/rollout work
-(#14a, #20a, #7a-#7c), then the perp router scale (#46p), feed correctness (#13a), large-book read
-allocations (#43b), the signed exchange API (#37g) and the storage-engine decision (#43c).
-Perpetual pieces
-still outrank not-started platform work when they are on the next vertical slice. The full piece
+**Working order.** The platform is the base. The perpetual V1 slice is landed, and **options are the
+next product build priority** ([survey](./docs/OPTIONS_SYSTEM_SURVEY.md)); the O1–O12 decisions are
+the planning gate. In parallel this round finishes the near-done platform security/rollout work
+(#14a, #20a, #7a-#7c), then feed correctness (#13a), the signed exchange API (#37g), the
+storage-engine decision (#43c), the 1M-account soak (#43d) and user-range partitioning (#43e).
+Options and the next perp vertical slice outrank not-started platform work. The full piece
 backlog is below the table; after each round, promote the next pieces and re-rank. Parent IDs stay
 stable (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece
 closes.
@@ -146,10 +149,11 @@ were moved to History. The 2026-12-07 cleanup closed #14b, #14c, #37a, #37e, #37
 2026-12-08 batch closed #45d (shared backup/restore drill), #37b (per-target ingestor lease/HPA),
 #46o (perp status/metrics, HTTP probes and SIGTERM drain), #37c (live 202-handoff and ledger
 zero-sum probe) and #11 (pure rollout decision, invariant tests and the nightly acceptance matrix),
-and re-ranked the top 10. #46c is
+and re-ranked the top 10. #46p (router/ingestor scale) and #43b (allocation-bounded reads) are
+landed. #46c is
 code-complete for V1 (external multi-vantage oracle evidence remains lab-limited); #46g retains its
 product-depth/scale slice. The 2026-12-07 perp services audit added #46l–#46p for the remaining
-read/dispatcher/worker/status/router work; #46l–#46o are complete and #46p remains in the top 10.
+read/dispatcher/worker/status/router work; #46l–#46p are complete.
 P0 auth/TLS (#1a–#1e) remains the top production gate but is not lab-ranked because it is the
 largest item and only partly reproducible on one host.
 
@@ -160,14 +164,13 @@ largest item and only partly reproducible on one host.
 | 3 | #7a | #7 | P1 | Security/Supply | Pin Actions/base images, `contents: read` and an advisory/SBOM job | open | yes | CI still uses action tags and most workflows have no top-level permissions/SBOM job. Done when CI enforces the pins and publishes an SBOM. |
 | 4 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 5 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 6 | #46p | #46 | P2 | Scale/Perf | Perp router/ingestor scale | open | yes | Isolate a stalled target in the 256-target chunk, share the page with `Arc`, raise the 64-page clamp, bound/prune bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat. |
-| 7 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 8 | #43b | #43 | P1 | Scale/Perf | Allocation-bounded console and read paths for large books | open | yes | Add a fixed allocation cap for a large-book console read and the related read paths; re-measure after the 1M-account fixture. |
-| 9 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
-| 10 | #43c | #43 | P1 | Scale/Storage | Storage-engine decision spike | open | yes | Compare a RocksDB state machine with TiKV/TiDB as the system of record; record a design/benchmark note and a go/no-go. |
+| 6 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
+| 7 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
+| 8 | #43c | #43 | P1 | Scale/Storage | Storage-engine decision spike | open | yes | Compare a RocksDB state machine with TiKV/TiDB as the system of record; record a design/benchmark note and a go/no-go. |
+| 9 | #43d | #43 | P1 | Scale/Perf | 1M-account/hold restart and soak benchmark | open | yes | Run a 1M-account/hold restart and soak benchmark; record p50/p99, memory and recovery time. |
+| 10 | #43e | #43 | P1 | Scale/Storage | User-range partitioning and shadow-cell migration | open | yes | Write and exercise the user-range cell cutover/rollback drill; re-measure page p99 after the #43b bounded reads and #43d soak. |
 
-Behind the top 10: **#20b/#20c** once #20a lands; the remaining #43 partitioning row
-(**#43d** 1M-account soak, **#43e** user-range migration); **#18b** aggregate capacity; **#41d**
+Behind the top 10: **#20b/#20c** once #20a lands; **#18b** aggregate capacity; **#41d**
 1M-account gRPC benchmark; **#23/#33** feed parity/lifecycle; then the **#38/#40**
 projection/authorization production gates. #39b's HPA
 is rendered; only a live CPU-scale drill remains. #18a's soak harness shipped (History); re-scope
@@ -229,7 +232,7 @@ optional umbrellas.
 - Completed #45a–#45g are in History.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
-Build order: **#46p (ops)**. #46b–#46f, #46g HA and #46h–#46o are
+Build order: **#46g product depth (next perp slice)**. #46b–#46f, #46g HA, #46h–#46p are
 landed (History); #46c's external-oracle evidence remains lab-limited, and the #46g
 product-depth/scale residuals (user-range routing, per-cell read budgets, D19, compliance) remain.
 - **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
@@ -252,10 +255,8 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 
 **Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the audit-time one-voter `walSync: false` profile (the lab now runs three voters with `walSync: true`); re-measure after each slice. The first seven audit rows (#46h–#46n) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
 
-- **#46p (P2)** — Router/ingestor scale. Multi-target ingest uses `join_all` over 256-target chunks (`perp_ledger/src/ingest.rs:442-445`), so one target in its 5 s unbound grace stalls the chunk; the router clamps pages to 64 (`:707`), refreshes bindings for every cell every tick, keeps bindings in an unbounded map and applies cells sequentially (`:908`); `apply_events` clones the page on every retry. Fix: an `Arc` page, isolate stalled targets, raise the router page target, bound/prune router bindings by the replicated watermark and consider bounded cell concurrency. Done when 10 cells/100 targets keep page p99 flat and a stalled target does not close the others.
 
 **#43 — ledger scale and storage (P1)**
-- **#43b (open)** — Allocation-bounded console and read paths for large books. Done when a large-book console read has a fixed allocation cap.
 - **#43c (open)** — Storage-engine decision spike: RocksDB state machine versus TiKV/TiDB system of record. Done when a design/benchmark note records a go/no-go.
 - **#43d (open)** — 1M-account/hold restart and soak benchmark. Done when p50/p99, memory and recovery time are recorded.
 - **#43e (open)** — User-range partitioning and shadow-cell migration plan. Done when a cutover/rollback drill is documented and exercised.
@@ -325,7 +326,7 @@ ledger foundation are recorded in History.
    202-timeout and
    `Σ user + clearing = 0` probes; the ingestor initial-`EventsStatus` backoff is landed. Then
    #38–#40 (PostgreSQL projection, Raft
-   workload, authorization); #43's remaining storage slices (#43b–#43e) and #41a follow; #42 covers
+   workload, authorization); #43's remaining storage slices (#43c–#43e) and #41a follow; #42 covers
    read-offload measurement. The user-range cell (D7) is the scale-out follow-up after one cell's
    throughput is measured.
 4. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
@@ -370,6 +371,30 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   entries there.
 
 ## History
+
+- **2026-12-08 — allocation-bounded console/read paths (#43b).** Added the 200-row read family:
+  newest-first `orderbook_orders_page`/`..._by_owner`, stop pages, best-price
+  `orderbook_bids`/`orderbook_asks`, `orderbook_order:<sequence>` for ownership checks,
+  `orderbook_counts`, and the existing capped `orderbook_depth:N`. Each page clones at most 200
+  orders; the full legacy reads remain diagnostic-only. The order BFF now fetches per-user pages
+  for `/demo/api/state` (cache capped at 256 user/depth views) and side pages for
+  `/demo/api/book` instead of cloning the full book; cancel/amend ownership uses the single-order
+  read. `p0_bench read-page` on the 100k-order fixture measured p50 11.95 ms / p99 16.38 ms and
+  308,766 bytes/poll for six bounded reads versus a 4.8 MB full response and 1.49 GiB peak RSS.
+  The 1M-account fixture/soak remains #43d; the engine page test covers a 500-order book.
+
+- **2026-12-08 — perp router/ingestor scale (#46p).** `PerpIngestorSet` and `RouterSet` now run one
+  tick loop per target behind a shared `--max-inflight` semaphore, so one target in its 5 s unbound
+  grace holds one permit instead of stalling the 256-target chunk. The router honors
+  `--page-limit` up to 1,000 (the 64-page clamp is gone), applies independent cells with
+  `--cell-concurrency` (default 16), and reads one `bindings_page:<after>:<limit>` per cell to get
+  both the retained binding page and its replicated watermark; local sequence→cell entries at or
+  below the watermark are pruned in per-cell append order. `ApplyPerpEvents` carries
+  `Arc<Vec<PerpEvent>>` and the single-cell ingestor builds one command per page, so unbound
+  retries reuse the page; the postcard sequence shape is unchanged and a compatibility test pins
+  it. Tests: the 100-target × 500-event routing fixture reports sub-millisecond p99 (about
+  0.3–0.4 ms) at both 1 and 10 cells, and a 250 ms stalled target no longer delays later targets.
+  All perp tests, clippy and fmt pass.
 
 - **2026-12-08 — rollout invariants and acceptance automation (#11).** Extracted the shard rollout
   candidate decision from `rollout_shards` into the pure `decide_shard_rollout` over a
@@ -417,8 +442,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   stopped-node 503, real-binary SIGTERM) and the renderer probe/annotation test. Live on OrbStack:
   operator `v141` rolled the three voters to `arm64-v23`; all three `/health` and `/ready` returned
   200, Prometheus scraped all three `up`, a follower delete logged `perp-ledger stopped in 252ms
-  (raft 0ms)`, the replacement was Ready in 2s, and the v23 roll completed in ~31s. #46p remains the
-  next perp ops slice.
+  (raft 0ms)`, the replacement was Ready in 2s, and the v23 roll completed in ~31s. #46p is now
+  complete; #46g product depth is the next perp slice.
 
 - **2026-12-08 — perp HA stale-redirect fallback.** CI's `perp_ha` runs failed at the first write
   after a three-voter leader kill with a metadata-less `FailedPrecondition: not leader`. The cause
@@ -465,7 +490,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   #41b/#41e/#41f/#41g, #43a, #45c/#45e/#45f/#45g, #46b–#46e and #46h–#46k. The ranked queue
   held ten rows at that point (#14a, #11, #7a, #37d, #46g, #46f, #41a, #7b, #20a, #7c);
   #46f was completed later the same day and left the queue; #46l was promoted into the vacancy.
-  The remaining #46o–#46p audit follow-ups stay under the #46 breakdown until promoted.
+  The #46o–#46p audit follow-ups were promoted in later rounds and #46p closed on 2026-12-08.
 
 - **2026-12-07 — engine-order ADL, bankruptcy-price auction, 100k drill and latency SLO (#46f).**
   `perp-liquidator` now submits `StartLiquidationAuction`. The ledger validates the same

@@ -16,6 +16,8 @@
 //! - grouped insurance-pool registration;
 //! - mark checkpoints (read/backstop only, not a tick stream).
 
+use std::sync::Arc;
+
 use matchengine_raft::match_result::EventId;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -545,6 +547,15 @@ pub struct RouterBinding {
     pub seq: u64,
 }
 
+/// One page of the retained sequence→cell binding log plus the replicated
+/// watermark. Bindings at or below `watermark` have been evicted; a router may
+/// safely drop its local copies and must not rely on replaying them again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingPage {
+    pub watermark: u64,
+    pub bindings: Vec<RouterBinding>,
+}
+
 /// One side of an engine event applied to a single cell. A same-cell fill uses
 /// `ApplyPerpEvents` atomically; a cross-cell fill is projected into one
 /// posting per cell with the local user's role, fee and open volume.
@@ -989,7 +1000,7 @@ pub enum PerpCommand {
     ApplyPerpEvents {
         target: TargetId,
         engine_id: u64,
-        events: Vec<PerpEvent>,
+        events: Arc<Vec<PerpEvent>>,
     },
     /// Optional coarse mark checkpoint for read/restart freshness. This is not
     /// a live mark feed and is not required for normal fill apply.
@@ -1581,6 +1592,31 @@ impl std::fmt::Display for PerpCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arc_event_page_keeps_the_vec_postcard_shape() {
+        let event = PerpEvent {
+            event_id: EventId {
+                log_index: 7,
+                ordinal: 0,
+            },
+            kind: PerpEventKind::Rested,
+            order_sequence: 9,
+            counterparty_sequence: None,
+            previous_sequence: None,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            notional: Fixed::ZERO,
+            taker_fee: Fixed::ZERO,
+            maker_fee: Fixed::ZERO,
+        };
+        let legacy = postcard::to_allocvec(&vec![event]).unwrap();
+        let shared = postcard::to_allocvec(&Arc::new(vec![event])).unwrap();
+        assert_eq!(shared, legacy);
+        let decoded: Arc<Vec<PerpEvent>> = postcard::from_bytes(&legacy).unwrap();
+        assert_eq!(decoded.as_slice(), &[event]);
+    }
 
     #[test]
     fn bridge_transfer_view_keeps_large_ids_as_strings() {

@@ -310,8 +310,8 @@ pub struct BookQuery {
 
 #[get("/demo/api/book")]
 pub async fn book(app: Data<DemoApp>, query: Query<BookQuery>) -> HttpResponse {
-    // The demo serves at most MAX_STATE_ORDERS rows; an unbounded default made
-    // every book poll serialize/sort the whole cached book.
+    // The demo serves at most MAX_STATE_ORDERS rows; the backend reads only
+    // those bounded side/stop pages.
     let limit = query
         .limit
         .unwrap_or(MAX_STATE_ORDERS)

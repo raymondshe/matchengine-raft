@@ -27,6 +27,7 @@ use serde::Serialize;
 use crate::types::AccountView;
 use crate::types::AssetId;
 use crate::types::BRIDGE_REF_NAMESPACE;
+use crate::types::BindingPage;
 use crate::types::BridgeBacking;
 use crate::types::BridgeDirection;
 use crate::types::BridgeState;
@@ -798,6 +799,25 @@ impl PerpState {
             .take(limit.clamp(1, 8192))
             .copied()
             .collect()
+    }
+
+    /// Highest binding sequence that has been evicted from the retained log.
+    /// The router uses it to prune its local sequence→cell map. An empty log
+    /// means every sequence up to `router_seq` is gone (or none ever existed).
+    pub fn binding_watermark(&self) -> u64 {
+        self.binding_log
+            .front()
+            .map_or(self.router_seq, |binding| binding.seq.saturating_sub(1))
+    }
+
+    /// One retained binding page plus the current replicated watermark, so a
+    /// router refresh needs one read instead of a page read plus a watermark
+    /// read per cell.
+    pub fn binding_page(&self, after_seq: u64, limit: usize) -> BindingPage {
+        BindingPage {
+            watermark: self.binding_watermark(),
+            bindings: self.bindings_since(after_seq, limit),
+        }
     }
 
     /// True when this cell has applied `(target, log_index, ordinal)`. This is
@@ -2843,7 +2863,11 @@ impl PerpState {
         };
         self.bindings.insert((target, engine_sequence), binding);
         self.binding_log.push_back(binding);
-        while self.binding_log.len() > MAX_BINDINGS {
+        self.prune_bindings_to(MAX_BINDINGS);
+    }
+
+    fn prune_bindings_to(&mut self, limit: usize) {
+        while self.binding_log.len() > limit {
             if let Some(evicted) = self.binding_log.pop_front() {
                 self.bindings
                     .remove(&(evicted.target, evicted.engine_sequence));
