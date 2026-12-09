@@ -22,6 +22,7 @@ use matchengine_ledger::types::OrderView;
 use matchengine_ledger::types::OutboxState;
 use matchengine_ledger::types::engine_amend_key;
 use matchengine_ledger::types::engine_cancel_key;
+use matchengine_options_ledger::types::BridgeDirection as OptionBridgeDirection;
 use matchengine_perp_ledger::types::BRIDGE_REF_NAMESPACE;
 use matchengine_perp_ledger::types::BridgeDirection;
 use matchengine_perp_ledger::types::BridgeTransferView;
@@ -59,6 +60,7 @@ use crate::freeze::validate_leverage;
 use crate::ledger_flow::AssetBalance;
 use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
+use crate::options_flow::OptionsEnforcement;
 use crate::perp_flow::PerpEnforcement;
 
 pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_READ_PAGE;
@@ -141,6 +143,32 @@ pub struct TargetSpec {
     /// engine write. The mark itself is never stored on the ledger here.
     #[serde(default)]
     pub perp_mark_addr: Option<String>,
+    /// Options-ledger API address for an options target. The options ledger
+    /// owns USD collateral, premium/IM holds, intents and positions.
+    #[serde(default)]
+    pub options_ledger_addr: Option<String>,
+    /// Replicated option contract id served by this target's engine.
+    #[serde(default)]
+    pub options_contract: Option<u32>,
+    /// Options-ledger engine target id. Defaults to `ledgerTarget`, then to a
+    /// hash of the target id.
+    #[serde(default)]
+    pub options_target: Option<u64>,
+    /// Off-ledger pricer address (`host:port` or an `http://` URI) used for
+    /// mark/IV/Greeks, the chain view and the index price.
+    #[serde(default)]
+    pub options_pricer_addr: Option<String>,
+    /// Optional market-data service address for `/klines` history.
+    #[serde(default)]
+    pub market_data_addr: Option<String>,
+    /// Symbol name the market-data service uses for this target. Defaults to
+    /// the target id.
+    #[serde(default)]
+    pub market_data_symbol: Option<String>,
+    /// Binance/FIX-style underlying name (`QQQ` or `QQQUSD`). The option
+    /// symbol uses the base code (`QQQ-261225-500-C`).
+    #[serde(default)]
+    pub options_underlying: Option<String>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -267,6 +295,14 @@ pub struct EngineBackend {
     /// Perp ledger enforcement for a perpetual target. A spot target keeps
     /// this `None`; one BFF can carry both kinds of target.
     perp: Option<PerpEnforcement>,
+    /// Options ledger/pricer handles for an option-contract target.
+    options: Option<OptionsEnforcement>,
+    /// Underlying code or pair used for the Binance option symbol.
+    options_underlying: String,
+    /// Optional market-data REST base for `/klines` history.
+    market_data_addr: Option<String>,
+    /// Symbol name expected by the market-data service (`/klines`).
+    market_data_symbol: String,
     /// Leverage chosen when the demo submitted a perpetual order, keyed by
     /// that backend's sequence. The engine has no leverage field.
     leverages: Mutex<HashMap<u64, u32>>,
@@ -325,10 +361,38 @@ impl EngineBackend {
         } else {
             None
         };
-        let order_entry = target
-            .order_entry
-            .unwrap_or(default_mode)
-            .resolve(ledger.is_some() || perp.is_some());
+        let options = if target.product == Product::Options {
+            target.options_ledger_addr.as_deref().map(|addr| {
+                let options_target = target.options_target.unwrap_or(ledger_target);
+                let contract = target.options_contract.unwrap_or(1);
+                OptionsEnforcement::new(
+                    addr,
+                    target.options_pricer_addr.as_deref(),
+                    options_target,
+                    contract,
+                )
+                .expect("options ledger/pricer endpoint address is valid")
+            })
+        } else {
+            None
+        };
+        let options_underlying = target
+            .options_underlying
+            .clone()
+            .unwrap_or_else(|| target.id.clone());
+        let market_data_addr = target.market_data_addr.clone();
+        let market_data_symbol = target
+            .market_data_symbol
+            .clone()
+            .unwrap_or_else(|| target.id.clone());
+        let order_entry = if options.is_some() {
+            OrderEntryMode::Ledger
+        } else {
+            target
+                .order_entry
+                .unwrap_or(default_mode)
+                .resolve(ledger.is_some() || perp.is_some())
+        };
         let members: Vec<(u64, String)> = target
             .engine_members
             .into_iter()
@@ -352,6 +416,10 @@ impl EngineBackend {
             client,
             ledger,
             perp,
+            options,
+            options_underlying,
+            market_data_addr,
+            market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
             state_cache: AsyncMutex::new(HashMap::new()),
             min_applied: AtomicU64::new(0),
@@ -369,6 +437,16 @@ impl EngineBackend {
             perp_ledger: self.perp.is_some(),
             perp_instrument: self.perp.as_ref().map(PerpEnforcement::instrument_id),
             perp_target: self.perp.as_ref().map(PerpEnforcement::target),
+            options_ledger: self.options.is_some(),
+            options_contract: self.options.as_ref().map(OptionsEnforcement::contract_id),
+            options_target: self.options.as_ref().map(OptionsEnforcement::target),
+            options_pricer: self
+                .options
+                .as_ref()
+                .is_some_and(|options| options.pricer().is_some()),
+            options_underlying: self.options_underlying.clone(),
+            market_data: self.market_data_addr.is_some(),
+            market_data_symbol: self.market_data_symbol.clone(),
             order_entry: self.order_entry,
             order_wait_ms: self.order_wait.as_millis() as u64,
         }
@@ -378,6 +456,45 @@ impl EngineBackend {
     /// and the order filters.
     pub(crate) async fn symbol_config(&self) -> Result<SymbolConfig, ApiError> {
         self.read_json("symbol_config").await
+    }
+
+    pub(crate) fn options(&self) -> Option<&OptionsEnforcement> {
+        self.options.as_ref()
+    }
+
+    pub(crate) fn options_required(&self) -> Result<&OptionsEnforcement, ApiError> {
+        self.options.as_ref().ok_or_else(|| {
+            ApiError::bad_request(format!("target {} is not an options target", self.id))
+        })
+    }
+
+    /// Generic demo mutations must not bypass the options ledger. Options
+    /// orders, cancels and amends use `/options/v1` or `/eapi/v1`, which
+    /// reserve premium/IM first.
+    fn reject_options_mutation(&self) -> Result<(), ApiError> {
+        if self.options.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "target {} is an options target; use /options/v1 or /eapi/v1",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn options_underlying(&self) -> &str {
+        &self.options_underlying
+    }
+
+    pub(crate) fn market_data_addr(&self) -> Option<&str> {
+        self.market_data_addr.as_deref()
+    }
+
+    pub(crate) fn market_data_symbol(&self) -> &str {
+        &self.market_data_symbol
+    }
+
+    pub(crate) fn engine_client(&self) -> &EngineGrpcClient {
+        &self.client
     }
 
     /// Ledger intent for the Binance query/cancel-by-client-id path.
@@ -464,7 +581,7 @@ impl EngineBackend {
                     None
                 };
                 let economics = match (self.product, leverage) {
-                    (Product::Perpetual, None) => None,
+                    (Product::Perpetual, None) | (Product::Options, _) => None,
                     _ => {
                         estimate_order_economics(order, symbol, self.product, leverage.unwrap_or(1))
                     }
@@ -793,6 +910,7 @@ impl EngineBackend {
     }
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
+        self.reject_options_mutation()?;
         if self.perp.is_some() {
             return self.place_perp(ticket).await;
         }
@@ -823,6 +941,7 @@ impl EngineBackend {
         &self,
         tickets: Vec<PlaceTicket>,
     ) -> Result<PlaceBatchOutcome, ApiError> {
+        self.reject_options_mutation()?;
         if self.perp.is_some() {
             return Err(ApiError::bad_request(
                 "perp batch placement is not supported yet; submit single orders",
@@ -1862,6 +1981,7 @@ impl EngineBackend {
     }
 
     pub async fn cancel(&self, request: CancelTicket) -> Result<OrderResult, ApiError> {
+        self.reject_options_mutation()?;
         if self.perp.is_some() {
             return self.cancel_perp(request).await;
         }
@@ -2074,6 +2194,7 @@ impl EngineBackend {
         &self,
         orders: Vec<CancelTicket>,
     ) -> Result<Vec<BatchOrderResult>, ApiError> {
+        self.reject_options_mutation()?;
         if orders.is_empty() {
             return Err(ApiError::bad_request(
                 "batch must contain at least one cancel",
@@ -2127,6 +2248,7 @@ impl EngineBackend {
     }
 
     pub async fn amend(&self, request: AmendTicket) -> Result<OrderResult, ApiError> {
+        self.reject_options_mutation()?;
         if self.perp.is_some() {
             return self.amend_perp(request).await;
         }
@@ -2428,6 +2550,10 @@ impl DemoApp {
                 .iter()
                 .find(|target| target.product == Product::Perpetual)
                 .cloned(),
+            options: targets
+                .iter()
+                .find(|target| target.product == Product::Options)
+                .cloned(),
             targets,
         }
     }
@@ -2462,6 +2588,60 @@ impl DemoApp {
                     format!("Invalid symbol: {symbol}"),
                 )
             })
+    }
+
+    /// Resolve an options target by its configured target id. An empty id
+    /// selects the first options target so a single-contract demo does not
+    /// need to repeat it on every request.
+    pub(crate) fn options_backend(&self, target: &str) -> Result<&EngineBackend, ApiError> {
+        let is_options = |backend: &&EngineBackend| backend.product == Product::Options;
+        if target.trim().is_empty() {
+            return self
+                .targets
+                .iter()
+                .find(is_options)
+                .ok_or_else(|| ApiError::not_configured("no options target is configured"));
+        }
+        self.targets
+            .iter()
+            .filter(is_options)
+            .find(|backend| backend.id == target)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "unknown_target",
+                    format!("unknown options target {target:?}"),
+                )
+            })
+    }
+
+    /// Resolve the options target that serves a Binance option symbol.
+    pub(crate) async fn options_backend_by_symbol(
+        &self,
+        symbol: &str,
+    ) -> Result<&EngineBackend, ApiError> {
+        for backend in self
+            .targets
+            .iter()
+            .filter(|target| target.product == Product::Options)
+        {
+            let Some(options) = backend.options() else {
+                continue;
+            };
+            let Ok(spec) = options.contract().await else {
+                continue;
+            };
+            if crate::options_flow::parse_option_symbol(symbol, backend.options_underlying(), &spec)
+                .is_ok()
+            {
+                return Ok(backend);
+            }
+        }
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_symbol",
+            format!("invalid or unknown option symbol {symbol:?}"),
+        ))
     }
 
     fn backend(&self, target: &str) -> Result<&EngineBackend, ApiError> {
@@ -2516,18 +2696,14 @@ impl DemoApp {
         self.backend(target)?.book(limit).await
     }
 
-    /// Create a durable collateral transfer through the perp ledger. The
-    /// bridge worker processes it asynchronously; this call only creates the
-    /// replicated record and returns its id/state.
+    /// Create a durable collateral transfer through the perp or options
+    /// ledger. The bridge worker processes it asynchronously; this call only
+    /// creates the replicated record and returns its id/state.
     pub async fn wallet_transfer(
         &self,
         ticket: WalletTransferTicket,
     ) -> Result<WalletTransferResult, ApiError> {
         let backend = self.backend(&ticket.target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("wallet transfers require a perpetual target"))?;
         let direction = match ticket.direction.as_str() {
             "deposit" => BridgeDirection::Deposit,
             "withdraw" => BridgeDirection::Withdraw,
@@ -2546,6 +2722,38 @@ impl DemoApp {
             .client_transfer_id
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(default_wallet_transfer_ref);
+
+        // Options collateral uses the same spot escrow/bridge worker, but the
+        // transfer record lives in the options ledger. The worker owns both
+        // spot legs, so the BFF needs no spot-ledger client.
+        if let Some(options) = backend.options() {
+            let option_direction = match direction {
+                BridgeDirection::Deposit => OptionBridgeDirection::Deposit,
+                BridgeDirection::Withdraw => OptionBridgeDirection::Withdraw,
+            };
+            let (transfer_id, state, asset) = options
+                .begin_collateral_transfer(
+                    ticket.user_id,
+                    ticket.amount,
+                    option_direction,
+                    &client_transfer_id,
+                )
+                .await?;
+            return Ok(WalletTransferResult {
+                schema_version: SCHEMA_VERSION,
+                target: backend.id.clone(),
+                user_id: ticket.user_id,
+                transfer_id: transfer_id.to_string(),
+                client_transfer_id,
+                direction: option_direction.as_str().to_string(),
+                asset,
+                state: state.as_str().to_string(),
+            });
+        }
+
+        let perp = backend.perp.as_ref().ok_or_else(|| {
+            ApiError::bad_request("wallet transfers require a perpetual or options target")
+        })?;
         let transfer_id = wallet_transfer_id(ticket.user_id, &backend.id, &client_transfer_id);
         let transfer = perp
             .begin_transfer(transfer_id, ticket.user_id, ticket.amount, direction)
@@ -3218,6 +3426,13 @@ pub struct BackendInfo {
     pub perp_ledger: bool,
     pub perp_instrument: Option<u32>,
     pub perp_target: Option<u64>,
+    pub options_ledger: bool,
+    pub options_contract: Option<u32>,
+    pub options_target: Option<u64>,
+    pub options_pricer: bool,
+    pub options_underlying: String,
+    pub market_data: bool,
+    pub market_data_symbol: String,
     pub order_entry: OrderEntryMode,
     pub order_wait_ms: u64,
 }
@@ -3228,6 +3443,7 @@ pub struct BackendInfo {
 pub struct BackendsState {
     pub spot: Option<BackendInfo>,
     pub perpetual: Option<BackendInfo>,
+    pub options: Option<BackendInfo>,
     pub targets: Vec<BackendInfo>,
 }
 
@@ -3609,6 +3825,13 @@ mod tests {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            options_ledger_addr: None,
+            options_contract: None,
+            options_target: None,
+            options_pricer_addr: None,
+            market_data_addr: None,
+            market_data_symbol: None,
+            options_underlying: None,
             order_entry: None,
         }
     }

@@ -15,17 +15,33 @@ V1 is **European, cash-settled**, with the QQQ/USD reference shape (100 shares p
 premium and settlement). Pricing and risk are **off-ledger**: a pricer publishes a replicated risk
 policy and mark checkpoint, and the ledger only consumes those numbers. Longs pay premium in full;
 shorts post stress-based initial/maintenance margin with policy leverage caps (5× standard / 8×
-market maker proposed); premium is never the margin base. See
+market maker); premium is never the margin base. See
 [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) and
 [`docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md`](../docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md).
 
 **Status:** the V1 ledger slice is implemented and tested — contracts and declarative bootstrap,
 risk policy/checkpoint/mark, collateral and the spot bridge, premium/IM reservation, the replicated
 submit/cancel/amend outbox with leases, the dispatcher (sole engine writer) and ordered ingestor,
-fills into signed positions with premium/margin accounting, margin quotes and account risk, and
-paged deterministic expiry settlement with insurance/shortfall accounting. The remaining product
-slices are the off-ledger pricer/risk service, order-entry BFF integration, the chain-first terminal
-and the `OptionLedgerService` control-plane CRD; their contracts are in `docs/options/`.
+fills into signed positions with premium/margin accounting, margin quotes and account risk,
+paged deterministic expiry settlement with insurance/shortfall accounting, and the
+`options-expiry`/`options-risk` phase and risk-close workers. The **off-ledger
+`options-pricer`/risk service** is also implemented: Black-Scholes marks, IV/Greeks, the stress
+checkpoint, source quorum/staleness/deviation guards, NATS mark publication and the HTTP chain
+read model. The order-entry BFF is implemented in
+[`order_system/`](../order_system/README.md): an options target reserves premium/IM through this
+ledger, and the BFF serves native `/options/v1` plus a signed Binance-compatible `/eapi/v1` REST
+subset. The `OptionLedgerService` control-plane cell and the chain-first terminal are implemented
+too ([`k8s_control_plane/`](../k8s_control_plane/README.md),
+[`trading_terminal/`](../trading_terminal/README.md)); the strategy/IV surface and the private
+user-data WS (#49c) remain future work. The live-contract billboard design (terms, engine, feed,
+ledger, grouping, phase, settlement) is in
+[`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
+
+![Options 500-strike virtualization stress view](../docs/options/trading-terminal-options-stress.jpg)
+
+*The terminal's Vite dev stress fixture (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. It exercises the terminal's windowed chain; production uses the live options chain.*
+
+The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
 
 ## 🗺️ Service map
 
@@ -35,7 +51,10 @@ and the `OptionLedgerService` control-plane CRD; their contracts are in `docs/op
 | **`options-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by target and coalesces one engine `Batch` | this README |
 | **`options-ingestor`** | Ordered fill/lifecycle ingestion (`ApplyOptionEvents`); one loop per target in `--ingest` multi-target mode | this README |
 | **`options-bridge`** | Spot escrow ↔ option collateral worker: deposit, withdraw, reconcile, stuck-transfer reporting and the `bridge_not_backed` gate | this README |
-| **`options-cli`** | Contract/account/position/risk/settlement admin, membership, stats, state digest and pending-outbox reads | this README |
+| **`options-cli`** | Contract/account/position/risk/settlement/liquidation admin, membership, stats, state digest and pending-outbox reads | this README |
+| **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
+| **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
+| **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
 | **Matching engine** | Executes the option order as a normal limit/market engine order; one unchanged engine/Raft group per contract | [`match_engine/`](../match_engine/README.md) |
 | **Spot ledger** | Source of collateral; `Deposit`/`Withdraw` move USDT through the bridge escrow user | [`ledger/`](../ledger/README.md) |
 | **Order entry BFF** | Reserves premium/IM with `PlaceOptionIntent`, returns a durable intent, then the dispatcher submits it | [`order_system/`](../order_system/README.md) |
@@ -43,6 +62,10 @@ and the `OptionLedgerService` control-plane CRD; their contracts are in `docs/op
 ## 🔄 Lifecycle at a glance
 
 ```text
+underlying/index + option quotes
+   │ options-pricer (Black-Scholes, IV, Greeks, stress grid)
+   ├─ SetRiskCheckpoint (replicated) ──► options ledger margin checks
+   └─ NATS mark view + GET /v1/chain ──► market data / terminal
 spot USD/USDT
    │ options-bridge deposit (idempotent, replicated transfer table)
    ▼
@@ -74,9 +97,11 @@ signed position + premium/margin accounting
 - **Raft/WAL:** the shared `matchengine-raft` segmented `LogStore` plus one apply task. WAL fsync
   defaults to every append; `--wal-fsync-ms N` batches it. `--snapshot-logs`,
   `--snapshot-interval-ms` and `--max-snapshot-bytes` control snapshots.
-- **Wire v1 / snapshot v1:** versioned postcard commands/responses and an independent snapshot
-  format (`MROPTSNP`, version 1). The option schema is not the perp schema; there is no
-  mixed-version rolling upgrade across the spot or perpetual trains.
+- **Wire v2 / snapshot v2:** versioned postcard commands/responses and an independent snapshot
+  format (`MROPTSNP`, version 2). The v2 train adds `LiquidateOptionPosition` and the frozen
+  liquidation-decision log; v1 snapshots are rejected, so upgrade every options voter together or
+  stop the group. The option schema is not the perp schema and does not share a mixed-version
+  rolling upgrade with the spot or perpetual trains.
 - **Contract:** `OptionContractSpec` with target/symbol ids, underlying/quote/settlement/premium
   assets, multiplier (100 for the QQQ reference), strike, right (call/put), European exercise, cash
   settlement, expiry/last-trade/settlement timestamps, tick/lot/min/max/position/exercise caps,
@@ -100,6 +125,16 @@ signed position + premium/margin accounting
 - **Fills:** one engine fill event per taker is applied atomically for both sides. The ledger moves
   premium from the buyer's hold to the seller, books fees, updates signed positions and releases or
   keeps margin. Dedupe is by `(target, log_index, ordinal)` with a bounded seen-fill ring.
+- **Account health:** `health = (available + short margin + mark-to-market short PnL) / MM`,
+  computed from the latest replicated checkpoint and only the requested user's positions. Close-only
+  starts at `health <= close_only_health` (1.25 default) and forced close at
+  `health <= liquidation_health` (1.00 default); a close-only account can only cancel or reduce,
+  so new opening orders (including buys) are refused while reduce-only orders stay available.
+- **Risk close:** `LiquidateOptionPosition` validates the fresh mark epoch, position sequence,
+  price band and health, releases the short's margin, pays the execution cost from available
+  collateral, then draws the insurance pool and records any residual `shortfall`. It is idempotent
+  by `decision_id` and stores a frozen `OptionLiquidation` record (reason, evidence, mark, execution
+  and bankruptcy prices) for replay and operator audit. A user balance never goes negative.
 - **Expiry settlement:** `SettleExpiryBatch` requires the contract to be past `expiry_ts` and to
   have no non-terminal orders, records one immutable `ExpirySettlement` per epoch, then settles
   positions in user order with `max_positions` paging (`0` = all). Longs receive intrinsic value;
@@ -110,8 +145,8 @@ signed position + premium/margin accounting
   states, per-user history, liability/backing reads and a `bridge_not_backed` gate. Reconciliation
   compares the spot escrow balance with total option collateral liability.
 - **Retention:** terminal orders are capped at 100,000, bridge transfers at 10,000, and seen fills
-  are a 1,000,000-entry ring; event cursors advance with committed ingestion. Snapshot v1 carries
-  the retained tables plus the derived indexes rebuilt on load.
+  are a 1,000,000-entry ring; event cursors advance with committed ingestion. Snapshot v2 carries
+  the retained tables, liquidation decisions and the derived indexes rebuilt on load.
 
 ## 🔌 API
 
@@ -122,19 +157,24 @@ follower. `SubmitBatch` accepts 1..=128 non-nested commands as one caller batch.
 JSON reads (`Read`) include:
 
 - `contract:<id>`, `contracts` (via stats/bootstrap)
-- `account:<user>:<asset>`, `positions:<user>`, `position:<user>:<contract>`
-- `risk:<user>:<contract>`, `contract_risk:<contract>`, `mark:<contract>`
+- `account:<user>:<asset>`, `positions:<user>`, `position:<user>:<contract>`,
+  `positions_page:<after_user>:<after_contract>:<limit>`
+- `risk:<user>:<contract>`, `contract_risk:<contract>`, `mark:<contract>`,
+  `risk_checkpoint:<underlying>`
+- `liquidation:<decision_id>`, `liquidations:<user>:<limit>`
 - `margin_quote:<user>:<contract>:<side>:<price>:<volume>:<reduce_only>:<margin_mode>:<leverage>:<now_ms>`
 - `settlement:<contract>`, `settlement:<contract>:<user>`, `settlements:<user>`
-- `order:<order_id>`, `order_by_sequence:<target>:<sequence>`, `outbox:<limit>`, `target:<target>`
+- `order:<order_id>`, `order_by_sequence:<target>:<sequence>`,
+  `open_orders_by_contract:<contract>:<limit>`, `outbox:<limit>`, `target:<target>`
 - `insurance:<pool>`, `bridge:<transfer_id>`, `bridges:user:<user>:<limit>`,
   `bridges:pending:<limit>`, `bridges:<state>:<limit>`, `bridge_stats`, `bridge_liability:<asset>`,
   `bridge_backing:<asset>`
 - `stats`, `cluster`, `state_hash` / `state_digest`
 
 `options-ledger --status-addr` serves `GET /health`, `/ready` and `/metrics`; metrics include Raft
-state, `options_state_seq`, account/hold/contract/position/order/settlement counts, outbox and lease
-counts, insurance and bridge gauges, submit coalescing counters and `AwaitPending` counters.
+state, `options_state_seq`, account/hold/contract/position/order/settlement/liquidation counts,
+outbox and lease counts, insurance and bridge gauges, submit coalescing counters and
+`AwaitPending` counters.
 
 ## ▶️ Run
 
@@ -142,16 +182,57 @@ Start one ledger voter, initialize it and configure the reference contract:
 
 ```bash
 options-ledger --id 1 --api-addr 127.0.0.1:7200 --raft-addr 127.0.0.1:7201 --init \
-  --bootstrap-contracts ./contracts.json
+  --bootstrap-contracts ./contracts.json \
+  --bootstrap-risk-policy ./risk-policy.json
 
 options-cli set-risk-policy --underlying QQQ --max-leverage-standard 5 \
   --max-leverage-market-maker 8 --im-floor-rate 0.05 --mm-floor-rate 0.03 \
   --im-buffer 1 --mm-buffer 1 --max-risk-age-ms 5000
 
-options-cli set-risk-checkpoint --checkpoint ./checkpoint.json
-options-cli quote --user 7 --contract 1 --side sell --price 100 --volume 1
+options-cli set-risk-checkpoint --file ./checkpoint.json
+options-cli quote --user 7 --contract 1 --side sell --price 100 --volume 1 --now-ms 1798761600000
 options-cli settle-expiry --contract 1 --epoch 1 --settlement-price 600 \
-  --evidence qqq-close
+  --settlement-ts 1798761600000 --evidence qqq-close
+options-cli liquidate --decision-id 1 --user 8 --contract 1 --mark-epoch 2 \
+  --execution-price 120 --reason margin_call --evidence 'health=0.40'
+```
+
+Publish the off-ledger risk checkpoint and chain read model:
+
+```bash
+options-pricer --ledger-addr 127.0.0.1:7200 \
+  --underlying-id 1 --underlying-price 500 \
+  --risk-policy-file ./risk-policy.json \
+  --contracts-file ./risk-contracts.json --quotes-file ./quotes.json \
+  --nats-url nats://127.0.0.1:4222 --nats-prefix options.match-eu-1 \
+  --addr 127.0.0.1:24810
+
+curl 'http://127.0.0.1:24810/v1/chain?underlying=1&limit=50&offset=0'
+curl 'http://127.0.0.1:24810/v1/chain?expiry_ts=1798761600000&right=call&limit=50'
+curl 'http://127.0.0.1:24810/v1/surface?expiry_ts=1798761600000'
+```
+
+`risk-contracts.json` is an array of
+`{"contract":1,"underlying":1,"strike":"500","expiryTs":1798761600000,"right":"call","multiplier":"100"}`;
+`quotes.json` is an array of
+`{"contract":1,"bid":"10.2","ask":"10.4","last":"10.3","volume":"5","openInterest":"100","tsMs":0}`
+(`tsMs: 0` uses the fetch time). Production replaces the file/static inputs with
+`--underlying-url` and `--quotes-url`; the pricer verifies every contract against the ledger before
+publishing a checkpoint. A rewritten contract file is reloaded at the next tick (and re-verified
+against the ledger), so a new strike can be added without a pricer restart. `--risk-policy-file`
+optionally publishes the replicated `OptionRiskPolicy` (5× standard / 8× market maker, stress and
+freshness fields) before the first checkpoint; `--risk-max-age-ms` controls the refresh half-life.
+
+Run the expiry and risk-close workers (the expiry worker takes one or more settlement sources; the
+risk worker uses the replicated policy/checkpoint and never invents a mark):
+
+```bash
+options-expiry --ledger-addr 127.0.0.1:7200 --contract 1 \
+  --settlement-url https://index-a.example/qqq \
+  --settlement-url https://index-b.example/qqq --min-sources 2
+
+options-risk --ledger-addr 127.0.0.1:7200 --contract 1 \
+  --interval-ms 1000 --max-decisions 32
 ```
 
 Run the write/apply workers against one engine target:
@@ -168,24 +249,32 @@ Move collateral through the spot bridge (defaults: spot ledger `127.0.0.1:7000`,
 `127.0.0.1:7200`, escrow user `u64::MAX`, asset `USDT`):
 
 ```bash
-options-bridge deposit  --user 7 --amount 1000 --external-ref 1
-options-bridge withdraw --user 7 --amount 100 --external-ref 2
+options-bridge deposit  --transfer-id 1 --user 7 --amount 1000
+options-bridge withdraw --transfer-id 2 --user 7 --amount 100
 options-bridge run       # process pending transfers and reconcile
 options-bridge reconcile # print one backing report
 ```
 
 The ledger binary also renders `--init` from `--members id=raft_addr,...` and bootstraps contracts
-from `--bootstrap-contracts`, so the control plane can start a managed cell without a separate
-admin call. Bootstrap is idempotent: a contract that already exists is skipped.
+from `--bootstrap-contracts` and the replicated risk policy from `--bootstrap-risk-policy`, so the
+control plane can start a managed cell without a separate admin call. The policy file uses the
+control-plane camelCase shape (`underlying`, `maxLeverageStandard`, `imFloorRate`, ...). Bootstrap
+is idempotent: an existing contract is skipped and the policy is applied by the elected leader.
 
 ## 🧪 Tests
 
 From `options_ledger/`:
 
-- `cargo test` — 22 library/unit tests plus four integration suites:
+- `cargo test` — 41 library/unit tests plus the integration suites:
+  - `pricer.rs`: IV round-trip and Greeks, a ledger `OptionState` margin quote from the pricer
+    checkpoint (`IM`/`MM` parity, stale checkpoint blocks new shorts), chain sorting/pagination,
+    surfaces and underlying source quorum/move guards.
   - `options_e2e.rs`: single-voter collateral → intent → claim/lease → bind → fill → cancel →
-    paged expiry settlement, snapshot reopen, bootstrap idempotence, idle-dispatcher
-    `AwaitPending` (no write), and backup/restore state-digest parity.
+    paged expiry settlement, the risk-close insurance/shortfall waterfall and decision replay,
+    snapshot reopen, bootstrap idempotence, idle-dispatcher `AwaitPending` (no write), and
+    backup/restore state-digest parity.
+  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, and the
+    risk worker's stale-mark skip, bounded health sweep and one-shot forced close.
   - `options_pipeline.rs`: a real match engine, dispatcher and ingestor turn option intents into
     positions, amend through the engine, release holds on cancel, and settle at expiry.
   - `options_ha.rs`: three-voter leader kill and one-to-three voter growth with the leader-aware

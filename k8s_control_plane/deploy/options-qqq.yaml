@@ -1,0 +1,287 @@
+# Options V1 reference cell (QQQ/USD) for the OrbStack lab.
+#
+# Apply after the CRDs, the control-plane/operator image that understands the
+# options CRDs, and a spot `LedgerService` named `ledger-ha` in this namespace.
+# The manifest creates one dedicated engine shard for the one reference call
+# contract, its market-data service, the option reference data and the options
+# ledger cell. A multi-strike live chain needs one OptionSeries + dedicated
+# engine shard + BFF target per contract.
+#
+#   kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml
+#
+apiVersion: matching.io/v1
+kind: OptionUnderlying
+metadata:
+  name: qqq
+  namespace: match-eu-1
+spec:
+  code: QQQ
+  quote: USD
+  settlement: USD
+  indexSources:
+    - https://index-a.example/qqq
+    - https://index-b.example/qqq
+  description: QQQ/USD ETF options reference underlying
+---
+apiVersion: matching.io/v1
+kind: OptionExpiry
+metadata:
+  name: qqq-261225
+  namespace: match-eu-1
+spec:
+  expiryTs: 1798156800000
+  lastTradeTs: 1798070400000
+  settlementTs: 1798243200000
+  cutoffMs: 300000
+  settlementDelayMs: 0
+  delistAfterMs: 0
+  # The lab uses a static close; production lists the published index sources
+  # and a settlement quorum instead.
+  settlementPrice: "600"
+  minSources: 1
+  quorumBps: 50
+  maxSourceAgeMs: 5000
+  autoExercise: true
+---
+apiVersion: matching.io/v1
+kind: OptionsRiskPolicy
+metadata:
+  name: qqq-policy
+  namespace: match-eu-1
+spec:
+  underlying: QQQ
+  maxLeverageStandard: 5
+  maxLeverageMarketMaker: 8
+  imFloorRate: "0.05"
+  mmFloorRate: "0.03"
+  imBuffer: "1"
+  mmBuffer: "1"
+  maxShortNotionalPerAccount: "0"
+  maxShortContractsPerContract: "0"
+  maxOpenInterestPerContract: "0"
+  closeOnlyHealth: "1.25"
+  liquidationHealth: "1.00"
+  liquidationPenalty: "0"
+  maxRiskAgeMs: 5000
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-500-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options
+  strike: "500"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options
+  namespace: match-eu-1
+spec:
+  symbolId: 11
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: me-qqq-options
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:k8s-nats-arm64-v12
+  replicas: 3
+  httpWrites: false
+  # The option contract is registered at runtime; these pin the publisher to
+  # the same NATS subject tree the registration advertises.
+  marketDataNatsUrl: nats://nats.match-eu-1.svc.cluster.local:4222
+  marketDataNatsSubjectPrefix: md.eu-1.qqq-options-marketdata
+  marketDataStreamBase: 2001
+  defaultProcessResources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  network:
+    httpBasePort: 21501
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+    logMaxBytes: 67108864
+    logMaxFiles: 4
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 262144
+      maxInflightWrites: 1024
+  storage:
+    className: local-path
+    size: 2Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 0
+    httpPort: 21501
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: MarketDataService
+metadata:
+  name: qqq-options-marketdata
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  image: matchengine-marketdata:history-arm64-v32
+  history:
+    url: http://tdengine.match-eu-1.svc.cluster.local:6041
+    database: market_bars
+    leasePrefix: historical-bars
+  transport:
+    mode: nats
+    natsUrl: nats://nats.match-eu-1.svc.cluster.local:4222
+  discovery:
+    k8s: true
+  websocket:
+    port: 24820
+    ingress: ws-options-qqq.match-eu-1.example
+---
+apiVersion: matching.io/v1
+kind: OptionLedgerService
+metadata:
+  name: options-qqq
+  namespace: match-eu-1
+spec:
+  cell: eu-1
+  image: matchengine-options-ledger:arm64-v3
+  replicas: 3
+  storage:
+    className: local-path
+    size: 2Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  apiPort: 7400
+  instancePrefix: options
+  spotLedger: ledger-ha
+  escrowUser: "18446744073709551615"
+  asset: USD
+  walSync: true
+  snapshotLogs: 100000
+  snapshotIntervalMs: 1800000
+  maxSnapshotBytes: 268435456
+  riskPolicy: qqq-policy
+  contracts:
+    - contract: 1
+      target: 31
+      series: qqq-261225-500-c
+      engineId: 1
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    expiry: true
+    risk: true
+    pageLimit: 128
+    pollMs: 250
+    riskIntervalMs: 1000
+    riskMaxDecisions: 32
+    expiryMaxPositions: 1000
+  paused: false
+---
+# The BFF reads public option klines from the dedicated discovery market-data
+# service (`/eapi/v1/klines`). Add the order-system pods as one more ingress
+# source; the rendered market-data policy only admits the gateway, terminal and
+# observability namespaces.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: options-qqq-marketdata-bff
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/part-of: matchengine
+    matching.io/option-ledger-service: options-qqq
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-marketdata
+      matching.io/market-data: qqq-options-marketdata
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-order-system
+      ports:
+        - protocol: TCP
+          port: 24820

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::RwLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -231,7 +232,12 @@ pub struct SymbolRuntime {
     pub shared: Arc<Mutex<SharedState>>,
     /// Optional stream-2010 snapshot request channel.
     pub snapshot_requester: Option<crate::source::SnapshotRequester>,
+    /// Discovery registration metadata; `None` for a static `--symbol`.
+    pub registration: Option<crate::discovery::RegistrationMeta>,
 }
+
+/// Live symbol map shared by the server, sessions and the discovery admin.
+pub type SymbolMap = Arc<RwLock<HashMap<String, Arc<SymbolRuntime>>>>;
 
 /// Per-stream broadcast senders, created lazily on first subscribe.
 #[derive(Debug, Default)]
@@ -602,8 +608,9 @@ pub struct Feed {
     task_health: Option<Arc<TaskHealth>>,
     /// Every configured symbol id on this process. Frames for another
     /// configured symbol share the transport in a multicast group and are
-    /// ignored; an unconfigured id is a contract violation.
-    configured_symbol_ids: Option<Arc<HashSet<u32>>>,
+    /// ignored; an unconfigured id is a contract violation. Discovery adds ids
+    /// at runtime, so the set is read under a short lock.
+    configured_symbol_ids: Option<Arc<RwLock<HashSet<u32>>>>,
     fast: DepthWindow,
     slow: DepthWindow,
 }
@@ -661,7 +668,7 @@ impl Feed {
 
     /// Tells the feed which other symbol ids are configured on this process.
     /// Their frames are expected on a shared multicast channel and ignored.
-    pub fn with_configured_symbol_ids(mut self, ids: Arc<HashSet<u32>>) -> Self {
+    pub fn with_configured_symbol_ids(mut self, ids: Arc<RwLock<HashSet<u32>>>) -> Self {
         self.configured_symbol_ids = Some(ids);
         self
     }
@@ -921,10 +928,11 @@ impl Feed {
             return;
         }
         if message.symbol_id != self.symbol.symbol_id {
-            let foreign = self
-                .configured_symbol_ids
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&message.symbol_id));
+            let foreign = self.configured_symbol_ids.as_ref().is_some_and(|ids| {
+                ids.read()
+                    .expect("configured symbol id lock")
+                    .contains(&message.symbol_id)
+            });
             if foreign {
                 // A multicast group can carry several configured instruments;
                 // each feed only applies its own id.

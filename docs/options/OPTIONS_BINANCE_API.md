@@ -1,10 +1,17 @@
 # Options API — Binance-compatible BFF and market data
 
-**Status:** design proposal, 2026-12-09. No options API code is implemented. This document maps the
-current Binance Options API onto the options BFF and market-data service so a client can use the
-familiar `/eapi/v1` REST paths and `/market`, `/public`, `/private` WebSocket streams, while the
-platform keeps its own options ledger, contract-family engines, pricing/risk and leverage
-extensions.
+**Status:** the REST subset is implemented (2026-12-09) in `order_system/src/eapi.rs` (signed
+`/eapi/v1`) and `order_system/src/options_api.rs` (native `/options/v1`). This document maps the
+current Binance Options API onto the options BFF and market-data service so a client can use the familiar
+`/eapi/v1` REST paths and `/market`, `/public`, `/private` WebSocket streams, while the platform
+keeps its own options ledger, contract-family engines, pricing/risk and leverage extensions.
+Implemented: public `ping`/`time`/`exchangeInfo`/`depth`/`trades`/`klines`/`mark`/`ticker`/`index`/
+`openInterest`/`exerciseHistory` and private `marginAccount`/`account`/`position`/order
+POST-DELETE-GET/`openOrders`/`historyOrders`/`userTrades`/`batchOrders`/`allOpenOrders`/
+`allOpenOrdersByUnderlying`/`commission`/`exerciseRecord`/`bill`/`listenKey`. Private
+`/private/stream` user-data WebSocket is the remaining follow-up (#49c); public
+`/market`/`/public` Binance stream names are a market-data-service alias follow-up. Kline history
+delegates to `market_data_system` when the target config has `marketDataAddr`.
 
 **References:** Binance Developer Docs, Derivatives Trading Options (accessed 2026-12-09); the
 official `binance-sdk-derivatives-trading-options` OpenAPI 1.0.0 models; the official
@@ -65,7 +72,8 @@ client
   the market-data service; private paths go to the BFF.
 - The BFF is stateless for trading. It creates a durable `PlaceOptionIntent`/`CancelOptionIntent`
   and returns the Binance-shaped order; the existing outbox/dispatcher remains the sole engine
-  writer.
+  writer. The implementation is `order_system/src/eapi.rs`; `order_system/src/options_api.rs`
+  carries the native reads and market-data projections.
 - The market-data service remains the fan-out tier. It derives Binance payloads from the engine feed
   and the pricer's mark/IV/Greeks view; it does not become the ledger.
 - `exchangeInfo` is generated from the options ledger/control-plane contract read model. The BFF
@@ -801,16 +809,22 @@ These are not Binance endpoints. They expose the options product without pretend
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /options/v1/chain?underlying=QQQUSD&expiry=261225&page=...` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume |
-| `GET /options/v1/instruments` | contract metadata with internal ids and API symbol mapping |
-| `GET /options/v1/margin/quote?symbol=...&side=SELL&quantity=...&leverage=...&marginMode=...` | IM/MM, effective leverage, max contracts, risk epoch |
-| `GET /options/v1/risk?user=...` | margin equity, IM/MM, health, free margin, liquidation state |
-| `GET /options/v1/expiries` | expiry calendar and settlement status |
-| `GET /options/v1/exercise-history` | paged native exercise/settlement records |
-| `POST /options/v1/order` | native order with `leverage`/`marginMode` (optional; the `/eapi` order also accepts them) |
+| `GET /options/v1/chain?target=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume |
+| `GET /options/v1/contract?target=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
+| `GET /options/v1/mark?target=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |
+| `GET /options/v1/state?target=…&user_id=…` | account, positions, transfers, settlement, risk and mark in one read |
+| `GET /options/v1/account`, `/positions`, `/margin`, `/settlement` | focused per-user projections |
+| `GET /options/v1/margin/quote?target=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
+| `GET /options/v1/orders?target=…&user_id=…&open=…&limit=…` | ledger-wide order history or open orders |
+| `POST /options/v1/orders` | durable `PlaceOptionIntent`; `202` with the intent status URL |
+| `GET /options/v1/orders/{id}?target=…` | order/intent state, outbox state and engine sequence |
+| `DELETE /options/v1/orders/{id}?target=…` | replicated `CancelOptionIntent`; `202` |
+| `POST /options/v1/orders/{id}/amend?target=…` | replicated `AmendOptionIntent`; `202` |
 
 All native reads are bounded and paginated; no endpoint clones the full chain or every position.
-The terminal uses the native chain/margin/risk reads and the `/eapi` order/trade surface.
+The terminal uses the native chain/contract/mark/state/orders/margin-quote reads; exercise history
+and transactions come from `state.settlement` and `state.transfers` until the private user-data
+stream lands.
 
 ---
 

@@ -25,7 +25,7 @@ COPY options_ledger ./options_ledger
 
 RUN cargo build --release --locked \
     --manifest-path options_ledger/Cargo.toml \
-    --bin options-ledger --bin options-dispatcher --bin options-ingestor --bin options-bridge --bin options-cli
+    --bin options-ledger --bin options-dispatcher --bin options-ingestor --bin options-bridge --bin options-cli --bin options-pricer --bin options-expiry --bin options-risk
 
 RUN cargo build --release --locked \
     --manifest-path match_engine/Cargo.toml \
@@ -48,6 +48,9 @@ COPY --from=builder /src/options_ledger/target/release/options-dispatcher /usr/l
 COPY --from=builder /src/options_ledger/target/release/options-ingestor /usr/local/bin/options-ingestor
 COPY --from=builder /src/options_ledger/target/release/options-bridge /usr/local/bin/options-bridge
 COPY --from=builder /src/options_ledger/target/release/options-cli /usr/local/bin/options-cli
+COPY --from=builder /src/options_ledger/target/release/options-pricer /usr/local/bin/options-pricer
+COPY --from=builder /src/options_ledger/target/release/options-expiry /usr/local/bin/options-expiry
+COPY --from=builder /src/options_ledger/target/release/options-risk /usr/local/bin/options-risk
 COPY --from=builder /src/match_engine/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp

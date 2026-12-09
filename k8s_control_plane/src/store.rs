@@ -17,7 +17,8 @@ use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::images::{ImageChoice, ImageInventory};
 use crate::model::{
-    Cell, DeploymentState, LedgerService, MarketDataService, OrderSystem, PerpLedgerService,
+    Cell, DeploymentState, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService,
+    OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
     SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 
@@ -56,6 +57,16 @@ pub struct Catalog {
     #[serde(default)]
     pub perp_ledger_services: BTreeMap<String, PerpLedgerService>,
     #[serde(default)]
+    pub option_underlyings: BTreeMap<String, OptionUnderlying>,
+    #[serde(default)]
+    pub option_expiries: BTreeMap<String, OptionExpiry>,
+    #[serde(default)]
+    pub option_series: BTreeMap<String, OptionSeries>,
+    #[serde(default)]
+    pub options_risk_policies: BTreeMap<String, OptionsRiskPolicy>,
+    #[serde(default)]
+    pub option_ledger_services: BTreeMap<String, OptionLedgerService>,
+    #[serde(default)]
     pub trading_terminals: BTreeMap<String, TradingTerminal>,
     #[serde(default)]
     pub audit: Vec<AuditEntry>,
@@ -81,6 +92,14 @@ impl Catalog {
 
     pub fn deployment(&self, name: &str) -> Option<&SymbolDeployment> {
         self.deployments.get(name)
+    }
+
+    pub fn option_underlying(&self, name: &str) -> Option<&OptionUnderlying> {
+        self.option_underlyings.get(name)
+    }
+
+    pub fn option_expiry(&self, name: &str) -> Option<&OptionExpiry> {
+        self.option_expiries.get(name)
     }
 
     pub fn route_for_symbol(&self, symbol: &str) -> Option<&SymbolRoute> {
@@ -460,6 +479,25 @@ impl Store {
             .await
     }
 
+    /// Option-ledger images available for an update. The current image is the
+    /// cell's configured image; running voter pods are annotated in the same
+    /// inventory.
+    pub async fn available_option_ledger_service_images(
+        &self,
+        name: &str,
+    ) -> Result<ImageInventory, ApiError> {
+        let catalog = self.snapshot();
+        let service = catalog.option_ledger_services.get(name).ok_or_else(|| {
+            ApiError::not_found(
+                "option_ledger_service_not_found",
+                format!("unknown option ledger service {name}"),
+            )
+        })?;
+        let current = Some(service.spec.image.clone());
+        self.available_images_for(&catalog, current, Some(name))
+            .await
+    }
+
     /// Trading-terminal images available for an update. The current image is the terminal's
     /// configured image; running terminal pods are annotated in the same inventory.
     pub async fn available_trading_terminal_images(
@@ -599,6 +637,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: vec![
                     "eurusd".to_string(),

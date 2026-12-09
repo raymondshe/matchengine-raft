@@ -9,6 +9,8 @@ use clap::Parser;
 use matchengine_marketdata::AeronSpec;
 use matchengine_marketdata::BoxedSource;
 use matchengine_marketdata::Config;
+use matchengine_marketdata::DiscoveryConfig;
+use matchengine_marketdata::K8sDiscoveryConfig;
 use matchengine_marketdata::NatsSpec;
 use matchengine_marketdata::SnapshotRequester;
 use matchengine_marketdata::SymbolSpec;
@@ -32,6 +34,63 @@ struct Opt {
     /// Symbol spec `name:id:base:quote`, repeatable (e.g. eurusd:0:EUR:USD).
     #[clap(long = "symbol", value_name = "NAME:ID:BASE:QUOTE")]
     symbols: Vec<String>,
+
+    /// Read symbol registrations from Kubernetes `MarketDataRegistration` CRs.
+    /// The CRs live in etcd and are listed read-only through the API server.
+    #[clap(long)]
+    discovery_k8s: bool,
+
+    /// Override the Kubernetes API URL (defaults to the in-cluster service).
+    #[clap(long)]
+    discovery_k8s_api: Option<String>,
+
+    /// Namespace to list registration CRs from (defaults to POD_NAMESPACE).
+    #[clap(long, env = "POD_NAMESPACE")]
+    discovery_k8s_namespace: Option<String>,
+
+    /// Registration CR list poll cadence in milliseconds.
+    #[clap(long, default_value_t = 2000)]
+    discovery_k8s_poll_ms: u64,
+
+    /// ServiceAccount bearer-token file for the Kubernetes API.
+    #[clap(long)]
+    discovery_k8s_token_file: Option<String>,
+
+    /// CA bundle for the Kubernetes API server.
+    #[clap(long)]
+    discovery_k8s_ca_file: Option<String>,
+
+    /// Optional label selector for the registration CR list.
+    #[clap(long)]
+    discovery_k8s_selector: Option<String>,
+
+    /// Watched JSON registration file (bare metal and tests).
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_FILE")]
+    discovery_file: Option<PathBuf>,
+
+    /// NATS discovery bus URL for register/heartbeat/retire announcements.
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS")]
+    discovery_nats_url: Option<String>,
+
+    /// NATS feed URL for discovered symbols; defaults to `--nats-url`.
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS_FEED")]
+    discovery_nats_feed_url: Option<String>,
+
+    /// Registration cell scope; documents for another cell are quarantined.
+    #[clap(long, default_value = "local", env = "MARKET_DATA_DISCOVERY_CELL")]
+    discovery_cell: String,
+
+    /// Heartbeat freshness window for discovered symbols.
+    #[clap(long, default_value_t = 3000)]
+    discovery_ttl_ms: u64,
+
+    /// Grace after a stale heartbeat before the feed is stopped.
+    #[clap(long, default_value_t = 30000)]
+    discovery_grace_ms: u64,
+
+    /// Maximum number of live discovered symbols.
+    #[clap(long, default_value_t = 256)]
+    discovery_max_symbols: usize,
 
     /// Perpetual mark source `symbol:instrument:base-url`, repeatable. The
     /// service polls `<base-url>/v1/mark/<instrument>` as the synchronous
@@ -360,8 +419,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let opt = Opt::parse();
-    if opt.symbols.is_empty() {
-        return Err("at least one --symbol name:id:base:quote is required".into());
+    let discovery_configured =
+        opt.discovery_file.is_some() || opt.discovery_k8s || opt.discovery_nats_url.is_some();
+    if opt.symbols.is_empty() && !discovery_configured {
+        return Err(
+            "at least one --symbol or a discovery transport (--discovery-file, \
+             --discovery-k8s or --discovery-nats-url) is required"
+                .into(),
+        );
     }
     let mut symbols = Vec::with_capacity(opt.symbols.len());
     let mut seen = HashSet::new();
@@ -505,6 +570,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.snapshot_levels = opt.snapshot_levels.max(1);
     config.mark_sources = mark_sources;
     config.mark_nats_url = mark_nats_url;
+    config.discovery = DiscoveryConfig {
+        enabled: discovery_configured,
+        cell: opt.discovery_cell,
+        file: opt.discovery_file,
+        k8s: None,
+        nats_url: opt.discovery_nats_url,
+        nats_feed_url: opt.discovery_nats_feed_url.or_else(|| opt.nats_url.clone()),
+        aeron_dir: opt.aeron_dir.first().cloned(),
+        aeron_embedded: opt.aeron_embedded_driver,
+        ttl_ms: opt.discovery_ttl_ms,
+        grace_ms: opt.discovery_grace_ms,
+        probe_ms: 5_000,
+        file_poll_ms: 250,
+        max_symbols: opt.discovery_max_symbols.max(1),
+        source_factory: None,
+    };
+    if opt.discovery_k8s {
+        let mut k8s = K8sDiscoveryConfig::in_cluster();
+        if let Some(api) = opt.discovery_k8s_api {
+            k8s.api_url = api;
+        }
+        if let Some(namespace) = opt.discovery_k8s_namespace {
+            k8s.namespace = namespace;
+        }
+        k8s.poll_ms = opt.discovery_k8s_poll_ms.max(250);
+        if let Some(token) = opt.discovery_k8s_token_file {
+            k8s.token_file = token;
+        }
+        if let Some(ca) = opt.discovery_k8s_ca_file {
+            k8s.ca_file = Some(ca);
+        }
+        k8s.label_selector = opt.discovery_k8s_selector;
+        config.discovery.k8s = Some(k8s);
+    }
     config.history.enabled = opt.history;
     config.history.read_only = opt.history_read_only;
     config.history.url = opt.tdengine_url;
@@ -560,10 +659,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if opt.nats_url.is_some() && !opt.aeron_channel.is_empty() {
         return Err("--nats-url cannot be combined with --aeron-channel".into());
     }
-    if opt.nats_url.is_some() && opt.nats_subject_prefix.is_empty() {
+    if !symbols.is_empty() && opt.nats_url.is_some() && opt.nats_subject_prefix.is_empty() {
         return Err("--nats-url requires --nats-subject-prefix".into());
     }
-    if !opt.nats_subject_prefix.is_empty() && opt.nats_subject_prefix.len() != symbols.len() {
+    if !symbols.is_empty()
+        && !opt.nats_subject_prefix.is_empty()
+        && opt.nats_subject_prefix.len() != symbols.len()
+    {
         return Err("--nats-subject-prefix must be repeated once per --symbol".into());
     }
     if opt.replay_dir.is_some() && opt.archive_dir.is_some() {
@@ -571,7 +673,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut snapshot_requesters: HashMap<String, SnapshotRequester> = HashMap::new();
-    let mut sources: Vec<(SymbolSpec, BoxedSource)> = if let Some(dir) = &opt.replay_dir {
+    let mut sources: Vec<(SymbolSpec, BoxedSource)> = if symbols.is_empty() {
+        // Discovery-only deployment: feeds are created when registrations
+        // arrive. No static source is required.
+        Vec::new()
+    } else if let Some(dir) = &opt.replay_dir {
         for spec in &symbols {
             let path = archive_path(dir, &spec.symbol);
             if !path.exists() {

@@ -9,8 +9,10 @@ The Spot service is the balance-owning side of the exchange. This crate (`matche
 core Raft ledger: it owns balances, holds, order intents and settlement, and it is the authority the
 spot order path writes before the matching engine sees an order. The perpetual service has its own
 [`perp_ledger`](../perp_ledger/README.md); the two ledgers are separate Raft groups and roll
-independently. Options are the next product build priority and will use a separate options ledger,
-not this spot schema (see the [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)).
+independently. Options V1 is implemented and uses a separate
+[`options_ledger`](../options_ledger/README.md), not this spot schema (see the
+[options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
+[live-contract billboard](../docs/CONTRACT_BILLBOARD.md)).
 
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
@@ -538,7 +540,7 @@ recreated voter does not keep the cached image.
 
 ```shell
 docker build --platform linux/arm64 -f ledger/docker/k8s.Dockerfile \
-  -t matchengine-ledger:arm64-v27 .
+  -t matchengine-ledger:arm64-v46 .
 kubectl apply -f k8s_control_plane/deploy/ledger-ha-lab.yaml
 kubectl apply -f k8s_control_plane/deploy/ledger-ha.yaml
 # OnDelete: roll one voter at a time and wait for it to be Ready between deletions.

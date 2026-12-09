@@ -1,0 +1,525 @@
+//! Options expiry worker.
+//!
+//! The worker is a phase driver, not a position owner. It advances one contract
+//! through the replicated lifecycle:
+//!
+//! ```text
+//! Trading -> CloseOnly (cutoff) -> ExpiryHalt + cancel -> Settling -> Settled
+//! ```
+//!
+//! Settlement enters through the same `SettleExpiryBatch` command as the admin
+//! path, so a restart at any phase is idempotent. A settlement price is only
+//! proposed after the configured settlement time and only when a fresh source
+//! quorum agrees; a missing source never invents a price. The first proposer's
+//! price wins in the ledger; another replica adopts the replicated record.
+
+use std::fmt;
+use std::time::Duration;
+
+use matchengine_raft::order_book::Fixed;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::client::ClientError;
+use crate::client::OptionLedgerClient;
+use crate::risk::SourceSample;
+use crate::risk::quorum_price;
+use crate::types::ContractId;
+use crate::types::ContractStatus;
+use crate::types::OptionCommand;
+use crate::types::OptionContractSpec;
+use crate::types::OptionOutcome;
+
+#[derive(Debug)]
+pub enum ExpiryError {
+    Ledger(ClientError),
+    Source(String),
+    Config(String),
+}
+
+impl fmt::Display for ExpiryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ledger(error) => write!(f, "expiry ledger: {error}"),
+            Self::Source(message) => write!(f, "expiry source: {message}"),
+            Self::Config(message) => write!(f, "expiry config: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ExpiryError {}
+
+impl From<ClientError> for ExpiryError {
+    fn from(error: ClientError) -> Self {
+        Self::Ledger(error)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiryStats {
+    pub contract: ContractId,
+    pub phase: String,
+    pub open_orders_cancelled: u64,
+    pub pages_settled: u64,
+    pub settlement_price: Option<Fixed>,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum SettlementSource {
+    Static(Fixed),
+    File(std::path::PathBuf),
+    Http(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpiryConfig {
+    pub contract: ContractId,
+    /// Enter close-only this long before `last_trade_ts`.
+    pub cutoff_before_last_trade_ms: u64,
+    /// Settle only after `settlement_ts` plus this delay.
+    pub settlement_delay_ms: u64,
+    /// Move `Settled` to `Delisted` after this delay; 0 keeps `Settled`.
+    pub delist_after_ms: u64,
+    pub max_positions: u32,
+    pub min_sources: usize,
+    pub quorum_bps: f64,
+    pub max_source_age_ms: u64,
+    pub page_limit: usize,
+}
+
+impl Default for ExpiryConfig {
+    fn default() -> Self {
+        Self {
+            contract: 1,
+            cutoff_before_last_trade_ms: 300_000,
+            settlement_delay_ms: 0,
+            delist_after_ms: 0,
+            max_positions: 1_000,
+            min_sources: 1,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            page_limit: 128,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SettlementQuote {
+    price: Fixed,
+    #[serde(default, alias = "tsMs", alias = "ts_ms")]
+    ts_ms: u64,
+}
+
+pub struct ExpiryWorker {
+    client: OptionLedgerClient,
+    config: ExpiryConfig,
+    sources: Vec<SettlementSource>,
+    http: reqwest::Client,
+    settlement_started: Option<u64>,
+}
+
+impl ExpiryWorker {
+    pub fn new(
+        client: OptionLedgerClient,
+        config: ExpiryConfig,
+        sources: Vec<SettlementSource>,
+    ) -> Result<Self, ExpiryError> {
+        if config.contract == 0 {
+            return Err(ExpiryError::Config("contract must be positive".into()));
+        }
+        if sources.is_empty() {
+            return Err(ExpiryError::Config(
+                "at least one settlement source is required".into(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|error| ExpiryError::Config(format!("http client: {error}")))?;
+        Ok(Self {
+            client,
+            config,
+            sources,
+            http,
+            settlement_started: None,
+        })
+    }
+
+    pub fn contract(&self) -> ContractId {
+        self.config.contract
+    }
+
+    pub async fn contract_spec(&self) -> Result<OptionContractSpec, ExpiryError> {
+        self.client
+            .contract(self.config.contract)
+            .await?
+            .ok_or_else(|| ExpiryError::Config("contract is not configured".into()))
+    }
+
+    /// Advance one phase. The caller supplies `now_ms` so tests and controlled
+    /// replay use the same deterministic clock as the replicated commands.
+    pub async fn tick(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
+        let spec = match self.client.contract(self.config.contract).await? {
+            Some(spec) => spec,
+            None => {
+                return Err(ExpiryError::Config(format!(
+                    "contract {} is not configured",
+                    self.config.contract
+                )));
+            }
+        };
+        let mut stats = ExpiryStats {
+            contract: self.config.contract,
+            phase: spec.status.as_str().to_string(),
+            open_orders_cancelled: 0,
+            pages_settled: 0,
+            settlement_price: None,
+            done: false,
+        };
+        if spec.status == ContractStatus::Delisted {
+            stats.phase = "delisted".into();
+            stats.done = true;
+            return Ok(stats);
+        }
+
+        let cutoff = spec
+            .last_trade_ts
+            .saturating_sub(self.config.cutoff_before_last_trade_ms);
+        if now_ms < cutoff {
+            stats.phase = "pre_cutoff".into();
+            return Ok(stats);
+        }
+
+        if now_ms < spec.last_trade_ts {
+            if matches!(
+                spec.status,
+                ContractStatus::Draft | ContractStatus::Listed | ContractStatus::Trading
+            ) {
+                self.set_status(ContractStatus::CloseOnly).await?;
+            }
+            stats.phase = "close_only".into();
+            return Ok(stats);
+        }
+
+        let halted_now = matches!(
+            spec.status,
+            ContractStatus::Draft
+                | ContractStatus::Listed
+                | ContractStatus::Trading
+                | ContractStatus::CloseOnly
+        );
+        if halted_now {
+            self.set_status(ContractStatus::ExpiryHalt).await?;
+        }
+
+        // Cancel every working order before settlement. The ledger refuses
+        // settlement while a non-terminal order remains, so a dispatcher-less
+        // test simply stays in this phase.
+        let open = self
+            .client
+            .open_orders_by_contract(self.config.contract, self.config.page_limit)
+            .await?;
+        if !open.is_empty() {
+            for view in open.into_iter().take(self.config.page_limit) {
+                if let Err(error) = self.client.cancel_intent(view.order.id).await {
+                    tracing::warn!(
+                        contract = self.config.contract,
+                        order = %view.order.id,
+                        %error,
+                        "expiry cancel failed"
+                    );
+                } else {
+                    stats.open_orders_cancelled += 1;
+                }
+            }
+            stats.phase = "halting_orders".into();
+            return Ok(stats);
+        }
+        if halted_now {
+            stats.phase = "halted".into();
+            return Ok(stats);
+        }
+
+        // A replicated settlement from another replica is authoritative.
+        if let Some(existing) = self.client.settlement(self.config.contract).await? {
+            stats.settlement_price = Some(existing.settlement_price);
+            self.settle_pages(
+                existing.epoch,
+                existing.settlement_price,
+                now_ms,
+                &mut stats,
+            )
+            .await?;
+            let spec = self.contract_spec().await?;
+            if spec.status == ContractStatus::Settled {
+                stats.done = true;
+                stats.phase = "settled".into();
+            } else {
+                stats.phase = "settling".into();
+            }
+            return self.maybe_delist(now_ms, stats).await;
+        }
+
+        let settlement_at = spec
+            .settlement_ts
+            .saturating_add(self.config.settlement_delay_ms);
+        if now_ms < settlement_at {
+            stats.phase = "awaiting_settlement_window".into();
+            return Ok(stats);
+        }
+
+        let (price, evidence) = self.quorum_price(now_ms).await?;
+        stats.settlement_price = Some(price);
+        let epoch = 1;
+        if self.settlement_started.is_none() {
+            self.settlement_started = Some(now_ms);
+        }
+        let settlement_ts = spec.settlement_ts.max(now_ms);
+        match self
+            .client
+            .submit(&OptionCommand::SettleExpiryBatch {
+                contract: self.config.contract,
+                epoch,
+                settlement_price: price,
+                settlement_ts,
+                evidence,
+                max_positions: self.config.max_positions,
+            })
+            .await?
+            .outcome
+        {
+            OptionOutcome::ExpirySettled { done, .. } => {
+                stats.pages_settled += 1;
+                if done {
+                    stats.phase = "settled".into();
+                    stats.done = true;
+                } else {
+                    stats.phase = "settling".into();
+                }
+            }
+            OptionOutcome::Rejected { code } => {
+                // Another replica may have won with a different exact price;
+                // adopt the replicated record and page from it.
+                if let Some(existing) = self.client.settlement(self.config.contract).await? {
+                    stats.settlement_price = Some(existing.settlement_price);
+                    self.settle_pages(
+                        existing.epoch,
+                        existing.settlement_price,
+                        now_ms,
+                        &mut stats,
+                    )
+                    .await?;
+                    stats.phase = "settling".into();
+                } else {
+                    return Err(ExpiryError::Source(format!(
+                        "settlement rejected: {}",
+                        code.as_str()
+                    )));
+                }
+            }
+            other => {
+                return Err(ExpiryError::Source(format!(
+                    "unexpected settlement response: {other:?}"
+                )));
+            }
+        }
+        self.maybe_delist(now_ms, stats).await
+    }
+
+    async fn settle_pages(
+        &mut self,
+        epoch: u64,
+        price: Fixed,
+        now_ms: u64,
+        stats: &mut ExpiryStats,
+    ) -> Result<(), ExpiryError> {
+        loop {
+            let settlement_ts = self.contract_spec().await?.settlement_ts.max(now_ms);
+            match self
+                .client
+                .submit(&OptionCommand::SettleExpiryBatch {
+                    contract: self.config.contract,
+                    epoch,
+                    settlement_price: price,
+                    settlement_ts,
+                    evidence: "replicated settlement record".to_string(),
+                    max_positions: self.config.max_positions,
+                })
+                .await?
+                .outcome
+            {
+                OptionOutcome::ExpirySettled { done, .. } => {
+                    stats.pages_settled += 1;
+                    if done {
+                        return Ok(());
+                    }
+                }
+                OptionOutcome::Rejected { code } => {
+                    return Err(ExpiryError::Source(format!(
+                        "settlement page rejected: {}",
+                        code.as_str()
+                    )));
+                }
+                other => {
+                    return Err(ExpiryError::Source(format!(
+                        "unexpected settlement page response: {other:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    async fn maybe_delist(
+        &mut self,
+        now_ms: u64,
+        mut stats: ExpiryStats,
+    ) -> Result<ExpiryStats, ExpiryError> {
+        if self.config.delist_after_ms == 0 {
+            return Ok(stats);
+        }
+        let started = self.settlement_started.unwrap_or(now_ms);
+        if now_ms.saturating_sub(started) < self.config.delist_after_ms {
+            return Ok(stats);
+        }
+        let spec = self.contract_spec().await?;
+        if spec.status == ContractStatus::Settled {
+            self.set_status(ContractStatus::Delisted).await?;
+        }
+        stats.phase = "delisted".into();
+        stats.done = true;
+        Ok(stats)
+    }
+
+    async fn set_status(&self, status: ContractStatus) -> Result<(), ExpiryError> {
+        match self
+            .client
+            .submit(&OptionCommand::SetContractStatus {
+                contract: self.config.contract,
+                status,
+            })
+            .await?
+            .outcome
+        {
+            OptionOutcome::ContractStatus { .. } => Ok(()),
+            OptionOutcome::Rejected { code } => Err(ExpiryError::Source(format!(
+                "status {} rejected: {}",
+                status.as_str(),
+                code.as_str()
+            ))),
+            other => Err(ExpiryError::Source(format!(
+                "unexpected status response: {other:?}"
+            ))),
+        }
+    }
+
+    async fn quorum_price(&self, now_ms: u64) -> Result<(Fixed, String), ExpiryError> {
+        let mut samples = Vec::with_capacity(self.sources.len());
+        let mut labels = Vec::with_capacity(self.sources.len());
+        for source in &self.sources {
+            match self.fetch_source(source, now_ms).await {
+                Ok((price, ts_ms, label)) => {
+                    samples.push(SourceSample {
+                        price: price.to_f64(),
+                        ts_ms,
+                    });
+                    labels.push(label);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "expiry settlement source failed");
+                }
+            }
+        }
+        let price = quorum_price(
+            &samples,
+            now_ms,
+            self.config.max_source_age_ms,
+            self.config.min_sources,
+            self.config.quorum_bps,
+        )
+        .map_err(|error| ExpiryError::Source(error.reason().to_string()))?;
+        let price = Fixed::from(price);
+        if price <= Fixed::ZERO {
+            return Err(ExpiryError::Source("non-positive settlement price".into()));
+        }
+        let evidence = format!(
+            "sources={};accepted={};quorum_bps={};ts={}",
+            labels.join("|"),
+            samples.len(),
+            self.config.quorum_bps,
+            now_ms
+        );
+        Ok((price, evidence.chars().take(240).collect()))
+    }
+
+    async fn fetch_source(
+        &self,
+        source: &SettlementSource,
+        now_ms: u64,
+    ) -> Result<(Fixed, u64, String), ExpiryError> {
+        match source {
+            SettlementSource::Static(price) => Ok((*price, now_ms, "static".to_string())),
+            SettlementSource::File(path) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|error| ExpiryError::Source(format!("{}: {error}", path.display())))?;
+                let quote: SettlementQuote = serde_json::from_slice(&bytes)
+                    .map_err(|error| ExpiryError::Source(format!("{}: {error}", path.display())))?;
+                Ok((
+                    quote.price,
+                    if quote.ts_ms == 0 {
+                        now_ms
+                    } else {
+                        quote.ts_ms
+                    },
+                    format!("file:{}", path.display()),
+                ))
+            }
+            SettlementSource::Http(url) => {
+                let response = self
+                    .http
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|error| ExpiryError::Source(format!("{url}: {error}")))?;
+                if !response.status().is_success() {
+                    return Err(ExpiryError::Source(format!(
+                        "{url}: HTTP {}",
+                        response.status()
+                    )));
+                }
+                let quote: SettlementQuote = response
+                    .json()
+                    .await
+                    .map_err(|error| ExpiryError::Source(format!("{url}: {error}")))?;
+                Ok((
+                    quote.price,
+                    if quote.ts_ms == 0 {
+                        now_ms
+                    } else {
+                        quote.ts_ms
+                    },
+                    format!("http:{url}"),
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settlement_sources_parse_the_shared_quote_shape() {
+        let quote: SettlementQuote =
+            serde_json::from_str(r#"{"price":"500.25","tsMs":7}"#).unwrap();
+        assert_eq!(
+            quote.price,
+            Fixed::from_units(500) + Fixed::from_units(1) / Fixed::from_units(4)
+        );
+        assert_eq!(quote.ts_ms, 7);
+        let quote: SettlementQuote = serde_json::from_str(r#"{"price":"1"}"#).unwrap();
+        assert_eq!(quote.ts_ms, 0);
+    }
+}

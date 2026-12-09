@@ -68,7 +68,7 @@ enum Command {
         #[arg(long, env = "ENGINE_CONSOLE_HOST")]
         engine_console_host: Option<String>,
     },
-    /// Print the nine catalog CustomResourceDefinitions as YAML.
+    /// Print the fifteen catalog CustomResourceDefinitions as YAML.
     Crds {
         /// Write here instead of stdout.
         #[arg(long)]
@@ -103,8 +103,13 @@ enum Command {
     Backup {
         /// Shard, ledger service or perp ledger service name.
         shard: String,
-        /// Target kind: `shard` (default), `ledger` or `perp-ledger`.
-        #[arg(long, value_parser = ["shard", "ledger", "perp-ledger"], default_value = "shard")]
+        /// Target kind: `shard` (default), `ledger`, `perp-ledger` or
+        /// `option-ledger`.
+        #[arg(
+            long,
+            value_parser = ["shard", "ledger", "perp-ledger", "option-ledger"],
+            default_value = "shard"
+        )]
         kind: String,
         /// Canonical state digest JSON captured before the snapshot, or `@path`.
         #[arg(long)]
@@ -442,6 +447,7 @@ async fn main() -> Result<()> {
             let target_kind = match kind.as_str() {
                 "ledger" => backup::BackupTargetKind::Ledger,
                 "perp-ledger" => backup::BackupTargetKind::PerpLedger,
+                "option-ledger" => backup::BackupTargetKind::OptionLedger,
                 _ => backup::BackupTargetKind::Shard,
             };
             backup::validate_backup_target(&catalog, target_kind, &shard)?;
@@ -517,7 +523,12 @@ async fn main() -> Result<()> {
                 + manifest.counts.order_systems
                 + manifest.counts.trading_terminals
                 + manifest.counts.ledger_services
-                + manifest.counts.perp_ledger_services;
+                + manifest.counts.perp_ledger_services
+                + manifest.counts.option_ledger_services
+                + manifest.counts.option_underlyings
+                + manifest.counts.option_expiries
+                + manifest.counts.option_series
+                + manifest.counts.options_risk_policies;
             println!(
                 "backup {id}: {} volume(s), {objects} objects, checksums {}",
                 manifest.volumes.len(),

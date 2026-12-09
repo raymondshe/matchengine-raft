@@ -115,6 +115,52 @@ market fills, a reduce-only close and a withdrawal. The namespace hosts are
 `http://orders.match-eu-1.example/demo/` (shared spot/perp BFF) and
 `ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
 
+## 📈 Options ledger service
+
+`OptionLedgerService` is the options-cell contract. The reference family is
+`OptionUnderlying` → `OptionExpiry` → `OptionSeries`; each series names a
+dedicated `TradingSymbol` engine shard and a strike/right/multiplier/tick
+envelope. `OptionLedgerService.spec.contracts` binds one contract id and
+target to a series, and `spec.riskPolicy` names an `OptionsRiskPolicy`. The
+renderer resolves the engine leader Service, rejects duplicate
+contract/target/series values or non-dedicated shards, and emits:
+
+- an options-ledger StatefulSet with API/headless Services (API, Raft and
+  status ports), PDB, NetworkPolicy and one PVC per voter;
+- a bootstrap ConfigMap with `contracts.json` and `risk-policy.json`; the
+  elected leader applies both idempotently (`--bootstrap-contracts` and
+  `--bootstrap-risk-policy`);
+- optional `options-dispatcher`, `options-ingestor` and `options-bridge`
+  Deployments, plus one `options-expiry` and one `options-risk` Deployment per
+  contract (settlement sources from the `OptionExpiry`, risk-close limits from
+  `OptionLedgerService.spec.workers`);
+- one `MarketDataRegistration` per contract. The operator derives the feed
+  from the cell's `discovery.k8s` market-data service, watches `/ready` on that
+  service and only reports the cell `Ready` once every contract is registered
+  and every symbol is ready. A discovery-only service stays at one replica,
+  and a `SymbolShard` may pin `marketDataNatsUrl`/`marketDataNatsSubjectPrefix`/
+  `marketDataStreamBase` for its dynamically registered symbol.
+
+The operator also writes the listing calendar: `OptionExpiry` and
+`OptionSeries` move through `Trading → CloseOnly → Expired → Settling →
+Settled → Delisted`, and `OptionLedgerService.status.listings` mirrors the
+phase per contract. Option-ledger PVCs carry the service labels used by
+`backup --kind option-ledger`.
+
+The manager exposes `GET/POST /api/v1/option-ledger-services`, detail/edit/
+delete/scale/upgrade/rollback/manifests endpoints and
+`GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
+contracts, workers and phases. [`deploy/options-qqq.yaml`](./deploy/options-qqq.yaml)
+is the QQQ/USD reference cell (dedicated `me-qqq-options` shard, QQQ reference
+data, risk policy and options ledger). `backup --kind option-ledger` selects
+the cell's PVCs and catalog objects. The shared order BFF carries the options
+target (the `order_system/README.md` shape); the terminal's **Options** page
+renders the windowed chain, contract/underlying chart, WebSocket book/tape,
+margin ticket, add-margin/collateral flow and positions/history panels against
+`/options/v1` and the public `/eapi/v1` reads. The discovery-ready gate, one-at-a-time voter roll, listing/expiry statuses,
+option metrics/alerts and `backup --kind option-ledger` are landed (#51b/#51c), with live
+OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
+
 ## 🚀 Quick start
 
 From the repository root:
@@ -207,11 +253,15 @@ single-dnode `emptyDir` profile. Backup Secrets are templated as `*.yaml.example
 The manager has two persistence backends behind the `CatalogStore` abstraction:
 
 - **JSON/memory** (default): `serve` or `serve --state <file>` for the offline demo.
-- **CRD**: `serve --crd --crd-namespace <ns>` writes `TradingSymbol`, `SymbolShard`,
-  `SymbolDeployment`, `SymbolRoute`, `Cell`, `MarketDataService`, `OrderSystem`,
-  `LedgerService`, `PerpLedgerService` and `TradingTerminal` CRs through the Kubernetes API server. etcd stores
-  them underneath, but the manager never opens an etcd connection. The concrete key layout, live
-  inventory and size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md).
+- **CRD**: `serve --crd --crd-namespace <ns>` writes the fifteen catalog CRs
+  (`Cell`, `SymbolShard`, `TradingSymbol`, `SymbolDeployment`, `SymbolRoute`,
+  `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
+  `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
+  `OptionLedgerService`, `TradingTerminal`) through the Kubernetes API server. The
+  operator additionally writes `MarketDataRegistration`. etcd stores them underneath, but
+  the manager never opens an etcd connection. The concrete key layout, live inventory and
+  size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md); the normalized
+  `LiveContract` proposal is in [`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
 
 `MarketDataService` is rendered by the operator as a Deployment, Service, PDB, NetworkPolicy,
 ConfigMap, optional Ingress and `autoscaling/v2` HPA. The HPA defaults to **minReplicas 1**, maxReplicas from
@@ -283,7 +333,7 @@ manifests, event data or engine payloads in CRs.
 
 ### Backup and restore
 
-`backup` writes one self-verifying bundle: `catalog.json` (all ten CRDs), `backup.json`
+`backup` writes one self-verifying bundle: `catalog.json` (all fifteen catalog CRDs), `backup.json`
 (snapshot names, per-file SHA-256 checksums, restore tests), `SHA256SUMS`, and an optional
 externally produced etcd snapshot. It creates a CSI `VolumeGroupSnapshot`, or one `VolumeSnapshot`
 per PVC with `--mode volume`, then restores each snapshot into a temporary PVC and hashes every
@@ -357,7 +407,7 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the ten CRDs, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the fifteen catalog CRDs, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
@@ -445,18 +495,36 @@ The operator also drives the engine lifecycle once the workload exists:
   `spec.replicas` unless `spec.autoscaling` overrides it; the Deployment omits `spec.replicas`
   while running so the HPA owns it and sets zero only while paused. An image change rolls each user
   shard with `maxUnavailable: 0` and one surge pod. No Raft quorum or leader transfer is involved.
-  Targets can be **spot** (`ledgerAddr`/`ledgerTarget`) or **perpetual**
-  (`perpLedgerAddr`/`perpInstrument`/`perpTarget`), so one order-system deployment carries both
+  Targets can be **spot** (`ledgerAddr`/`ledgerTarget`), **perpetual**
+  (`perpLedgerAddr`/`perpInstrument`/`perpTarget`) or **options**
+  (`optionsLedgerAddr`/`optionsContract`/`optionsTarget`/`optionsUnderlying`, with optional
+  `optionsPricerAddr`/`marketDataAddr`), so one order-system deployment carries all three
   products. `requireLedger` validates the matching pair per product. The perpetual V1 slice is
   landed: ledger foundation, BFF dual-ledger path, dispatcher/ingestor, position/margin core,
-  bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP. **Options are the
-  next build priority** ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening
-  and the perp risk UI continue alongside.
+  bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP. **Options V1 is
+  complete** ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
+  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening and the perp
+  risk UI continue alongside.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally
 gets read-only `nodes`/`pods` `get,list` for the upgrade image inventory. `--dry-run` skips
 bootstrap, rollout, retention, migration, status and label actions.
+
+**Runtime symbol discovery.** `MarketDataService.spec.discovery.k8s: true` publishes a symbol later
+without a market-data rollout. The operations plan (or a family supervisor) creates a
+`MarketDataRegistration` CR per engine/contract; Kubernetes stores it in etcd, and the
+market-data Deployment lists it read-only through the API server (`--discovery-k8s`,
+`--discovery-cell`, `--discovery-k8s-namespace`). The renderer mounts the `match-marketdata`
+service-account token and renders a read-only Role/RoleBinding plus the API-server egress rule
+(`discovery.apiCidr`/`apiPorts`, default `0.0.0.0/0:443` on this lab CNI). `deploy/crds.yaml`
+defines the CRD; `deploy/rbac.yaml` has the shared-lab read Role and gives the operator identity
+create/update/delete on registrations for the operations plan, while `match-marketdata` stays
+read-only. The registration is currently options-only; extending it to spot/perp and the normalized
+`LiveContract` projection is the [#53 billboard design](../docs/CONTRACT_BILLBOARD.md). Deleting a CR retires the live feed and
+keeps its history/read model. The manager console's **live symbols** tab reads the service's own
+`/discovery/status` and `/ready` through `GET /api/v1/market-data-services/{name}/symbols`, so it
+shows discovered contracts that are not yet reflected in the CR status.
 
 ## 🛠️ Manager API
 
@@ -470,6 +538,7 @@ bootstrap, rollout, retention, migration, status and label actions.
 | `GET/POST` | `/api/v1/market-data-services` | list or upsert a `MarketDataService` desired-state object (feed groups, transport profile, image/release, replicas and WebSocket settings) |
 | `GET` | `/api/v1/market-data-services/{name}` | service detail with the WebSocket endpoint and scoped validation |
 | `GET` | `/api/v1/market-data-services/{name}/manifests` | read-only rendered Deployment/Service/PDB/NetworkPolicy/ConfigMap/Ingress/HPA list |
+| `GET` | `/api/v1/market-data-services/{name}/symbols` | live symbol monitor: the service's `/discovery/status` and `/ready`, merged into static/discovered rows with feed-ready, history-ready, frame age and quarantine reasons (GUI **live symbols** tab) |
 | `POST` | `/api/v1/market-data-services/{name}/upgrade` | write `spec.image` and optional `spec.release` to a market-data service; validates the source-shard wire version and lets the operator roll the stateless Deployment |
 | `GET/POST` | `/api/v1/order-systems` | list or upsert an `OrderSystem`; `spec.shards` ranges are capacity metadata and `spec.targets` lists every engine symbol the stateless desk may trade, as spot (`ledgerAddr`) or perpetual (`perpLedgerAddr`) targets |
 | `GET` | `/api/v1/order-systems/{name}` | order-system detail with the single service/URL, capacity ranges and scoped validation |

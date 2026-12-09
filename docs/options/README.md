@@ -1,13 +1,37 @@
 # Options documentation
 
-Options are the next product build priority. The V1 ledger slice is implemented in
-[`options_ledger/`](../../options_ledger/README.md); the remaining slices (off-ledger pricer/risk
-service, order-entry BFF integration, chain-first terminal and the `OptionLedgerService` control-plane
-CRD) are design-level.
+Options V1 is implemented. The ledger slice is implemented in
+[`options_ledger/`](../../options_ledger/README.md) with the
+[`options-pricer`](../../options_ledger/README.md) (#48). #47 dynamic market-data discovery, #49 the
+order-entry BFF plus its native `/options/v1` and Binance-compatible `/eapi/v1` REST surface, #50
+the `options-expiry`/`options-risk` workers, #51a the options CRDs and `OptionLedgerService` cell
+renderer/API/GUI, #51b/#51c the family discovery/ready gate and listing lifecycle, and #52a–#52c
+the chain-first terminal are complete. The options V1 product surface is complete; the strategy/IV
+builder (UI-4) and the private user-data WebSocket (#49c) remain. Contract/feed registration is mapped in
+[`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the proposed normalized live-contract billboard
+(including the option feed registration) is [`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).
+
+![Options 500-strike virtualization stress view](./trading-terminal-options-stress.jpg)
+
+*Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. A rendering/performance fixture, not live market data.*
+
+The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
 
 - [Options ledger](../../options_ledger/README.md) — implemented V1 ledger: contracts, USD
   collateral/holds, signed positions, stress margin, intents/outbox, dispatcher/ingestor/bridge,
-  expiry settlement and the API/CLI surface.
+  `options-expiry`/`options-risk` workers, expiry settlement and the API/CLI surface.
+- [Options control plane](../KUBERNETES_CONTROL_PLANE.md) — implemented options control plane
+  (#51a–#51c): CRDs and `OptionLedgerService`, reference data, family preflight, contract/risk
+  bootstrap, workers, manager API/GUI, the discovery/ready gate, listing/expiry statuses,
+  metrics/alerts, option backup and the `options-qqq` reference cell.
+- [Options terminal](../../trading_terminal/README.md#options-mode) — implemented chain-first
+  workspace: underlying/expiry strip, filters, windowed two-sided chain, contract/underlying chart,
+  WebSocket book/tape with BFF fallback, margin/leverage ticket, add-margin panel, payoff,
+  positions/open orders/order history/exercise/transactions, mobile bottom sheet and deep links.
+  The strategy builder/IV surface and the private stream remain future work.
+- [Options pricer/risk service](../../options_ledger/README.md) — implemented `options-pricer`:
+  Black-Scholes marks, bid/ask IV, Greeks, per-expiry/right surface, the QQQ/USD stress checkpoint,
+  source quorum/staleness/move guards, NATS mark view and the bounded `/v1/chain` read model.
 - [Options system survey](OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory, design
   principles, architecture options, reuse map, data model, expiry/settlement, margin/risk, open
   decisions O1–O12, phased plan and sources.
@@ -15,9 +39,10 @@ CRD) are design-level.
   contract-family supervisor (one existing engine per contract), dynamic market-data registration,
   separate options ledger, pricing/risk, expiry settlement, data model, failure/recovery and phased
   acceptance gates.
-- [Binance-compatible options API](OPTIONS_BINANCE_API.md) — `/eapi/v1` public/private REST,
-  `/market`/`/public`/`/private` WebSocket streams, auth, schemas, errors, rate limits, margin
-  extensions and compatibility deviations.
+- [Options BFF and Binance-compatible API](OPTIONS_BINANCE_API.md) — implemented
+  `order_system` options target, native `/options/v1` reads/mutations and the signed `/eapi/v1`
+  REST subset, with auth, schemas, errors, rate limits, margin extensions, deviation notes and the
+  remaining WebSocket follow-ups.
 - [Options trading UI](OPTIONS_TRADING_UI.md) — Binance-referenced chain-first layout, expiry and
   strike filters, margin ticket, payoff, positions/orders/history and responsive behaviour.
   [Interactive wireframe](options-terminal-wireframe.html) · [screenshot](options-terminal-wireframe.jpg).

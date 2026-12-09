@@ -26,7 +26,11 @@ own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerf
 ├── market_data_system/           # Aeron/NATS/JSONL consumer, WebSocket service and TDengine bars
 │   ├── Cargo.toml
 │   ├── src/history/              # TDengine REST client, bar builder, query and writer task
-│   ├── src/config.rs             # --history and --tdengine-* flags
+│   ├── src/discovery.rs          # runtime registrations: validation, file/NATS transports, reconcile loop
+│   ├── src/discovery_k8s.rs      # MarketDataRegistration CRs read through the Kubernetes API (etcd)
+│   ├── src/bin/market-data-register.rs # supervisor register -> ready -> enable-target gate
+│   ├── src/config.rs             # --history, --tdengine-* and --discovery-* flags
+│   ├── tests/discovery.rs        # live add/ready/stream/retire and quarantine coverage
 │   ├── tests/history.rs          # end-to-end test gated on TDENGINE_URL
 │   ├── docker/k8s-history.Dockerfile
 │   ├── tests/
@@ -43,18 +47,31 @@ own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerf
 │   ├── proto/                    # perp ledger gRPC service
 │   ├── benches/
 │   └── docker/
-├── options_ledger/               # options ledger: contracts, collateral, premium/IM, expiry settlement
+├── options_ledger/               # options ledger + off-ledger pricer/risk service
 │   ├── Cargo.toml
 │   ├── src/
+│   ├── src/pricing.rs             # Black-Scholes, IV solver and Greeks
+│   ├── src/risk.rs                # stress checkpoint, chain/surface models and source guards
+│   ├── src/expiry.rs              # expiry phases, source quorum, halt/cancel and settlement
+│   ├── src/risk_close.rs          # health sweep and the forced-close waterfall
+│   ├── src/bin/options-pricer.rs  # marks/checkpoint, NATS view and HTTP chain
+│   ├── src/bin/options-expiry.rs  # expiry/cash-settlement worker
+│   ├── src/bin/options-risk.rs    # margin-call/risk-close worker
 │   ├── proto/                    # options ledger gRPC service
 │   └── docker/
-├── order_system/                 # standalone demo order desk
+├── order_system/                 # standalone order desk BFF (spot/perp/options)
 │   ├── Cargo.toml
 │   ├── src/
+│   │   ├── options_flow.rs       # options ledger/pricer client, premium/IM intents
+│   │   ├── options_api.rs        # native /options/v1 reads/mutations
+│   │   └── eapi.rs               # signed Binance-compatible /eapi/v1 REST
 │   └── web/
-├── trading_terminal/             # React/TS spot terminal (no Rust, own Vite build)
+├── trading_terminal/             # React/TS spot + perp + options terminal (own Vite build)
 │   ├── src/
-│   ├── nginx/                    # same-origin /md and /demo/api proxies
+│   │   ├── components/options/   # chain page, ticket, payoff, bottom tabs
+│   │   ├── lib/options.ts        # native /options/v1 BFF client
+│   │   └── hooks/useOption*.ts   # chain/account/orders/portfolio/mark polls
+│   ├── nginx/                    # same-origin /md, /demo/api and /options/v1 proxies
 │   └── Dockerfile
 ├── docs/                         # common design, API, runbook and performance notes
 │   ├── spot/                     # spot-specific fee, ledger and pipeline docs

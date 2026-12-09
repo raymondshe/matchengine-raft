@@ -9,9 +9,12 @@ and serves **Binance-style WebSocket streams**. It is a separate process and
 crate; the engine's matching, Raft and storage paths are untouched. Perpetual
 targets add the mark-price stream: the service subscribes to `perp-mark` over
 NATS (HTTP `/v1/mark/{id}` is the fallback) and serves `<symbol>@markPrice` with
-mark/index/funding and source health. The next product priority, options, will
-add a bounded chain/IV/Greeks read model and option metadata on the same
-service; see the [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md).
+mark/index/funding and source health. Options V1 is implemented: this service carries
+each option contract's discovered feed and public streams, while the bounded chain/IV/Greeks
+read model lives in `options-pricer`; see the
+[options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md), the
+[options design](../docs/options/OPTIONS_SYSTEM_DESIGN.md) and the
+[live-contract billboard](../docs/CONTRACT_BILLBOARD.md).
 
 One instance can serve **several instruments**. Each symbol has its own feed
 source and shadow state; the WebSocket hub is shared, and a connection owns one
@@ -202,23 +205,47 @@ For Kubernetes, use `k8s_control_plane/deploy/nats.yaml` and set the
 renderer derives one canonical subject prefix per symbol so a fast shard
 service and the global terminal service receive the same feed.
 
-## 🔎 Dynamic discovery (design)
+## 🔎 Dynamic discovery
 
-The service currently builds its symbol set, feed sources and history writers
-from `--symbol` at startup, so a new engine needs a rollout. The
-[`MARKET_DATA_DISCOVERY.md`](../docs/MARKET_DATA_DISCOVERY.md) design adds a
-registration/heartbeat/retire protocol on `md.discovery.<cell>.*`: the
-contract-family supervisor or `match_supervisor` announces a new
-symbol/feed/stream range, every market-data instance adds the symbol runtime
-and WebSocket catalogue entry at runtime, and the history writer creates the
-TDengine child tables under the existing per-symbol Lease. Trading waits for a
-`ready` acknowledgement after the first reset snapshot; retirement stops the
-live feed but keeps history queryable.
+The service can add a live symbol without a restart. Registrations are one
+versioned document; the Kubernetes path stores a `MarketDataRegistration` CR in
+etcd and lists it read-only through the API server, while NATS announcements and
+a watched JSON file cover bare metal and tests. A registration starts the feed,
+adds the symbol to the WebSocket catalogue and reports `subscribed` → `ready`
+(the first reset snapshot/BBO) → `stale`/`retired` in `/discovery/status`.
+Static `--symbol` remains the compatible bootstrap path. A writer deployment
+also materializes dynamic history: the registration ensures the TDengine child
+tables, acquires/releases the per-symbol Lease, seeds the builder from
+`bar_state` and flushes/seals bars on retirement; a symbol with existing rows
+starts from its durable cursor and records a `bar_gaps` notice for the discovery
+window. `/klines` and `/bars` resolve discovered and retired symbols through the
+history catalogue.
 
-Status: **design only**. The planned flags are `--discovery-url`,
-`--discovery-prefix`, `--discovery-cell`, `--discovery-ttl-ms`,
-`--discovery-probe-ms`, `--discovery-state`, `--discovery-file` and
-`--history-dynamic-writer`; static `--symbol` remains the compatible path.
+The supervisor gate is the `market-data-register` binary:
+
+```text
+market-data-register --k8s-namespace match-eu-1 \
+  --registration-file btc-261225-100000-c.json \
+  --market-data-url http://btc-marketdata.match-eu-1.svc:24800
+```
+
+It writes the `MarketDataRegistration` CR, then polls every listed instance's
+`/discovery/status` until the symbol is `ready` (and `history_ready` unless
+`--require-history false`). Exit 0 means the caller may enable the ledger/BFF
+target. `--retire` deletes the CR and waits until the live symbol is gone.
+`k8s_control_plane` exposes the same view to the manager console at
+`GET /api/v1/market-data-services/{name}/symbols` (`live symbols` tab).
+
+Flags: `--discovery-k8s`, `--discovery-k8s-api`, `--discovery-k8s-namespace`,
+`--discovery-k8s-poll-ms`, `--discovery-k8s-token-file`,
+`--discovery-k8s-ca-file`, `--discovery-k8s-selector`, `--discovery-cell`,
+`--discovery-ttl-ms`, `--discovery-grace-ms`, `--discovery-max-symbols`,
+`--discovery-file` and `--discovery-nats-url`; `--discovery-nats-feed-url`
+selects the NATS feed server for discovered NATS symbols. The
+[`MARKET_DATA_DISCOVERY.md`](../docs/MARKET_DATA_DISCOVERY.md) design owns the
+protocol, validation and failure model; `k8s_control_plane/deploy/crds.yaml`
+defines the CRD and `MarketDataService.spec.discovery.k8s` renders the token,
+RBAC and API-server egress.
 
 ## 🧩 Binance Options API compatibility (design)
 
@@ -621,9 +648,10 @@ ClusterIP cannot reach, so the manifest moves the adapter to 6042 and adds a
 tiny Node sidecar that owns IPv4 `0.0.0.0:6041` and forwards to
 `127.0.0.1:6042`; the Service and the market-data NetworkPolicy stay on 6041.
 The global market-data service is built from `docker/k8s-history.Dockerfile`
-(`matchengine-marketdata:history-arm64-v25`) and receives `--history` plus the
-DSN from `MarketDataService.spec.history`; the terminal image
-(`matchengine-trading-terminal:arm64-v13`) seeds its chart through the same-origin
+(`matchengine-marketdata:history-arm64-v31`) and receives `--history` plus the
+DSN from `MarketDataService.spec.history`; the options-cell discovery service uses
+`history-arm64-v32` for its dynamic history. The terminal image
+(`matchengine-trading-terminal:arm64-v52`) seeds its chart through the same-origin
 `/md/klines` proxy. That is a lab profile, not the three-dnode `REPLICA 3`
 production topology in §4.7.2 of the design.
 

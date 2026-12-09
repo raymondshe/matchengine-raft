@@ -1,14 +1,19 @@
 # Market-data dynamic symbol discovery
 
-**Status:** design proposal, 2026-12-09. Not implemented. The current service builds its symbol
-set, feed sources, WebSocket catalogue and history writers once at startup from `--symbol`; this
-document adds a runtime discovery path so a new engine/contract appears without a service restart.
-The options product depends on it: the contract-family supervisor starts one unchanged engine per
-contract, so the market-data service cannot be redeployed for every strike.
+**Status:** D0–D3 implemented (2026-12-09) in `market_data_system`: registration model/validation,
+watched-file, NATS and Kubernetes `MarketDataRegistration` transports, a mutable symbol runtime with
+live feeds/WebSocket streams, dynamic TDengine history with per-symbol add/release, `/info`,
+`/ready`, `/metrics` and `/discovery/status`, the `market-data-register` supervisor gate and a
+manager-console live-symbol view. The production Kubernetes path stores registrations as CRs in
+etcd and reads them through the API server; a new engine/contract therefore appears without a
+service restart, and the operations plan can reuse the same registration contract. D4
+(durable/HA registry and multi-replica ready quorum) remains.
 
 **Related designs:** [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md) (feed egress),
 [`MARKET_DATA_WEBSOCKET.md`](./MARKET_DATA_WEBSOCKET.md) (service and WS hub),
 [`HISTORICAL_BARS.md`](./HISTORICAL_BARS.md) (TDengine history),
+[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md) (the normalized live-contract billboard this
+feed registration is one projection of),
 [`options/OPTIONS_SYSTEM_DESIGN.md`](./options/OPTIONS_SYSTEM_DESIGN.md) (contract-family
 supervisor).
 
@@ -35,6 +40,23 @@ supervisor).
 Option chains make this worse: one underlying/expiry family can add tens of strikes at once, and
 expiries roll continuously. Restarting the shared market-data tier for each listing is neither
 fast nor safe.
+
+### 1.1 Relationship to the contract billboard
+
+Market-data discovery is the **feed slice** of the live-contract billboard, not the whole billboard.
+Today the per-contract registration is implemented for options only:
+
+| Product | Contract/terms source | Feed registration | Room to automate |
+|---|---|---|---|
+| Spot | `TradingSymbol` + `SymbolDeployment` + `LedgerService` | static `MarketDataService` feed group | add one `MarketDataRegistration` per listed symbol |
+| Perpetual | `TradingSymbol` + `SymbolDeployment` + `PerpLedgerService.markets` | static feed group | add one registration per instrument |
+| Options | `OptionUnderlying`/`OptionExpiry`/`OptionSeries` + `OptionLedgerService` + options-ledger contract | one `MarketDataRegistration` per contract (implemented) | extend the same document/readiness gate to grouping/phase |
+
+The normalized `LiveContract` projection (terms, engine, feed, ledger, risk, grouping, phase and
+settlement) and the etcd/vs API-server trade-off are in
+[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). The discovery document below remains the
+authoritative feed-registration protocol; the billboard references its registration and adds the
+non-feed facts.
 
 ## 2. Goals and non-goals
 
@@ -143,7 +165,65 @@ or partially updates an existing one.
 
 ## 4. Discovery transports
 
-### 4.1 NATS announcements (default)
+Three transports share one registration document and one reconcile loop:
+
+- **Kubernetes `MarketDataRegistration` CRs (default in Kubernetes, etcd-backed).** The service
+  lists the CRs read-only through the API server; the controller/operations plan owns writes. This
+  is the production path and the one the operations plan reuses.
+- **NATS announcements** for bare metal and non-Kubernetes deployments, where no API server exists.
+- **A watched JSON file** for demos, tests and manually started engines.
+
+### 4.1 Kubernetes registrations (etcd-backed, default in Kubernetes)
+
+One `MarketDataRegistration` CR per engine/contract in the target namespace. Kubernetes stores the
+object in etcd; the market-data service never contacts etcd directly (matching the control-plane
+rule that desired state goes through the API server) and needs only `get`/`list`/`watch` on
+`marketdataregistrations.matching.io`.
+
+```yaml
+apiVersion: matching.io/v1
+kind: MarketDataRegistration
+metadata:
+  name: me-options-btcusdt-261225-100000-c
+  namespace: match-eu-1
+spec:
+  schema: 1
+  generation: 1
+  cell: match-eu-1
+  family: btcusdt-261225
+  product: option
+  symbol: btcusdt-261225-100000-c
+  symbol_id: 101
+  base_asset: BTC
+  quote_asset: USDT
+  feed:
+    transport: nats
+    subject_prefix: md.match-eu-1.btc
+    stream_base: 2011
+    wire_version: 7
+  contract:
+    underlying: BTC
+    expiry_ts: 1798761600000
+    strike: "100000"
+    right: call
+    multiplier: "1"
+    settlement_style: cash
+```
+
+`kind`, `registration_id` (defaults to `metadata.name`), `schema`, `generation` and `heartbeat_ms`
+have defaults. A CR that exists is live; deleting it retires the symbol and the service reports the
+retired identity through `/discovery/status` (and the optional NATS status subject). The list is
+re-read every `--discovery-k8s-poll-ms` (default 2 s), which tolerates `kubectl`/GitOps writers and
+avoids a long-lived watch cache in the data plane.
+
+Flags: `--discovery-k8s`, `--discovery-k8s-api`, `--discovery-k8s-namespace`,
+`--discovery-k8s-poll-ms`, `--discovery-k8s-token-file`, `--discovery-k8s-ca-file`,
+`--discovery-k8s-selector` and `--discovery-cell`. In-cluster defaults use the mounted
+service-account token and CA. `MarketDataService.spec.discovery.k8s` renders the flags, mounts the
+`match-marketdata` token and renders the read-only Role/RoleBinding plus the API-server egress rule;
+`deploy/crds.yaml` defines the CRD.
+
+### 4.2 NATS announcements (bare metal and non-Kubernetes)
 
 NATS is already the canonical feed metadata bus and is available on the Profile N path. The lab
 server is Core NATS (no JetStream), so the protocol is deliberately soft-state with probes rather
@@ -178,14 +258,6 @@ announcement by probing. A manually started engine must use the file adapter or 
 - Production uses NATS accounts: announcers may publish only `announce`; only market-data may
   publish `status`; the data subjects are separate from the discovery subjects.
 
-### 4.2 Kubernetes adapter (operator mode)
-
-The control plane already knows every `SymbolDeployment`, its active symbols, feed group prefix,
-stream base and release. A read-only adapter can watch those CRs (and `MarketDataService` for
-membership) and synthesize the same registration documents. This is useful when engines publish
-over Aeron and no NATS bus exists. It requires read RBAC for the CRDs and is not the V1 default;
-the NATS path stays transport-neutral and works on bare metal.
-
 ### 4.3 File/static bootstrap (bare metal and tests)
 
 `--discovery-file <path>` reads a JSON array of registration documents and watches the file for
@@ -199,14 +271,19 @@ the existing flags.
 The process that owns the engine lifecycle publishes the document; the matching engine itself is
 not modified for V1:
 
-- the options **contract-family supervisor** announces each contract before enabling its target;
-- the existing `match_supervisor` announces spot/perp children from its `marketData` spec;
-- the Kubernetes operator may announce on behalf of CRD-created `SymbolDeployment`s;
-- a standalone engine can use a small sidecar/CLI (`market-data-register`) or the file adapter.
+- in Kubernetes, the options **contract-family supervisor** or the operations plan creates a
+  `MarketDataRegistration` CR for each contract before enabling its target;
+- the existing `match_supervisor` announces spot/perp children from its `marketData` spec (NATS or a
+  CR written by the operator);
+- a standalone engine uses the watched file or a small sidecar/CLI (`market-data-register`).
 
-The announcer also waits for the service's `ready` acknowledgement before the target is enabled
-(§5). This keeps "matching changes stay rare" true: discovery is a supervisor/control-plane
-concern, not a new engine state machine.
+The service reports `subscribed`/`ready`/`stale`/`retired` in `/discovery/status` and on the NATS
+status subject. Writing the acknowledgement back to CR `.status` needs update permission and is a
+follow-up; the supervisor polls `/discovery/status` through the `market-data-register` gate or the
+manager console (`GET /api/v1/market-data-services/{name}/symbols`). The supervisor enables a
+contract target only after `ready` (and `history_ready` when history is required), so "matching
+changes stay rare" holds: discovery is a supervisor/control-plane concern, not a new engine state
+machine.
 
 ## 5. Ordering: register before the first trade
 
@@ -333,13 +410,18 @@ are rejected with a clear `retired symbol` error; historical `@kline`/`/klines` 
 
 ## 7. History and read model
 
-The history writer is the part that needs the most care because the current start path is static.
+The history writer starts with the static symbols and is extended at runtime through the same
+control channel that owns add/remove.
 
-- `HistoryRuntime::start` keeps the static symbols and adds a control channel:
-  `AddSymbol(SymbolSpec)`, `RemoveSymbol { symbol, retire }`, `RefreshWriter`.
-- `AddSymbol` is idempotent: it validates the symbol name, ensures `bars_1s`/`bars_1m`/`bars_5m`
-  child tables, loads `bar_state`/gaps/revision, seeds the builder and cursors, opens/replays the
-  per-symbol spool file and registers `HistorySymbolStatus`.
+- `HistoryRuntime::start` seeds the static symbols and spawns the writer with a control channel:
+  `AddSymbol { spec, shared, owns }` and `RemoveSymbol { symbol }`.
+- `AddSymbol` is idempotent: it validates the symbol, ensures the `bars_1s`/`bars_1m`/`bars_5m`
+  child tables, loads `bar_state`/gaps/revision, seeds the builder and cursors, and registers
+  `HistorySymbolStatus`. The feed's `SharedState` is handed to the writer so subscribe-time replays
+  see the same shadow state. A symbol that already has durable rows starts from its durable cursor
+  and records an open `bar_gaps` notice for the discovery window; a brand-new contract starts empty.
+- `RemoveSymbol` flushes pending rows, checkpoints `bar_state`, then drops the live builder and
+  releases the per-symbol Lease. Durable bars stay queryable. This path is implemented.
 - Writer election uses the existing per-symbol Lease (`<prefix>-<symbol>`). The global terminal
   service may be configured as a dynamic writer (`--history-dynamic-writer`) when no per-symbol
   fast service exists; otherwise the fast service keeps ownership. Exactly one writer wins.
@@ -353,20 +435,21 @@ The history writer is the part that needs the most care because the current star
 
 ## 8. API and observability
 
-- `GET /info` returns static and discovered symbols with `feed`, `registration`, `state`,
-  `discovered`, `history_ready` and option metadata. The `streams` list stays global.
+- `GET /info` returns static and discovered symbols with `registration`, `state`, `discovered` and
+  `history_ready`; feed coordinates and the full registration document are in `/discovery/status`.
+  The `streams` list stays global.
 - `GET /ready` keeps failing only for configured symbols; a discovered symbol that is stale or
   waiting for its first snapshot is reported per symbol and does not take down the process.
   A discovery-only deployment is ready when the discovery transport is connected and at least one
   registration is accepted (or the static set is ready).
-- `GET /discovery/status` (new) reports the registry snapshot, per-symbol state, last heartbeat
-  age and quarantine reasons; `GET /discovery/events` or a WS control stream can be added later.
-- Metrics:
-  - `marketdata_discovered_symbols{state}`;
-  - `marketdata_discovery_events_total{kind}`;
-  - `marketdata_discovery_rejected_total{reason}`;
-  - `marketdata_symbol_ready{symbol}`, `marketdata_symbol_last_frame_age_seconds{symbol}`;
-  - `marketdata_history_dynamic_symbols{state}` and writer-lease ownership.
+- `GET /discovery/status` reports the registry snapshot, per-symbol state, last-heartbeat age, feed
+  coordinates, retired identities and quarantine reasons. The manager console mirrors it at
+  `GET /api/v1/market-data-services/{name}/symbols` (live symbols, feed-ready and history-ready
+  counts, quarantine reasons) and its **live symbols** tab.
+- `GET /metrics` adds a `discovery` block: live symbols, per-state counts and the registered,
+  heartbeat, retired, rejected, stale and parse-error totals. The per-symbol entry carries
+  `discovered`, `state` and `registration_id`. The JSON-to-Prometheus bridge exposes the block; the
+  named series above are the target contract for a native exporter.
 - Logs include `symbol`, `registration_id`, `generation`, `cell` and the reject reason; never log
   the full document at info level.
 
@@ -390,17 +473,23 @@ The history writer is the part that needs the most care because the current star
 
 ## 10. Rollout and compatibility
 
-1. **Phase D0 — model and probe.** Add the document, validation, NATS publisher (supervisor) and
-   service-side probe/status; expose `/discovery/status`. No dynamic feeds yet. Static behavior is
-   unchanged when discovery is off.
-2. **Phase D1 — dynamic live symbols.** Mutable symbol map, runtime creation, NATS/Aeron source,
-   WS catalogue, `/info`/`/ready`/metrics. A discovered symbol serves depth/trades/BBO.
-3. **Phase D2 — dynamic history.** `HistoryControl::AddSymbol/RemoveSymbol`, child-table creation,
-   per-symbol Lease, history catalogue and retired-symbol reads.
-4. **Phase D3 — supervisor gate.** Register → ready → enable target; retire/drain; options
-   integration. Add the Kubernetes CR adapter if needed.
-5. **Phase D4 — durability/HA.** JetStream KV registry (after multi-node NATS), persisted state,
-   multi-replica ready quorum and soak.
+1. **Phase D0 — model and probe (implemented, 2026-12-09).** Document, validation, NATS
+   announce/probe/status, the watched file and Kubernetes `MarketDataRegistration` CRs, and
+   `/discovery/status`. Static behavior is unchanged when discovery is off.
+2. **Phase D1 — dynamic live symbols (implemented, 2026-12-09).** Mutable symbol map, runtime
+   creation, NATS/Aeron source, WS catalogue, `/info`/`/ready`/`/metrics`. A discovered symbol
+   serves depth/trades/BBO. Dynamic history (D2) extends the writer below.
+3. **Phase D2 — dynamic history (implemented, 2026-12-09).** `HistoryControl::AddSymbol/RemoveSymbol`,
+   child-table creation, per-symbol Lease add/release, the history catalogue and retired-symbol
+   reads (`/klines`/`/bars` resolve discovered and retired symbols).
+4. **Phase D3 — supervisor gate (implemented, 2026-12-09).** `market-data-register` writes the CR
+   (or reports it) and polls every configured market-data instance until `ready`/`history_ready`,
+   then the caller enables the ledger/BFF target; `--retire` deletes and waits for retirement. The
+   manager console exposes the same live view at
+   `GET /api/v1/market-data-services/{name}/symbols`. Wiring it into the options family supervisor
+   is part of `#51`.
+5. **Phase D4 — durability/HA (open).** JetStream KV registry (after multi-node NATS), persisted
+   state, multi-replica ready quorum and soak.
 
 Compatibility rules:
 
@@ -419,16 +508,16 @@ Compatibility rules:
 
 | Gate | Evidence |
 |---|---|
-| Static compatibility | Discovery off: existing `cargo test`, demo scripts and `/info` output unchanged |
-| Live add | Start with discovery only; register a new engine; within TTL `/info` lists it and `@depth`/`@trade`/`@bookTicker`/`@kline_1s` work without restart |
-| First trade | Register → wait for `ready` → enable target → first fill appears in `@trade` and as a TDengine bar; no gap notice |
-| History | Dynamic symbol creates `bars_1s`/`bars_1m`/`bars_5m` rows; `/klines` and `/bars` return them; restart replays the spool |
-| Writer election | Two service replicas, one Lease owner, no duplicate rows; owner loss fails over |
-| Restart | Service restart rediscovers via probe/heartbeat; no duplicate symbols/rows; depth repairs from the reset snapshot |
-| Conflicts | Duplicate name/id, wire mismatch, bad prefix and stale generation are quarantined with reasons; no partial runtime |
-| Retire | Live streams stop, history remains queryable, engine drains; re-register works |
-| Scale | Add 100–1,000 symbols dynamically; bounded memory/tasks; no restart; metrics show the live set |
-| Failure | NATS disconnect, slow consumer, engine restart and data-dir reset follow §9 |
+| Static compatibility | Discovery off: existing `cargo test`; discovery on with static symbols: `tests/discovery.rs::discovered_and_static_symbols_coexist_in_info_and_metrics` |
+| Live add | `tests/discovery.rs` file and Kubernetes tests add a symbol without a restart; `/info`, `/discovery/status`, `/ready` and `@trade` are asserted |
+| First trade | `tests/history.rs::discovery_file_adds_a_symbol_with_dynamic_history_and_retires_it` drives discovery → feed → TDengine → `/klines` |
+| History | The same test asserts `bars_1s` rows and `/klines`; dynamic adds over durable state record an open `bar_gaps` notice (`dynamic_add_over_existing_history_records_a_discovery_gap`); lease add/release/reacquire is covered by the lease module |
+| Writer election | Lease module tests cover acquire, loss, release and a replacement writer taking over; the dynamic add path uses the same flag |
+| Restart | K8s list and file-set reconciliation re-read on process restart; full dual-writer restart/soak remains a D4 follow-up |
+| Conflicts | Duplicate symbol/id, wire mismatch, bad prefix, identity/feed change and stale generation are quarantined with reasons in `tests/discovery.rs` and validation unit tests |
+| Retire | `file_discovery_adds_serves_and_retires_a_symbol` asserts live removal, retired history and re-register; dynamic history retirement is covered in `tests/history.rs` |
+| Scale | `--max-discovered-symbols` is enforced; the 100–1,000-symbol soak remains a D4 follow-up |
+| Failure | File parse failure keeps the last set; missing CRD is reported; stale/grace retirement and history-ack refresh are unit-tested |
 
 ## 12. Open decisions
 

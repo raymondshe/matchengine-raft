@@ -34,6 +34,50 @@ pub type TransferId = u128;
 pub type DecisionId = u128;
 pub type FillKey = (TargetId, u64, u32);
 
+/// JSON-safe 128-bit id. `serde_json` cannot represent the full u128 range as
+/// a number, so human-readable formats use a decimal string while postcard
+/// (the replicated wire/snapshot format) keeps the compact integer.
+fn serialize_u128<S>(value: &u128, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if serializer.is_human_readable() {
+        serializer.serialize_str(&value.to_string())
+    } else {
+        value.serialize(serializer)
+    }
+}
+
+fn deserialize_u128<'de, D>(deserializer: D) -> Result<u128, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if !deserializer.is_human_readable() {
+        return u128::deserialize(deserializer);
+    }
+    struct IdVisitor;
+    impl serde::de::Visitor<'_> for IdVisitor {
+        type Value = u128;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a decimal id string or integer")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<u128, E> {
+            value.parse().map_err(E::custom)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<u128, E> {
+            Ok(u128::from(value))
+        }
+
+        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<u128, E> {
+            Ok(value)
+        }
+    }
+    deserializer.deserialize_any(IdVisitor)
+}
+
 /// Stable numeric id for an asset code. This mirrors the spot ledger so the
 /// bridge can share ids before an explicit asset registry exists.
 pub fn asset_id(code: &str) -> u32 {
@@ -441,6 +485,34 @@ pub struct OptionMarginQuote {
     pub seq: u64,
 }
 
+/// One replicated risk-close decision. It is idempotent by `decision_id` and
+/// frozen after apply, so a worker restart or a duplicate proposal from another
+/// replica cannot move collateral twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionLiquidation {
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
+    pub decision_id: DecisionId,
+    pub user: UserId,
+    pub contract: ContractId,
+    pub position_seq: u64,
+    pub mark_epoch: u64,
+    pub mark: Fixed,
+    pub execution_price: Fixed,
+    pub bankruptcy_price: Fixed,
+    pub contracts: Fixed,
+    pub margin_released: Fixed,
+    pub cost: Fixed,
+    pub fee: Fixed,
+    pub insurance_draw: Fixed,
+    pub shortfall: Fixed,
+    pub reason: String,
+    pub evidence: String,
+    pub created_seq: u64,
+}
+
 /// Account-level margin view for one underlying. V1 sums per-position
 /// requirements; it does not net spreads or long option value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,6 +526,16 @@ pub struct OptionAccountRisk {
     pub free_margin: Fixed,
     pub health: Fixed,
     pub close_only: bool,
+    /// Account health at or below this value starts a risk-close (1.00 by
+    /// default). Zero means the plan does not allow forced liquidation.
+    #[serde(default)]
+    pub liquidation_health: Fixed,
+    /// Replicated checkpoint timestamp and policy freshness window. The risk
+    /// worker refuses to propose a close from an aged checkpoint.
+    #[serde(default)]
+    pub risk_ts_ms: u64,
+    #[serde(default)]
+    pub risk_max_age_ms: u64,
     pub risk_epoch: u64,
     pub seq: u64,
 }
@@ -550,7 +632,15 @@ pub struct TargetStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderIntent {
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
     pub id: OrderId,
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
     pub client_key: ClientKey,
     pub user: UserId,
     pub contract: ContractId,
@@ -566,6 +656,10 @@ pub struct OrderIntent {
     pub im_per_contract: Fixed,
     pub mm_per_contract: Fixed,
     pub max_initial_margin: Fixed,
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
     pub hold_id: HoldId,
     pub hold_asset: AssetId,
     /// The initial amount placed in the hold bucket; fills consume it.
@@ -597,6 +691,10 @@ impl OrderIntent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxRecord {
+    #[serde(
+        serialize_with = "serialize_u128",
+        deserialize_with = "deserialize_u128"
+    )]
     pub order_id: OrderId,
     pub kind: OutboxKind,
     pub state: OutboxState,
@@ -1022,6 +1120,22 @@ pub enum OptionCommand {
         target_initial_margin: Fixed,
         risk_epoch: u64,
     },
+    /// Force-close a short position at the supplied execution price. The
+    /// ledger validates the epoch/sequence/health, releases the position's
+    /// margin, charges the close fee, and draws the insurance pool for any
+    /// uncovered cost. Idempotent by `decision_id`; a decision is frozen once
+    /// applied. `now_ms` is the replicated freshness tick.
+    LiquidateOptionPosition {
+        decision_id: DecisionId,
+        user: UserId,
+        contract: ContractId,
+        position_seq: u64,
+        mark_epoch: u64,
+        execution_price: Fixed,
+        reason: String,
+        evidence: String,
+        now_ms: u64,
+    },
     /// Settle one bounded page of an expired contract. A zero
     /// `max_positions` means the whole book in one apply. Repeating the same
     /// epoch/price is idempotent; a different price is rejected.
@@ -1131,6 +1245,7 @@ pub enum OptionErrorCode {
     LeverageAboveCap,
     AccountCloseOnly,
     OpenOrdersRemain,
+    AccountHealthy,
 }
 
 impl OptionErrorCode {
@@ -1172,7 +1287,55 @@ impl OptionErrorCode {
             Self::LeverageAboveCap => "leverage_above_cap",
             Self::AccountCloseOnly => "account_close_only",
             Self::OpenOrdersRemain => "open_orders_remain",
+            Self::AccountHealthy => "account_healthy",
         }
+    }
+}
+
+impl std::str::FromStr for OptionErrorCode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "invalid_contract" => Self::InvalidContract,
+            "contract_exists" => Self::ContractExists,
+            "unknown_contract" => Self::UnknownContract,
+            "unknown_order" => Self::UnknownOrder,
+            "unknown_target" => Self::UnknownTarget,
+            "unknown_sequence" => Self::UnknownSequence,
+            "insufficient_collateral" => Self::InsufficientCollateral,
+            "invalid_order" => Self::InvalidOrder,
+            "duplicate_client_key" => Self::DuplicateClientKey,
+            "transfer_conflict" => Self::TransferConflict,
+            "amend_pending" => Self::AmendPending,
+            "no_pending_amend" => Self::NoPendingAmend,
+            "stale_risk" => Self::StaleRisk,
+            "risk_checkpoint_missing" => Self::RiskCheckpointMissing,
+            "invalid_risk_policy" => Self::InvalidRiskPolicy,
+            "invalid_risk_checkpoint" => Self::InvalidRiskCheckpoint,
+            "contract_not_trading" => Self::ContractNotTrading,
+            "contract_closed" => Self::ContractClosed,
+            "contract_not_expired" => Self::ContractNotExpired,
+            "expiry_already_settled" => Self::ExpiryAlreadySettled,
+            "invalid_settlement_price" => Self::InvalidSettlementPrice,
+            "target_closed" => Self::TargetClosed,
+            "decision_conflict" => Self::DecisionConflict,
+            "position_limit" => Self::PositionLimit,
+            "invalid_batch" => Self::InvalidBatch,
+            "unknown_bridge_transfer" => Self::UnknownBridgeTransfer,
+            "invalid_bridge_transfer" => Self::InvalidBridgeTransfer,
+            "invalid_bridge_transition" => Self::InvalidBridgeTransition,
+            "bridge_not_backed" => Self::BridgeNotBacked,
+            "unknown_insurance_pool" => Self::UnknownInsurancePool,
+            "margin_top_up_required" => Self::MarginTopUpRequired,
+            "unknown_position" => Self::UnknownPosition,
+            "quote_exceeded" => Self::QuoteExceeded,
+            "leverage_above_cap" => Self::LeverageAboveCap,
+            "account_close_only" => Self::AccountCloseOnly,
+            "open_orders_remain" => Self::OpenOrdersRemain,
+            "account_healthy" => Self::AccountHealthy,
+            _ => return Err(()),
+        })
     }
 }
 
@@ -1232,6 +1395,17 @@ pub enum OptionOutcome {
         user: UserId,
         contract: ContractId,
         margin: Fixed,
+    },
+    Liquidated {
+        decision_id: DecisionId,
+        user: UserId,
+        contract: ContractId,
+        contracts: Fixed,
+        execution_price: Fixed,
+        bankruptcy_price: Fixed,
+        margin_released: Fixed,
+        insurance_draw: Fixed,
+        shortfall: Fixed,
     },
     ExpirySettled {
         contract: ContractId,
@@ -1325,6 +1499,18 @@ pub struct OptionStats {
     pub accounts: u64,
     pub holds: u64,
     pub contracts: u64,
+    /// Contracts currently accepting new risk.
+    #[serde(default)]
+    pub contracts_trading: u64,
+    /// Contracts accepting reductions/cancels only.
+    #[serde(default)]
+    pub contracts_close_only: u64,
+    /// Contracts past their last trade time but not settled.
+    #[serde(default)]
+    pub contracts_expired: u64,
+    /// Contracts with a final settlement record.
+    #[serde(default)]
+    pub contracts_settled: u64,
     pub positions: u64,
     pub orders: u64,
     pub pending_outbox: u64,
@@ -1332,6 +1518,7 @@ pub struct OptionStats {
     pub insurance_pools: u64,
     pub settlements: u64,
     pub margin_decisions: u64,
+    pub liquidations: u64,
     pub bridge_pending: u64,
     pub bridge_complete: u64,
     pub bridge_failed: u64,
@@ -1409,6 +1596,15 @@ impl std::fmt::Display for OptionCommand {
                 contract,
                 ..
             } => write!(f, "adjust_option_margin({decision_id},{user},{contract})"),
+            Self::LiquidateOptionPosition {
+                decision_id,
+                user,
+                contract,
+                ..
+            } => write!(
+                f,
+                "liquidate_option_position({decision_id},{user},{contract})"
+            ),
             Self::SettleExpiryBatch {
                 contract,
                 epoch,
@@ -1555,5 +1751,52 @@ mod tests {
         assert!(json["transfer_id"].is_string());
         let decoded: BridgeTransferView = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.into_transfer().unwrap(), transfer);
+    }
+
+    #[test]
+    fn order_ids_are_strings_in_json_and_integers_on_the_wire() {
+        let id = u128::MAX;
+        let intent = OrderIntent {
+            id,
+            client_key: id - 1,
+            user: 7,
+            contract: 1,
+            side: OrderSide::Buy,
+            price: Fixed::from_units(10),
+            volume: Fixed::from_units(1),
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 5,
+            risk_epoch: 1,
+            im_per_contract: Fixed::ZERO,
+            mm_per_contract: Fixed::ZERO,
+            max_initial_margin: Fixed::ZERO,
+            hold_id: id - 2,
+            hold_asset: 2,
+            hold_amount: Fixed::from_units(1_000),
+            state: OrderState::Open,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: Some(1),
+            engine_sequence: Some(1),
+            engine_order: Order::new(
+                matchengine_raft::order_book::OrderSide::Buy,
+                Fixed::from_units(10),
+                Fixed::from_units(1),
+                0,
+            ),
+            created_seq: 1,
+            updated_seq: 2,
+        };
+        let json = serde_json::to_string(&intent).unwrap();
+        assert!(json.contains(&format!("\"id\":\"{id}\"")));
+        assert!(json.contains(&format!("\"client_key\":\"{}\"", id - 1)));
+        let decoded: OrderIntent = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, intent);
+
+        let bytes = postcard::to_allocvec(&intent).unwrap();
+        let decoded: OrderIntent = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, intent);
     }
 }

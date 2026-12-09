@@ -21,7 +21,7 @@ every perp binary drains on SIGTERM. Router/ingestor scale (#46p) is landed; the
 user-range routing and D19 portfolio-margin exploration. The #43 ledger scale/storage design is
 shared with the spot ledger (same store/cell/migration contract; separate Raft group, wire/snapshot
 version and release train) and its implementation is deferred:
-[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). **Options are the next product build
+[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). **Options are the top product build
 priority** across the platform (see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
 
@@ -645,8 +645,9 @@ indexes keep those reads O(rows), not O(cell).
 
 ## 🧭 Next slices (priority order)
 
-The next product build priority is **options** ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); the
-perp-specific slices below continue alongside it.
+The options V1 surface is complete
+([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md)); the perp-specific slices below continue
+alongside it.
 
 1. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
    portfolio-margin gap (D19) and compliance. The leader-aware client, three-voter leader-kill drill,

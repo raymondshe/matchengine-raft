@@ -32,6 +32,7 @@ RUN apt-get update \
         --shell /usr/sbin/nologin marketdata
 
 COPY --from=builder /src/market_data_system/target/release/matchengine-marketdata /usr/local/bin/matchengine-marketdata
+COPY --from=builder /src/market_data_system/target/release/market-data-register /usr/local/bin/market-data-register
 
 ENV HOME=/tmp
 USER 10001:10001

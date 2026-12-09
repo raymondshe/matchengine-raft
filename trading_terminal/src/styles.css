@@ -1193,3 +1193,588 @@ body {
   from { opacity: 0; }
   to { opacity: 1; }
 }
+
+/* ---------- options: chain-first page ---------- */
+
+.badge.options { color: #7dc4ff; background: rgba(61, 150, 255, 0.14); }
+
+.options-page {
+  flex: 1;
+  min-height: 0;
+  min-width: 1180px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+}
+
+.options-warning { margin: 0; }
+
+.options-header {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px;
+}
+
+.options-underlying {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.options-underlying-main { display: flex; align-items: baseline; gap: 8px; }
+.options-underlying-pair { font: 700 15px/1.2 var(--sans); letter-spacing: -0.01em; }
+.options-underlying-price { font-size: 18px; font-weight: 700; color: var(--text); }
+.options-underlying-meta { display: flex; gap: 16px; color: var(--muted); font-size: 10.5px; }
+.options-underlying-meta strong { color: var(--text); font-weight: 600; margin-left: 3px; }
+.options-underlying-select {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font: 600 11px/1.2 var(--mono);
+}
+.options-mark-chip { margin-left: auto; }
+
+.options-expiry-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  border-top: 1px solid rgba(43, 49, 57, 0.6);
+  padding-top: 7px;
+  flex-wrap: wrap;
+}
+.options-expiry-tabs { display: flex; gap: 4px; align-items: center; overflow-x: auto; }
+.options-expiry-tabs button {
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 9px;
+  font: 600 10.5px/1.2 var(--mono);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.options-expiry-tabs button:hover { color: var(--text); background: var(--panel-2); }
+.options-expiry-tabs button.active {
+  color: var(--accent);
+  background: rgba(240, 185, 11, 0.1);
+  border-color: rgba(240, 185, 11, 0.3);
+}
+.options-filters { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.options-filters label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.options-filters select,
+.options-filters input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  padding: 3px 5px;
+  font: 600 10.5px/1.2 var(--mono);
+  width: 78px;
+}
+.options-filters select { width: auto; }
+
+.options-main {
+  flex: 1 1 auto;
+  min-height: 240px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 356px;
+  gap: 6px;
+}
+
+.options-chain-panel { min-width: 0; min-height: 0; }
+.options-chain-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.options-chain-head h2 {
+  margin: 0;
+  display: inline;
+  font: 600 11px/1 var(--sans);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  margin-right: 8px;
+}
+.options-chain-legend { margin-left: auto; display: flex; gap: 14px; font-size: 10px; }
+.options-hidden-selected {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: rgba(240, 185, 11, 0.08);
+  color: var(--warn);
+  font-size: 10.5px;
+  flex: none;
+}
+.options-hidden-selected button {
+  background: transparent;
+  border: 1px solid rgba(240, 185, 11, 0.4);
+  border-radius: 4px;
+  color: var(--warn);
+  font: 600 10px/1.2 var(--sans);
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.options-chain-scroll { flex: 1; min-height: 0; overflow: auto; }
+.options-chain {
+  width: 100%;
+  min-width: 860px;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 11px;
+  table-layout: fixed;
+}
+.options-chain col.oc-oi { width: 56px; }
+.options-chain col.oc-delta { width: 44px; }
+.options-chain col.oc-premium { width: 72px; }
+.options-chain col.oc-mark { width: 82px; }
+.options-chain col.oc-pos { width: 50px; }
+.options-chain col.oc-strike { width: 88px; }
+.options-chain th,
+.options-chain td {
+  padding: 3px 6px;
+  border-bottom: 1px solid rgba(43, 49, 57, 0.42);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.options-chain thead th {
+  position: sticky;
+  z-index: 3;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.options-chain thead tr:first-child th { top: 0; height: 20px; }
+.options-chain thead tr:last-child th { top: 20px; border-bottom: 1px solid var(--border); }
+.options-side-head .calls { text-align: right; color: var(--buy); letter-spacing: 0.12em; }
+.options-side-head .puts { text-align: left; color: var(--sell); letter-spacing: 0.12em; }
+.options-side-head .strike-head {
+  text-align: center;
+  color: var(--accent);
+  font-family: var(--mono);
+}
+.options-chain th.strike-col { text-align: center; }
+.options-chain td.strike-cell {
+  text-align: center;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(240, 185, 11, 0.03);
+  cursor: pointer;
+}
+.options-chain td.strike-cell span:first-child { font-size: 11.5px; }
+.atm-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(240, 185, 11, 0.16);
+  color: var(--accent);
+  font: 700 8px/1.5 var(--mono);
+  letter-spacing: 0.06em;
+  vertical-align: 1px;
+}
+.options-chain td { height: 29px; }
+.options-chain tr.atm td { background: rgba(240, 185, 11, 0.045); }
+.options-chain tr.atm td.strike-cell { box-shadow: inset 0 1px 0 rgba(240, 185, 11, 0.38), inset 0 -1px 0 rgba(240, 185, 11, 0.38); }
+.options-chain tr.selected td { background: rgba(61, 150, 255, 0.09); }
+.options-chain tr:hover td { background: rgba(43, 49, 57, 0.5); }
+.options-chain tr:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.options-chain td.mark-col { background: rgba(43, 49, 57, 0.35); }
+.options-chain td.premium-cell { cursor: default; line-height: 1.15; vertical-align: middle; }
+.options-chain td.premium-cell.clickable { cursor: pointer; }
+.options-chain td.premium-cell.clickable:hover { filter: brightness(1.25); }
+.options-chain td.premium-cell .premium { display: block; font: 600 11px/1.15 var(--mono); }
+.options-chain td.premium-cell .iv { display: block; font: 9px/1.15 var(--mono); color: var(--muted); }
+.options-chain td.premium-cell.buy .premium { color: var(--buy); }
+.options-chain td.premium-cell.sell .premium { color: var(--sell); }
+.options-chain td.pos-cell { color: var(--accent); font-size: 10px; }
+.options-chain td.oi-cell span { display: block; line-height: 1.1; }
+.options-chain td.oi-cell .oi-volume { color: var(--muted); font-size: 8.5px; }
+.options-chain-note { padding: 4px 12px 6px; border-top: 1px solid rgba(43, 49, 57, 0.4); }
+
+.options-ticket {
+  min-height: 0;
+  overflow: auto;
+}
+.option-contract-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.option-contract-head > div { flex: 1; min-width: 0; }
+.option-contract-title { display: flex; align-items: center; gap: 7px; }
+.option-contract-title strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.option-mark-strip {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(30, 35, 41, 0.45);
+}
+.option-mark-strip > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.option-mark-strip strong { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.option-stale {
+  margin: 6px 12px 0;
+  padding: 5px 7px;
+  border-radius: 4px;
+  background: rgba(240, 185, 11, 0.12);
+  color: var(--warn);
+  font-size: 10px;
+}
+.option-ticket-form { padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 7px; }
+.options-quick-prices { display: flex; gap: 5px; }
+.options-quick-prices button,
+.options-order-options .check {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 4px;
+  padding: 2px 7px;
+  font: 600 10px/1.4 var(--mono);
+  cursor: pointer;
+}
+.options-quick-prices button:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+.options-quick-prices button:disabled { opacity: 0.4; cursor: default; }
+.option-account-strip {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px 10px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+}
+.option-account-strip > div { display: flex; flex-direction: column; gap: 1px; }
+.option-account-strip strong { font-size: 10.5px; }
+.options-order-options {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.options-order-options .line-field { flex: 1; min-width: 100px; }
+.options-order-options .check {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  white-space: nowrap;
+}
+.option-quote {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.option-quote > div { display: flex; flex-direction: column; gap: 1px; }
+.option-quote strong { font-size: 10.5px; }
+.option-quote-placeholder {
+  padding: 7px 8px;
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.option-quote-placeholder.bad { color: var(--sell); border-color: rgba(246, 70, 93, 0.35); }
+.option-submit-reason { text-align: center; }
+.option-ticket-foot { padding: 6px 12px 9px; border-top: 1px solid var(--border); }
+.option-payoff {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  background: rgba(30, 35, 41, 0.45);
+}
+.option-payoff-head { display: flex; align-items: center; justify-content: space-between; }
+.option-payoff svg { width: 100%; height: 92px; display: block; margin-top: 3px; overflow: visible; }
+.payoff-zero { stroke: rgba(132, 142, 156, 0.35); stroke-width: 0.7; }
+.payoff-strike { stroke: rgba(240, 185, 11, 0.4); stroke-width: 0.8; stroke-dasharray: 3 3; }
+.payoff-line { fill: none; stroke-width: 1.7; }
+.payoff-line.buy { stroke: var(--buy); }
+.payoff-line.sell { stroke: var(--sell); }
+.payoff-label { fill: var(--muted); font: 7px var(--mono); text-anchor: middle; }
+.option-payoff-stats { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid rgba(43, 49, 57, 0.5); padding-top: 4px; }
+.option-payoff-stats > div { display: flex; flex-direction: column; gap: 1px; }
+.option-payoff-stats strong { font-size: 10px; }
+
+.options-bottom {
+  flex: 0 0 218px;
+  min-height: 150px;
+}
+.options-bottom-head { flex: none; }
+.options-bottom-body { flex: 1; min-height: 0; overflow: auto; }
+.options-bottom .data-table { table-layout: auto; }
+.options-bottom .data-table th,
+.options-bottom .data-table td { font-size: 10.5px; }
+.options-table .clickable-row { cursor: pointer; }
+.options-table .clickable-row:hover td { background: rgba(43, 49, 57, 0.45); }
+.options-table .badge + .badge { margin-left: 4px; }
+.options-foot {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 4px;
+  flex: none;
+}
+.options-empty { margin: 24px; padding: 24px; }
+.options-empty h2 { margin: 0 0 8px; font-size: 15px; }
+
+@media (max-width: 1320px) {
+  .options-page { min-width: 1080px; }
+  .options-main { grid-template-columns: minmax(0, 1fr) 330px; }
+}
+
+@media (max-width: 1100px) {
+  .options-page { min-width: 960px; }
+  .options-main { grid-template-columns: minmax(0, 1fr) 300px; }
+  .options-underlying-meta { gap: 10px; }
+}
+
+/* Narrow desktop: the chain takes the full width and the ticket moves below
+   it. This is the drawer's fallback in the fixed-height terminal; the page
+   itself scrolls instead of clipping the ticket. */
+@media (max-width: 1200px) {
+  .options-page { min-width: 0; overflow-y: auto; }
+  .options-main {
+    flex: none;
+    height: auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .options-chain-panel { flex: none; height: auto; }
+  .options-chain-scroll { max-height: 420px; }
+  .options-ticket { flex: none; overflow: visible; }
+  .options-bottom { flex: none; min-height: 220px; }
+  .options-bottom-head { overflow-x: auto; }
+  .options-chain { min-width: 860px; }
+}
+.strike-expiry {
+  display: block;
+  margin-top: -1px;
+  color: var(--muted);
+  font: 8px/1.1 var(--mono);
+}
+
+/* ---------- options workspace: chain / chart tabs, virtualized chain ---------- */
+
+.options-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+.options-workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px;
+  flex: none;
+}
+.options-workspace-tabs button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--muted);
+  padding: 3px 10px;
+  font: 600 10.5px/1.2 var(--mono);
+  cursor: pointer;
+}
+.options-workspace-tabs button:hover { color: var(--text); background: var(--panel-2); }
+.options-workspace-tabs button.active {
+  color: var(--accent);
+  border-color: rgba(240, 185, 11, 0.3);
+  background: rgba(240, 185, 11, 0.08);
+}
+.options-workspace-meta { margin-left: auto; }
+.options-workspace-body { flex: 1; min-height: 0; display: flex; }
+.options-workspace-body > .options-chain-panel { flex: 1; }
+.options-chain-scroll { overscroll-behavior: contain; }
+.options-spacer td { background: transparent; }
+.options-atm-jump {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font: 600 9.5px/1.2 var(--mono);
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.options-atm-jump:hover { color: var(--accent); border-color: rgba(240, 185, 11, 0.35); }
+
+.options-chart-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 6px;
+}
+.options-chart-panel { min-height: 0; display: flex; flex-direction: column; }
+.options-chart-head { flex: none; }
+.options-chart-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.options-chart-title { padding: 0 12px 4px; }
+.options-chart-wrap { flex: 1; min-height: 260px; }
+.options-book-col { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.options-book-col .book-panel { flex: 11; min-height: 0; }
+.options-book-col .trades-panel { flex: 9; min-height: 0; }
+
+.option-account-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.option-account-actions .ghost {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font: 600 9.5px/1.3 var(--mono);
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.option-account-actions .ghost:hover { color: var(--text); border-color: var(--muted); }
+
+.option-margin-panel {
+  border: 1px solid rgba(240, 185, 11, 0.25);
+  border-radius: 5px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(240, 185, 11, 0.035);
+}
+.option-margin-head { display: flex; align-items: center; justify-content: space-between; }
+.option-margin-head strong { font-size: 10.5px; }
+.option-margin-head .ghost {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+}
+.option-margin-meta { display: flex; justify-content: space-between; gap: 8px; }
+.option-margin-result { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.option-margin-leverage {
+  border-top: 1px solid rgba(43, 49, 57, 0.6);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.options-quick-prices button.active {
+  color: var(--accent);
+  border-color: rgba(240, 185, 11, 0.4);
+  background: rgba(240, 185, 11, 0.08);
+}
+.options-row-actions { display: flex; gap: 4px; justify-content: flex-end; }
+.options-row-actions button { white-space: nowrap; }
+.options-sheet-close { display: none; }
+.options-sheet-trigger,
+.options-sheet-backdrop { display: none; }
+
+@media (max-width: 980px) {
+  .options-chart-view { grid-template-columns: minmax(0, 1fr) 280px; }
+}
+
+/* Phone layout: a floating ticket bottom sheet over a one-column workspace. */
+@media (max-width: 767px) {
+  .options-page {
+    min-width: 0;
+    padding: 4px;
+    padding-bottom: 68px;
+  }
+  .options-workspace-tabs { overflow-x: auto; }
+  .options-workspace-meta { display: none; }
+  .options-chart-view { display: flex; flex-direction: column; }
+  .options-chart-panel { min-height: 300px; }
+  .options-book-col { min-height: 440px; }
+  .options-ticket {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    max-height: 88vh;
+    overflow: auto;
+    border-radius: 12px 12px 0 0;
+    box-shadow: 0 -16px 40px rgba(0, 0, 0, 0.55);
+    transform: translateY(105%);
+    transition: transform 160ms ease;
+    pointer-events: none;
+  }
+  .options-ticket.sheet-open {
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+  .options-sheet-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .options-sheet-close.visible { display: inline-flex; }
+  .options-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(0, 0, 0, 0.55);
+  }
+  .options-sheet-trigger {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 54;
+    min-width: 92px;
+    padding: 10px 16px;
+    border-radius: 999px;
+    border: 1px solid rgba(240, 185, 11, 0.45);
+    background: var(--accent);
+    color: #111;
+    font: 700 12px/1 var(--sans);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+  }
+  .options-bottom { min-height: 200px; }
+  .options-bottom-head { overflow-x: auto; }
+  .options-foot { flex-direction: column; gap: 2px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .options-ticket { transition: none; }
+}

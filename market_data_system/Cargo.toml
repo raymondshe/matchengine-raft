@@ -19,7 +19,7 @@ matchengine-raft = { path = "../match_engine" }
 rusteron-client = { version = "=0.2.13", default-features = false, features = ["static"], optional = true }
 rusteron-media-driver = { version = "=0.2.13", default-features = false, features = ["static"], optional = true }
 # Reused from the engine's dependency graph: SQL-only TDengine REST transport.
-reqwest = { version = "0.13.5", features = ["json"] }
+reqwest = { version = "0.13.5", features = ["json", "query"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 tokio-stream = "0.1.19"
@@ -54,6 +54,10 @@ tokio-tungstenite = "0.30.0"
 name = "aeron_driver"
 path = "src/bin/aeron_driver.rs"
 required-features = ["aeron"]
+
+[[bin]]
+name = "market-data-register"
+path = "src/bin/market-data-register.rs"
 
 [[bench]]
 name = "ws_fanout"

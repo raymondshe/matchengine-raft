@@ -33,18 +33,19 @@ use crate::crd::{self, CrdKind, DEFAULT_NAMESPACE, ObjectKey};
 use crate::metrics::Metrics;
 use crate::model::{
     CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus,
-    MarketDataService, MarketDataSymbolStatus, OrderSystemShardStatus, OrderSystemStatus,
-    PackingMode, PerpLedgerServiceStatus, Phase, Release, ReleaseBlock, RouteState, RouteStatus,
-    ShardClass, ShardNodeStatus, ShardRolloutStatus, ShardStatus, ShardSymbolStatus,
-    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingSymbolStatus,
-    TradingTerminal, TradingTerminalStatus, desired_config_hash, dns_label,
+    MarketDataService, MarketDataSymbolStatus, OptionLedgerServiceStatus, OptionListingStatus,
+    OrderSystemShardStatus, OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase,
+    PhaseStatus, Release, ReleaseBlock, RouteState, RouteStatus, ShardClass, ShardNodeStatus,
+    ShardRolloutStatus, ShardStatus, ShardSymbolStatus, SymbolDeployment, SymbolRoute, SymbolShard,
+    TradingSymbol, TradingSymbolStatus, TradingTerminal, TradingTerminalStatus,
+    desired_config_hash, dns_label, option_expiry_phase,
 };
 use crate::reconcile::MarketDataObservation;
 use crate::render::{
-    LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, ORDER_SYSTEM_LABEL,
-    PERP_LEDGER_SERVICE_LABEL, Profile, RenderOptions, TRADING_TERMINAL_LABEL,
-    render_ledger_service, render_market_data_service, render_order_system,
-    render_perp_ledger_service, render_shard, render_trading_terminal,
+    LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, OPTION_LEDGER_SERVICE_LABEL,
+    ORDER_SYSTEM_LABEL, PERP_LEDGER_SERVICE_LABEL, Profile, RenderOptions, TRADING_TERMINAL_LABEL,
+    render_ledger_service, render_market_data_service, render_option_ledger_service,
+    render_order_system, render_perp_ledger_service, render_shard, render_trading_terminal,
 };
 use crate::store::Catalog;
 use crate::validate::{parse_cpu_millis, parse_memory_bytes, per_pod_totals};
@@ -138,6 +139,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     order_systems = stats.order_systems,
                     ledger_services = stats.ledger_services,
                     perp_ledger_services = stats.perp_ledger_services,
+                    option_ledger_services = stats.option_ledger_services,
                     trading_terminals = stats.trading_terminals,
                     trading_terminal_statuses = stats.trading_terminal_statuses,
                     desired_objects = stats.desired_objects,
@@ -372,10 +374,11 @@ pub enum WorkloadKind {
     HorizontalPodAutoscaler,
     Ingress,
     PersistentVolumeClaim,
+    MarketDataRegistration,
 }
 
 impl WorkloadKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::ConfigMap,
         Self::ServiceAccount,
         Self::Role,
@@ -388,6 +391,7 @@ impl WorkloadKind {
         Self::HorizontalPodAutoscaler,
         Self::Ingress,
         Self::PersistentVolumeClaim,
+        Self::MarketDataRegistration,
     ];
 
     fn from_kind(kind: &str) -> Option<Self> {
@@ -404,6 +408,7 @@ impl WorkloadKind {
             "HorizontalPodAutoscaler" => Some(Self::HorizontalPodAutoscaler),
             "Ingress" => Some(Self::Ingress),
             "PersistentVolumeClaim" => Some(Self::PersistentVolumeClaim),
+            "MarketDataRegistration" => Some(Self::MarketDataRegistration),
             _ => None,
         }
     }
@@ -444,6 +449,12 @@ impl WorkloadKind {
             Self::PersistentVolumeClaim => {
                 ("", "v1", "PersistentVolumeClaim", "persistentvolumeclaims")
             }
+            Self::MarketDataRegistration => (
+                "matching.io",
+                "v1",
+                "MarketDataRegistration",
+                "marketdataregistrations",
+            ),
         };
         ApiResource {
             group: group.to_string(),
@@ -494,6 +505,7 @@ struct ReconcileStats {
     order_systems: usize,
     ledger_services: usize,
     perp_ledger_services: usize,
+    option_ledger_services: usize,
     trading_terminals: usize,
     trading_terminal_statuses: usize,
     desired_objects: usize,
@@ -506,6 +518,7 @@ struct ReconcileStats {
     rollouts: usize,
     ledger_rollouts: usize,
     perp_ledger_rollouts: usize,
+    option_ledger_rollouts: usize,
     capacity_blocks: usize,
     retention_marks: usize,
     retention_deletes: usize,
@@ -589,6 +602,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         order_systems: view.catalog.order_systems.len(),
         ledger_services: view.catalog.ledger_services.len(),
         perp_ledger_services: view.catalog.perp_ledger_services.len(),
+        option_ledger_services: view.catalog.option_ledger_services.len(),
         trading_terminals: view.catalog.trading_terminals.len(),
         ..ReconcileStats::default()
     };
@@ -598,6 +612,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let mut failed_order_systems = BTreeSet::new();
     let mut failed_ledger_services = BTreeSet::new();
     let mut failed_perp_ledger_services = BTreeSet::new();
+    let mut failed_option_ledger_services = BTreeSet::new();
     let mut failed_trading_terminals = BTreeSet::new();
 
     for shard in view.catalog.shards.values() {
@@ -686,6 +701,24 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             }
         }
     }
+    for service in view.catalog.option_ledger_services.values() {
+        match render_option_ledger_service(&view.catalog, &service.name, None) {
+            Ok(objects) => {
+                for object in objects.into_iter().filter(|object| !object.is_null()) {
+                    let key = workload_key(&object)?;
+                    desired.insert(key, object);
+                }
+            }
+            Err(error) => {
+                warn!(
+                    service = %service.name,
+                    error = %format!("{error:?}"),
+                    "cannot render option ledger service; skipping apply/prune"
+                );
+                failed_option_ledger_services.insert(service.name.clone());
+            }
+        }
+    }
     for terminal in view.catalog.trading_terminals.values() {
         match render_trading_terminal(&view.catalog, &terminal.name, "") {
             Ok(objects) => {
@@ -728,6 +761,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_order_systems,
             &failed_ledger_services,
             &failed_perp_ledger_services,
+            &failed_option_ledger_services,
             &failed_trading_terminals,
             options.namespace.as_deref(),
         )
@@ -748,6 +782,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     let order_system_statuses = observe_order_systems(client, &view.catalog).await;
     let ledger_observations = observe_ledger_services(client, &view.catalog).await;
     let perp_ledger_observations = observe_perp_ledger_services(client, &view.catalog).await;
+    let option_ledger_observations = observe_option_ledger_services(client, &view.catalog).await;
     let trading_terminal_statuses = observe_trading_terminals(client, &view.catalog).await;
     stats.trading_terminal_statuses = trading_terminal_statuses.len();
     if !options.dry_run {
@@ -769,6 +804,8 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         stats.ledger_rollouts =
             rollout_ledger_services(client, &view.catalog, &ledger_observations).await?;
         stats.perp_ledger_rollouts = rollout_perp_ledger_services(client, &view.catalog).await?;
+        stats.option_ledger_rollouts =
+            rollout_option_ledger_services(client, &view.catalog).await?;
         stats.status_writes = write_statuses(
             client,
             &view,
@@ -805,6 +842,14 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             &failed_perp_ledger_services,
         )
         .await?;
+        stats.status_writes += write_option_ledger_service_statuses(
+            client,
+            &view,
+            &option_ledger_observations,
+            &failed_option_ledger_services,
+        )
+        .await?;
+        stats.status_writes += write_option_reference_statuses(client, &view).await?;
         stats.status_writes += write_trading_terminal_statuses(
             client,
             &view,
@@ -882,6 +927,7 @@ async fn prune_objects(
     failed_order_systems: &BTreeSet<String>,
     failed_ledger_services: &BTreeSet<String>,
     failed_perp_ledger_services: &BTreeSet<String>,
+    failed_option_ledger_services: &BTreeSet<String>,
     failed_trading_terminals: &BTreeSet<String>,
     namespace: Option<&str>,
 ) -> Result<usize> {
@@ -976,6 +1022,15 @@ async fn prune_objects(
                 .as_ref()
                 .and_then(|labels| labels.get(PERP_LEDGER_SERVICE_LABEL))
                 .is_some_and(|service| failed_perp_ledger_services.contains(service))
+            {
+                continue;
+            }
+            if object
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(OPTION_LEDGER_SERVICE_LABEL))
+                .is_some_and(|service| failed_option_ledger_services.contains(service))
             {
                 continue;
             }
@@ -1293,8 +1348,18 @@ async fn observe_market_data(
         let mut not_ready = Vec::new();
         let mut symbols = Vec::new();
         // A stopped symbol has left the feed; probing it would keep the service
-        // Degraded forever because it never receives frames.
-        for name in catalog.market_data_symbols(service) {
+        // Degraded forever because it never receives frames. A discovery-only
+        // service has no static symbols, so use the live `/ready` map.
+        let mut symbol_names = catalog.market_data_symbols(service);
+        if symbol_names.is_empty() && service.spec.discovery.k8s {
+            symbol_names = ready
+                .as_ref()
+                .and_then(|value| value.get("symbols"))
+                .and_then(Value::as_object)
+                .map(|symbols| symbols.keys().cloned().collect())
+                .unwrap_or_default();
+        }
+        for name in symbol_names {
             let ready_symbol = ready
                 .as_ref()
                 .and_then(|value| value.get("symbols"))
@@ -3771,7 +3836,7 @@ fn market_data_status(
     use crate::model::MarketDataServiceStatus;
 
     let active = catalog.market_data_symbols(service);
-    if active.is_empty() {
+    if active.is_empty() && !service.spec.discovery.k8s {
         return MarketDataServiceStatus {
             phase: Phase::Disabled,
             conditions: vec![Condition::false_("FeedReady", "NoActiveSymbols")],
@@ -4259,6 +4324,474 @@ async fn write_perp_ledger_service_statuses(
             CrdKind::PerpLedgerService,
             &service.namespace,
             &service.name,
+            &status,
+        )
+        .await?;
+    }
+    Ok(writes)
+}
+
+async fn rollout_option_ledger_services(client: &Client, catalog: &Catalog) -> Result<usize> {
+    let mut actions = 0;
+    for service in catalog.option_ledger_services.values() {
+        if service.spec.paused {
+            continue;
+        }
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let stateful_set = match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => stateful_set,
+            Err(kube::Error::Api(error)) if error.code == 404 => continue,
+            Err(error) => return Err(error).context("get option ledger StatefulSet for rollout"),
+        };
+        let update_revision = stateful_set
+            .status
+            .as_ref()
+            .and_then(|status| status.update_revision.clone());
+        let Some(update_revision) = update_revision else {
+            continue;
+        };
+        let pods = Api::<Pod>::namespaced(client.clone(), namespace)
+            .list(&ListParams::default().labels(&format!(
+                "app.kubernetes.io/name=match-options-ledger,app.kubernetes.io/instance={}",
+                service.name
+            )))
+            .await
+            .context("list option ledger pods for rollout")?;
+        // Option ledger workers share the service labels. A one-voter rollout
+        // must only inspect pods owned by the StatefulSet, or it will delete a
+        // healthy bridge/dispatcher pod as if it were a stale voter.
+        let voter_pods: Vec<Pod> = pods
+            .items
+            .into_iter()
+            .filter(|pod| {
+                pod.metadata
+                    .owner_references
+                    .as_ref()
+                    .is_some_and(|references| {
+                        references.iter().any(|reference| {
+                            reference.kind == "StatefulSet" && reference.name == name
+                        })
+                    })
+            })
+            .collect();
+        let ready = voter_pods.iter().filter(|pod| pod_ready(pod)).count();
+        if ready < service.spec.replicas as usize {
+            continue;
+        }
+        let stale = voter_pods.iter().find(|pod| {
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("controller-revision-hash"))
+                != Some(&update_revision)
+        });
+        let Some(pod) = stale else { continue };
+        let Some(pod_name) = pod.metadata.name.clone() else {
+            continue;
+        };
+        Api::<Pod>::namespaced(client.clone(), namespace)
+            .delete(&pod_name, &DeleteParams::default())
+            .await
+            .with_context(|| format!("delete option voter {namespace}/{pod_name} for rollout"))?;
+        info!(namespace, name = %pod_name, "deleted stale option voter for one-at-a-time rollout");
+        actions += 1;
+    }
+    Ok(actions)
+}
+
+#[derive(Debug, Clone, Default)]
+struct OptionLedgerObservation {
+    replicas: u16,
+    ready_replicas: u16,
+    registered_contracts: u16,
+    discovery_ready: bool,
+    discovery_message: String,
+    error: Option<String>,
+}
+
+async fn observe_option_ledger_services(
+    client: &Client,
+    catalog: &Catalog,
+) -> BTreeMap<String, OptionLedgerObservation> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut observations = BTreeMap::new();
+    for service in catalog.option_ledger_services.values() {
+        let namespace = namespace_or_default(&service.namespace);
+        let name = dns_label(&service.name);
+        let mut observation = OptionLedgerObservation::default();
+        match Api::<StatefulSet>::namespaced(client.clone(), namespace)
+            .get(&name)
+            .await
+        {
+            Ok(stateful_set) => {
+                let status = stateful_set.status.clone().unwrap_or_default();
+                observation.replicas = status.replicas.max(0) as u16;
+                observation.ready_replicas = status.ready_replicas.unwrap_or(0).max(0) as u16;
+            }
+            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(error) => observation.error = Some(format!("{name}: {error}")),
+        }
+        let api = Api::<DynamicObject>::namespaced_with(
+            client.clone(),
+            namespace,
+            &WorkloadKind::MarketDataRegistration.api_resource(),
+        );
+        let selector = format!("{OPTION_LEDGER_SERVICE_LABEL}={}", service.name);
+        let registrations = match api.list(&ListParams::default().labels(&selector)).await {
+            Ok(list) => list.items.len() as u16,
+            Err(error) => {
+                observation.discovery_message =
+                    format!("cannot list MarketDataRegistration objects: {error}");
+                0
+            }
+        };
+        observation.registered_contracts = registrations;
+        let expected = service.spec.contracts.len() as u16;
+        let mut services = 0usize;
+        let mut ready = 0usize;
+        let mut messages = Vec::new();
+        for binding in &service.spec.contracts {
+            let Some(series) = catalog.option_series.get(&binding.series) else {
+                messages.push(format!("series {} missing", binding.series));
+                continue;
+            };
+            let symbol = series.spec.symbol.as_str();
+            let market_data = catalog
+                .market_data_services
+                .values()
+                .filter(|candidate| {
+                    !candidate.spec.paused
+                        && candidate.spec.cell == service.spec.cell
+                        && (catalog
+                            .market_data_symbols(candidate)
+                            .iter()
+                            .any(|name| name == symbol)
+                            || candidate.spec.discovery.k8s)
+                })
+                .min_by_key(|candidate| {
+                    (
+                        catalog.market_data_symbols(candidate).len(),
+                        candidate.name.as_str(),
+                    )
+                });
+            let Some(market_data) = market_data else {
+                messages.push(format!("{symbol}: no market-data service"));
+                continue;
+            };
+            services += 1;
+            let md_namespace = if market_data.namespace.is_empty() {
+                namespace
+            } else {
+                market_data.namespace.as_str()
+            };
+            let url = format!(
+                "http://{}.{}.svc.cluster.local:{}/ready",
+                dns_label(&market_data.name),
+                md_namespace,
+                market_data.spec.websocket.port
+            );
+            match http.get(&url).send().await {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<Value>().await {
+                        Ok(value) => {
+                            let symbol_ready = value
+                                .get("symbols")
+                                .and_then(|symbols| symbols.get(symbol))
+                                .and_then(|entry| entry.get("ready"))
+                                .and_then(Value::as_bool)
+                                .or_else(|| value.get("ready").and_then(Value::as_bool))
+                                .unwrap_or(false);
+                            if symbol_ready {
+                                ready += 1;
+                            } else {
+                                messages.push(format!("{symbol}: market-data not ready"));
+                            }
+                        }
+                        Err(error) => {
+                            messages.push(format!("{symbol}: decode /ready: {error}"));
+                        }
+                    }
+                }
+                Ok(response) => {
+                    messages.push(format!("{symbol}: /ready returned {}", response.status()));
+                }
+                Err(error) => {
+                    messages.push(format!("{symbol}: {error}"));
+                }
+            }
+        }
+        if expected == 0 {
+            observation.discovery_ready = true;
+            observation.discovery_message = "no contracts".to_string();
+        } else if services == 0 {
+            // A cell without a market-data service keeps the static feed; do
+            // not block ledger readiness, but still require the registration
+            // objects when the renderer produced them.
+            observation.discovery_ready = registrations >= expected;
+            observation.discovery_message =
+                "no active market-data service; registration only".to_string();
+        } else {
+            observation.discovery_ready = registrations >= expected && ready == services;
+            observation.discovery_message = if messages.is_empty() {
+                format!(
+                    "{registrations}/{expected} registrations; {ready}/{services} symbols ready"
+                )
+            } else {
+                messages.join("; ")
+            };
+        }
+        observations.insert(service.name.clone(), observation);
+    }
+    observations
+}
+
+fn option_listing_statuses(
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+    now_ms: u64,
+) -> Vec<OptionListingStatus> {
+    service
+        .spec
+        .contracts
+        .iter()
+        .filter_map(|binding| {
+            let series = catalog.option_series.get(&binding.series)?;
+            let expiry = catalog.option_expiry(&series.spec.expiry)?;
+            let (phase, message) = option_expiry_phase(&expiry.spec, now_ms);
+            Some(OptionListingStatus {
+                contract: binding.contract,
+                target: binding.target,
+                series: binding.series.clone(),
+                phase,
+                expiry_ts: expiry.spec.expiry_ts,
+                message,
+            })
+        })
+        .collect()
+}
+
+fn option_ledger_service_status(
+    catalog: &Catalog,
+    service: &crate::model::OptionLedgerService,
+    observation: &OptionLedgerObservation,
+    failed: bool,
+) -> OptionLedgerServiceStatus {
+    let replicas = observation.replicas;
+    let ready = observation.ready_replicas.min(replicas);
+    let expected = service.spec.contracts.len() as u16;
+    let registered = observation.registered_contracts;
+    let discovery_registered = expected == 0 || registered >= expected;
+    let discovery_ok = expected == 0 || observation.discovery_ready;
+    let phase = if failed {
+        Phase::Failed
+    } else if service.spec.paused {
+        Phase::Disabled
+    } else if replicas == 0 {
+        Phase::Pending
+    } else if observation.error.is_some() {
+        Phase::Degraded
+    } else if ready == replicas && discovery_ok {
+        Phase::Ready
+    } else if ready > 0 || discovery_registered {
+        Phase::Progressing
+    } else {
+        Phase::Degraded
+    };
+    let available = phase == Phase::Ready;
+    let discovery_message = if expected == 0 {
+        "no contracts declared".to_string()
+    } else if !discovery_registered {
+        format!("{registered}/{expected} market-data registrations")
+    } else {
+        observation.discovery_message.clone()
+    };
+    let listings = option_listing_statuses(catalog, service, now_ms());
+    OptionLedgerServiceStatus {
+        phase,
+        conditions: vec![
+            Condition {
+                kind: "Available".to_string(),
+                status: if available { "True" } else { "False" }.to_string(),
+                reason: (!available).then(|| {
+                    if ready < replicas {
+                        "VotersNotReady".to_string()
+                    } else {
+                        "DiscoveryNotReady".to_string()
+                    }
+                }),
+                message: Some(format!("{ready}/{replicas} voters ready")),
+            },
+            Condition {
+                kind: "DiscoveryRegistered".to_string(),
+                status: if discovery_registered {
+                    "True"
+                } else {
+                    "False"
+                }
+                .to_string(),
+                reason: (!discovery_registered).then(|| "RegistrationPending".to_string()),
+                message: Some(format!("{registered}/{expected} registered")),
+            },
+            Condition {
+                kind: "DiscoveryReady".to_string(),
+                status: if discovery_ok { "True" } else { "False" }.to_string(),
+                reason: (!discovery_ok).then(|| "SymbolNotReady".to_string()),
+                message: Some(discovery_message.clone()),
+            },
+        ],
+        replicas,
+        ready_replicas: ready,
+        contracts: service.spec.contracts.len() as u32,
+        registered_contracts: registered as u32,
+        discovery_ready: discovery_ok,
+        listings,
+        message: if failed {
+            "render rejected; see operator logs for the validation error".to_string()
+        } else if let Some(error) = &observation.error {
+            error.clone()
+        } else if service.spec.paused {
+            "paused by spec".to_string()
+        } else if phase == Phase::Ready {
+            format!(
+                "{ready}/{replicas} voters ready; {registered}/{expected} registered; {} contract(s)",
+                service.spec.contracts.len()
+            )
+        } else {
+            format!(
+                "{ready}/{replicas} voters; {discovery_message}; {} contract(s)",
+                service.spec.contracts.len()
+            )
+        },
+        previous_image: service.status.previous_image.clone(),
+        previous_release: service.status.previous_release,
+    }
+}
+
+async fn write_option_ledger_service_statuses(
+    client: &Client,
+    view: &CrdView,
+    observations: &BTreeMap<String, OptionLedgerObservation>,
+    failed: &BTreeSet<String>,
+) -> Result<usize> {
+    let mut writes = 0;
+    for service in view.catalog.option_ledger_services.values() {
+        let observation = observations.get(&service.name).cloned().unwrap_or_default();
+        let status = option_ledger_service_status(
+            &view.catalog,
+            service,
+            &observation,
+            failed.contains(&service.name),
+        );
+        writes += write_status(
+            client,
+            view,
+            CrdKind::OptionLedgerService,
+            &service.namespace,
+            &service.name,
+            &status,
+        )
+        .await?;
+    }
+    Ok(writes)
+}
+
+/// Write the listing/expiry calendar statuses for the option reference-data
+/// CRDs. The ledger remains authoritative for risk; these statuses drive the
+/// manager calendar, alerts and the terminal contract header.
+async fn write_option_reference_statuses(client: &Client, view: &CrdView) -> Result<usize> {
+    let catalog = &view.catalog;
+    let now = now_ms();
+    let mut writes = 0;
+    for expiry in catalog.option_expiries.values() {
+        let (phase, message) = option_expiry_phase(&expiry.spec, now);
+        writes += write_status(
+            client,
+            view,
+            CrdKind::OptionExpiry,
+            &expiry.namespace,
+            &expiry.name,
+            &PhaseStatus { phase, message },
+        )
+        .await?;
+    }
+    for series in catalog.option_series.values() {
+        let status = match catalog.option_expiry(&series.spec.expiry) {
+            Some(expiry) => {
+                let (phase, message) = option_expiry_phase(&expiry.spec, now);
+                PhaseStatus { phase, message }
+            }
+            None => PhaseStatus {
+                phase: Phase::Pending,
+                message: format!("expiry {} is not in the catalog", series.spec.expiry),
+            },
+        };
+        writes += write_status(
+            client,
+            view,
+            CrdKind::OptionSeries,
+            &series.namespace,
+            &series.name,
+            &status,
+        )
+        .await?;
+    }
+    for underlying in catalog.option_underlyings.values() {
+        let series = catalog
+            .option_series
+            .values()
+            .filter(|series| series.spec.underlying == underlying.name)
+            .count();
+        let status = if series == 0 {
+            PhaseStatus {
+                phase: Phase::Pending,
+                message: "no series reference this underlying".to_string(),
+            }
+        } else {
+            PhaseStatus {
+                phase: Phase::Ready,
+                message: format!("{series} series"),
+            }
+        };
+        writes += write_status(
+            client,
+            view,
+            CrdKind::OptionUnderlying,
+            &underlying.namespace,
+            &underlying.name,
+            &status,
+        )
+        .await?;
+    }
+    for policy in catalog.options_risk_policies.values() {
+        let services = catalog
+            .option_ledger_services
+            .values()
+            .filter(|service| service.spec.risk_policy == policy.name)
+            .count();
+        let status = if services == 0 {
+            PhaseStatus {
+                phase: Phase::Pending,
+                message: "not referenced by an OptionLedgerService".to_string(),
+            }
+        } else {
+            PhaseStatus {
+                phase: Phase::Ready,
+                message: format!("used by {services} ledger cell(s)"),
+            }
+        };
+        writes += write_status(
+            client,
+            view,
+            CrdKind::OptionsRiskPolicy,
+            &policy.namespace,
+            &policy.name,
             &status,
         )
         .await?;
@@ -5445,6 +5978,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
+            &BTreeSet::new(),
             None,
         )
         .await
@@ -5470,6 +6004,7 @@ mod tests {
         let pruned = prune_objects(
             &client,
             &BTreeMap::new(),
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeSet::new(),
@@ -6140,6 +6675,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {
@@ -6450,6 +6986,75 @@ mod tests {
             trading_terminal_status(&tls, None, false).url,
             "https://terminal.example.com/"
         );
+    }
+
+    #[test]
+    fn option_status_reports_discovery_and_listing_phase() {
+        use crate::model::{OptionExpiry, OptionLedgerService, OptionSeries};
+        let mut catalog = demo_catalog();
+        let expiry: OptionExpiry = serde_json::from_value(json!({
+            "name": "qqq-expiry",
+            "namespace": "match-eu-1",
+            "spec": {
+                "expiryTs": 4102444800000u64,
+                "lastTradeTs": 4102358400000u64,
+                "settlementTs": 4102531200000u64,
+                "settlementPrice": "500",
+                "minSources": 1
+            }
+        }))
+        .unwrap();
+        let series: OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-series",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-expiry",
+                "symbol": "qqq-options",
+                "strike": "500",
+                "right": "call",
+                "priceTick": "0.01"
+            }
+        }))
+        .unwrap();
+        let service: OptionLedgerService = serde_json::from_value(json!({
+            "name": "options-qqq",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "spotLedger": "ledger-ha",
+                "contracts": [{"contract": 1, "target": 31, "series": "qqq-series", "engineId": 1}]
+            }
+        }))
+        .unwrap();
+        catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        catalog.option_series.insert(series.name.clone(), series);
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service.clone());
+        let observation = OptionLedgerObservation {
+            replicas: 3,
+            ready_replicas: 3,
+            registered_contracts: 1,
+            discovery_ready: true,
+            discovery_message: "1/1 registered".to_string(),
+            error: None,
+        };
+        let status = option_ledger_service_status(&catalog, &service, &observation, false);
+        assert_eq!(status.phase, Phase::Ready);
+        assert!(status.discovery_ready);
+        assert_eq!(status.registered_contracts, 1);
+        assert_eq!(status.listings.len(), 1);
+        assert_eq!(status.listings[0].phase, Phase::Trading);
+        assert_eq!(status.listings[0].series, "qqq-series");
+
+        let mut not_registered = observation.clone();
+        not_registered.registered_contracts = 0;
+        not_registered.discovery_ready = false;
+        let status = option_ledger_service_status(&catalog, &service, &not_registered, false);
+        assert_eq!(status.phase, Phase::Progressing);
+        assert!(!status.discovery_ready);
     }
 
     #[test]

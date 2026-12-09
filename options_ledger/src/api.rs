@@ -410,6 +410,53 @@ impl LedgerApi for LedgerApiService {
                     .map_err(|_| Status::invalid_argument("invalid user"))?;
                 serde_json::json!(self.state_machine.positions_view(user).await)
             }
+            ["positions_page", after_user, after_contract, limit] => {
+                let after_user = after_user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid after user"))?;
+                let after_contract = after_contract
+                    .parse::<crate::types::ContractId>()
+                    .map_err(|_| Status::invalid_argument("invalid after contract"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(
+                    self.state_machine
+                        .positions_page(Some((after_user, after_contract)), limit)
+                        .await
+                )
+            }
+            ["open_orders_by_contract", contract, limit] => {
+                let contract = contract
+                    .parse::<crate::types::ContractId>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(
+                    self.state_machine
+                        .orders_by_contract(contract, true, limit)
+                        .await
+                )
+            }
+            ["liquidation", decision_id] => {
+                let decision_id = decision_id
+                    .parse::<crate::types::DecisionId>()
+                    .map_err(|_| Status::invalid_argument("invalid liquidation decision"))?;
+                serde_json::json!(self.state_machine.liquidation(decision_id).await)
+            }
+            ["liquidations", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(self.state_machine.liquidations_for_user(user, limit).await)
+            }
             ["account", user, asset] => {
                 let user = user
                     .parse::<u64>()
@@ -424,6 +471,12 @@ impl LedgerApi for LedgerApiService {
                     .parse::<u32>()
                     .map_err(|_| Status::invalid_argument("invalid contract"))?;
                 serde_json::json!(self.state_machine.mark_view(contract).await)
+            }
+            ["risk_checkpoint", underlying] => {
+                let underlying = underlying
+                    .parse::<crate::types::UnderlyingId>()
+                    .map_err(|_| Status::invalid_argument("invalid underlying"))?;
+                serde_json::json!(self.state_machine.risk_checkpoint_view(underlying).await)
             }
             ["insurance", pool] => {
                 let pool = pool
@@ -630,6 +683,39 @@ impl LedgerApi for LedgerApiService {
                     .parse::<u64>()
                     .map_err(|_| Status::invalid_argument("invalid sequence"))?;
                 serde_json::json!(self.state_machine.order_by_sequence(target, sequence).await)
+            }
+            ["order_by_client_key", user, client_key] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let client_key = client_key
+                    .parse::<crate::types::ClientKey>()
+                    .map_err(|_| Status::invalid_argument("invalid client key"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .order_by_client_key(user, client_key)
+                        .await
+                )
+            }
+            ["orders", user, limit] | ["history_orders", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(self.state_machine.orders_for_user(user, false, limit).await)
+            }
+            ["open_orders", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(self.state_machine.orders_for_user(user, true, limit).await)
             }
             _ => {
                 return Err(Status::invalid_argument(format!(

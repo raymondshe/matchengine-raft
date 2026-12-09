@@ -25,9 +25,10 @@ IMAGES=(
   "matchengine-trading-terminal|trading_terminal/Dockerfile|trading_terminal|"
   "matchengine-raft|match_engine/docker/k8s.Dockerfile|match_engine|CARGO_FEATURES=market-data-nats"
   "matchengine-marketdata|market_data_system/docker/k8s-history.Dockerfile|.|_HISTORY=1"
-  "matchengine-raft-demo|order_system/docker/k8s.Dockerfile|.|"
+  "matchengine-order-system|order_system/docker/k8s.Dockerfile|.|"
   "matchengine-ledger|ledger/docker/k8s.Dockerfile|.|"
   "matchengine-perp-ledger|perp_ledger/docker/k8s.Dockerfile|.|"
+  "matchengine-options-ledger|options_ledger/docker/k8s.Dockerfile|.|"
 )
 
 while [ $# -gt 0 ]; do

@@ -59,6 +59,7 @@ const APP_NAME_LABEL: &str = "app.kubernetes.io/name";
 const APP_INSTANCE_LABEL: &str = "app.kubernetes.io/instance";
 const LEDGER_APP_NAME: &str = "match-ledger";
 const PERP_LEDGER_APP_NAME: &str = "match-perp-ledger";
+const OPTION_LEDGER_APP_NAME: &str = "match-options-ledger";
 const DRILL_LABEL: &str = "matching.io/restore-drill";
 
 /// Which Raft service a backup targets. All three services share the same
@@ -71,6 +72,7 @@ pub enum BackupTargetKind {
     Shard,
     Ledger,
     PerpLedger,
+    OptionLedger,
 }
 
 impl BackupTargetKind {
@@ -79,6 +81,7 @@ impl BackupTargetKind {
             Self::Shard => "shard",
             Self::Ledger => "ledger",
             Self::PerpLedger => "perp-ledger",
+            Self::OptionLedger => "option-ledger",
         }
     }
 }
@@ -95,6 +98,9 @@ pub fn target_label_selector(target: BackupTargetKind, name: &str) -> String {
         BackupTargetKind::PerpLedger => {
             format!("{APP_NAME_LABEL}={PERP_LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
         }
+        BackupTargetKind::OptionLedger => {
+            format!("{APP_NAME_LABEL}={OPTION_LEDGER_APP_NAME},{APP_INSTANCE_LABEL}={name}")
+        }
     }
 }
 
@@ -107,6 +113,13 @@ fn target_labels(target: BackupTargetKind, name: &str) -> BTreeMap<String, Strin
         ]),
         BackupTargetKind::PerpLedger => BTreeMap::from([
             (APP_NAME_LABEL.to_string(), PERP_LEDGER_APP_NAME.to_string()),
+            (APP_INSTANCE_LABEL.to_string(), name.to_string()),
+        ]),
+        BackupTargetKind::OptionLedger => BTreeMap::from([
+            (
+                APP_NAME_LABEL.to_string(),
+                OPTION_LEDGER_APP_NAME.to_string(),
+            ),
             (APP_INSTANCE_LABEL.to_string(), name.to_string()),
         ]),
     }
@@ -122,6 +135,7 @@ pub fn validate_backup_target(
         BackupTargetKind::Shard => catalog.shards.contains_key(name),
         BackupTargetKind::Ledger => catalog.ledger_services.contains_key(name),
         BackupTargetKind::PerpLedger => catalog.perp_ledger_services.contains_key(name),
+        BackupTargetKind::OptionLedger => catalog.option_ledger_services.contains_key(name),
     };
     known
         .then_some(())
@@ -174,6 +188,16 @@ pub struct BackupCounts {
     pub ledger_services: usize,
     #[serde(default)]
     pub perp_ledger_services: usize,
+    #[serde(default)]
+    pub option_underlyings: usize,
+    #[serde(default)]
+    pub option_expiries: usize,
+    #[serde(default)]
+    pub option_series: usize,
+    #[serde(default)]
+    pub options_risk_policies: usize,
+    #[serde(default)]
+    pub option_ledger_services: usize,
 }
 
 impl BackupCounts {
@@ -189,6 +213,11 @@ impl BackupCounts {
             trading_terminals: catalog.trading_terminals.len(),
             ledger_services: catalog.ledger_services.len(),
             perp_ledger_services: catalog.perp_ledger_services.len(),
+            option_underlyings: catalog.option_underlyings.len(),
+            option_expiries: catalog.option_expiries.len(),
+            option_series: catalog.option_series.len(),
+            options_risk_policies: catalog.options_risk_policies.len(),
+            option_ledger_services: catalog.option_ledger_services.len(),
         }
     }
 }
@@ -2447,6 +2476,10 @@ mod tests {
             "app.kubernetes.io/name=match-perp-ledger,app.kubernetes.io/instance=perp-btcusdt"
         );
         assert_eq!(
+            target_label_selector(BackupTargetKind::OptionLedger, "options-qqq"),
+            "app.kubernetes.io/name=match-options-ledger,app.kubernetes.io/instance=options-qqq"
+        );
+        assert_eq!(
             target_labels(BackupTargetKind::Shard, "fx-eu-01"),
             BTreeMap::from([("matching.io/shard".to_string(), "fx-eu-01".to_string())])
         );
@@ -2462,12 +2495,19 @@ mod tests {
                 .map(String::as_str),
             Some("match-perp-ledger")
         );
+        assert_eq!(
+            target_labels(BackupTargetKind::OptionLedger, "options-qqq")
+                .get("app.kubernetes.io/name")
+                .map(String::as_str),
+            Some("match-options-ledger")
+        );
     }
 
     #[test]
     fn backup_target_validation_uses_the_matching_catalog_map() {
         use crate::model::{
-            LedgerRelease, LedgerService, LedgerServiceSpec, PerpLedgerRelease, PerpLedgerService,
+            LedgerRelease, LedgerService, LedgerServiceSpec, OptionLedgerRelease,
+            OptionLedgerService, OptionLedgerServiceSpec, PerpLedgerRelease, PerpLedgerService,
             PerpLedgerServiceSpec, StorageSpec,
         };
         let mut catalog = demo_catalog();
@@ -2532,6 +2572,41 @@ mod tests {
                 },
                 status: Default::default(),
             },
+        );
+        catalog.option_ledger_services.insert(
+            "options-qqq".to_string(),
+            OptionLedgerService {
+                name: "options-qqq".to_string(),
+                namespace: "match-eu-1".to_string(),
+                spec: OptionLedgerServiceSpec {
+                    cell: "eu-1".to_string(),
+                    image: "matchengine-options-ledger:test".to_string(),
+                    release: OptionLedgerRelease::default(),
+                    replicas: 3,
+                    storage: StorageSpec {
+                        class_name: "local-path".to_string(),
+                        size: "1Gi".to_string(),
+                    },
+                    api_port: 7400,
+                    instance_prefix: "options".to_string(),
+                    spot_ledger: "ledger-ha".to_string(),
+                    escrow_user: 1,
+                    asset: "USD".to_string(),
+                    wal_sync: true,
+                    snapshot_logs: 10_000,
+                    snapshot_interval_ms: 0,
+                    max_snapshot_bytes: 1 << 20,
+                    risk_policy: String::new(),
+                    contracts: Vec::new(),
+                    workers: Default::default(),
+                    resources: None,
+                    paused: false,
+                },
+                status: Default::default(),
+            },
+        );
+        assert!(
+            validate_backup_target(&catalog, BackupTargetKind::OptionLedger, "options-qqq").is_ok()
         );
         assert!(validate_backup_target(&catalog, BackupTargetKind::Ledger, "ledger-ha").is_ok());
         assert!(

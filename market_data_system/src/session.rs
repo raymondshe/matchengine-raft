@@ -33,6 +33,7 @@ use crate::config::SymbolSpec;
 use crate::feed::Registry;
 use crate::feed::SharedState;
 use crate::feed::Stats;
+use crate::feed::SymbolMap;
 use crate::feed::SymbolRuntime;
 use crate::protocol;
 use crate::protocol::ControlMessage;
@@ -74,7 +75,7 @@ struct ValidatedStream {
 /// Per-connection context cloned from the server state.
 pub struct SessionCtx {
     pub config: Arc<Config>,
-    pub symbols: Arc<HashMap<String, Arc<SymbolRuntime>>>,
+    pub symbols: SymbolMap,
     pub registry: Arc<Mutex<Registry>>,
     pub stats: Arc<Stats>,
     pub stop: watch::Receiver<bool>,
@@ -594,7 +595,22 @@ async fn remove_subscription(ctx: &SessionCtx, key: &str, subscriptions: &mut Ha
 
 /// Parses and validates one stream name without mutating any subscription.
 fn validate_stream(ctx: &SessionCtx, name: &str) -> Result<ValidatedStream, ProtocolError> {
-    let spec = protocol::parse_stream(&ctx.config, name)?;
+    let (raw_symbol, _) = name
+        .split_once('@')
+        .ok_or_else(ProtocolError::unknown_stream)?;
+    // The live map includes discovered symbols, which are not in the static
+    // `Config::symbols` catalogue.
+    let runtime = ctx
+        .symbols
+        .read()
+        .expect("symbol map lock")
+        .get(&raw_symbol.to_ascii_lowercase())
+        .cloned()
+        .ok_or_else(|| ProtocolError {
+            code: 0,
+            message: "unknown symbol".to_string(),
+        })?;
+    let spec = protocol::parse_stream_with_symbol(&ctx.config, &runtime.spec.symbol, name)?;
     if let Some(restrict) = &ctx.restrict_symbol
         && &spec.symbol != restrict
     {
@@ -604,13 +620,6 @@ fn validate_stream(ctx: &SessionCtx, name: &str) -> Result<ValidatedStream, Prot
                 .to_string(),
         });
     }
-    let runtime = ctx
-        .symbols
-        .get(&spec.symbol.to_lowercase())
-        .ok_or_else(|| ProtocolError {
-            code: 0,
-            message: "unknown symbol".to_string(),
-        })?;
     Ok(ValidatedStream {
         spec,
         runtime: runtime.clone(),

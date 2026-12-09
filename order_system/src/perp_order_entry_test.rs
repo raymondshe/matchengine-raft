@@ -293,6 +293,13 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         perp_instrument: Some(PERP_INSTRUMENT),
         perp_target: Some(PERP_TARGET),
         perp_mark_addr: None,
+        options_ledger_addr: None,
+        options_contract: None,
+        options_target: None,
+        options_pricer_addr: None,
+        market_data_addr: None,
+        market_data_symbol: None,
+        options_underlying: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::ZERO);
@@ -338,6 +345,13 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
         perp_instrument: Some(PERP_INSTRUMENT),
         perp_target: Some(PERP_TARGET + 99),
         perp_mark_addr: None,
+        options_ledger_addr: None,
+        options_contract: None,
+        options_target: None,
+        options_pricer_addr: None,
+        market_data_addr: None,
+        market_data_symbol: None,
+        options_underlying: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let bad_app = DemoApp::new_with_config(mismatched, OrderEntryMode::Auto, Duration::ZERO);

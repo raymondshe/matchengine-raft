@@ -987,13 +987,37 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs ten kinds
+management cluster. The reference implementation currently installs fifteen kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
 `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
-`TradingTerminal`); `ClusterTemplate`,
+`OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
+`OptionLedgerService`, `TradingTerminal`); `ClusterTemplate`,
 `Backup` and `Operation` remain design-level contracts.
 
 `PerpLedgerService` is the perpetual-market contract. It references a `TradingSymbol` (which must run in a dedicated single-symbol `SymbolShard`) and a spot `LedgerService` for the escrow account. The operator renders a perp-ledger StatefulSet (API/Raft, one PVC per voter, PDB and NetworkPolicy), an instrument bootstrap ConfigMap mounted at `/etc/perp/instruments.json`, and optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments. Every voter waits until it is the Raft leader and then configures the declared instruments idempotently; `spec.markets[].symbol/target/instrument` resolve the engine leader Service from the catalog. The bridge carries a fixed `matching.io/perp-bridge=true` label so the spot ledger NetworkPolicy can admit the collateral worker, and the engine NetworkPolicy admits `match-perp-ledger` pods on the gRPC listener. The manager exposes `GET/POST /api/v1/perp-ledger-services`, detail/manifests/upgrade endpoints and `GET /api/v1/images?perpLedgerService={name}`; the **perpetual** GUI view lists markets, workers and the spot escrow.
+
+`OptionLedgerService` is the options-cell contract. It resolves each
+`OptionSeries` through its `OptionExpiry`/`OptionUnderlying` and a dedicated
+single-symbol engine shard, writes `contracts.json`/`risk-policy.json` into a
+bootstrap ConfigMap, and renders the options-ledger StatefulSet/Services/PDB/
+NetworkPolicy, optional dispatcher/ingestor/bridge workers and one expiry/risk
+worker per contract. Each contract also gets a `MarketDataRegistration`; the
+operator waits for the cell's discovery-enabled market-data service `/ready`
+before reporting the cell `Ready`. Discovery-only services keep one replica,
+and a dynamic symbol can pin its NATS publisher prefix on the `SymbolShard`.
+The operator writes the `OptionExpiry`/`OptionSeries` listing phase
+(`Trading`/`CloseOnly`/`Expired`/`Settling`/`Settled`/`Delisted`) and mirrors
+it in `OptionLedgerService.status.listings`. The manager exposes
+`GET/POST /api/v1/option-ledger-services`, detail/edit/delete/scale/upgrade/
+rollback/manifests and `GET /api/v1/images?optionLedgerService={name}`; the
+**options** GUI view lists contracts, workers and phase. The QQQ/USD reference
+is [`deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml).
+Options are exposed to the terminal through the order BFF target and the
+`/options/v1` chain/ticket reads; the terminal's Options page implements the
+underlying/expiry chain, windowed 500-strike body, contract/underlying chart,
+WebSocket book/tape with BFF fallback, margin ticket, add-margin/collateral
+panel, payoff, positions/history panels and a phone bottom sheet.
+#51a/#51b/#51c and the terminal's #52a–#52c are landed.
 
 `LedgerService` is the ledger cell contract. The operator renders a StatefulSet with one PVC per
 voter, API/headless Services (API, Raft and status/console ports), a PDB and a NetworkPolicy, plus
@@ -1297,7 +1321,7 @@ status:
 ```
 
 The reference CLI writes a self-verifying bundle instead of relying on the `Backup` object alone:
-`catalog.json` (all ten CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
+`catalog.json` (all fifteen catalog CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
 restore tests), `SHA256SUMS` and an optional externally produced etcd snapshot. `backup` creates
 one `VolumeGroupSnapshot` (or one `VolumeSnapshot` per PVC), restores each snapshot into a
 temporary PVC, hashes every file and records the result. `backup-verify` checks the bundle, and
@@ -1305,7 +1329,7 @@ temporary PVC, hashes every file and records the result. `backup-verify` checks 
 Snapshots are crash-consistent; the CLI does not quiesce writes, so drain the gateway route first
 when a quiesced point is required.
 
-The desired-state catalog lives in the ten CRDs (etcd via the API server). Postgres stores
+The desired-state catalog lives in the fifteen catalog CRDs (etcd via the API server). Postgres stores
 approvals, audit events and read-model caches; it is not a second desired-state source of truth.
 
 ### 6.6 Status conditions
@@ -1782,7 +1806,9 @@ Kubernetes services. etcd snapshots are the cluster-wide backup; a CRD export is
 backup for a single catalog.
 
 See [`ETCD_STORAGE.md`](./ETCD_STORAGE.md) for the concrete key layout, live object inventory,
-approximate sizes, status-write behaviour and backup/restore boundaries.
+status-write behaviour and backup/restore boundaries. The federated registration map and the
+proposed normalized `LiveContract` billboard (one operator-written read model, revision gates and
+the no-direct-etcd rule) are in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 ### 8.2 Authentication and authorization
 

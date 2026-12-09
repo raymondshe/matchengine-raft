@@ -42,6 +42,7 @@ use crate::types::BridgeState;
 use crate::types::BridgeStats;
 use crate::types::BridgeTransfer;
 use crate::types::BridgeTransferView;
+use crate::types::ClientKey;
 use crate::types::ContractId;
 use crate::types::ExpirySettlement;
 use crate::types::InsuranceFund;
@@ -53,6 +54,7 @@ use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
+use crate::types::OptionRiskCheckpoint;
 use crate::types::OptionRiskView;
 use crate::types::OptionSettlement;
 use crate::types::OrderId;
@@ -61,6 +63,7 @@ use crate::types::OrderView;
 use crate::types::OutboxRecord;
 use crate::types::TargetId;
 use crate::types::TransferId;
+use crate::types::UnderlyingId;
 use crate::types::UserId;
 use crate::types::UserStateView;
 use crate::wire::WireError;
@@ -530,6 +533,39 @@ impl OptionLedgerClient {
         decode_value(&response.payload).map_err(ClientError::Wire)
     }
 
+    /// Exact order lookup by the deterministic client key.
+    pub async fn order_by_client_key(
+        &self,
+        user: UserId,
+        client_key: ClientKey,
+    ) -> Result<Option<OrderView>, ClientError> {
+        let value = self
+            .read_json(&format!("order_by_client_key:{user}:{client_key}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    /// Newest-first bounded order history from the ledger's per-user index.
+    pub async fn orders_for_user(
+        &self,
+        user: UserId,
+        open_only: bool,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ClientError> {
+        let key = if open_only {
+            format!("open_orders:{user}:{limit}")
+        } else {
+            format!("orders:{user}:{limit}")
+        };
+        let value = self.read_json(&key).await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
     pub async fn pending_outbox(&self, limit: usize) -> Result<Vec<OutboxRecord>, ClientError> {
         let response = self
             .with_leader(|mut client| {
@@ -643,8 +679,73 @@ impl OptionLedgerClient {
         serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
     }
 
+    /// Bounded risk-sweep page ordered by `(user, contract)`.
+    pub async fn positions_page(
+        &self,
+        after: Option<(UserId, ContractId)>,
+        limit: usize,
+    ) -> Result<Vec<OptionPositionView>, ClientError> {
+        let (user, contract) = after.unwrap_or((0, 0));
+        let value = self
+            .read_json(&format!("positions_page:{user}:{contract}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    pub async fn open_orders_by_contract(
+        &self,
+        contract: ContractId,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ClientError> {
+        let value = self
+            .read_json(&format!("open_orders_by_contract:{contract}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    pub async fn liquidation(
+        &self,
+        decision_id: u128,
+    ) -> Result<Option<crate::types::OptionLiquidation>, ClientError> {
+        let value = self
+            .read_json(&format!("liquidation:{decision_id}"))
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    pub async fn liquidations_for_user(
+        &self,
+        user: UserId,
+        limit: usize,
+    ) -> Result<Vec<crate::types::OptionLiquidation>, ClientError> {
+        let value = self
+            .read_json(&format!("liquidations:{user}:{limit}"))
+            .await?;
+        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
     pub async fn mark(&self, contract: ContractId) -> Result<Option<OptionMark>, ClientError> {
         let value = self.read_json(&format!("mark:{contract}")).await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+    }
+
+    pub async fn risk_checkpoint(
+        &self,
+        underlying: UnderlyingId,
+    ) -> Result<Option<OptionRiskCheckpoint>, ClientError> {
+        let value = self
+            .read_json(&format!("risk_checkpoint:{underlying}"))
+            .await?;
         if value.is_null() {
             return Ok(None);
         }

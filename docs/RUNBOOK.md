@@ -597,6 +597,52 @@ kubectl -n match-eu-1 rollout status deploy/match-terminal --timeout=180s
 
 nginx resolves the two upstreams at request time, so the terminal can start before the BFF.
 
+### 8b. Options cell (QQQ/USD)
+
+The reference options family needs the spot `ledger-ha`, a dedicated
+`me-qqq-options` engine shard, the discovery-only `qqq-options-marketdata`
+service and the `options-qqq` ledger:
+
+```sh
+kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml
+./scripts/options-orbstack-smoke.sh
+kubectl -n match-eu-1 get option-ledgerservices options-qqq -o yaml
+kubectl -n match-eu-1 get marketdataregistrations \
+  -l matching.io/option-ledger-service=options-qqq
+kubectl -n match-eu-1 get optionexpiries,optionseries
+```
+
+The smoke script fails unless the cell reports `Ready`, every contract is
+registered, the market-data `/ready` gate passed and the discovery-only
+market-data service itself reports `Ready`. The operator status also
+carries `DiscoveryRegistered`/`DiscoveryReady`, per-contract
+`Trading`/`CloseOnly`/`Expired`/`Settling`/`Settled`/`Delisted` listings and the
+`options_contracts_*` counters; Prometheus has `OptionsContractCloseOnly` and
+`OptionsContractUnsettled` alongside the ledger alerts.
+
+To exercise the terminal, add the BFF target from
+[`order_system/README.md`](../order_system/README.md#options-bff-and-binance-eapiv1-surface)
+(`optionsLedgerAddr` = `options-qqq.<namespace>.svc.cluster.local:7400`, engine =
+`me-qqq-options-leader.<namespace>.svc.cluster.local:21501`, optional
+`marketDataAddr` = `qqq-options-marketdata.<namespace>.svc.cluster.local:24820` and
+`marketDataSymbol` = `qqq-options`) and open
+`http://terminal.match-eu-1.example/?view=options`. The terminal image proxies the
+dedicated options feed at `/mdopt/*`; when it is absent the page polls the public
+`/eapi/v1/depth|trades` reads instead. Fund user collateral in the ticket's **Add margin**
+panel (or through the spot escrow and options bridge), and publish a risk checkpoint
+before a sell (the reference buy ticket only needs the premium hold). The chart/book
+tab shows the selected contract's candles and live book/tape; the underlying tab samples
+the pricer mark or the replicated risk checkpoint. Below 768 px the ticket opens as a
+**Trade** bottom sheet.
+
+A crd-only option backup is:
+
+```sh
+cd k8s_control_plane
+cargo run --bin k8s-control-plane -- backup options-qqq --kind option-ledger \
+  --crd-only --namespace match-eu-1 --out /tmp/options-backup --overwrite
+```
+
 ### 9. Verify end to end
 
 ```sh

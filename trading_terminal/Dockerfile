@@ -19,6 +19,7 @@ USER root
 RUN chown -R 10001:10001 /etc/nginx/conf.d /etc/nginx/templates
 USER nginx
 ENV MD_UPSTREAM=http://global-marketdata.match-eu-1.svc.cluster.local:24804 \
+    MD_OPTIONS_UPSTREAM=http://127.0.0.1:9 \
     DESK_UPSTREAM=http://orders.match-eu-1.svc.cluster.local:24300 \
     DNS_UPSTREAM=127.0.0.11
 EXPOSE 8080

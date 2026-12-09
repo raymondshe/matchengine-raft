@@ -526,7 +526,7 @@ fn action_headers_ok(request: &HttpRequest) -> bool {
     true
 }
 
-fn api_error(error: ApiError) -> HttpResponse {
+pub(crate) fn api_error(error: ApiError) -> HttpResponse {
     HttpResponse::build(error.status).json(serde_json::json!({
         "error": {
             "kind": error.kind,

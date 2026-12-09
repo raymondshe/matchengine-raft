@@ -1,7 +1,10 @@
 # Options trading UI — Binance-referenced design
 
-**Status:** design proposal, 2026-12-09. No options UI code is implemented. This document specifies
-the options trading screen for the existing React terminal, using
+**Status:** implemented (UI-1, UI-2 and UI-3), 2026-12-09. The chain-first page, margin ticket,
+payoff, positions/orders/exercise/transactions, deep links, windowed chain, contract/underlying
+chart, WebSocket book/tape, add-margin flow and mobile bottom sheet live in
+[`trading_terminal/src/components/options/`](../../trading_terminal/src/components/options/). The
+strategy builder/IV surface (UI-4) and the private user-data stream remain open. This document specifies the options trading screen for the existing React terminal, using
 [Binance Options](https://www.binance.com/en/eoptions) as the interaction reference and **QQQ/USD**
 as the concrete instrument (100 shares per contract, USD premium/settlement).
 
@@ -230,7 +233,7 @@ badge until the dispatcher binds.
 
 | UI element | Source |
 |---|---|
-| Underlying index/24 h | `!index@arr` / `@optionTicker` / `/md` feed |
+| Underlying index/24 h | `@optionTicker` / `/md` feed; the BFF `/options/v1/mark` returns the pricer index or, without a pricer, the replicated risk checkpoint's `underlyingPrice`/`underlyingTsMs` |
 | Expiry calendar | `GET /options/v1/expiries` / `GET /eapi/v1/exchangeInfo` |
 | Chain rows | `GET /options/v1/chain?underlying=QQQUSD&expiry=...` |
 | Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice`) and `GET /eapi/v1/mark` |
@@ -243,7 +246,11 @@ badge until the dispatcher binds.
 | Private updates | `/private/stream` (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `RISK_LEVEL_CHANGE`) |
 
 The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
-full chain or every position.
+full chain or every position. The selected contract's book/tape use the dedicated options
+market-data WebSocket (`/mdopt/ws`, same-origin) when the terminal proxies that feed; otherwise the
+page polls the public BFF `/eapi/v1/depth` and `/eapi/v1/trades` endpoints. The contract chart uses
+`kline_1s`/`kline_1m` plus tape-derived bars; the underlying chart samples the pricer mark because
+the options ledger has no index history.
 
 ---
 
@@ -301,23 +308,34 @@ full chain or every position.
   the selected contract.
 - Target: 500 visible strikes, 1 s mark updates, no long tasks >50 ms on a mid-range laptop.
 
+![Options 500-strike virtualization stress view](./trading-terminal-options-stress.jpg)
+
+*The `?optionsStress=500` Vite dev fixture: 500 synthetic QQQ strikes, 31 mounted rows, ATM auto-scroll and a preserved 14.5k px scroll body. The production bundle strips the fixture and uses the live chain.*
+
+The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
+
 ---
 
 ## 10. Implementation map (`trading_terminal/`)
 
 | Area | Change |
 |---|---|
-| `src/App.tsx` | Product switch `spot`/`perp`/`options`; render `OptionsPage`; keep header/wallet/footer |
+| `src/App.tsx` | Page switch `trade`/`options`/`wallet`; render `OptionsPage`; keep header/wallet/footer |
 | `src/components/Header.tsx` | Add **Options**; keep wallet/user/connection |
 | `src/components/options/OptionsHeader.tsx` | Underlying strip, expiry tabs, filters |
-| `src/components/options/OptionsChain.tsx` | Two-sided virtualized chain, ATM marker, row selection |
-| `src/components/options/OptionTicket.tsx` | Buy/Sell, margin/leverage, preview, submit |
+| `src/components/options/OptionsChain.tsx` | Two-sided chain, ATM marker, row selection, windowed body |
+| `src/components/options/OptionTicket.tsx` | Buy/Sell, margin/leverage, mark strip, preview, submit |
 | `src/components/options/PayoffChart.tsx` | Expiry payoff SVG |
 | `src/components/options/OptionsBottomTabs.tsx` | Positions/orders/history/exercise/transactions |
-| `src/components/options/GreeksPanel.tsx` | IV/Greeks/mark strip |
+| `src/components/options/OptionsPage.tsx` | Selection, filters, deep links, portfolio merge, chain/chart workspace and mobile sheet |
+| `src/components/options/OptionsChart.tsx` | Contract candles, live underlying line and interval/mode tabs |
+| `src/components/options/OptionTicket.tsx` | Ticket, mark strip, margin quote, add-margin panel and payoff |
+| `src/hooks/useOptionsMarket.ts` | Contract WebSocket/REST book, tape and bars for the selected row |
+| `src/hooks/useUnderlyingSamples.ts` | Rolling underlying samples from `/options/v1/mark` |
 | `src/lib/options.ts` | Chain/expiry/margin/account API client and normalization |
-| `src/hooks/useOptionsChain.ts` | Chain fetch, filters, request generation, mark patching |
-| `src/hooks/useOptionsAccount.ts` | Margin account/positions/orders + private stream |
+| `src/hooks/useOptionsChain.ts` | Chain fetch, tradeable-row filter, request generation |
+| `src/hooks/useOptionsAccount.ts` | Selected-contract state/mark and refresh |
+| `src/hooks/useOptionsPortfolio.ts` | Per-contract positions/transfers/settlements |
 | `src/styles.css` | Options grid, chain table, ticket, responsive breakpoints |
 
 Reuse `Chart` for the underlying chart tab, `format` for decimals, `useMarketFeed` for the
@@ -339,13 +357,18 @@ underlying/selected contract streams, and the wallet/transfer components for USD
 
 ## 12. Phased delivery and acceptance
 
-1. **UI-1 — read-only chain.** Underlying/expiry/filters, two-sided chain, mark/IV/Greeks, ATM
-   marker, underlying chart tab. Gate: QQQ/USD 500 strikes render and scroll at 60 fps; deep link
-   works.
-2. **UI-2 — trade and margin.** Ticket, buy/sell, limit/market, margin quote, payoff, pending
-   intents, positions/open orders. Gate: ticket quote/apply parity; 5×/8× caps; health; 202 handoff.
-3. **UI-3 — history and wallet.** Order/trade/exercise/transaction history, USD wallet, add
-   margin/reduce leverage, responsive drawer/sheet. Gate: reconnect resync; mobile flows.
+1. **UI-1 — read-only chain (implemented).** Underlying/expiry/filters, two-sided chain,
+   mark/IV/Greeks, ATM marker, deep links, windowed 500-strike body and ATM auto-scroll. Gate:
+   deep link restores the chain; a 500-strike chain updating every second while scrolling produced
+   zero long tasks >50 ms in Chromium and kept ~31 mounted rows for a 14.5k px scroll body.
+2. **UI-2 — trade and margin (implemented).** Ticket, buy/sell, limit/TIF, margin quote, payoff,
+   pending intents, positions/open orders, reduce-only close prefill. Gate: quote fields and the
+   durable 202 handoff are wired; 5×/8× caps are ledger-enforced.
+3. **UI-3 — history and wallet (implemented).** Order history, expiry exercise/settlement
+   records, collateral transfers, a dedicated trade tape, the add-margin/collateral panel (spot →
+   options bridge) and a true <768 px bottom sheet are implemented. The Positions tab computes
+   per-position leverage; the ticket's lower-leverage control applies to new orders because an
+   existing position's opening leverage is fixed in the ledger.
 4. **UI-4 — advanced.** Strategy builder, option chart, IV surface, RFQ/blocks later.
 
 Acceptance checks:
@@ -353,7 +376,8 @@ Acceptance checks:
 - Deep link restores underlying, expiry, contract and tab.
 - A call ask click opens Buy; a call bid click opens Sell; put clicks mirror.
 - Sell shows IM/MM/effective leverage/health; Buy hides them and shows premium.
-- 500-strike chain with 1 s mark updates does not re-render the ticket or the full table.
+- A 500-strike chain with 1 s mark updates keeps the mounted body bounded (~31 rows) and
+  produced no long task >50 ms in Chromium while scrolling.
 - Stale feed/close-only/expired/insufficient margin disable the right action with a reason.
 - Keyboard-only and screen-reader paths cover selection, side, amount and submit.
 - Mobile bottom-sheet ticket keeps the selected strike and side.

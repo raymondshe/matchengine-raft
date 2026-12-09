@@ -15,14 +15,25 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use futures_util::future::BoxFuture;
+use matchengine_marketdata::BoxedSource;
 use matchengine_marketdata::Config;
+use matchengine_marketdata::DiscoveredSource;
+use matchengine_marketdata::DiscoveryConfig;
+use matchengine_marketdata::DiscoverySourceFactory;
+use matchengine_marketdata::RegistrationDoc;
 use matchengine_marketdata::RunningService;
 use matchengine_marketdata::SymbolSpec;
 use matchengine_marketdata::channel_source;
 use matchengine_marketdata::config::HistoryConfig;
+use matchengine_marketdata::feed::Registry;
+use matchengine_marketdata::feed::SharedState;
+use matchengine_marketdata::feed::Stats;
 use matchengine_marketdata::history::BarRow;
 use matchengine_marketdata::history::FIVE_MIN_MS;
 use matchengine_marketdata::history::HistoryCatalog;
+use matchengine_marketdata::history::HistoryControl;
+use matchengine_marketdata::history::HistoryEvent;
 use matchengine_marketdata::history::HistoryTrade;
 use matchengine_marketdata::history::MIN_MS;
 use matchengine_marketdata::history::SEC_MS;
@@ -32,7 +43,9 @@ use matchengine_marketdata::history::spool::TradeSpool;
 use matchengine_marketdata::history::state;
 use matchengine_marketdata::history::state::BarState;
 use matchengine_marketdata::history::tdengine::HistoryStore;
+use matchengine_marketdata::source::Item;
 use matchengine_marketdata::start;
+use matchengine_marketdata::task::TaskHealth;
 use matchengine_raft::market_data::GAP_SUB_SEQ;
 use matchengine_raft::market_data::HEARTBEAT_SUB_SEQ;
 use matchengine_raft::market_data::MarketMessage;
@@ -86,6 +99,7 @@ fn trade(seq: u64, ts_ms: u64, price: &str, volume: &str) -> MarketMessage {
     }
 }
 
+#[derive(Debug)]
 struct TestResponse {
     status: u16,
     headers: HashMap<String, String>,
@@ -1008,6 +1022,83 @@ fn spool_dir() -> String {
         .join(format!("md-history-{}-{nonce}", std::process::id()))
         .to_string_lossy()
         .into_owned()
+}
+
+#[derive(Default)]
+struct DiscoveryFactory {
+    senders: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Item>>>,
+}
+
+impl DiscoveryFactory {
+    fn sender(&self, symbol: &str) -> tokio::sync::mpsc::Sender<Item> {
+        self.senders
+            .lock()
+            .expect("factory lock")
+            .get(symbol)
+            .cloned()
+            .expect("no discovered source")
+    }
+}
+
+impl DiscoverySourceFactory for DiscoveryFactory {
+    fn create(
+        &self,
+        doc: RegistrationDoc,
+    ) -> BoxFuture<'static, std::io::Result<DiscoveredSource>> {
+        let (tx, frames): (tokio::sync::mpsc::Sender<Item>, BoxedSource) = channel_source(32);
+        self.senders
+            .lock()
+            .expect("factory lock")
+            .insert(doc.symbol.clone(), tx);
+        Box::pin(async move {
+            Ok(DiscoveredSource {
+                frames,
+                requester: None,
+            })
+        })
+    }
+}
+
+fn discovery_registration(symbol: &str, symbol_id: u32) -> serde_json::Value {
+    serde_json::json!({
+        "schema": 1,
+        "kind": "register",
+        "registration_id": format!("reg-{symbol}"),
+        "generation": 1,
+        "cell": "test-cell",
+        "family": "test-family",
+        "product": "spot",
+        "symbol": symbol,
+        "symbol_id": symbol_id,
+        "base_asset": "DYN",
+        "quote_asset": "USD",
+        "feed": {
+            "transport": "nats",
+            "subject_prefix": "md.test.dyn",
+            "stream_base": 2001 + symbol_id as u16 * 10,
+            "wire_version": 7,
+        },
+        "heartbeat_ms": 1000,
+    })
+}
+
+async fn wait_for_live_symbol(addr: &str, symbol: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(response) = get_response(addr, "/info").await
+            && response.status == 200
+            && response.body["symbols"]
+                .as_array()
+                .is_some_and(|symbols| symbols.iter().any(|entry| entry["symbol"] == symbol))
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "symbol {symbol} never appeared in /info"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn assert_rollup_data(actual: &BarRow, expected: &BarRow) {
@@ -3199,4 +3290,301 @@ async fn tdengine_upgrades_a_legacy_gap_stable() {
         &format!("DROP DATABASE IF EXISTS {database}"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn dynamic_symbol_add_materializes_bars_and_retirement_keeps_rows() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir);
+    let static_spec = mock_spec();
+    let shared = Arc::new(Mutex::new(SharedState::default()));
+    let mut shared_by_symbol = HashMap::new();
+    shared_by_symbol.insert(static_spec.symbol.clone(), shared);
+    let registry = Arc::new(Mutex::new(Registry::default()));
+    let stats = Arc::new(Stats::default());
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let health = Arc::new(TaskHealth::new());
+    let runtime = matchengine_marketdata::history::runtime::start(
+        config.history.clone(),
+        &[static_spec],
+        shared_by_symbol,
+        registry,
+        stats,
+        stop_rx,
+        health,
+    )
+    .await
+    .expect("history runtime");
+
+    let dynamic = SymbolSpec {
+        symbol: "dynusd".to_string(),
+        symbol_id: 7,
+        base_asset: "DYN".to_string(),
+        quote_asset: "USD".to_string(),
+    };
+    let dynamic_shared = Arc::new(Mutex::new(SharedState::default()));
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    runtime
+        .control
+        .send(HistoryControl::AddSymbol {
+            spec: dynamic.clone(),
+            shared: dynamic_shared,
+            owns: Arc::new(AtomicBool::new(true)),
+            reply,
+        })
+        .await
+        .expect("control channel");
+    ack.await.expect("add acknowledgement").expect("add symbol");
+
+    let base = 1_735_689_600_000;
+    let mut trade = history_trade(1, base + 1_000, "2.0", "0.5");
+    trade.symbol = dynamic.symbol.clone();
+    trade.symbol_id = u64::from(dynamic.symbol_id);
+    runtime
+        .tx
+        .send(HistoryEvent::Trade(trade))
+        .await
+        .expect("trade event");
+    runtime
+        .tx
+        .send(HistoryEvent::Watermark {
+            symbol: dynamic.symbol.clone(),
+            ts_ms: base + 60_000,
+        })
+        .await
+        .expect("watermark event");
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 1_000) * 1_000))
+    })
+    .await;
+
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    runtime
+        .control
+        .send(HistoryControl::RemoveSymbol {
+            symbol: dynamic.symbol.clone(),
+            reply,
+        })
+        .await
+        .expect("control channel");
+    ack.await.expect("remove acknowledgement");
+
+    let snapshot = mock.snapshot();
+    assert!(
+        snapshot
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 1_000) * 1_000)),
+        "retired symbol keeps its durable rows"
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_file_adds_a_symbol_with_dynamic_history_and_retires_it() {
+    let mock = MockHistory::start(&[]).await;
+    let dir = spool_dir();
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.history.enabled = true;
+    config.history.url = mock.url.clone();
+    config.history.database = "mock_bars".to_string();
+    config.history.auto_create = true;
+    config.history.batch_rows = 1;
+    config.history.seal_lag_ms = 0;
+    config.history.spool_dir = dir.clone();
+    config.history.rest_tail_enabled = false;
+
+    let registration_dir = std::env::temp_dir().join(format!(
+        "md-discovery-history-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&registration_dir).unwrap();
+    let registration_path = registration_dir.join("registrations.json");
+    let factory = Arc::new(DiscoveryFactory::default());
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: "test-cell".to_string(),
+        file: Some(registration_path.clone()),
+        source_factory: Some(factory.clone()),
+        ttl_ms: 300,
+        grace_ms: 600,
+        file_poll_ms: 50,
+        max_symbols: 8,
+        ..DiscoveryConfig::default()
+    };
+    let running = start(config, Vec::new()).await.expect("service start");
+
+    std::fs::write(
+        &registration_path,
+        serde_json::to_vec(&vec![discovery_registration("dynusd", 7)]).unwrap(),
+    )
+    .unwrap();
+    wait_for_live_symbol(&running.addr, "dynusd").await;
+
+    let source = factory.sender("dynusd");
+    let base = 1_735_689_600_000;
+    let mut trade = history_trade(1, base + 1_000, "2.0", "0.5");
+    trade.symbol = "dynusd".to_string();
+    trade.symbol_id = 7;
+    let mut message = trade_message(trade);
+    message.symbol_id = 7;
+    source.send(Ok(message)).await.unwrap();
+    let mut watermark = watermark_message(base + 60_000);
+    watermark.symbol_id = 7;
+    source.send(Ok(watermark)).await.unwrap();
+
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 1_000) * 1_000))
+    })
+    .await;
+
+    let klines = format!(
+        "/klines?symbol=dynusd&interval=1s&startTime={}&limit=1",
+        base + 1_000
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(response) = get_response(&running.addr, &klines).await
+            && response.status == 200
+            && response
+                .body
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        {
+            break;
+        }
+        let last = get_response(&running.addr, &klines).await;
+        let statements: Vec<String> = mock
+            .snapshot()
+            .statements
+            .iter()
+            .filter(|statement| statement.contains("CAST(open AS VARCHAR)"))
+            .rev()
+            .take(3)
+            .cloned()
+            .collect();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dynamic symbol klines never appeared: {last:?}; recent SQL: {statements:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = get_response(&running.addr, "/history/status")
+        .await
+        .expect("history status");
+    assert_eq!(200, status.status);
+    assert!(
+        status.body["symbols"].get("dynusd").is_some(),
+        "dynamic symbol is in the history catalogue: {}",
+        status.body
+    );
+
+    std::fs::write(&registration_path, b"[]").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let info = get_response(&running.addr, "/info").await.expect("info");
+        let absent = info.body["symbols"]
+            .as_array()
+            .is_some_and(|symbols| symbols.iter().all(|entry| entry["symbol"] != "dynusd"));
+        if absent {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retired symbol never left /info"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let retired = get_response(&running.addr, &klines)
+        .await
+        .expect("retired klines");
+    assert_eq!(200, retired.status);
+    assert!(
+        retired.body.as_array().is_some_and(|rows| !rows.is_empty()),
+        "retired symbol keeps durable history: {}",
+        retired.body
+    );
+
+    running.shutdown().await;
+    std::fs::remove_dir_all(registration_dir).ok();
+}
+
+#[tokio::test]
+async fn dynamic_add_over_existing_history_records_a_discovery_gap() {
+    let mock = MockHistory::start(&[]).await;
+    let base = 1_735_689_600_000;
+    let dir = spool_dir();
+    let config = mock_config(&mock, dir);
+    let static_spec = mock_spec();
+    let shared = Arc::new(Mutex::new(SharedState::default()));
+    let mut shared_by_symbol = HashMap::new();
+    shared_by_symbol.insert(static_spec.symbol.clone(), shared);
+    let registry = Arc::new(Mutex::new(Registry::default()));
+    let stats = Arc::new(Stats::default());
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let health = Arc::new(TaskHealth::new());
+    let runtime = matchengine_marketdata::history::runtime::start(
+        config.history.clone(),
+        &[static_spec],
+        shared_by_symbol,
+        registry,
+        stats,
+        stop_rx,
+        health,
+    )
+    .await
+    .expect("history runtime");
+    // Seed durable state after startup: the startup checkpoint writes the
+    // static symbol's (empty) bar_state through the shared mock slot.
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.state = Some(BarState {
+            sealed_through_us: base * 1_000,
+            first_ts_us: base * 1_000,
+            revision: 0,
+            repair_floor_seq: 0,
+            last_log: 1,
+            last_ord: 0,
+            writer_epoch: "old-writer".to_string(),
+            fence: 1,
+        });
+    }
+
+    let dynamic = SymbolSpec {
+        symbol: "dynusd".to_string(),
+        symbol_id: 7,
+        base_asset: "DYN".to_string(),
+        quote_asset: "USD".to_string(),
+    };
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    runtime
+        .control
+        .send(HistoryControl::AddSymbol {
+            spec: dynamic,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            owns: Arc::new(AtomicBool::new(true)),
+            reply,
+        })
+        .await
+        .expect("control channel");
+    ack.await.expect("ack").expect("add symbol");
+
+    let snapshot = mock.snapshot();
+    assert!(
+        snapshot
+            .gaps
+            .iter()
+            .any(|(start, _, open)| *start == base * 1_000 && *open),
+        "dynamic discovery over durable history records an open gap: {:?}",
+        snapshot.gaps
+    );
+    runtime.shutdown().await;
 }

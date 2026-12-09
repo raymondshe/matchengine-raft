@@ -26,6 +26,8 @@ use reqwest::Method;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -358,8 +360,61 @@ pub fn lease_symbol(symbol: &str) -> String {
 /// every flush and every `bar_state` write; the renew task is its only writer.
 pub struct LeaseManager {
     flags: HashMap<String, Arc<AtomicBool>>,
+    handle: LeaseHandle,
     stop: watch::Sender<bool>,
     task: JoinHandle<()>,
+}
+
+enum LeaseCommand {
+    /// Acquire one symbol's Lease and add it to the renewal set.
+    Add {
+        symbol: String,
+        reply: oneshot::Sender<io::Result<Arc<AtomicBool>>>,
+    },
+    /// Release one symbol's Lease and stop renewing it.
+    Release {
+        symbol: String,
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// A cloneable control handle for symbols discovered after startup.
+#[derive(Clone)]
+pub struct LeaseHandle {
+    commands: mpsc::Sender<LeaseCommand>,
+}
+
+impl LeaseHandle {
+    /// Acquires a Lease for one dynamically discovered symbol.
+    pub async fn add_symbol(&self, symbol: &str) -> io::Result<Arc<AtomicBool>> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(LeaseCommand::Add {
+                symbol: symbol.to_string(),
+                reply,
+            })
+            .await
+            .map_err(|_| io::Error::other("history lease manager stopped"))?;
+        result
+            .await
+            .map_err(|_| io::Error::other("history lease manager stopped"))?
+    }
+
+    /// Releases one symbol's Lease after its final flush.
+    pub async fn release_symbol(&self, symbol: &str) {
+        let (reply, result) = oneshot::channel();
+        if self
+            .commands
+            .send(LeaseCommand::Release {
+                symbol: symbol.to_string(),
+                reply,
+            })
+            .await
+            .is_ok()
+        {
+            let _ = result.await;
+        }
+    }
 }
 
 impl LeaseManager {
@@ -387,6 +442,8 @@ impl LeaseManager {
         }
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let renew_ms = config.renew_ms;
+        let base_config = config.clone();
+        let (command_tx, mut command_rx) = mpsc::channel::<LeaseCommand>(64);
         let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(renew_ms.max(1_000)));
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -407,6 +464,46 @@ impl LeaseManager {
                                     tracing::warn!(%symbol, %error, "history lease renewal failed; writer paused");
                                 }
                             }
+                        }
+                    }
+                    command = command_rx.recv() => {
+                        match command {
+                            Some(LeaseCommand::Add { symbol, reply }) => {
+                                let mut symbol_config = base_config.clone();
+                                symbol_config.name = format!(
+                                    "{}-{}",
+                                    base_config.name,
+                                    lease_symbol(&symbol)
+                                );
+                                let result = async {
+                                    let client = LeaseClient::new(symbol_config)?;
+                                    let acquired = client.acquire().await?;
+                                    if !acquired {
+                                        tracing::warn!(
+                                            %symbol,
+                                            "history lease held by another writer; symbol paused"
+                                        );
+                                    }
+                                    let flag = Arc::new(AtomicBool::new(acquired));
+                                    clients.push((symbol.clone(), client, flag.clone()));
+                                    Ok(flag)
+                                }.await;
+                                let _ = reply.send(result);
+                            }
+                            Some(LeaseCommand::Release { symbol, reply }) => {
+                                if let Some(index) = clients
+                                    .iter()
+                                    .position(|(name, _, _)| name == &symbol)
+                                {
+                                    let (_, client, flag) = clients.remove(index);
+                                    if flag.load(Ordering::Acquire) {
+                                        tracing::info!(%symbol, "releasing history lease");
+                                        client.release().await;
+                                    }
+                                }
+                                let _ = reply.send(());
+                            }
+                            None => break,
                         }
                     }
                     result = stop_rx.changed() => {
@@ -430,6 +527,9 @@ impl LeaseManager {
         });
         Ok(Self {
             flags,
+            handle: LeaseHandle {
+                commands: command_tx,
+            },
             stop: stop_tx,
             task,
         })
@@ -444,6 +544,11 @@ impl LeaseManager {
 
     pub fn any_owned(&self) -> bool {
         self.flags.values().any(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Cloneable control handle for late symbol registration.
+    pub fn handle(&self) -> LeaseHandle {
+        self.handle.clone()
     }
 
     pub async fn shutdown(self) {
@@ -825,6 +930,49 @@ mod tests {
             current(&store, "historical-bars-eurusd")["spec"]["holderIdentity"],
             "pod-b"
         );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dynamic_symbol_adds_and_releases_its_lease() {
+        let (endpoint, handle, store) = mock_api().await;
+        let config = LeaseConfig {
+            name: "historical-bars".to_string(),
+            namespace: "test".to_string(),
+            identity: "pod-a".to_string(),
+            ttl_secs: 15,
+            renew_ms: 1_000,
+            endpoint: Some(endpoint.clone()),
+            token_file: Some("/nonexistent-token".to_string()),
+            ca_file: None,
+        };
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let manager = LeaseManager::acquire_all(&config, &[], stop_rx)
+            .await
+            .unwrap();
+        let control = manager.handle();
+        let flag = control.add_symbol("dynusd").await.unwrap();
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(
+            current(&store, "historical-bars-dynusd")["spec"]["holderIdentity"],
+            "pod-a"
+        );
+
+        control.release_symbol("dynusd").await;
+        assert!(current(&store, "historical-bars-dynusd")["spec"]["holderIdentity"].is_null());
+        stop_tx.send(true).unwrap();
+        manager.shutdown().await;
+
+        // A replacement writer can acquire the released symbol.
+        let mut replacement = config.clone();
+        replacement.identity = "pod-b".to_string();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let manager = LeaseManager::acquire_all(&replacement, &["dynusd".to_string()], stop_rx)
+            .await
+            .unwrap();
+        assert!(manager.owns("dynusd").load(Ordering::Acquire));
+        stop_tx.send(true).unwrap();
+        manager.shutdown().await;
         handle.abort();
     }
 }

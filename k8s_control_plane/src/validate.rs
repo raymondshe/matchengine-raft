@@ -254,7 +254,7 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
             );
         }
         let names = service.spec.symbol_names();
-        if names.is_empty() {
+        if names.is_empty() && !service.spec.discovery.k8s {
             report.error(
                 "market_data_symbols",
                 object,
@@ -999,6 +999,9 @@ fn validate_order_systems(catalog: &Catalog, report: &mut Report) {
                     }
                     crate::model::OrderSystemProduct::Perpetual => {
                         target.perp_ledger_addr.is_none()
+                    }
+                    crate::model::OrderSystemProduct::Options => {
+                        target.options_ledger_addr.is_none()
                     }
                 })
         {
@@ -2033,6 +2036,13 @@ mod tests {
                     perp_instrument: None,
                     perp_target: None,
                     perp_mark_addr: None,
+                    options_ledger_addr: None,
+                    options_contract: None,
+                    options_target: None,
+                    options_pricer_addr: None,
+                    market_data_addr: None,
+                    market_data_symbol: None,
+                    options_underlying: None,
                 }],
                 shards: Vec::new(),
                 ingress: String::new(),
@@ -2085,6 +2095,13 @@ mod tests {
                     perp_instrument: None,
                     perp_target: None,
                     perp_mark_addr: None,
+                    options_ledger_addr: None,
+                    options_contract: None,
+                    options_target: None,
+                    options_pricer_addr: None,
+                    market_data_addr: None,
+                    market_data_symbol: None,
+                    options_underlying: None,
                 }],
                 shards: vec![OrderSystemShard {
                     name: "users-0".to_string(),
@@ -2456,6 +2473,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {

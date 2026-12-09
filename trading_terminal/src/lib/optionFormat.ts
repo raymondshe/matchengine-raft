@@ -1,0 +1,126 @@
+// Display helpers for option Fixed decimals, IVs, Greeks and expiry times.
+
+import { formatAmount, formatAmountCompact } from "./format";
+
+export function numberValue(value: string | number | null | undefined): number {
+  if (value === null || value === undefined) return Number.NaN;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+export function fixed(value: string | null | undefined, fraction = 4): string {
+  if (!value) return "—";
+  return formatAmountCompact(value, fraction);
+}
+
+export function fixedExact(value: string | null | undefined, fraction = 2): string {
+  if (!value) return "—";
+  return formatAmount(value.includes(".") ? trimFraction(value, fraction) : value);
+}
+
+function trimFraction(value: string, fraction: number): string {
+  const negative = value.startsWith("-");
+  const [whole, frac = ""] = (negative ? value.slice(1) : value).split(".");
+  const kept = frac.slice(0, fraction).replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${kept ? `.${kept}` : ""}`;
+}
+
+export function usd(value: string | number | null | undefined, fraction = 2): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return parsed.toLocaleString(undefined, {
+    minimumFractionDigits: fraction,
+    maximumFractionDigits: fraction,
+  });
+}
+
+export function usdCompact(value: string | number | null | undefined): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  const magnitude = Math.abs(parsed);
+  if (magnitude >= 1_000_000_000) return `${(parsed / 1_000_000_000).toFixed(2)}B`;
+  if (magnitude >= 1_000_000) return `${(parsed / 1_000_000).toFixed(2)}M`;
+  if (magnitude >= 1_000) return `${(parsed / 1_000).toFixed(2)}K`;
+  return parsed.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+/** IV/premium rates are decimal fractions (`0.25` → `25.00%`). */
+export function percent(value: string | number | null | undefined, digits = 2): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return `${(parsed * 100).toFixed(digits)}%`;
+}
+
+export function ratio(value: string | number | null | undefined, digits = 2): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return parsed.toFixed(digits);
+}
+
+export function greek(value: string | null | undefined): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  const magnitude = Math.abs(parsed);
+  if (magnitude >= 1000) return parsed.toFixed(0);
+  if (magnitude >= 1) return parsed.toFixed(2);
+  return parsed.toFixed(4);
+}
+
+export function expiryLabel(ts: number): string {
+  if (!ts) return "—";
+  const date = new Date(ts);
+  return date.toLocaleDateString([], {
+    month: "2-digit",
+    day: "2-digit",
+    year: "2-digit",
+    timeZone: "UTC",
+  });
+}
+
+export function expiryTabLabel(ts: number): string {
+  if (!ts) return "—";
+  const date = new Date(ts);
+  return `${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+}
+
+export function countdown(target: number, now = Date.now()): string {
+  if (!target || !Number.isFinite(target)) return "—";
+  const remaining = target - now;
+  if (remaining <= 0) return "expired";
+  const total = Math.floor(remaining / 1000);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return `${days}d ${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function timestamp(ms: number | null | undefined): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return "—";
+  return new Date(ms).toLocaleString([], {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+    timeZone: "UTC",
+  });
+}
+
+export function orderStateLabel(state: string): string {
+  return state
+    .replaceAll("_", " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+export function optionSideLabel(right: string): string {
+  return right.toLowerCase() === "call" ? "CALL" : "PUT";
+}
+
+export function signed(value: string | number, fraction = 2): string {
+  const parsed = numberValue(value);
+  if (!Number.isFinite(parsed)) return "—";
+  return `${parsed >= 0 ? "+" : ""}${parsed.toFixed(fraction)}`;
+}

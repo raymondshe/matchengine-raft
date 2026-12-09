@@ -20,60 +20,73 @@
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
 [![现货账本 wire v6](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v6-blue.svg)](./ledger/README.md)
 [![永续 wire/snapshot v8](https://img.shields.io/badge/%E6%B0%B8%E7%BB%AD%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
-[![期权 wire/snapshot v1](https://img.shields.io/badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot-v1-blue.svg)](./options_ledger/README.md)
+[![期权 wire/snapshot v2](https://img.shields.io/badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot-v2-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: 可配置](https://img.shields.io/badge/WAL%20fsync-%E5%8F%AF%E9%85%8D%E7%BD%AE-blue.svg)](./docs/zh-CN/STORAGE.md)
 
 **三套交易所服务——现货（Spot）、永续（Perpetual）与期权（Options）——共用一套 Raft 复制撮合平台。期权 V1 账本链路已完成。**
 
 <sub>[English README](./README.md)</sub>
 
-Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本位永续合约交易所。两套服务共用
+Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续和期权交易所。三套服务共用
 撮合引擎、行情链路、下单 BFF、交易终端和 Kubernetes 控制平面；每套服务拥有独立的 Raft 账本、
 订单生命周期和风险模型。每一次状态变化都可观察：重放日志、导出快照、复现成交，或在运维控制台里
 实时查看订单簿。
 
-**🧭 本页导航：** ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) · 📈 [期权](#期权下一个重点) · 🧱 [共享基础](#两套服务共用的基础) ·
+**🧭 本页导航：** ♾️ [永续](#永续服务) · 💱 [现货](#现货服务) · 📈 [期权](#期权下一个重点) · 🧱 [共享基础](#所有服务共用的基础) ·
 🏗️ [架构](#架构) · 🚀 [快速开始](#快速开始) · 🔐 [安全边界](#安全与部署边界) ·
 📊 [性能](#性能) · 📚 [文档](#文档与测试)。
 
-## 🌐 两套服务，一套平台
+## 🌐 三套服务，一套平台
 
-| | ♾️ **永续服务** | 💱 **现货服务** |
-|---|---|---|
-| **产品** | USDT 本位线性永续，v1 逐仓保证金，mark price 风险 | 现货交易，预冻结、maker/taker 手续费和按资产结算 |
-| **状态** | **V1 垂直链路已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 |
-| **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v7** |
-| **下单链路** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 |
-| **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 |
-| **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 |
-| **启动** | `./scripts/demo-perp-mvp.sh` 或 `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` 或 `./scripts/demo-pair.sh` |
-| **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
+| | ♾️ **永续服务** | 💱 **现货服务** | 📈 **期权服务** |
+|---|---|---|---|
+| **产品** | USDT 本位线性永续，v1 逐仓保证金，mark price 风险 | 现货交易，预冻结、maker/taker 手续费和按资产结算 | 欧式现金交割单腿期权，每个合约一个不变引擎，QQQ/USD 参考 |
+| **状态** | **V1 垂直链路已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 cell |
+| **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v2** |
+| **下单链路** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
+| **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 压力 IM/MM、5×/8× 策略上限、close-only 和强制平仓 |
+| **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 500 档窗口化链、图表/盘口、加保证金桥、`OptionLedgerService`、合约族发现/上市生命周期 |
+| **启动** | `./scripts/demo-perp-mvp.sh` 或 `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` 或 `./scripts/demo-pair.sh` | `kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml`；`./scripts/options-orbstack-smoke.sh` |
+| **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 | #49c 私有 user-data WS、UI-4 策略/IV 面、#53 live-contract billboard |
 
-**永续服务是主产品路径**，**期权（Options）是下一个重点建设方向**：建议先做欧式、现金交割的
+**永续服务是已落地的主产品路径**，**期权（Options）V1 产品面也已完整**：采用欧式、现金交割的
 单腿合约，复用同一套引擎、行情和控制平面，并使用独立的 options ledger。V1 期权账本已在
-[`options_ledger/`](./options_ledger/README.md) 落地。现货服务是资产基础，
+[`options_ledger/`](./options_ledger/README.md) 落地，账本外 [`options-pricer`](./options_ledger/README.md)
+（#48）负责 mark/IV/Greeks 与 replicated stress checkpoint。#47 行情动态发现、#49 期权 BFF
+（原生 `/options/v1` 与 Binance 兼容 `/eapi/v1` REST 子集）和 #50 到期/风险平仓 worker 也已完成；
+#51a 还加入了期权 CRD 与 `OptionLedgerService` 控制平面渲染/API/GUI，#51b/#51c 完成了合约族
+supervisor 与到期生命周期，#52a–#52c 完成了 chain-first 终端（500 档窗口化链路、图表/盘口页、
+WebSocket 盘口与成交、加保证金流程和手机底部面板）。期权 V1 产品面已完成；策略/IV 构建器（UI-4）和私有
+user-data WebSocket（#49c）仍待后续。现货服务是资产基础，
 也是 ledger-only 下单的参考实现。组件架构、功能清单、复用映射和开放决策见
 [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) 和
 [`docs/options/OPTIONS_SYSTEM_SURVEY.md`](./docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 <a name="期权下一个重点"></a>
-### 📈 期权——V1 账本链路
+### 📈 期权——V1 账本、定价与交易终端
 
-期权是永续 V1 之后的下一个产品。V1 账本已在 [`options_ledger/`](./options_ledger/README.md)
+期权 V1 已在永续 V1 之后实现。V1 账本已在 [`options_ledger/`](./options_ledger/README.md)
 实现，作为独立 OpenRaft group 运行，拥有自己的 wire/snapshot 版本，并支持
 [设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md)中的第一形态：
 一个标的（参考示例为 QQQ/USD）、以报价资产（USD）计价和结算的欧式现金交割单腿合约，
-每个合约复用一个不变的 engine/Raft group。每个新合约引擎会向行情服务注册，行情服务
+每个合约复用一个不变的 engine/Raft group。账本外的
+[`options-pricer`](./options_ledger/README.md)（#48）计算 Black-Scholes mark、bid/ask IV、Greeks
+和 QQQ/USD 压力 checkpoint，发布 NATS mark/IV/Greeks 视图，并提供有界的
+`/v1/chain`/`/v1/surface` 读模型。订单 BFF（#49）已实现期权 target、原生
+`/options/v1` 账户/持仓/保证金/链/订单读接口以及带 HMAC 的 `/eapi/v1` REST 子集；#50 的
+`options-expiry`/`options-risk` 负责到期结算和带保险/短缺瀑布的强制平仓；每个新合约引擎会向行情服务注册，行情服务
 无需重启即可增加对应的 feed、WebSocket 流和 TDengine 历史。期权卖方可以缴纳基于压力测试的保证金，
-并在策略上限内使用杠杆（建议标准 5×、做市商 8×）；买方权利金全额支付，且权利金永远不是保证金基数。
-BFF 和行情服务提供兼容 Binance Options 的 `/eapi/v1` REST 与
-`/market`/`/public`/`/private` WebSocket 接口，并增加链快照和保证金扩展。终端采用 chain-first
-布局：到期/行权价过滤、双边 call/put 链、保证金/杠杆票据，以及持仓/订单/行权历史。
-定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性执行。组合单/RFQ、
-美式行权、实物交割和组合保证金明确放在后续阶段。
+并在策略上限内使用杠杆（标准 5×、做市商 8×）；买方权利金全额支付，且权利金永远不是保证金基数。
+行情服务提供每个已发现合约的行情流。终端采用 chain-first 布局：到期/行权价过滤、500 档窗口化双边
+call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、保证金/杠杆票据、加保证金/抵押流程、
+持仓/订单/行权历史和手机底部面板。`OptionLedgerService` 控制平面 cell 负责账本、worker、发现注册
+和上市/到期生命周期。定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性
+执行。公开期权 `/market`/`/public` 流别名和私有 `/private/stream` user-data WS 仍是后续工作
+（#49c）；组合单/RFQ、美式行权、实物交割和组合保证金明确放在后续阶段。
 
 [期权账本 →](./options_ledger/README.md) ·
 [架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
+[实时合约 billboard（设计）→](./docs/CONTRACT_BILLBOARD.md) ·
 [交易 UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance 兼容 API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [保证金与卖方杠杆 →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
@@ -81,13 +94,21 @@ BFF 和行情服务提供兼容 Binance Options 的 `/eapi/v1` REST 与
 
 #### 期权组件
 
-| 二进制 / crate | 职责 |
+| 组件 | 职责 |
 |---|---|
 | [`options_ledger/`](./options_ledger/README.md) | Raft 账本：合约、USD 抵押/冻结、带符号持仓、风险策略/检查点/mark、权利金/IM 预留、intent/outbox 和到期结算 |
 | `options-dispatcher` | 唯一 engine 写入者：在复制 lease 下领取 outbox 记录，按 target 分组并合并为一个 engine `Batch` |
 | `options-ingestor` | 有序成交/生命周期摄取（`ApplyOptionEvents`），`--ingest` 模式下每个 target 一个循环 |
 | `options-bridge` | 现货托管 ↔ 期权抵押桥：deposit/withdraw、对账、卡住转账报告和 `bridge_not_backed` 门禁 |
 | `options-cli` | 合约/账户/持仓/风险/结算管理、成员管理、统计、state digest 和 pending-outbox 读取 |
+| [`trading_terminal/`](./trading_terminal/README.md) | chain-first 期权页：窗口化链、合约/标的图表、实时盘口/成交、保证金票据、加保证金和手机底部面板 |
+| [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell、合约族/发现门禁、上市/到期状态和期权备份 |
+
+![期权 500 档窗口化压力视图](./docs/options/trading-terminal-options-stress.jpg)
+
+*Vite 开发压力视图（`?optionsStress=500`）：500 个合成 QQQ 行权价每秒更新，仅挂载 31 行，同时保留完整的 500 档滚动高度。这是渲染/性能测试夹具，不是实盘行情；生产页面使用实时 QQQ 链。*
+
+实盘 QQQ 参考 cell 当前只列出一个合约（`qqq-261225-500-c`，500 call），因此生产链只有一档；上图是 dev-only `?optionsStress=500` 夹具。实盘多档链需要每个合约一个 `OptionSeries`、专属 engine shard 和 BFF target；终端只展示可交易 target。
 
 <a name="永续服务"></a>
 ## ♾️ 永续服务
@@ -334,10 +355,10 @@ maker/taker 手续费。
 - 下一步：**#37g** 签名交易所 API、**#38** PostgreSQL 投影与对账、**#40** 细粒度鉴权/提现、
   **#43** 大账户存储/分区。
 
-<a name="两套服务共用的基础"></a>
-## 🧱 两套服务共用的基础
+<a name="所有服务共用的基础"></a>
+## 🧱 所有服务共用的基础
 
-以下组件由现货和永续服务共用。两套服务的区别在账本、订单 intent 类型和风险模型，不在撮合、行情和
+以下组件由现货、永续和期权服务共用。三套服务的区别在账本、订单 intent 类型和风险模型，不在撮合、行情和
 运维基础。
 
 | 组件 | 提供的能力 | 使用方 | README |
@@ -407,8 +428,8 @@ WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot 
 
 本项目扩展了 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv)，
 增加了持久化存储、gRPC 传输和实时行情链路。每套服务由多个独立 Raft group 组成：每个现货 symbol
-引擎一个、每个永续 symbol 引擎一个、一个现货账本 group 和一个永续账本 group（D21 router 分片时
-还有按 cell 的 group）。
+引擎一个、每个永续 symbol 引擎一个、每个期权合约引擎一个、一个现货账本 group、一个永续账本 group
+和一个按标的划分的期权账本 group（D21 router 分片时还有按 cell 的 group）。
 
 <p align="center"><strong>🏗️ 现货/永续总体架构</strong></p>
 
@@ -416,7 +437,7 @@ WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot 
   <a href="./docs/matchengine-raft-spot-perp.html"><img src="./docs/matchengine-raft-spot-perp.png" alt="matchengine-raft 现货与永续平台：共享下单 BFF、独立的现货/永续 Raft 账本与引擎、NATS 行情总线、行情服务与 TDengine，以及 Kubernetes 控制平面" width="1000"></a>
 </p>
 
-<p align="center"><em>现货与永续各自运行独立的 Raft 账本和 symbol 引擎；outbox dispatcher 是唯一引擎写入者，NATS 把引擎与 mark 帧送到行情层。🖼️ <a href="./docs/matchengine-raft-spot-perp.html">打开交互图</a>。</em></p>
+<p align="center"><em>现货与永续各自运行独立的 Raft 账本和 symbol 引擎；outbox dispatcher 是唯一引擎写入者，NATS 把引擎与 mark 帧送到行情层。期权采用同样的模式：每个合约一个不变引擎 group，每个标的一个独立期权账本（<a href="./docs/options/OPTIONS_SYSTEM_DESIGN.md">期权设计</a>）。🖼️ <a href="./docs/matchengine-raft-spot-perp.html">打开交互图</a>。</em></p>
 
 <p align="center"><strong>⚙️ 运行时架构</strong></p>
 

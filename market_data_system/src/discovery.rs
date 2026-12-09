@@ -1,0 +1,2010 @@
+//! Runtime symbol discovery (`docs/MARKET_DATA_DISCOVERY.md`).
+//!
+//! The service usually learns its symbol set from `--symbol` at startup. Options
+//! and contract families add engines while the service runs, so this module
+//! accepts a versioned registration document over NATS or a watched JSON file
+//! and drives a single reconcile loop that adds, refreshes, stales and retires
+//! live symbols.
+//!
+//! Discovery is additive and fail-closed per document: it never mutates a
+//! static symbol and never takes the process down for one bad registration.
+//! Dynamic TDengine history (`HistoryControl::AddSymbol`) is a later phase; a
+//! writer deployment rejects dynamic adds until that path exists so a symbol
+//! can never trade without bars.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::RwLock;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
+
+use matchengine_raft::market_data::wire;
+use matchengine_raft::order_book::Fixed;
+
+use crate::config::NatsSpec;
+use crate::config::SymbolSpec;
+use crate::config::history_table_name;
+use crate::source::BoxedSource;
+use crate::source::SnapshotRequester;
+use crate::task::TaskHealth;
+
+/// Registration document schema accepted by this build.
+pub const REGISTRATION_SCHEMA: u32 = 1;
+/// Hard cap on one registration document. Larger documents are quarantined.
+pub const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
+
+/// One registration document kind. Heartbeats carry the same document so a
+/// missed update refreshes the complete registration instead of only a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationKind {
+    Register,
+    Heartbeat,
+    Retire,
+}
+
+/// Product family carried by the registration (display/grouping only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Product {
+    Spot,
+    Perp,
+    Option,
+}
+
+impl Product {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perp => "perp",
+            Self::Option => "option",
+        }
+    }
+}
+
+/// Feed transport used by a discovered symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedTransport {
+    Nats,
+    Aeron,
+}
+
+impl FeedTransport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nats => "nats",
+            Self::Aeron => "aeron",
+        }
+    }
+}
+
+/// Feed coordinates for one discovered symbol.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedRegistration {
+    pub transport: FeedTransport,
+    /// NATS subject prefix including cell and feed group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_prefix: Option<String>,
+    /// First engine stream id; the source subscribes to `base..base+7`.
+    pub stream_base: u16,
+    /// Aeron channel or IPC path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// Compiled market-data wire version expected on the feed.
+    pub wire_version: u8,
+    /// Expected reset cadence; readiness uses it as a fallback bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_every_ms: Option<u64>,
+}
+
+/// Optional admin endpoints for the engine behind a registration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineRegistration {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub engine_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub http_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub grpc_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release: String,
+}
+
+/// Display/chain metadata for an option contract.
+///
+/// The options ledger remains authoritative for contract terms; this block
+/// only lets the chain read model group and label a discovered symbol.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractRegistration {
+    pub underlying: String,
+    pub expiry_ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_style: Option<String>,
+}
+
+/// The immutable registration document. The same shape is used by the NATS
+/// announcement, the watched file and a future Kubernetes adapter.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegistrationDoc {
+    pub schema: u32,
+    pub kind: RegistrationKind,
+    pub registration_id: String,
+    pub generation: u64,
+    pub cell: String,
+    pub family: String,
+    pub product: Product,
+    pub symbol: String,
+    pub symbol_id: u32,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub feed: FeedRegistration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractRegistration>,
+    pub heartbeat_ms: u64,
+    #[serde(default)]
+    pub started_at_ms: u64,
+}
+
+impl RegistrationDoc {
+    fn symbol_spec(&self) -> SymbolSpec {
+        SymbolSpec {
+            symbol: self.symbol.clone(),
+            symbol_id: self.symbol_id,
+            base_asset: self.base_asset.clone(),
+            quote_asset: self.quote_asset.clone(),
+        }
+    }
+}
+
+/// Lifecycle state of a discovered symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolState {
+    /// Feed task started, waiting for the first reset snapshot/BBO.
+    Subscribed,
+    /// First snapshot accepted; the cache is usable.
+    Ready,
+    /// Heartbeat lapsed; the last cache is retained.
+    Stale,
+    /// Explicitly retired or stale beyond the grace window.
+    Retired,
+}
+
+impl SymbolState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subscribed => "subscribed",
+            Self::Ready => "ready",
+            Self::Stale => "stale",
+            Self::Retired => "retired",
+        }
+    }
+}
+
+/// Minimal registration metadata attached to a live symbol runtime.
+#[derive(Clone, Debug, Serialize)]
+pub struct RegistrationMeta {
+    pub registration_id: String,
+    pub generation: u64,
+    pub cell: String,
+    pub family: String,
+    pub product: Product,
+    pub transport: FeedTransport,
+    pub contract: Option<ContractRegistration>,
+    pub started_at_ms: u64,
+}
+
+impl From<&RegistrationDoc> for RegistrationMeta {
+    fn from(doc: &RegistrationDoc) -> Self {
+        Self {
+            registration_id: doc.registration_id.clone(),
+            generation: doc.generation,
+            cell: doc.cell.clone(),
+            family: doc.family.clone(),
+            product: doc.product,
+            transport: doc.feed.transport,
+            contract: doc.contract.clone(),
+            started_at_ms: doc.started_at_ms,
+        }
+    }
+}
+
+/// The source factory result for one discovered symbol.
+pub struct DiscoveredSource {
+    pub frames: BoxedSource,
+    pub requester: Option<SnapshotRequester>,
+}
+
+/// Builds a live feed source for one registration. The default factory builds
+/// NATS/Aeron sources from the document; tests and alternate transports can
+/// inject their own.
+pub trait DiscoverySourceFactory: Send + Sync {
+    fn create(&self, doc: RegistrationDoc) -> BoxFuture<'static, io::Result<DiscoveredSource>>;
+}
+
+/// Operations the reconcile loop needs from the live symbol owner.
+pub trait SymbolAdmin: Send + Sync {
+    fn add(
+        &self,
+        spec: SymbolSpec,
+        source: DiscoveredSource,
+        meta: RegistrationMeta,
+    ) -> BoxFuture<'static, io::Result<()>>;
+
+    fn remove(&self, symbol: String) -> BoxFuture<'static, io::Result<()>>;
+
+    /// True when the symbol has accepted its first reset snapshot/BBO.
+    fn is_ready(&self, symbol: &str) -> bool;
+
+    /// Whether the symbol's bars are materialized. `None` means no opinion
+    /// (history disabled); `false` makes a supervisor wait for a writer.
+    fn history_ready(&self, symbol: &str) -> Option<bool>;
+}
+
+/// Kubernetes-backed discovery (`MarketDataRegistration` CRs in etcd).
+#[derive(Clone, Debug)]
+pub struct K8sDiscoveryConfig {
+    /// Kubernetes API base URL. In-cluster defaults to the service endpoint.
+    pub api_url: String,
+    /// Namespace to list registrations from.
+    pub namespace: String,
+    /// ServiceAccount bearer token file.
+    pub token_file: String,
+    /// Optional CA bundle for the API server certificate.
+    pub ca_file: Option<String>,
+    /// Poll cadence for the registration list.
+    pub poll_ms: u64,
+    /// Optional label selector, e.g. `matching.io/cell=match-eu-1`.
+    pub label_selector: Option<String>,
+}
+
+impl K8sDiscoveryConfig {
+    /// In-cluster defaults from the mounted service-account and environment.
+    pub fn in_cluster() -> Self {
+        let host = std::env::var("KUBERNETES_SERVICE_HOST")
+            .unwrap_or_else(|_| "kubernetes.default.svc".to_string());
+        let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".to_string());
+        let api_url = if host.contains(':') {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{port}")
+        };
+        Self {
+            api_url,
+            namespace: std::env::var("POD_NAMESPACE").unwrap_or_else(|_| "default".to_string()),
+            token_file: "/var/run/secrets/kubernetes.io/serviceaccount/token".to_string(),
+            ca_file: Some("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt".to_string()),
+            poll_ms: 2_000,
+            label_selector: None,
+        }
+    }
+}
+
+/// Discovery runtime configuration.
+#[derive(Clone)]
+pub struct DiscoveryConfig {
+    pub enabled: bool,
+    /// Registration scope; documents for another cell are quarantined.
+    pub cell: String,
+    /// Watched JSON registration file (bare metal and tests).
+    pub file: Option<PathBuf>,
+    /// Kubernetes `MarketDataRegistration` CRs stored in etcd (in-cluster).
+    pub k8s: Option<K8sDiscoveryConfig>,
+    /// NATS server for the `md.discovery.<cell>.*` bus.
+    pub nats_url: Option<String>,
+    /// NATS server the discovered feeds read from. Defaults to `nats_url`.
+    pub nats_feed_url: Option<String>,
+    /// Aeron media-driver base directory for discovered feeds.
+    pub aeron_dir: Option<String>,
+    /// Start an embedded media driver for discovered Aeron feeds.
+    pub aeron_embedded: bool,
+    /// Heartbeat freshness window. Defaults to three heartbeat intervals.
+    pub ttl_ms: u64,
+    /// Grace retained after a stale symbol before its feed is stopped.
+    pub grace_ms: u64,
+    /// How often the service asks announcers to republish.
+    pub probe_ms: u64,
+    /// Watched-file poll cadence.
+    pub file_poll_ms: u64,
+    /// Maximum live discovered symbols.
+    pub max_symbols: usize,
+    /// Transport adapter; `None` uses the built-in NATS/Aeron factory.
+    pub source_factory: Option<Arc<dyn DiscoverySourceFactory>>,
+}
+
+impl fmt::Debug for DiscoveryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveryConfig")
+            .field("enabled", &self.enabled)
+            .field("cell", &self.cell)
+            .field("file", &self.file)
+            .field("nats_url", &self.nats_url)
+            .field("ttl_ms", &self.ttl_ms)
+            .field("grace_ms", &self.grace_ms)
+            .field("probe_ms", &self.probe_ms)
+            .field("max_symbols", &self.max_symbols)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cell: "local".to_string(),
+            file: None,
+            k8s: None,
+            nats_url: None,
+            nats_feed_url: None,
+            aeron_dir: None,
+            aeron_embedded: true,
+            ttl_ms: 3_000,
+            grace_ms: 30_000,
+            probe_ms: 5_000,
+            file_poll_ms: 250,
+            max_symbols: 256,
+            source_factory: None,
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// True when at least one discovery transport is configured.
+    pub fn configured(&self) -> bool {
+        self.file.is_some() || self.k8s.is_some() || self.nats_url.is_some()
+    }
+
+    /// Feed NATS URL for discovered symbols.
+    pub fn feed_nats_url(&self) -> Option<&str> {
+        self.nats_feed_url.as_deref().or(self.nats_url.as_deref())
+    }
+}
+
+/// The built-in NATS/Aeron source factory.
+pub fn builtin_source_factory(config: &DiscoveryConfig) -> Arc<dyn DiscoverySourceFactory> {
+    Arc::new(BuiltinFactory {
+        nats_url: config.feed_nats_url().map(str::to_string),
+        aeron_dir: config.aeron_dir.clone(),
+        aeron_embedded: config.aeron_embedded,
+    })
+}
+
+struct BuiltinFactory {
+    nats_url: Option<String>,
+    #[cfg_attr(not(feature = "aeron"), allow(dead_code))]
+    aeron_dir: Option<String>,
+    #[cfg_attr(not(feature = "aeron"), allow(dead_code))]
+    aeron_embedded: bool,
+}
+
+impl DiscoverySourceFactory for BuiltinFactory {
+    fn create(&self, doc: RegistrationDoc) -> BoxFuture<'static, io::Result<DiscoveredSource>> {
+        match doc.feed.transport {
+            FeedTransport::Nats => {
+                let Some(url) = self.nats_url.clone() else {
+                    return Box::pin(async {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "discovery feed has transport nats but no NATS feed URL is configured",
+                        ))
+                    });
+                };
+                let Some(prefix) = doc.feed.subject_prefix.clone() else {
+                    return Box::pin(async {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "nats registration is missing subject_prefix",
+                        ))
+                    });
+                };
+                let spec = NatsSpec {
+                    url,
+                    subject_prefix: prefix,
+                    stream_base: doc.feed.stream_base,
+                };
+                let source = crate::nats_source::nats_source(&spec, doc.symbol_id);
+                Box::pin(async move {
+                    Ok(DiscoveredSource {
+                        frames: source.frames,
+                        requester: Some(source.requester),
+                    })
+                })
+            }
+            FeedTransport::Aeron => {
+                #[cfg(feature = "aeron")]
+                {
+                    let dir = Some(format!(
+                        "{}-{}",
+                        self.aeron_dir
+                            .clone()
+                            .unwrap_or_else(|| "/dev/shm/aeron".to_string()),
+                        doc.symbol
+                    ));
+                    let spec = crate::config::AeronSpec {
+                        channel: doc.feed.channel.clone().unwrap_or_default(),
+                        stream_base: doc.feed.stream_base,
+                        dir,
+                        embedded: self.aeron_embedded,
+                    };
+                    let symbol_id = doc.symbol_id;
+                    Box::pin(async move {
+                        let source =
+                            crate::aeron_source::aeron_source_with_requester(&spec, symbol_id)
+                                .await?;
+                        Ok(DiscoveredSource {
+                            frames: source.frames,
+                            requester: Some(source.requester),
+                        })
+                    })
+                }
+                #[cfg(not(feature = "aeron"))]
+                {
+                    Box::pin(async {
+                        Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "aeron discovery requires building with --features aeron",
+                        ))
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// One live registration.
+#[derive(Clone)]
+struct LiveRegistration {
+    doc: RegistrationDoc,
+    state: SymbolState,
+    last_seen: Instant,
+    last_seen_ms: u64,
+    /// File-adapter documents live until removed from the file, not by TTL.
+    persistent: bool,
+    history_ready: bool,
+    ready_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct QuarantineRecord {
+    ts_ms: u64,
+    registration_id: String,
+    symbol: String,
+    symbol_id: u32,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RetiredRecord {
+    registration_id: String,
+    generation: u64,
+    retired_ms: u64,
+    reason: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    live: HashMap<String, LiveRegistration>,
+    by_id: HashMap<u32, String>,
+    by_registration: HashMap<String, String>,
+    retired: HashMap<String, RetiredRecord>,
+    quarantined: Vec<QuarantineRecord>,
+    counters: DiscoveryCounters,
+    connected: bool,
+}
+
+#[derive(Default, Clone, Debug, Serialize)]
+struct DiscoveryCounters {
+    registered_total: u64,
+    heartbeat_total: u64,
+    retired_total: u64,
+    rejected_total: u64,
+    stale_total: u64,
+    parse_errors_total: u64,
+}
+
+/// Shared discovery registry read by the HTTP endpoints.
+pub struct DiscoveryState {
+    config: DiscoveryConfig,
+    instance: String,
+    inner: RwLock<Inner>,
+}
+
+impl DiscoveryState {
+    fn new(config: DiscoveryConfig, instance: String) -> Self {
+        Self {
+            config,
+            instance,
+            inner: RwLock::new(Inner::default()),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub fn cell(&self) -> &str {
+        &self.config.cell
+    }
+
+    /// Number of live registrations (ready, subscribed or stale).
+    pub fn live_count(&self) -> usize {
+        self.inner.read().expect("discovery lock").live.len()
+    }
+
+    /// True when a discovery transport is configured and connected.
+    pub fn transport_ready(&self) -> bool {
+        let inner = self.inner.read().expect("discovery lock");
+        inner.connected
+    }
+
+    /// State and metadata for one live symbol.
+    pub fn symbol_state(&self, symbol: &str) -> Option<(SymbolState, RegistrationMeta)> {
+        let inner = self.inner.read().expect("discovery lock");
+        inner
+            .live
+            .get(symbol)
+            .map(|live| (live.state, RegistrationMeta::from(&live.doc)))
+    }
+
+    /// The live registration document, used to reject metadata changes that
+    /// require an explicit retire + re-register.
+    fn registration_doc(&self, symbol: &str) -> Option<RegistrationDoc> {
+        self.inner
+            .read()
+            .expect("discovery lock")
+            .live
+            .get(symbol)
+            .map(|live| live.doc.clone())
+    }
+
+    /// Whether the symbol's bars are materialized (or history is disabled).
+    pub fn history_ready(&self, symbol: &str) -> Option<bool> {
+        self.inner
+            .read()
+            .expect("discovery lock")
+            .live
+            .get(symbol)
+            .map(|live| live.history_ready)
+    }
+
+    /// Refreshes a live symbol's history-writer acknowledgement.
+    fn set_history_ready(&self, symbol: &str, ready: bool) -> bool {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let Some(live) = inner.live.get_mut(symbol) else {
+            return false;
+        };
+        if live.history_ready == ready {
+            return false;
+        }
+        live.history_ready = ready;
+        true
+    }
+
+    /// JSON snapshot for `GET /discovery/status`.
+    pub fn status_json(&self) -> serde_json::Value {
+        let inner = self.inner.read().expect("discovery lock");
+        let mut symbols = serde_json::Map::new();
+        for (symbol, live) in &inner.live {
+            symbols.insert(
+                symbol.clone(),
+                json!({
+                    "registration_id": live.doc.registration_id,
+                    "generation": live.doc.generation,
+                    "state": live.state,
+                    "ready": live.state == SymbolState::Ready,
+                    "history_ready": live.history_ready,
+                    "last_seen_ms": live.last_seen_ms,
+                    "age_ms": live.last_seen.elapsed().as_millis() as u64,
+                    "persistent": live.persistent,
+                    "cell": live.doc.cell,
+                    "family": live.doc.family,
+                    "product": live.doc.product,
+                    "symbol_id": live.doc.symbol_id,
+                    "base_asset": live.doc.base_asset,
+                    "quote_asset": live.doc.quote_asset,
+                    "feed": live.doc.feed,
+                    "engine": live.doc.engine,
+                    "contract": live.doc.contract,
+                    "started_at_ms": live.doc.started_at_ms,
+                }),
+            );
+        }
+        let mut retired = serde_json::Map::new();
+        for (symbol, value) in &inner.retired {
+            retired.insert(symbol.clone(), json!(value));
+        }
+        json!({
+            "enabled": self.config.enabled,
+            "cell": self.config.cell,
+            "instance": self.instance,
+            "connected": inner.connected,
+            "transports": {
+                "file": self.config.file.as_ref().map(|path| path.display().to_string()),
+                "k8s": self.config.k8s.as_ref().map(|k8s| json!({
+                    "api_url": k8s.api_url,
+                    "namespace": k8s.namespace,
+                    "resource": "marketdataregistrations.matching.io",
+                })),
+                "nats": self.config.nats_url.is_some(),
+            },
+            "limits": {
+                "ttl_ms": self.config.ttl_ms,
+                "grace_ms": self.config.grace_ms,
+                "max_symbols": self.config.max_symbols,
+            },
+            "live": inner.live.len(),
+            "symbols": symbols,
+            "retired": retired,
+            "quarantined": inner.quarantined.iter().rev().take(32).collect::<Vec<_>>(),
+            "counters": inner.counters,
+        })
+    }
+
+    /// Discovery counters for `/metrics`.
+    pub fn metrics_json(&self) -> serde_json::Value {
+        let inner = self.inner.read().expect("discovery lock");
+        let mut states = HashMap::<&'static str, u64>::new();
+        for live in inner.live.values() {
+            *states.entry(live.state.label()).or_default() += 1;
+        }
+        json!({
+            "enabled": self.config.enabled,
+            "connected": inner.connected,
+            "live": inner.live.len(),
+            "states": states,
+            "registered_total": inner.counters.registered_total,
+            "heartbeat_total": inner.counters.heartbeat_total,
+            "retired_total": inner.counters.retired_total,
+            "rejected_total": inner.counters.rejected_total,
+            "stale_total": inner.counters.stale_total,
+            "parse_errors_total": inner.counters.parse_errors_total,
+        })
+    }
+
+    fn quarantine(&self, doc: &RegistrationDoc, reason: impl Into<String>) {
+        let reason = reason.into();
+        let mut inner = self.inner.write().expect("discovery lock");
+        inner.counters.rejected_total += 1;
+        inner.quarantined.push(QuarantineRecord {
+            ts_ms: now_ms(),
+            registration_id: doc.registration_id.clone(),
+            symbol: doc.symbol.clone(),
+            symbol_id: doc.symbol_id,
+            reason: reason.clone(),
+        });
+        if inner.quarantined.len() > 128 {
+            inner.quarantined.remove(0);
+        }
+        drop(inner);
+        tracing::warn!(
+            registration_id = %doc.registration_id,
+            symbol = %doc.symbol,
+            symbol_id = doc.symbol_id,
+            %reason,
+            "market-data registration quarantined"
+        );
+    }
+
+    pub(crate) fn note_parse_error(&self) {
+        self.inner
+            .write()
+            .expect("discovery lock")
+            .counters
+            .parse_errors_total += 1;
+    }
+
+    fn mark_ready(&self, symbol: &str, history_ready: bool) -> bool {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let Some(live) = inner.live.get_mut(symbol) else {
+            return false;
+        };
+        if live.state != SymbolState::Subscribed {
+            return false;
+        }
+        live.state = SymbolState::Ready;
+        live.history_ready = history_ready;
+        live.ready_at_ms = Some(now_ms());
+        true
+    }
+
+    fn insert(&self, doc: RegistrationDoc, persistent: bool) {
+        let symbol = doc.symbol.clone();
+        let registration_id = doc.registration_id.clone();
+        let symbol_id = doc.symbol_id;
+        let now = Instant::now();
+        let mut inner = self.inner.write().expect("discovery lock");
+        inner.by_id.insert(symbol_id, symbol.clone());
+        inner
+            .by_registration
+            .insert(registration_id, symbol.clone());
+        inner.counters.registered_total += 1;
+        // Re-registering the same identity after a stale/retire transition is
+        // allowed; the reservation is only released by a new registration.
+        if inner
+            .retired
+            .get(&symbol)
+            .is_some_and(|record| record.registration_id == doc.registration_id)
+        {
+            inner.retired.remove(&symbol);
+        }
+        inner.live.insert(
+            symbol,
+            LiveRegistration {
+                doc,
+                state: SymbolState::Subscribed,
+                last_seen: now,
+                last_seen_ms: now_ms(),
+                persistent,
+                history_ready: false,
+                ready_at_ms: None,
+            },
+        );
+    }
+
+    fn refresh(&self, doc: &RegistrationDoc, heartbeat: bool) {
+        let mut inner = self.inner.write().expect("discovery lock");
+        if let Some(live) = inner.live.get_mut(&doc.symbol) {
+            live.last_seen = Instant::now();
+            live.last_seen_ms = now_ms();
+            live.doc = doc.clone();
+            if heartbeat {
+                inner.counters.heartbeat_total += 1;
+            }
+        }
+    }
+
+    fn mark_stale(&self, symbol: &str) -> bool {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let Some(live) = inner.live.get_mut(symbol) else {
+            return false;
+        };
+        if matches!(live.state, SymbolState::Stale | SymbolState::Retired) {
+            return false;
+        }
+        live.state = SymbolState::Stale;
+        inner.counters.stale_total += 1;
+        true
+    }
+
+    fn remove(&self, symbol: &str, reason: &str) -> Option<RegistrationDoc> {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let live = inner.live.remove(symbol)?;
+        // Keep the id and registration reserved so they cannot be reused for a
+        // different symbol; the design requires a new identity after retire.
+        inner.retired.insert(
+            symbol.to_string(),
+            RetiredRecord {
+                registration_id: live.doc.registration_id.clone(),
+                generation: live.doc.generation,
+                retired_ms: now_ms(),
+                reason: reason.to_string(),
+            },
+        );
+        inner.counters.retired_total += 1;
+        Some(live.doc)
+    }
+
+    pub(crate) fn set_connected(&self, connected: bool) {
+        self.inner.write().expect("discovery lock").connected = connected;
+    }
+
+    /// Validates a document against the current registry.
+    fn validate(&self, doc: &RegistrationDoc) -> Result<(), String> {
+        let inner = self.inner.read().expect("discovery lock");
+        validate_registration(&self.config, doc, &inner.live, &inner.retired)
+    }
+
+    /// Rejects a heartbeat/retire whose identity no longer matches a live
+    /// registration.
+    fn live_matches(&self, doc: &RegistrationDoc) -> bool {
+        let inner = self.inner.read().expect("discovery lock");
+        inner
+            .live
+            .get(&doc.symbol)
+            .is_some_and(|live| live.doc.registration_id == doc.registration_id)
+    }
+}
+
+/// Validation shared by the live registry and unit tests.
+fn validate_registration(
+    config: &DiscoveryConfig,
+    doc: &RegistrationDoc,
+    live: &HashMap<String, LiveRegistration>,
+    retired: &HashMap<String, RetiredRecord>,
+) -> Result<(), String> {
+    if doc.schema != REGISTRATION_SCHEMA {
+        return Err(format!("unsupported schema {}", doc.schema));
+    }
+    if doc.kind == RegistrationKind::Retire {
+        // A retire only needs identity; feed/user metadata is not revalidated.
+        return Ok(());
+    }
+    if doc.cell != config.cell {
+        return Err(format!(
+            "registration cell {:?} does not match this service cell {:?}",
+            doc.cell, config.cell
+        ));
+    }
+    if !valid_symbol_name(&doc.symbol) {
+        return Err(format!("invalid symbol name {:?}", doc.symbol));
+    }
+    if doc.symbol_id == 0 {
+        return Err("symbol_id must be greater than zero".to_string());
+    }
+    if doc.registration_id.trim().is_empty() {
+        return Err("registration_id must not be empty".to_string());
+    }
+    if doc.generation == 0 {
+        return Err("generation must be greater than zero".to_string());
+    }
+    if doc.base_asset.trim().is_empty() || doc.quote_asset.trim().is_empty() {
+        return Err("base_asset and quote_asset must not be empty".to_string());
+    }
+    if !(100..=60_000).contains(&doc.heartbeat_ms) {
+        return Err("heartbeat_ms must be between 100 and 60000".to_string());
+    }
+    if doc.feed.wire_version != wire::VERSION {
+        return Err(format!(
+            "wire version {} does not match this service ({})",
+            doc.feed.wire_version,
+            wire::VERSION
+        ));
+    }
+    if doc.feed.stream_base == 0 {
+        return Err("stream_base must be greater than zero".to_string());
+    }
+    let sanitized = history_table_name(&doc.symbol);
+    for (symbol, existing) in live {
+        if symbol == &doc.symbol {
+            if existing.doc.registration_id != doc.registration_id {
+                return Err(format!(
+                    "symbol {} is already owned by registration {}",
+                    doc.symbol, existing.doc.registration_id
+                ));
+            }
+            if doc.generation < existing.doc.generation {
+                return Err(format!(
+                    "generation {} is older than the live generation {}",
+                    doc.generation, existing.doc.generation
+                ));
+            }
+            return Ok(());
+        }
+        if existing.doc.symbol_id == doc.symbol_id {
+            return Err(format!(
+                "symbol_id {} is already owned by {}",
+                doc.symbol_id, existing.doc.symbol
+            ));
+        }
+        if existing.doc.registration_id == doc.registration_id {
+            return Err(format!(
+                "registration {} is already owned by symbol {}",
+                doc.registration_id, existing.doc.symbol
+            ));
+        }
+        if history_table_name(&existing.doc.symbol) == sanitized {
+            return Err(format!(
+                "symbol {} collides with {} after TDengine sanitization",
+                doc.symbol, existing.doc.symbol
+            ));
+        }
+        if doc.feed.transport == FeedTransport::Nats
+            && existing.doc.feed.transport == FeedTransport::Nats
+            && doc.feed.subject_prefix == existing.doc.feed.subject_prefix
+            && ranges_overlap(doc.feed.stream_base, existing.doc.feed.stream_base)
+        {
+            return Err(format!(
+                "stream range {}..{} overlaps {} on subject prefix {:?}",
+                doc.feed.stream_base,
+                doc.feed.stream_base.saturating_add(6),
+                existing.doc.symbol,
+                doc.feed.subject_prefix
+            ));
+        }
+    }
+    for (symbol, record) in retired {
+        let same_identity = record.registration_id == doc.registration_id && symbol == &doc.symbol;
+        if !same_identity
+            && (record.registration_id == doc.registration_id || symbol == &doc.symbol)
+        {
+            return Err(format!(
+                "identity was retired as {}; register a new symbol/registration",
+                record.registration_id
+            ));
+        }
+    }
+    match doc.feed.transport {
+        FeedTransport::Nats => {
+            let Some(prefix) = doc.feed.subject_prefix.as_deref() else {
+                return Err("nats registration requires subject_prefix".to_string());
+            };
+            if !valid_subject_prefix(prefix) {
+                return Err(format!("invalid NATS subject prefix {prefix:?}"));
+            }
+        }
+        FeedTransport::Aeron => {
+            if doc
+                .feed
+                .channel
+                .as_deref()
+                .is_none_or(|channel| channel.trim().is_empty())
+            {
+                return Err("aeron registration requires a channel".to_string());
+            }
+        }
+    }
+    if doc.product == Product::Option {
+        let Some(contract) = doc.contract.as_ref() else {
+            return Err("option registration requires contract metadata".to_string());
+        };
+        if contract.underlying.trim().is_empty() || contract.expiry_ts == 0 {
+            return Err("option contract requires underlying and expiry_ts".to_string());
+        }
+        let strike = contract
+            .strike
+            .as_deref()
+            .ok_or("option contract requires strike")?
+            .parse::<Fixed>()
+            .map_err(|_| "option contract strike must be an exact decimal".to_string())?;
+        if strike <= Fixed::ZERO {
+            return Err("option contract strike must be positive".to_string());
+        }
+        let multiplier = contract
+            .multiplier
+            .as_deref()
+            .ok_or("option contract requires multiplier")?
+            .parse::<Fixed>()
+            .map_err(|_| "option contract multiplier must be an exact decimal".to_string())?;
+        if multiplier <= Fixed::ZERO {
+            return Err("option contract multiplier must be positive".to_string());
+        }
+        match contract.right.as_deref() {
+            Some("call" | "put") => {}
+            Some(other) => return Err(format!("unsupported option right {other:?}")),
+            None => return Err("option contract requires right".to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn same_registration_identity(left: &RegistrationDoc, right: &RegistrationDoc) -> bool {
+    left.registration_id == right.registration_id
+        && left.generation == right.generation
+        && left.cell == right.cell
+        && left.family == right.family
+        && left.product == right.product
+        && left.symbol == right.symbol
+        && left.symbol_id == right.symbol_id
+        && left.base_asset == right.base_asset
+        && left.quote_asset == right.quote_asset
+        && left.feed == right.feed
+        && left.contract == right.contract
+}
+
+fn valid_symbol_name(symbol: &str) -> bool {
+    let bytes = symbol.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+        })
+}
+
+fn valid_subject_prefix(prefix: &str) -> bool {
+    !prefix.is_empty()
+        && prefix.split('.').all(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        })
+}
+
+/// Six stream ids plus the snapshot-request stream occupy `base..=base+7`. Two
+/// symbols on one prefix must not share any of them.
+fn ranges_overlap(left: u16, right: u16) -> bool {
+    let left_end = left.saturating_add(7);
+    let right_end = right.saturating_add(7);
+    left <= right_end && right <= left_end
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+/// One message from a discovery transport.
+pub(crate) enum DiscoveryCommand {
+    Document(Box<RegistrationDoc>, Ingress),
+    FileSet(Vec<RegistrationDoc>),
+    FileError(String),
+    K8sSet(Vec<RegistrationDoc>),
+    K8sError(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ingress {
+    File,
+    K8s,
+    Nats,
+}
+
+#[derive(Clone, Serialize)]
+struct StatusMessage {
+    schema: u32,
+    kind: &'static str,
+    symbol: String,
+    registration_id: String,
+    instance: String,
+    state: SymbolState,
+    history_ready: bool,
+    ts_ms: u64,
+}
+
+/// A running discovery controller.
+pub struct DiscoveryRuntime {
+    state: Arc<DiscoveryState>,
+    stop: watch::Sender<bool>,
+    controller: tokio::task::JoinHandle<()>,
+    file: Option<tokio::task::JoinHandle<()>>,
+    k8s: Option<tokio::task::JoinHandle<()>>,
+    nats: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl DiscoveryRuntime {
+    pub fn state(&self) -> Arc<DiscoveryState> {
+        self.state.clone()
+    }
+
+    /// Stops the transports and the reconcile loop. Dynamic feeds are owned by
+    /// the [`SymbolAdmin`] and stopped separately.
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        if let Some(file) = self.file {
+            let _ = file.await;
+        }
+        if let Some(k8s) = self.k8s {
+            let _ = k8s.await;
+        }
+        if let Some(nats) = self.nats {
+            let _ = nats.await;
+        }
+        let _ = self.controller.await;
+    }
+}
+
+/// Starts the discovery controller. Returns `None` when discovery is disabled
+/// or no transport is configured.
+pub async fn start(
+    config: DiscoveryConfig,
+    admin: Arc<dyn SymbolAdmin>,
+    instance: String,
+    global_stop: watch::Receiver<bool>,
+    task_health: Arc<TaskHealth>,
+) -> io::Result<Option<DiscoveryRuntime>> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    if !config.configured() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "discovery enabled but no --discovery-file or --discovery-nats-url is configured",
+        ));
+    }
+    let state = Arc::new(DiscoveryState::new(config.clone(), instance.clone()));
+    let (command_tx, command_rx) = mpsc::channel::<DiscoveryCommand>(1_024);
+    let (status_tx, status_rx) = mpsc::channel::<StatusMessage>(1_024);
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    let controller = tokio::spawn(run_controller(
+        config.clone(),
+        state.clone(),
+        admin,
+        command_rx,
+        status_tx.clone(),
+        stop_rx.clone(),
+        task_health.clone(),
+    ));
+
+    let file = config.file.clone().map(|path| {
+        let interval = Duration::from_millis(config.file_poll_ms.max(50));
+        tokio::spawn(run_file(
+            path,
+            command_tx.clone(),
+            stop_rx.clone(),
+            state.clone(),
+            interval,
+        ))
+    });
+
+    let k8s = config.k8s.clone().map(|k8s| {
+        tokio::spawn(crate::discovery_k8s::run(
+            k8s,
+            command_tx.clone(),
+            stop_rx.clone(),
+            state.clone(),
+        ))
+    });
+
+    let nats = config.nats_url.clone().map(|url| {
+        tokio::spawn(run_nats(
+            url,
+            config.cell.clone(),
+            instance,
+            command_tx.clone(),
+            status_rx,
+            stop_rx.clone(),
+            state.clone(),
+            Duration::from_millis(config.probe_ms.max(250)),
+        ))
+    });
+
+    // Bridge the service-wide stop signal into the discovery stop channel.
+    {
+        let mut global = global_stop;
+        let stop = stop_tx.clone();
+        tokio::spawn(async move {
+            if *global.borrow() {
+                let _ = stop.send(true);
+                return;
+            }
+            let _ = global.changed().await;
+            let _ = stop.send(true);
+        });
+    }
+
+    Ok(Some(DiscoveryRuntime {
+        state,
+        stop: stop_tx,
+        controller,
+        file,
+        k8s,
+        nats,
+    }))
+}
+
+async fn run_controller(
+    config: DiscoveryConfig,
+    state: Arc<DiscoveryState>,
+    admin: Arc<dyn SymbolAdmin>,
+    mut commands: mpsc::Receiver<DiscoveryCommand>,
+    status_tx: mpsc::Sender<StatusMessage>,
+    mut stop: watch::Receiver<bool>,
+    task_health: Arc<TaskHealth>,
+) {
+    let _guard = task_health.guard("discovery");
+    let mut file_ids: HashSet<String> = HashSet::new();
+    let mut k8s_ids: HashSet<String> = HashSet::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ttl = Duration::from_millis(config.ttl_ms.max(100));
+    let grace = Duration::from_millis(config.grace_ms.max(ttl.as_millis() as u64));
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tick.tick() => {
+                check_liveness(&state, &admin, ttl, grace, &status_tx).await;
+            }
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                match command {
+                    DiscoveryCommand::Document(doc, ingress) => {
+                        handle_document(&config, &state, &admin, *doc, ingress, &mut file_ids, &status_tx).await;
+                    }
+                    DiscoveryCommand::FileSet(docs) => {
+                        reconcile_set(&config, &state, &admin, docs, Ingress::File, &mut file_ids, &status_tx).await;
+                    }
+                    DiscoveryCommand::FileError(reason) => {
+                        state.note_parse_error();
+                        tracing::warn!(%reason, "discovery file could not be applied");
+                    }
+                    DiscoveryCommand::K8sSet(docs) => {
+                        reconcile_set(&config, &state, &admin, docs, Ingress::K8s, &mut k8s_ids, &status_tx).await;
+                    }
+                    DiscoveryCommand::K8sError(reason) => {
+                        state.note_parse_error();
+                        tracing::warn!(%reason, "Kubernetes registrations could not be listed");
+                    }
+                }
+            }
+        }
+    }
+    state.set_connected(false);
+}
+
+async fn handle_document(
+    config: &DiscoveryConfig,
+    state: &Arc<DiscoveryState>,
+    admin: &Arc<dyn SymbolAdmin>,
+    doc: RegistrationDoc,
+    ingress: Ingress,
+    persistent_ids: &mut HashSet<String>,
+    status_tx: &mpsc::Sender<StatusMessage>,
+) {
+    let kind = doc.kind;
+    if kind == RegistrationKind::Retire {
+        if state.live_matches(&doc) {
+            let _ = admin.remove(doc.symbol.clone()).await;
+            state.remove(&doc.symbol, "retired");
+            publish_status(state, status_tx, &doc, SymbolState::Retired, false);
+        } else {
+            state.quarantine(&doc, "retire does not match a live registration");
+        }
+        return;
+    }
+    if let Err(reason) = state.validate(&doc) {
+        state.quarantine(&doc, reason);
+        return;
+    }
+    let symbol = doc.symbol.clone();
+    let existing = state.symbol_state(&symbol);
+    if let Some((_, meta)) = &existing
+        && meta.registration_id == doc.registration_id
+        && meta.generation == doc.generation
+    {
+        let unchanged = state
+            .registration_doc(&symbol)
+            .is_some_and(|previous| same_registration_identity(&previous, &doc));
+        if !unchanged {
+            state.quarantine(
+                &doc,
+                "identity/feed changes require retire + a new registration",
+            );
+            return;
+        }
+        // Heartbeat or duplicate register for the same live generation.
+        state.refresh(&doc, kind == RegistrationKind::Heartbeat);
+        if ingress != Ingress::Nats {
+            persistent_ids.insert(doc.registration_id.clone());
+        }
+        return;
+    }
+    let replacing = existing
+        .as_ref()
+        .is_some_and(|(_, meta)| meta.registration_id == doc.registration_id);
+    if replacing {
+        // A newer generation resets the sequence space. Drain the old source
+        // before the new runtime appears so frames cannot interleave.
+        let _ = admin.remove(symbol.clone()).await;
+        state.remove(&symbol, "generation reset");
+    }
+    let live = state.live_count();
+    if live >= config.max_symbols {
+        state.quarantine(
+            &doc,
+            format!("discovered symbol limit {} reached", config.max_symbols),
+        );
+        return;
+    }
+    let Some(factory) = config.source_factory.clone() else {
+        state.quarantine(&doc, "no discovery source factory configured");
+        return;
+    };
+    let spec = doc.symbol_spec();
+    let source = match factory.create(doc.clone()).await {
+        Ok(source) => source,
+        Err(error) => {
+            state.quarantine(&doc, format!("source start failed: {error}"));
+            return;
+        }
+    };
+    if let Err(error) = admin.add(spec, source, RegistrationMeta::from(&doc)).await {
+        state.quarantine(&doc, format!("feed start failed: {error}"));
+        return;
+    }
+    // A generation bump drains the old runtime before the new one is inserted.
+    state.insert(doc.clone(), ingress != Ingress::Nats);
+    if ingress != Ingress::Nats {
+        persistent_ids.insert(doc.registration_id.clone());
+    }
+    publish_status(state, status_tx, &doc, SymbolState::Subscribed, false);
+}
+
+async fn reconcile_set(
+    config: &DiscoveryConfig,
+    state: &Arc<DiscoveryState>,
+    admin: &Arc<dyn SymbolAdmin>,
+    docs: Vec<RegistrationDoc>,
+    ingress: Ingress,
+    persistent_ids: &mut HashSet<String>,
+    status_tx: &mpsc::Sender<StatusMessage>,
+) {
+    let desired: HashSet<String> = docs
+        .iter()
+        .filter(|doc| doc.kind != RegistrationKind::Retire)
+        .map(|doc| doc.registration_id.clone())
+        .collect();
+    let removed: Vec<String> = persistent_ids.difference(&desired).cloned().collect();
+    let mut seen = HashSet::new();
+    for doc in docs {
+        if doc.kind == RegistrationKind::Retire {
+            if state.live_matches(&doc) {
+                let _ = admin.remove(doc.symbol.clone()).await;
+                state.remove(&doc.symbol, "retired");
+                publish_status(state, status_tx, &doc, SymbolState::Retired, false);
+            } else {
+                state.quarantine(&doc, "retire does not match a live registration");
+            }
+            continue;
+        }
+        if !seen.insert(doc.registration_id.clone()) {
+            state.quarantine(&doc, "duplicate registration in discovery set");
+            continue;
+        }
+        handle_document(
+            config,
+            state,
+            admin,
+            doc,
+            ingress,
+            persistent_ids,
+            status_tx,
+        )
+        .await;
+    }
+    for registration_id in removed {
+        let symbols: Vec<String> = {
+            let status = state.status_json();
+            status["symbols"]
+                .as_object()
+                .map(|symbols| {
+                    symbols
+                        .iter()
+                        .filter(|(_, value)| {
+                            value["registration_id"].as_str() == Some(registration_id.as_str())
+                        })
+                        .map(|(symbol, _)| symbol.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for symbol in symbols {
+            let _ = admin.remove(symbol.clone()).await;
+            state.remove(&symbol, "removed from discovery set");
+        }
+    }
+    *persistent_ids = desired;
+}
+
+async fn check_liveness(
+    state: &Arc<DiscoveryState>,
+    admin: &Arc<dyn SymbolAdmin>,
+    ttl: Duration,
+    grace: Duration,
+    status_tx: &mpsc::Sender<StatusMessage>,
+) {
+    let (states, ready_symbols) = {
+        let inner = state.inner.read().expect("discovery lock");
+        let states: Vec<(String, RegistrationDoc, SymbolState, Instant, bool)> = inner
+            .live
+            .iter()
+            .map(|(symbol, live)| {
+                (
+                    symbol.clone(),
+                    live.doc.clone(),
+                    live.state,
+                    live.last_seen,
+                    live.persistent,
+                )
+            })
+            .collect();
+        let ready: Vec<String> = inner
+            .live
+            .iter()
+            .filter(|(_, live)| live.state == SymbolState::Subscribed)
+            .map(|(symbol, _)| symbol.clone())
+            .collect();
+        (states, ready)
+    };
+    for symbol in ready_symbols {
+        let history_ready = admin.history_ready(&symbol).unwrap_or(true);
+        if admin.is_ready(&symbol)
+            && state.mark_ready(&symbol, history_ready)
+            && let Some((_, doc, _, _, _)) =
+                states.iter().find(|(name, _, _, _, _)| name == &symbol)
+        {
+            publish_status(state, status_tx, doc, SymbolState::Ready, history_ready);
+        }
+    }
+    // A writer Lease can move after `ready` (loss, failover, a delayed
+    // acquisition); keep the acknowledgement current so a supervisor gate
+    // never enables a contract without a bar writer.
+    for (symbol, doc, current, _, _) in &states {
+        if !matches!(current, SymbolState::Subscribed | SymbolState::Ready) {
+            continue;
+        }
+        let history_ready = admin.history_ready(symbol).unwrap_or(true);
+        if state.set_history_ready(symbol, history_ready) && *current == SymbolState::Ready {
+            publish_status(state, status_tx, doc, SymbolState::Ready, history_ready);
+        }
+    }
+    for (symbol, doc, current, last_seen, persistent) in states {
+        if persistent || matches!(current, SymbolState::Retired) {
+            continue;
+        }
+        let age = last_seen.elapsed();
+        if age > ttl + grace {
+            let _ = admin.remove(symbol.clone()).await;
+            state.remove(&symbol, "heartbeat expired");
+            publish_status(state, status_tx, &doc, SymbolState::Retired, false);
+        } else if age > ttl
+            && matches!(current, SymbolState::Subscribed | SymbolState::Ready)
+            && state.mark_stale(&symbol)
+        {
+            publish_status(state, status_tx, &doc, SymbolState::Stale, false);
+        }
+    }
+}
+
+fn publish_status(
+    state: &DiscoveryState,
+    status_tx: &mpsc::Sender<StatusMessage>,
+    doc: &RegistrationDoc,
+    symbol_state: SymbolState,
+    history_ready: bool,
+) {
+    let message = StatusMessage {
+        schema: REGISTRATION_SCHEMA,
+        kind: "status",
+        symbol: doc.symbol.clone(),
+        registration_id: doc.registration_id.clone(),
+        instance: state.instance.clone(),
+        state: symbol_state,
+        history_ready,
+        ts_ms: now_ms(),
+    };
+    let _ = status_tx.try_send(message);
+}
+
+/// Polls the watched registration file. A content change sends the complete
+/// document set so the controller can diff registrations that disappeared.
+async fn run_file(
+    path: PathBuf,
+    commands: mpsc::Sender<DiscoveryCommand>,
+    mut stop: watch::Receiver<bool>,
+    state: Arc<DiscoveryState>,
+    interval: Duration,
+) {
+    let mut last_digest = None;
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    state.set_connected(true);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tick.tick() => {
+                let bytes = match tokio::fs::read(&path).await {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "discovery file read failed");
+                        continue;
+                    }
+                };
+                if bytes.len() > MAX_REGISTRATION_BYTES * 16 {
+                    state.note_parse_error();
+                    tracing::warn!(path = %path.display(), len = bytes.len(), "discovery file is too large; keeping the last registration set");
+                    continue;
+                }
+                let digest = digest_bytes(&bytes);
+                if last_digest == Some(digest) {
+                    continue;
+                }
+                last_digest = Some(digest);
+                match parse_registration_file(&bytes) {
+                    Ok(docs) => {
+                        if commands.send(DiscoveryCommand::FileSet(docs)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(reason) => {
+                        state.note_parse_error();
+                        let _ = commands
+                            .send(DiscoveryCommand::FileError(reason))
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_registration_file(bytes: &[u8]) -> Result<Vec<RegistrationDoc>, String> {
+    if bytes.len() > MAX_REGISTRATION_BYTES * 16 {
+        return Err("discovery file exceeds the registration size limit".to_string());
+    }
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("discovery file is not valid JSON: {error}"))?;
+    match value {
+        serde_json::Value::Array(_) => serde_json::from_value(value)
+            .map_err(|error| format!("discovery file entries are invalid: {error}")),
+        serde_json::Value::Object(_) => serde_json::from_value(value)
+            .map(|doc| vec![doc])
+            .map_err(|error| format!("discovery document is invalid: {error}")),
+        _ => Err("discovery file must be an object or an array of objects".to_string()),
+    }
+}
+
+fn digest_bytes(bytes: &[u8]) -> u64 {
+    // FNV-1a is sufficient to detect a rewritten registration file; this is a
+    // change detector, not a security hash.
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Subscribes to `md.discovery.<cell>.announce`, asks announcers to republish
+/// on a timer and publishes per-instance status acknowledgements.
+#[allow(clippy::too_many_arguments)]
+async fn run_nats(
+    url: String,
+    cell: String,
+    instance: String,
+    commands: mpsc::Sender<DiscoveryCommand>,
+    mut status_rx: mpsc::Receiver<StatusMessage>,
+    mut stop: watch::Receiver<bool>,
+    state: Arc<DiscoveryState>,
+    probe_interval: Duration,
+) {
+    let announce = format!("md.discovery.{cell}.announce");
+    let probe = format!("md.discovery.{cell}.probe");
+    let status_prefix = format!("md.discovery.{cell}.status");
+    let mut backoff = Duration::from_secs(1);
+    while !*stop.borrow() {
+        match async_nats::connect(url.as_str()).await {
+            Ok(client) => {
+                state.set_connected(true);
+                tracing::info!(%url, subject = %announce, "discovery NATS connected");
+                match client.subscribe(announce.clone()).await {
+                    Ok(mut subscription) => {
+                        backoff = Duration::from_secs(1);
+                        let mut probe_tick = tokio::time::interval(probe_interval);
+                        probe_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => {
+                                    state.set_connected(false);
+                                    return;
+                                }
+                                _ = probe_tick.tick() => {
+                                    let payload = json!({
+                                        "schema": REGISTRATION_SCHEMA,
+                                        "kind": "probe",
+                                        "cell": cell,
+                                        "instance": instance,
+                                        "ts_ms": now_ms(),
+                                    });
+                                    if let Err(error) = client
+                                        .publish(probe.clone(), payload.to_string().into())
+                                        .await
+                                    {
+                                        tracing::warn!(%error, "discovery probe publish failed");
+                                        break;
+                                    }
+                                }
+                                status = status_rx.recv() => {
+                                    let Some(status) = status else { break };
+                                    let subject = format!("{status_prefix}.{}", status.symbol);
+                                    if let Err(error) = client
+                                        .publish(subject.clone(), serde_json::to_vec(&status).unwrap_or_default().into())
+                                        .await
+                                    {
+                                        tracing::warn!(%error, %subject, "discovery status publish failed");
+                                        break;
+                                    }
+                                }
+                                message = subscription.next() => {
+                                    match message {
+                                        Some(message) => match serde_json::from_slice::<RegistrationDoc>(&message.payload) {
+                                            Ok(doc) => {
+                                                if commands
+                                                    .send(DiscoveryCommand::Document(Box::new(doc), Ingress::Nats))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    state.set_connected(false);
+                                                    return;
+                                                }
+                                            }
+                                            Err(error) => {
+                                                state.note_parse_error();
+                                                tracing::warn!(%error, "discovery announcement is invalid");
+                                            }
+                                        },
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "discovery NATS subscribe failed");
+                    }
+                }
+            }
+            Err(error) => {
+                state.set_connected(false);
+                tracing::warn!(%url, %error, "discovery NATS connect failed; retrying");
+            }
+        }
+        state.set_connected(false);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+    state.set_connected(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    struct MockAdmin {
+        ready: AtomicBool,
+        history: AtomicBool,
+        removed: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Default for MockAdmin {
+        fn default() -> Self {
+            Self {
+                ready: AtomicBool::new(false),
+                history: AtomicBool::new(true),
+                removed: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl SymbolAdmin for MockAdmin {
+        fn add(
+            &self,
+            _spec: SymbolSpec,
+            _source: DiscoveredSource,
+            _meta: RegistrationMeta,
+        ) -> BoxFuture<'static, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn remove(&self, symbol: String) -> BoxFuture<'static, io::Result<()>> {
+            let removed = self.removed.clone();
+            Box::pin(async move {
+                removed.lock().expect("removed lock").push(symbol);
+                Ok(())
+            })
+        }
+
+        fn is_ready(&self, _symbol: &str) -> bool {
+            self.ready.load(Ordering::Acquire)
+        }
+
+        fn history_ready(&self, _symbol: &str) -> Option<bool> {
+            Some(self.history.load(Ordering::Acquire))
+        }
+    }
+
+    fn doc() -> RegistrationDoc {
+        RegistrationDoc {
+            schema: REGISTRATION_SCHEMA,
+            kind: RegistrationKind::Register,
+            registration_id: "me-btcusdt-261225-100000-c".to_string(),
+            generation: 1,
+            cell: "match-eu-1".to_string(),
+            family: "btcusdt-261225".to_string(),
+            product: Product::Option,
+            symbol: "btcusdt-261225-100000-c".to_string(),
+            symbol_id: 101,
+            base_asset: "BTC".to_string(),
+            quote_asset: "USDT".to_string(),
+            feed: FeedRegistration {
+                transport: FeedTransport::Nats,
+                subject_prefix: Some("md.match-eu-1.btc".to_string()),
+                stream_base: 2011,
+                channel: None,
+                wire_version: wire::VERSION,
+                snapshot_every_ms: Some(1_000),
+            },
+            engine: None,
+            contract: Some(ContractRegistration {
+                underlying: "BTC".to_string(),
+                expiry_ts: 1_798_761_600_000,
+                strike: Some("100000".to_string()),
+                right: Some("call".to_string()),
+                multiplier: Some("1".to_string()),
+                settlement_style: Some("cash".to_string()),
+            }),
+            heartbeat_ms: 1_000,
+            started_at_ms: 0,
+        }
+    }
+
+    fn config() -> DiscoveryConfig {
+        DiscoveryConfig {
+            enabled: true,
+            cell: "match-eu-1".to_string(),
+            ..DiscoveryConfig::default()
+        }
+    }
+
+    fn validate(doc: &RegistrationDoc) -> Result<(), String> {
+        validate_registration(&config(), doc, &HashMap::new(), &HashMap::new())
+    }
+
+    #[test]
+    fn a_valid_option_registration_is_accepted() {
+        validate(&doc()).unwrap();
+    }
+
+    #[test]
+    fn registration_metadata_changes_are_detected() {
+        let first = doc();
+        let mut second = doc();
+        assert!(same_registration_identity(&first, &second));
+        second.feed.stream_base += 1;
+        assert!(!same_registration_identity(&first, &second));
+    }
+
+    #[test]
+    fn invalid_documents_are_rejected_with_specific_reasons() {
+        let mut bad = doc();
+        bad.schema = 2;
+        assert!(validate(&bad).unwrap_err().contains("schema"));
+
+        let mut bad = doc();
+        bad.cell = "other".to_string();
+        assert!(validate(&bad).unwrap_err().contains("cell"));
+
+        let mut bad = doc();
+        bad.symbol = "BTC/USDT".to_string();
+        assert!(validate(&bad).unwrap_err().contains("symbol"));
+
+        let mut bad = doc();
+        bad.symbol_id = 0;
+        assert!(validate(&bad).unwrap_err().contains("symbol_id"));
+
+        let mut bad = doc();
+        bad.feed.wire_version = wire::VERSION.saturating_add(1);
+        assert!(validate(&bad).unwrap_err().contains("wire version"));
+
+        let mut bad = doc();
+        bad.feed.subject_prefix = Some("md.*".to_string());
+        assert!(validate(&bad).unwrap_err().contains("subject prefix"));
+
+        let mut bad = doc();
+        bad.contract = None;
+        assert!(validate(&bad).unwrap_err().contains("contract"));
+    }
+
+    #[test]
+    fn duplicate_identity_and_sanitized_collisions_are_rejected() {
+        let mut live = HashMap::new();
+        live.insert(
+            "btc-usdt".to_string(),
+            LiveRegistration {
+                doc: {
+                    let mut existing = doc();
+                    existing.symbol = "btc-usdt".to_string();
+                    existing.registration_id = "spot-btc-usdt".to_string();
+                    existing.symbol_id = 7;
+                    existing.product = Product::Spot;
+                    existing.contract = None;
+                    existing.feed.subject_prefix = Some("md.match-eu-1.spot".to_string());
+                    existing
+                },
+                state: SymbolState::Ready,
+                last_seen: Instant::now(),
+                last_seen_ms: now_ms(),
+                persistent: false,
+                history_ready: false,
+                ready_at_ms: None,
+            },
+        );
+        let mut collision = doc();
+        collision.symbol = "btc_usdt".to_string();
+        collision.symbol_id = 8;
+        collision.registration_id = "other".to_string();
+        let error =
+            validate_registration(&config(), &collision, &live, &HashMap::new()).unwrap_err();
+        assert!(error.contains("sanitization"), "{error}");
+
+        let mut same_id = doc();
+        same_id.symbol = "other".to_string();
+        same_id.symbol_id = 7;
+        same_id.registration_id = "third".to_string();
+        let error = validate_registration(&config(), &same_id, &live, &HashMap::new()).unwrap_err();
+        assert!(error.contains("symbol_id"), "{error}");
+    }
+
+    #[test]
+    fn stream_ranges_must_not_overlap_on_one_prefix() {
+        let mut live = HashMap::new();
+        live.insert(
+            "first".to_string(),
+            LiveRegistration {
+                doc: {
+                    let mut existing = doc();
+                    existing.symbol = "first".to_string();
+                    existing.registration_id = "first-registration".to_string();
+                    existing.symbol_id = 11;
+                    existing.feed.stream_base = 2011;
+                    existing.contract = None;
+                    existing
+                },
+                state: SymbolState::Ready,
+                last_seen: Instant::now(),
+                last_seen_ms: now_ms(),
+                persistent: false,
+                history_ready: false,
+                ready_at_ms: None,
+            },
+        );
+        let mut other = doc();
+        other.symbol = "second".to_string();
+        other.symbol_id = 12;
+        other.registration_id = "second-registration".to_string();
+        other.feed.stream_base = 2015;
+        let error = validate_registration(&config(), &other, &live, &HashMap::new()).unwrap_err();
+        assert!(error.contains("overlap"), "{error}");
+
+        other.feed.stream_base = 2021;
+        validate_registration(&config(), &other, &live, &HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn file_supports_a_single_document_and_an_array() {
+        let single = serde_json::to_vec(&doc()).unwrap();
+        assert_eq!(1, parse_registration_file(&single).unwrap().len());
+        let array = serde_json::to_vec(&vec![doc()]).unwrap();
+        assert_eq!(1, parse_registration_file(&array).unwrap().len());
+        assert!(parse_registration_file(b"{").is_err());
+        assert!(parse_registration_file(b"42").is_err());
+    }
+
+    #[test]
+    fn retired_identity_may_return_but_cannot_be_rebound() {
+        let mut retired = HashMap::new();
+        retired.insert(
+            "old".to_string(),
+            RetiredRecord {
+                registration_id: "retired-registration".to_string(),
+                generation: 1,
+                retired_ms: now_ms(),
+                reason: "retired".to_string(),
+            },
+        );
+        let mut returning = doc();
+        returning.symbol = "old".to_string();
+        returning.registration_id = "retired-registration".to_string();
+        // Same identity may re-register after a stale/retire transition.
+        validate_registration(&config(), &returning, &HashMap::new(), &retired).unwrap();
+
+        let mut rebind = doc();
+        rebind.symbol = "old".to_string();
+        rebind.registration_id = "different-registration".to_string();
+        let error =
+            validate_registration(&config(), &rebind, &HashMap::new(), &retired).unwrap_err();
+        assert!(error.contains("retired"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn liveness_marks_stale_then_retires_after_grace() {
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let mock = Arc::new(MockAdmin::default());
+        let admin: Arc<dyn SymbolAdmin> = mock.clone();
+        let (status_tx, _status_rx) = mpsc::channel(16);
+
+        {
+            let mut inner = state.inner.write().expect("discovery lock");
+            let live = inner.live.get_mut("btcusdt-261225-100000-c").unwrap();
+            live.last_seen = Instant::now() - Duration::from_millis(250);
+        }
+        check_liveness(
+            &state,
+            &admin,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            &status_tx,
+        )
+        .await;
+        assert_eq!(
+            SymbolState::Stale,
+            state
+                .symbol_state("btcusdt-261225-100000-c")
+                .expect("live")
+                .0
+        );
+
+        {
+            let mut inner = state.inner.write().expect("discovery lock");
+            let live = inner.live.get_mut("btcusdt-261225-100000-c").unwrap();
+            live.last_seen = Instant::now() - Duration::from_millis(900);
+        }
+        check_liveness(
+            &state,
+            &admin,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            &status_tx,
+        )
+        .await;
+        assert!(state.symbol_state("btcusdt-261225-100000-c").is_none());
+        assert_eq!(
+            vec!["btcusdt-261225-100000-c".to_string()],
+            mock.removed.lock().expect("removed").clone()
+        );
+        assert!(
+            state
+                .status_json()
+                .get("retired")
+                .and_then(|retired| retired.get("btcusdt-261225-100000-c"))
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_refreshes_the_history_writer_acknowledgement() {
+        let admin = Arc::new(MockAdmin::default());
+        admin.ready.store(true, Ordering::Release);
+        admin.history.store(false, Ordering::Release);
+        let admin_ref: Arc<dyn SymbolAdmin> = admin.clone();
+        let state = Arc::new(DiscoveryState::new(config(), "test".to_string()));
+        state.insert(doc(), false);
+        let (status_tx, _status_rx) = mpsc::channel(16);
+
+        check_liveness(
+            &state,
+            &admin_ref,
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+            &status_tx,
+        )
+        .await;
+        let (symbol_state, _) = state.symbol_state("btcusdt-261225-100000-c").expect("live");
+        assert_eq!(SymbolState::Ready, symbol_state);
+        assert_eq!(Some(false), state.history_ready("btcusdt-261225-100000-c"));
+
+        admin.history.store(true, Ordering::Release);
+        check_liveness(
+            &state,
+            &admin_ref,
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+            &status_tx,
+        )
+        .await;
+        assert_eq!(Some(true), state.history_ready("btcusdt-261225-100000-c"));
+    }
+}

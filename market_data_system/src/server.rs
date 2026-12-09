@@ -5,6 +5,10 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use actix_web::App;
 use actix_web::HttpRequest;
@@ -24,13 +28,21 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::config::FeedProfile;
 use crate::config::SymbolSpec;
+use crate::discovery;
+use crate::discovery::DiscoveredSource;
+use crate::discovery::DiscoveryState;
+use crate::discovery::RegistrationMeta;
+use crate::discovery::SymbolAdmin;
 use crate::feed::Feed;
 use crate::feed::Registry;
 use crate::feed::SharedState;
 use crate::feed::Stats;
+use crate::feed::SymbolMap;
 use crate::feed::SymbolRuntime;
 use crate::history::FIVE_MIN_MS;
 use crate::history::HistoryCatalog;
+use crate::history::HistoryControl;
+use crate::history::HistoryEvent;
 use crate::history::HistoryRuntime;
 use crate::history::HistoryStatus;
 use crate::history::MIN_MS;
@@ -38,6 +50,7 @@ use crate::history::PriceBar;
 use crate::history::PriceKind;
 use crate::history::SEC_MS;
 use crate::history::is_materialized;
+use crate::history::lease::LeaseHandle;
 use crate::history::query;
 use crate::history::query::BarsWindow;
 use crate::history::query::KlineWindow;
@@ -73,10 +86,12 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    pub symbols: Arc<HashMap<String, Arc<SymbolRuntime>>>,
+    pub symbols: SymbolMap,
     pub registry: Arc<Mutex<Registry>>,
     pub stats: Arc<Stats>,
     pub stop: watch::Sender<bool>,
+    /// Runtime discovery registry; `None` when discovery is disabled.
+    pub discovery: Option<Arc<DiscoveryState>>,
     /// Present only with `--history`; serves `GET /klines` from TDengine.
     pub history: Option<Arc<HistoryStore>>,
     /// Short-lived metadata snapshots shared by the history read handlers.
@@ -84,6 +99,10 @@ pub struct AppState {
     /// Writer-local durability progress. Read-only deployments leave this empty
     /// and derive lag from the durable frontier versus the feed watermark.
     pub history_status: Option<HistoryStatus>,
+    /// Static + discovered + retired symbols accepted by the history tier, so
+    /// `/klines` and `/bars` resolve discovered symbols after they leave the
+    /// live map.
+    pub history_symbols: Arc<RwLock<HashMap<String, SymbolSpec>>>,
     /// Admission bound for concurrent TDengine query handlers.
     pub history_queries: Arc<tokio::sync::Semaphore>,
     /// Bound for in-flight TDengine queries. Pipelined handlers hold one slot
@@ -92,6 +111,257 @@ pub struct AppState {
     pub history_query_slots: Arc<tokio::sync::Semaphore>,
     /// Liveness of the feed, history and HTTP tasks.
     pub task_health: Arc<TaskHealth>,
+}
+
+/// One dynamically started feed.
+struct FeedHandle {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+/// Owns feeds created by runtime discovery.
+///
+/// Static `--symbol` feeds stay in the startup vector; this owner handles only
+/// symbols added after the service is running. Every add/remove takes the live
+/// symbol map write lock for the shortest possible section, so WebSocket
+/// subscriptions keep cloning an `Arc<SymbolRuntime>` without blocking.
+struct DynamicSymbolAdmin {
+    config: Arc<Config>,
+    symbols: SymbolMap,
+    registry: Arc<Mutex<Registry>>,
+    stats: Arc<Stats>,
+    history_tx: Option<tokio::sync::mpsc::Sender<HistoryEvent>>,
+    task_health: Arc<TaskHealth>,
+    global_stop: watch::Receiver<bool>,
+    configured_ids: Arc<RwLock<HashSet<u32>>>,
+    feeds: Arc<Mutex<HashMap<String, FeedHandle>>>,
+    history_control: Option<tokio::sync::mpsc::Sender<HistoryControl>>,
+    history_lease: Option<LeaseHandle>,
+    history_leases: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    history_symbols: Arc<RwLock<HashMap<String, SymbolSpec>>>,
+    history_enabled: bool,
+    history_read_only: bool,
+}
+
+impl DynamicSymbolAdmin {
+    async fn shutdown(&self) {
+        let handles: Vec<FeedHandle> = {
+            let mut feeds = self.feeds.lock().expect("dynamic feed lock");
+            feeds.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in handles {
+            let _ = handle.stop.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
+        }
+        self.symbols.write().expect("symbol map lock").clear();
+    }
+}
+
+impl SymbolAdmin for DynamicSymbolAdmin {
+    fn add(
+        &self,
+        spec: SymbolSpec,
+        source: DiscoveredSource,
+        meta: RegistrationMeta,
+    ) -> futures_util::future::BoxFuture<'static, io::Result<()>> {
+        let config = self.config.clone();
+        let symbols = self.symbols.clone();
+        let registry = self.registry.clone();
+        let stats = self.stats.clone();
+        let history_tx = self.history_tx.clone();
+        let task_health = self.task_health.clone();
+        let mut global_stop = self.global_stop.clone();
+        let configured_ids = self.configured_ids.clone();
+        let feeds = self.feeds.clone();
+        let history_control = self.history_control.clone();
+        let history_lease = self.history_lease.clone();
+        let history_leases = self.history_leases.clone();
+        let history_symbols = self.history_symbols.clone();
+        let history_enabled = self.history_enabled;
+        let history_read_only = self.history_read_only;
+        Box::pin(async move {
+            if *global_stop.borrow() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "service is shutting down",
+                ));
+            }
+            let symbol = spec.symbol.to_lowercase();
+            let symbol_id = spec.symbol_id;
+            if symbols
+                .read()
+                .expect("symbol map lock")
+                .contains_key(&symbol)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("symbol {symbol} is already live"),
+                ));
+            }
+            let shared = Arc::new(Mutex::new(SharedState::default()));
+            if let Some(control) = history_control {
+                // Materialize the bars before the feed can trade: ensure the
+                // child tables, acquire the per-symbol Lease and seed the
+                // writer state, then let the feed tap live trades.
+                let lease = match &history_lease {
+                    Some(handle) => handle.add_symbol(&symbol).await?,
+                    None => Arc::new(AtomicBool::new(true)),
+                };
+                let (reply, ack) = tokio::sync::oneshot::channel();
+                control
+                    .send(HistoryControl::AddSymbol {
+                        spec: spec.clone(),
+                        shared: shared.clone(),
+                        owns: lease.clone(),
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| io::Error::other("history writer stopped"))?;
+                match ack.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        if let Some(handle) = &history_lease {
+                            handle.release_symbol(&symbol).await;
+                        }
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        if let Some(handle) = &history_lease {
+                            handle.release_symbol(&symbol).await;
+                        }
+                        return Err(io::Error::other("history writer stopped"));
+                    }
+                }
+                history_leases
+                    .lock()
+                    .expect("history lease flags")
+                    .insert(symbol.clone(), lease);
+                history_symbols
+                    .write()
+                    .expect("history symbol lock")
+                    .insert(symbol.clone(), spec.clone());
+            } else if history_enabled && history_read_only {
+                // A read-only instance has no writer state; discovery reports
+                // `history_ready` false so the supervisor waits for a writer.
+            }
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let feed = Feed::new(
+                spec.clone(),
+                config.bar_intervals_ms.clone(),
+                config.lifecycle,
+                config.extensions,
+                config.snapshot_levels,
+                config.heartbeat_timeout,
+                shared.clone(),
+                registry,
+                stats,
+                source.requester.clone(),
+            )
+            .with_history(history_tx)
+            .with_task_health(task_health)
+            .with_configured_symbol_ids(configured_ids.clone());
+            {
+                let mut map = symbols.write().expect("symbol map lock");
+                if map.contains_key(&symbol) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("symbol {symbol} is already live"),
+                    ));
+                }
+                map.insert(
+                    symbol.clone(),
+                    Arc::new(SymbolRuntime {
+                        spec,
+                        shared,
+                        snapshot_requester: source.requester,
+                        registration: Some(meta),
+                    }),
+                );
+                configured_ids
+                    .write()
+                    .expect("configured symbol id lock")
+                    .insert(symbol_id);
+            }
+            let task = tokio::spawn(feed.run(source.frames, stop_rx));
+            feeds.lock().expect("dynamic feed lock").insert(
+                symbol,
+                FeedHandle {
+                    stop: stop_tx.clone(),
+                    task,
+                },
+            );
+            // Propagate the process-wide stop into this per-symbol feed. The
+            // feed exits when either side fires.
+            tokio::spawn(async move {
+                let _ = global_stop.changed().await;
+                let _ = stop_tx.send(true);
+            });
+            Ok(())
+        })
+    }
+
+    fn remove(&self, symbol: String) -> futures_util::future::BoxFuture<'static, io::Result<()>> {
+        let symbols = self.symbols.clone();
+        let feeds = self.feeds.clone();
+        let history_control = self.history_control.clone();
+        let history_lease = self.history_lease.clone();
+        let history_leases = self.history_leases.clone();
+        Box::pin(async move {
+            let handle = feeds.lock().expect("dynamic feed lock").remove(&symbol);
+            if let Some(handle) = handle {
+                let _ = handle.stop.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(5), handle.task).await;
+            }
+            if let Some(control) = history_control {
+                let (reply, ack) = tokio::sync::oneshot::channel();
+                if control
+                    .send(HistoryControl::RemoveSymbol {
+                        symbol: symbol.clone(),
+                        reply,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = ack.await;
+                }
+                if let Some(handle) = &history_lease {
+                    handle.release_symbol(&symbol).await;
+                }
+                history_leases
+                    .lock()
+                    .expect("history lease flags")
+                    .remove(&symbol);
+                // The history symbol stays in the query catalogue; TDengine
+                // child tables and rows remain readable after retirement.
+            }
+            symbols.write().expect("symbol map lock").remove(&symbol);
+            Ok(())
+        })
+    }
+
+    fn is_ready(&self, symbol: &str) -> bool {
+        let runtime = self
+            .symbols
+            .read()
+            .expect("symbol map lock")
+            .get(symbol)
+            .cloned();
+        runtime.is_some_and(|runtime| runtime.shared.lock().expect("state lock").ready())
+    }
+
+    fn history_ready(&self, symbol: &str) -> Option<bool> {
+        if !self.history_enabled {
+            return Some(true);
+        }
+        if self.history_read_only {
+            return Some(false);
+        }
+        self.history_leases
+            .lock()
+            .expect("history lease flags")
+            .get(symbol)
+            .map(|flag| flag.load(Ordering::Acquire))
+    }
 }
 
 /// A running service. Call [`RunningService::shutdown`] to stop cleanly.
@@ -103,6 +373,8 @@ pub struct RunningService {
     feeds: Vec<JoinHandle<()>>,
     server_task: JoinHandle<()>,
     history: Option<HistoryRuntime>,
+    discovery: Option<discovery::DiscoveryRuntime>,
+    dynamic_admin: Option<Arc<DynamicSymbolAdmin>>,
     task_health: Arc<TaskHealth>,
     failure: watch::Receiver<bool>,
 }
@@ -124,6 +396,12 @@ impl RunningService {
         self.server.stop(true).await;
         for feed in self.feeds {
             let _ = feed.await;
+        }
+        if let Some(admin) = self.dynamic_admin {
+            admin.shutdown().await;
+        }
+        if let Some(discovery) = self.discovery {
+            discovery.shutdown().await;
         }
         if let Some(history) = self.history {
             history.shutdown().await;
@@ -205,23 +483,41 @@ pub async fn start(
 /// that subscribes to depth while the cache is empty/stale can ask the engine
 /// for a fresh snapshot.
 pub async fn start_with_snapshot_requesters(
-    config: Config,
+    mut config: Config,
     sources: Vec<(SymbolSpec, BoxedSource)>,
     mut snapshot_requesters: HashMap<String, SnapshotRequester>,
 ) -> io::Result<RunningService> {
     validate_feed_sources(&config, &sources)?;
+    if config.symbols.is_empty() && !config.discovery.configured() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one --symbol or a discovery transport (--discovery-file, \
+             --discovery-k8s or --discovery-nats-url) is required",
+        ));
+    }
+    if config.discovery.enabled && !config.discovery.configured() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "discovery is enabled but no transport is configured",
+        ));
+    }
+    if config.discovery.enabled && config.discovery.source_factory.is_none() {
+        config.discovery.source_factory =
+            Some(discovery::builtin_source_factory(&config.discovery));
+    }
+    let config = Arc::new(config);
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let registry = Arc::new(Mutex::new(Registry::default()));
     let stats = Arc::new(Stats::default());
     let task_health = Arc::new(TaskHealth::new());
-    let configured_symbol_ids = Arc::new(
+    let configured_symbol_ids = Arc::new(RwLock::new(
         config
             .symbols
             .iter()
             .map(|spec| spec.symbol_id)
             .collect::<HashSet<_>>(),
-    );
+    ));
     // Bind before spawning any critical task so a port conflict cannot leave
     // detached feeds behind.
     let listener = std::net::TcpListener::bind(config.addr.as_str())?;
@@ -277,6 +573,17 @@ pub async fn start_with_snapshot_requesters(
         .as_ref()
         .map(|runtime| crate::history::mark::start(runtime.store.clone(), stop_rx.clone()));
     let history_status = history.as_ref().map(|runtime| runtime.status.clone());
+    let history_control = history.as_ref().map(|runtime| runtime.control.clone());
+    let history_lease = history
+        .as_ref()
+        .and_then(|runtime| runtime.lease_handle.clone());
+    let history_symbols: Arc<RwLock<HashMap<String, SymbolSpec>>> = Arc::new(RwLock::new(
+        config
+            .symbols
+            .iter()
+            .map(|spec| (spec.symbol.clone(), spec.clone()))
+            .collect(),
+    ));
     let history_queries = Arc::new(tokio::sync::Semaphore::new(
         config.max_history_queries.max(1),
     ));
@@ -290,7 +597,7 @@ pub async fn start_with_snapshot_requesters(
         ))
     });
 
-    let mut symbols = HashMap::new();
+    let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
     let mut feeds = Vec::with_capacity(sources.len());
     for (spec, source) in sources {
         let shared = shared_by_symbol
@@ -314,12 +621,13 @@ pub async fn start_with_snapshot_requesters(
         .with_task_health(task_health.clone())
         .with_configured_symbol_ids(configured_symbol_ids.clone());
         feeds.push(tokio::spawn(feed.run(source, stop_rx.clone())));
-        symbols.insert(
+        symbols.write().expect("symbol map lock").insert(
             spec.symbol.to_lowercase(),
             Arc::new(SymbolRuntime {
                 spec,
                 shared,
                 snapshot_requester,
+                registration: None,
             }),
         );
     }
@@ -329,7 +637,12 @@ pub async fn start_with_snapshot_requesters(
     // and one task per symbol writes the latest view and fans out
     // `<symbol>@markPrice` / `@markPrice@1s`.
     for spec in config.mark_sources.clone() {
-        let Some(runtime) = symbols.get(&spec.symbol).cloned() else {
+        let runtime = symbols
+            .read()
+            .expect("symbol map lock")
+            .get(&spec.symbol)
+            .cloned();
+        let Some(runtime) = runtime else {
             tracing::warn!(symbol = %spec.symbol, "mark source has no configured symbol");
             continue;
         };
@@ -342,15 +655,50 @@ pub async fn start_with_snapshot_requesters(
             stop_rx.clone(),
         ));
     }
+
+    let dynamic_admin = Arc::new(DynamicSymbolAdmin {
+        config: config.clone(),
+        symbols: symbols.clone(),
+        registry: registry.clone(),
+        stats: stats.clone(),
+        history_tx: history_tx.clone(),
+        task_health: task_health.clone(),
+        global_stop: stop_rx.clone(),
+        configured_ids: configured_symbol_ids.clone(),
+        feeds: Arc::new(Mutex::new(HashMap::new())),
+        history_control,
+        history_lease,
+        history_leases: Arc::new(Mutex::new(HashMap::new())),
+        history_symbols: history_symbols.clone(),
+        history_enabled: config.history.enabled,
+        history_read_only: config.history.read_only,
+    });
+    let discovery = if config.discovery.enabled {
+        let admin: Arc<dyn SymbolAdmin> = dynamic_admin.clone();
+        discovery::start(
+            config.discovery.clone(),
+            admin,
+            addr.clone(),
+            stop_rx.clone(),
+            task_health.clone(),
+        )
+        .await?
+    } else {
+        None
+    };
+    let discovery_state = discovery.as_ref().map(discovery::DiscoveryRuntime::state);
+
     let state = AppState {
-        config: Arc::new(config),
-        symbols: Arc::new(symbols),
+        config: config.clone(),
+        symbols: symbols.clone(),
         registry,
         stats,
         stop: stop_tx.clone(),
+        discovery: discovery_state,
         history: history_store,
         history_catalog,
         history_status,
+        history_symbols,
         history_queries,
         history_query_slots,
         task_health: task_health.clone(),
@@ -363,6 +711,7 @@ pub async fn start_with_snapshot_requesters(
             .service(test_css)
             .service(lightweight_charts)
             .service(info)
+            .service(discovery_status)
             .service(health)
             .service(ready)
             .service(history_status_endpoint)
@@ -396,6 +745,8 @@ pub async fn start_with_snapshot_requesters(
         feeds,
         server_task,
         history,
+        discovery,
+        dynamic_admin: Some(dynamic_admin),
         task_health,
         failure,
     })
@@ -450,8 +801,41 @@ async fn info(state: Data<AppState>) -> HttpResponse {
     if state.config.lifecycle {
         streams.push("lifecycle");
     }
+    let symbols: Vec<serde_json::Value> = {
+        let map = state.symbols.read().expect("symbol map lock");
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let runtime = map.get(name)?;
+                let (discovery_state, history_ready) = state
+                    .discovery
+                    .as_ref()
+                    .map(|discovery| {
+                        (
+                            discovery
+                                .symbol_state(&runtime.spec.symbol)
+                                .map(|(state, _)| state),
+                            discovery.history_ready(&runtime.spec.symbol),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                Some(json!({
+                    "symbol": runtime.spec.symbol,
+                    "symbol_id": runtime.spec.symbol_id,
+                    "base_asset": runtime.spec.base_asset,
+                    "quote_asset": runtime.spec.quote_asset,
+                    "discovered": runtime.registration.is_some(),
+                    "state": discovery_state,
+                    "history_ready": history_ready,
+                    "registration": runtime.registration,
+                }))
+            })
+            .collect()
+    };
     HttpResponse::Ok().json(json!({
-        "symbols": state.config.symbols,
+        "symbols": symbols,
         "bar_intervals_ms": state.config.bar_intervals_ms,
         "extensions": state.config.extensions,
         "lifecycle": state.config.lifecycle,
@@ -463,7 +847,25 @@ async fn info(state: Data<AppState>) -> HttpResponse {
         },
         "streams": streams,
         "mark_sources": state.config.mark_sources,
+        "discovery": state.discovery.as_ref().map(|discovery| json!({
+            "enabled": discovery.enabled(),
+            "cell": discovery.cell(),
+            "live": discovery.live_count(),
+        })),
     }))
+}
+
+#[get("/discovery/status")]
+async fn discovery_status(state: Data<AppState>) -> HttpResponse {
+    match state.discovery.as_ref() {
+        Some(discovery) => HttpResponse::Ok().json(discovery.status_json()),
+        None => HttpResponse::Ok().json(json!({
+            "enabled": false,
+            "live": 0,
+            "symbols": {},
+            "quarantined": [],
+        })),
+    }
 }
 
 #[get("/health")]
@@ -486,41 +888,74 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
     let tasks = state.task_health.snapshot();
     let tasks_healthy = state.task_health.healthy();
     let mut symbols = serde_json::Map::new();
-    let mut all_ready = tasks_healthy;
+    let mut configured_ready = tasks_healthy;
     let history_progress = state
         .history_status
         .as_ref()
         .map(HistoryStatus::snapshot)
         .unwrap_or_default();
-    for (name, runtime) in state.symbols.iter() {
-        let state = runtime.shared.lock().expect("state lock");
-        let ready = state.ready();
-        all_ready &= ready;
-        let progress = history_progress.get(name);
-        symbols.insert(
-            name.clone(),
-            json!({
-                "ready": ready,
-                "snapshot_seen": state.snapshot_seen,
-                "depth_stale": state.depth_stale,
-                "semantic_error": state.semantic_error.as_deref(),
-                "heartbeat_fresh": state
-                    .heartbeat_deadline
-                    .is_some_and(|deadline| std::time::Instant::now() <= deadline),
-                "last_ts_ms": state.last_ts_ms,
-                "event_watermark_ms": state.event_watermark_ms,
-                "history": progress,
-                "mark": state.mark_price.as_ref().map(|mark| json!({
-                    "healthy": mark.healthy,
-                    "ts_ms": mark.timestamp_ms,
-                    "mark": mark.mark,
-                    "index": mark.index,
-                })),
-                "epoch": state.epoch,
-                "leader_id": state.leader_id,
-            }),
-        );
+    let mut discovered_count = 0usize;
+    {
+        let map = state.symbols.read().expect("symbol map lock");
+        for (name, runtime) in map.iter() {
+            let shared = runtime.shared.lock().expect("state lock");
+            let ready = shared.ready();
+            let discovered = runtime.registration.is_some();
+            if discovered {
+                discovered_count += 1;
+            } else {
+                // A static `--symbol` is a deployment contract; a discovered
+                // symbol is reported per symbol and never fails the process.
+                configured_ready &= ready;
+            }
+            let discovery_state = state
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.symbol_state(&runtime.spec.symbol))
+                .map(|(state, _)| state);
+            let history_ready = state
+                .discovery
+                .as_ref()
+                .and_then(|discovery| discovery.history_ready(&runtime.spec.symbol));
+            let progress = history_progress.get(name);
+            symbols.insert(
+                name.clone(),
+                json!({
+                    "ready": ready,
+                    "discovered": discovered,
+                    "state": discovery_state,
+                    "history_ready": history_ready,
+                    "snapshot_seen": shared.snapshot_seen,
+                    "depth_stale": shared.depth_stale,
+                    "semantic_error": shared.semantic_error.as_deref(),
+                    "heartbeat_fresh": shared
+                        .heartbeat_deadline
+                        .is_some_and(|deadline| std::time::Instant::now() <= deadline),
+                    "last_ts_ms": shared.last_ts_ms,
+                    "event_watermark_ms": shared.event_watermark_ms,
+                    "history": progress,
+                    "mark": shared.mark_price.as_ref().map(|mark| json!({
+                        "healthy": mark.healthy,
+                        "ts_ms": mark.timestamp_ms,
+                        "mark": mark.mark,
+                        "index": mark.index,
+                    })),
+                    "epoch": shared.epoch,
+                    "leader_id": shared.leader_id,
+                }),
+            );
+        }
     }
+    // A discovery-only deployment is ready once a transport is connected and
+    // at least one registration has been accepted. Static deployments ignore
+    // per-symbol discovery state.
+    let discovery_ready = match state.discovery.as_ref() {
+        Some(discovery) if discovered_count == 0 => {
+            discovery.transport_ready() && discovery.live_count() > 0
+        }
+        _ => true,
+    };
+    let all_ready = configured_ready && discovery_ready;
     let status = if all_ready {
         StatusCode::OK
     } else {
@@ -530,6 +965,11 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
         "ready": all_ready,
         "tasks_healthy": tasks_healthy,
         "tasks": tasks,
+        "discovery": state.discovery.as_ref().map(|discovery| json!({
+            "enabled": discovery.enabled(),
+            "transport_ready": discovery.transport_ready(),
+            "live": discovery.live_count(),
+        })),
         "symbols": symbols,
     }))
 }
@@ -549,7 +989,14 @@ async fn history_status_endpoint(state: Data<AppState>) -> HttpResponse {
         .unwrap_or_default();
     let mut symbols = serde_json::Map::new();
     let seal_lag_ms = state.config.history.seal_lag_ms;
-    for spec in &state.config.symbols {
+    let history_symbols: Vec<SymbolSpec> = state
+        .history_symbols
+        .read()
+        .expect("history symbol lock")
+        .values()
+        .cloned()
+        .collect();
+    for spec in &history_symbols {
         let durable = match state::read_state(store, &spec.symbol).await {
             Ok(value) => value.unwrap_or_default(),
             Err(error) => {
@@ -578,9 +1025,13 @@ async fn history_status_endpoint(state: Data<AppState>) -> HttpResponse {
         };
         let durable_incomplete = !open_gaps.is_empty();
         let progress = local.remove(&spec.symbol);
-        let (event_watermark_ms, feed_stale, heartbeat_fresh) = state
+        let runtime = state
             .symbols
+            .read()
+            .expect("symbol map lock")
             .get(&spec.symbol.to_lowercase())
+            .cloned();
+        let (event_watermark_ms, feed_stale, heartbeat_fresh) = runtime
             .map(|runtime| {
                 let shared = runtime.shared.lock().expect("state lock");
                 (
@@ -653,15 +1104,20 @@ fn effective_sealed_through(
 
 #[get("/metrics")]
 async fn metrics(state: Data<AppState>) -> HttpResponse {
-    // Snapshot registry counters first so the guard is released before we
-    // touch per-symbol state; never nest a std lock inside another on an
-    // Actix worker.
+    // Snapshot names before taking the registry lock; never nest one std lock
+    // inside another on an Actix worker.
+    let names: Vec<String> = state
+        .symbols
+        .read()
+        .expect("symbol map lock")
+        .keys()
+        .cloned()
+        .collect();
     let (mut body, registry_counts) = {
         let registry = state.registry.lock().expect("registry lock");
         let body = state.stats.metrics_json(&registry);
-        let counts = state
-            .symbols
-            .keys()
+        let counts = names
+            .iter()
             .map(|name| {
                 (
                     name.clone(),
@@ -672,6 +1128,9 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
             .collect::<Vec<_>>();
         (body, counts)
     };
+    if let Some(discovery) = &state.discovery {
+        body["discovery"] = discovery.metrics_json();
+    }
     let mut symbols = serde_json::Map::new();
     let history_progress = state
         .history_status
@@ -679,14 +1138,28 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
         .map(HistoryStatus::snapshot)
         .unwrap_or_default();
     for (name, streams, subscribers) in registry_counts {
-        let Some(runtime) = state.symbols.get(&name) else {
+        let runtime = state
+            .symbols
+            .read()
+            .expect("symbol map lock")
+            .get(&name)
+            .cloned();
+        let Some(runtime) = runtime else {
             continue;
         };
         let shared = runtime.shared.lock().expect("state lock");
+        let discovery_state = state
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.symbol_state(&runtime.spec.symbol))
+            .map(|(state, _)| state);
         symbols.insert(
             name.clone(),
             json!({
                 "ready": shared.ready(),
+                "discovered": runtime.registration.is_some(),
+                "state": discovery_state,
+                "registration_id": runtime.registration.as_ref().map(|meta| &meta.registration_id),
                 "snapshot_seen": shared.snapshot_seen,
                 "depth_stale": shared.depth_stale,
                 "last_ts_ms": shared.last_ts_ms,
@@ -707,6 +1180,18 @@ async fn metrics(state: Data<AppState>) -> HttpResponse {
     }
     body["symbols"] = Value::Object(symbols);
     HttpResponse::Ok().json(body)
+}
+
+fn resolve_history_symbol(state: &AppState, name: &str) -> Option<SymbolSpec> {
+    if let Some(spec) = state.config.symbol(name) {
+        return Some(spec.clone());
+    }
+    state
+        .history_symbols
+        .read()
+        .expect("history symbol lock")
+        .get(&name.to_ascii_lowercase())
+        .cloned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,7 +1296,7 @@ async fn retention_gone(
 /// process-local ring. A reader that joins mid-day therefore sees the morning.
 #[get("/klines")]
 async fn klines(state: Data<AppState>, params: web::Query<KlinesQuery>) -> HttpResponse {
-    let Some(spec) = state.config.symbol(&params.symbol) else {
+    let Some(spec) = resolve_history_symbol(state.get_ref(), &params.symbol) else {
         return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
     };
     let interval_ms = match parse_history_interval(&params.interval) {
@@ -1231,7 +1716,13 @@ async fn premium_index(
     };
     let mut rows = Vec::new();
     for spec in specs {
-        let Some(runtime) = state.symbols.get(&spec.symbol.to_lowercase()) else {
+        let runtime = state
+            .symbols
+            .read()
+            .expect("symbol map lock")
+            .get(&spec.symbol.to_lowercase())
+            .cloned();
+        let Some(runtime) = runtime else {
             continue;
         };
         let view = runtime
@@ -1357,7 +1848,7 @@ fn gap_conflict(gaps: &[(u64, u64)]) -> HttpResponse {
 /// repair. This is the internal counterpart to the Binance-shaped `/klines`.
 #[get("/bars")]
 async fn bars(state: Data<AppState>, params: web::Query<BarsQuery>) -> HttpResponse {
-    let Some(spec) = state.config.symbol(&params.symbol) else {
+    let Some(spec) = resolve_history_symbol(state.get_ref(), &params.symbol) else {
         return HttpResponse::BadRequest().json(json!({"error": -1121, "msg": "invalid symbol"}));
     };
     let interval_ms = match parse_history_interval(&params.interval) {
@@ -1777,10 +2268,10 @@ async fn connect(
     // A fast connection is pinned to the symbol in its request path.
     let restrict_symbol = (profile == FeedProfile::Fast)
         .then(|| {
-            initial
-                .first()
-                .and_then(|name| crate::protocol::parse_stream(&state.config, name).ok())
-                .map(|spec| spec.symbol)
+            let (raw, _) = initial.first()?.split_once('@')?;
+            let map = state.symbols.read().ok()?;
+            map.get(&raw.to_ascii_lowercase())
+                .map(|runtime| runtime.spec.symbol.clone())
         })
         .flatten();
     let frame_budget = (profile == FeedProfile::Terminal

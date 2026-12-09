@@ -212,17 +212,27 @@ fn policy() -> OptionRiskPolicy {
 }
 
 fn checkpoint() -> OptionRiskCheckpoint {
+    checkpoint_with(100, 5_000, 3_000, 1, NOW)
+}
+
+fn checkpoint_with(
+    mark: i128,
+    stress_im: i128,
+    stress_mm: i128,
+    epoch: u64,
+    ts_ms: u64,
+) -> OptionRiskCheckpoint {
     OptionRiskCheckpoint {
         underlying_id: asset_id("QQQ"),
         underlying_price: Fixed::from_units(500),
-        epoch: 1,
-        ts_ms: NOW,
+        epoch,
+        ts_ms,
         marks: vec![OptionMark {
             contract: 1,
-            mark: Fixed::from_units(100),
+            mark: Fixed::from_units(mark),
             iv: Fixed::from_units(2) / Fixed::from_units(10),
-            stress_im_per_contract: Fixed::from_units(5_000),
-            stress_mm_per_contract: Fixed::from_units(3_000),
+            stress_im_per_contract: Fixed::from_units(stress_im),
+            stress_mm_per_contract: Fixed::from_units(stress_mm),
         }],
     }
 }
@@ -477,6 +487,16 @@ async fn commits_collateral_intent_fill_cancel_and_expiry_settlement() {
 
     let mark: OptionMark = read(&mut client, "mark:1").await;
     assert_eq!(mark.mark, Fixed::from_units(100));
+    let checkpoint: matchengine_options_ledger::types::OptionRiskCheckpoint = read(
+        &mut client,
+        &format!(
+            "risk_checkpoint:{}",
+            matchengine_options_ledger::types::asset_id("QQQ")
+        ),
+    )
+    .await;
+    assert_eq!(checkpoint.underlying_price, Fixed::from_units(500));
+    assert_eq!(checkpoint.marks[0].mark, Fixed::from_units(100));
     let writer_risk: OptionAccountRisk = read(&mut client, "risk:8:1").await;
     assert_eq!(writer_risk.cash, Fixed::from_units(100_000));
     assert_eq!(writer_risk.margin_equity, Fixed::from_units(110_000));
@@ -852,4 +872,276 @@ async fn backup_and_restore_preserve_the_options_state_digest() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&bundle);
     let _ = std::fs::remove_dir_all(&restored_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn risk_close_liquidates_a_short_with_the_insurance_waterfall() {
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    let quote = asset_id("USD");
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskPolicy { policy: policy() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await
+        .is_ok()
+    );
+    for (user, transfer) in [(7, 1), (8, 2)] {
+        assert!(
+            submit(
+                &mut client,
+                OptionCommand::CreditCollateral {
+                    transfer_id: transfer,
+                    user,
+                    asset: quote,
+                    amount: Fixed::from_units(100_000),
+                },
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    // Create a one-contract short through one replicated fill.
+    assert!(
+        submit(&mut client, place(10, 7, OrderSide::Buy, 12, 100, 1))
+            .await
+            .is_ok()
+    );
+    assert!(
+        submit(&mut client, place(20, 8, OrderSide::Sell, 22, 100, 1))
+            .await
+            .is_ok()
+    );
+    for (order_id, sequence) in [(10, 1), (20, 2)] {
+        assert!(
+            submit(
+                &mut client,
+                OptionCommand::BindOptionOrder {
+                    order_id,
+                    engine_id: 1,
+                    engine_sequence: sequence,
+                },
+            )
+            .await
+            .is_ok()
+        );
+    }
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![fill(1, 1, 2, OrderSide::Buy)]),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    // The long has no margin requirement. The short's health uses only its
+    // own position, current stress and mark-to-market PnL.
+    let long_risk: OptionAccountRisk = read(&mut client, "risk:7:1").await;
+    assert_eq!(long_risk.initial_margin, Fixed::ZERO);
+    assert_eq!(long_risk.maintenance_margin, Fixed::ZERO);
+    let short_risk: OptionAccountRisk = read(&mut client, "risk:8:1").await;
+    assert_eq!(short_risk.initial_margin, Fixed::from_units(10_000));
+    assert_eq!(short_risk.maintenance_margin, Fixed::from_units(3_000));
+    assert!(short_risk.health > Fixed::from_units(1));
+
+    // A healthy account cannot be force-closed.
+    let healthy_short = read::<OptionPositionView>(&mut client, "position:8:1").await;
+    assert!(matches!(
+        submit(
+            &mut client,
+            OptionCommand::LiquidateOptionPosition {
+                decision_id: 500,
+                user: 8,
+                contract: 1,
+                position_seq: healthy_short.position.updated_seq,
+                mark_epoch: 1,
+                execution_price: Fixed::from_units(100),
+                reason: "premature".to_string(),
+                evidence: "test".to_string(),
+                now_ms: NOW,
+            }
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::AccountHealthy
+        }
+    ));
+    assert_eq!(
+        read::<AccountView>(&mut client, &account_key(8)).await.held,
+        Fixed::from_units(10_000)
+    );
+
+    // A mark spike pushes the short below liquidation. A new short is now
+    // rejected as close-only while a reduce-only/buy path stays available.
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint_with(2_000, 4_000_000, 3_000_000, 2, NOW + 1_000),
+            }
+        )
+        .await
+        .is_ok()
+    );
+    let short_risk: OptionAccountRisk = read(&mut client, "risk:8:1").await;
+    assert!(short_risk.health <= Fixed::from_units(1));
+    assert!(short_risk.close_only);
+    assert_eq!(
+        short_risk.liquidation_health,
+        Fixed::from_units(2) / Fixed::from_units(10)
+    );
+    assert_eq!(short_risk.risk_epoch, 2);
+    let close_only = place(30, 8, OrderSide::Sell, 32, 2_000, 1);
+    match submit(&mut client, close_only).await.outcome {
+        OptionOutcome::Rejected { code } => {
+            assert_eq!(
+                code,
+                matchengine_options_ledger::types::OptionErrorCode::AccountCloseOnly
+            );
+        }
+        other => panic!("expected account close-only, got {other:?}"),
+    }
+
+    // Seed half of the eventual waterfall.
+    assert!(matches!(
+        submit(
+            &mut client,
+            OptionCommand::FundInsurance {
+                transfer_id: 10,
+                pool: 1,
+                asset: quote,
+                amount: Fixed::from_units(50_000),
+            }
+        )
+        .await
+        .outcome,
+        OptionOutcome::InsuranceFunded { balance, .. } if balance == Fixed::from_units(50_000)
+    ));
+
+    let short = read::<OptionPositionView>(&mut client, "position:8:1").await;
+    let decision_id = 999_u128;
+    let command = OptionCommand::LiquidateOptionPosition {
+        decision_id,
+        user: 8,
+        contract: 1,
+        position_seq: short.position.updated_seq,
+        mark_epoch: 2,
+        execution_price: Fixed::from_units(2_000),
+        reason: "margin_call".to_string(),
+        evidence: "mark=2000,stress_mm=3000000".to_string(),
+        now_ms: NOW + 1_000,
+    };
+    let outcome = submit(&mut client, command.clone()).await.outcome;
+    let (contracts, margin_released, insurance_draw, shortfall, bankruptcy) = match outcome {
+        OptionOutcome::Liquidated {
+            contracts,
+            margin_released,
+            insurance_draw,
+            shortfall,
+            bankruptcy_price,
+            ..
+        } => (
+            contracts,
+            margin_released,
+            insurance_draw,
+            shortfall,
+            bankruptcy_price,
+        ),
+        other => panic!("expected liquidation, got {other:?}"),
+    };
+    assert_eq!(contracts, Fixed::from_units(1));
+    assert_eq!(margin_released, Fixed::from_units(10_000));
+    assert_eq!(insurance_draw, Fixed::from_units(50_000));
+    assert_eq!(shortfall, Fixed::from_units(40_000));
+    // entry 100 + (cash 100,000 + margin 10,000) / (100 × 1)
+    assert_eq!(bankruptcy, Fixed::from_units(1_200));
+
+    let writer: AccountView = read(&mut client, &account_key(8)).await;
+    assert_eq!(writer.available, Fixed::ZERO);
+    assert_eq!(writer.held, Fixed::ZERO);
+    let closed: Option<OptionPositionView> = read(&mut client, "position:8:1").await;
+    assert!(closed.is_none());
+    let record: matchengine_options_ledger::types::OptionLiquidation =
+        read(&mut client, "liquidation:999").await;
+    assert_eq!(record.decision_id, decision_id);
+    assert_eq!(record.shortfall, Fixed::from_units(40_000));
+    assert_eq!(record.insurance_draw, Fixed::from_units(50_000));
+
+    // Replaying the exact decision is a no-op; changing it under the same id
+    // is rejected.
+    let replay = submit(&mut client, command).await.outcome;
+    assert!(matches!(
+        replay,
+        OptionOutcome::Liquidated {
+            insurance_draw,
+            shortfall,
+            ..
+        } if insurance_draw == Fixed::from_units(50_000)
+            && shortfall == Fixed::from_units(40_000)
+    ));
+    assert_eq!(
+        read::<AccountView>(&mut client, &account_key(8))
+            .await
+            .available,
+        Fixed::ZERO
+    );
+    let conflict = OptionCommand::LiquidateOptionPosition {
+        decision_id,
+        user: 8,
+        contract: 1,
+        position_seq: 0,
+        mark_epoch: 2,
+        execution_price: Fixed::from_units(1_900),
+        reason: "margin_call".to_string(),
+        evidence: "conflict".to_string(),
+        now_ms: NOW + 1_000,
+    };
+    assert!(matches!(
+        submit(&mut client, conflict).await.outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::DecisionConflict
+        }
+    ));
+
+    // The frozen decision, closed position and zero user balance survive a
+    // snapshot restart.
+    let mut builder = harness.state_machine.clone();
+    builder.build_snapshot().await.unwrap();
+    let reopened = OptionStateMachine::open(harness.dir.join("snapshot")).unwrap();
+    assert_eq!(
+        reopened.liquidation(decision_id).await.unwrap().shortfall,
+        Fixed::from_units(40_000)
+    );
+    assert_eq!(reopened.account_view(8, quote).await.available, Fixed::ZERO);
+
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
 }

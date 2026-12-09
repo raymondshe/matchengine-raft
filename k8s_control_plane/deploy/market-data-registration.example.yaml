@@ -1,0 +1,37 @@
+# Example runtime symbol registration. Apply after deploy/crds.yaml:
+#   kubectl apply -f deploy/market-data-registration.example.yaml
+#
+# The market-data service lists these CRs read-only through the API server
+# (etcd is never contacted directly). Create the object before enabling the
+# contract target; delete it to retire the live feed. History remains
+# queryable. `registration_id` defaults to metadata.name; `schema`,
+# `kind`, `generation` and `heartbeat_ms` also have defaults.
+apiVersion: matching.io/v1
+kind: MarketDataRegistration
+metadata:
+  name: me-options-btcusdt-261225-100000-c
+  namespace: match-eu-1
+spec:
+  cell: match-eu-1
+  family: btcusdt-261225
+  product: option
+  symbol: btcusdt-261225-100000-c
+  symbol_id: 101
+  base_asset: BTC
+  quote_asset: USDT
+  feed:
+    transport: nats
+    subject_prefix: md.match-eu-1.btc
+    stream_base: 2011
+    wire_version: 7
+  engine:
+    engine_id: me-btcusdt-261225-100000-c
+    http_addr: me-btcusdt-261225-100000-c-0.me-btcusdt-261225.match-eu-1.svc:21001
+    release: matchengine-2026-12-09
+  contract:
+    underlying: BTC
+    expiry_ts: 1798761600000
+    strike: "100000"
+    right: call
+    multiplier: "1"
+    settlement_style: cash

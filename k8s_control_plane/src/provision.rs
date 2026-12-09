@@ -1808,6 +1808,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {
@@ -1840,6 +1841,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
                 feed_groups: vec![MarketDataFeedGroup {
@@ -1868,6 +1870,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 paused: true,
                 websocket: crate::model::MarketDataWebSocket {
@@ -1884,6 +1887,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 symbols: vec!["gbpusd".to_string()],
                 feed_groups: Vec::new(),
                 websocket: crate::model::MarketDataWebSocket {

@@ -198,10 +198,31 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
     let _ = writeln!(text, "options_accounts {}", stats.accounts);
     let _ = writeln!(text, "options_holds {}", stats.holds);
     let _ = writeln!(text, "options_contracts {}", stats.contracts);
+    let _ = writeln!(
+        text,
+        "options_contracts_trading {}",
+        stats.contracts_trading
+    );
+    let _ = writeln!(
+        text,
+        "options_contracts_close_only {}",
+        stats.contracts_close_only
+    );
+    let _ = writeln!(
+        text,
+        "options_contracts_expired {}",
+        stats.contracts_expired
+    );
+    let _ = writeln!(
+        text,
+        "options_contracts_settled {}",
+        stats.contracts_settled
+    );
     let _ = writeln!(text, "options_positions {}", stats.positions);
     let _ = writeln!(text, "options_orders {}", stats.orders);
     let _ = writeln!(text, "options_settlements {}", stats.settlements);
     let _ = writeln!(text, "options_margin_decisions {}", stats.margin_decisions);
+    let _ = writeln!(text, "options_liquidations {}", stats.liquidations);
     let _ = writeln!(text, "options_pending_outbox {}", stats.pending_outbox);
     let _ = writeln!(text, "options_outbox_leases {}", stats.outbox_leases);
     let _ = writeln!(text, "options_insurance_pools {}", stats.insurance_pools);

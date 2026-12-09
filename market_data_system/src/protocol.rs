@@ -94,7 +94,7 @@ pub struct ProtocolError {
 }
 
 impl ProtocolError {
-    fn unknown_stream() -> Self {
+    pub(crate) fn unknown_stream() -> Self {
         Self {
             code: 0,
             message: "unknown stream".to_string(),
@@ -110,13 +110,41 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
     let spec = config
         .symbol(symbol)
         .ok_or_else(ProtocolError::unknown_stream)?;
-    let kind = match rest {
-        "trade" => StreamKind::Trade,
-        "sweep" if config.extensions => StreamKind::Sweep,
-        "bookTicker" => StreamKind::BookTicker,
-        "markPrice" | "markPrice@1s" => StreamKind::MarkPrice,
-        "status" if config.extensions => StreamKind::Status,
-        "lifecycle" if config.lifecycle => StreamKind::Lifecycle,
+    let kind = parse_stream_kind(config, rest)?;
+    Ok(StreamSpec {
+        // Canonical lowercase symbol, so `EURUSD@bookTicker` and
+        // `eurusd@bookTicker` share one registry key.
+        key: format!("{}@{}", spec.symbol, rest),
+        symbol: spec.symbol.clone(),
+        kind,
+    })
+}
+
+/// Parses a stream name for an already-resolved symbol (static or discovered).
+pub fn parse_stream_with_symbol(
+    config: &Config,
+    symbol: &str,
+    name: &str,
+) -> Result<StreamSpec, ProtocolError> {
+    let (_given, rest) = name
+        .split_once('@')
+        .ok_or_else(ProtocolError::unknown_stream)?;
+    let kind = parse_stream_kind(config, rest)?;
+    Ok(StreamSpec {
+        key: format!("{symbol}@{rest}"),
+        symbol: symbol.to_string(),
+        kind,
+    })
+}
+
+fn parse_stream_kind(config: &Config, rest: &str) -> Result<StreamKind, ProtocolError> {
+    match rest {
+        "trade" => Ok(StreamKind::Trade),
+        "sweep" if config.extensions => Ok(StreamKind::Sweep),
+        "bookTicker" => Ok(StreamKind::BookTicker),
+        "markPrice" | "markPrice@1s" => Ok(StreamKind::MarkPrice),
+        "status" if config.extensions => Ok(StreamKind::Status),
+        "lifecycle" if config.lifecycle => Ok(StreamKind::Lifecycle),
         rest if rest.starts_with("kline_") => {
             let interval_ms = parse_kline_interval(&rest["kline_".len()..])
                 .ok_or_else(ProtocolError::unknown_stream)?;
@@ -126,17 +154,10 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
             if !config.bar_intervals_ms.contains(&interval_ms) {
                 return Err(ProtocolError::unknown_stream());
             }
-            StreamKind::Kline { interval_ms }
+            Ok(StreamKind::Kline { interval_ms })
         }
-        rest => parse_depth(rest).ok_or_else(ProtocolError::unknown_stream)?,
-    };
-    Ok(StreamSpec {
-        // Canonical lowercase symbol, so `EURUSD@bookTicker` and
-        // `eurusd@bookTicker` share one registry key.
-        key: format!("{}@{}", spec.symbol, rest),
-        symbol: spec.symbol.clone(),
-        kind,
-    })
+        rest => parse_depth(rest).ok_or_else(ProtocolError::unknown_stream),
+    }
 }
 
 fn parse_depth(rest: &str) -> Option<StreamKind> {

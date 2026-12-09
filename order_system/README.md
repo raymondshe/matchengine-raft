@@ -1,7 +1,8 @@
-# 🧾 Order entry — Spot and Perpetual
+# 🧾 Order entry — Spot, Perpetual and Options
 
-> **Shared service:** one stateless order-entry BFF for both [Spot](../README.md#spot-service) and
-> [Perpetual](../README.md#perpetual-service) targets.
+> **Shared service:** one stateless order-entry BFF for [Spot](../README.md#spot-service),
+> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-next-priority)
+> targets.
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
 process** in `order_system/`; the engine binary is not modified. See
@@ -21,8 +22,10 @@ The demo has two pieces:
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
   console stylesheet at `../match_engine/web/console/app.css` and adds only the trading-desk layout.
 
-**Dual-service by default.** The BFF is dual-ledger: a spot target uses `ledgerAddr`, a perpetual
-target uses `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and one process serves both.
+**Multi-product by default.** The BFF is multi-ledger: a spot target uses
+`ledgerAddr`/`ledgerTarget`, a perpetual target uses
+`perpLedgerAddr`/`perpInstrument`/`perpTarget`, and an options target uses
+`optionsLedgerAddr`/`optionsContract`/`optionsTarget`; one process serves all three.
 A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
 "inline"` migration fallback. The perp ledger's #46d position/margin core (isolated margin, PnL,
@@ -40,14 +43,18 @@ per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
 conditional TP/SL, the perp control-plane flow, the #46o operations slice and #46p router scale are
-landed; #46g product depth continues. The next product build priority is **options**
-([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)), which will add a chain-aware ticket and
-positions/exercise views to this BFF.
+landed; #46g product depth continues. Options V1 is also implemented
+([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)): the options BFF, the
+`OptionLedgerService` control-plane cell and the chain-first terminal are landed. An options
+target reserves premium/stress IM through the options ledger, the options
+dispatcher remains the sole engine writer, and the BFF serves both native `/options/v1` reads and
+a Binance-compatible `/eapi/v1` REST surface. The terminal uses `/eapi/v1/depth|trades` as its
+book/tape fallback when the dedicated options market-data feed is not proxied.
 
-The Spot and Perpetual products each use **their own engine process and order book**. One engine
-process trades exactly one symbol, and the pair script's Spot EUR/USD uses
-`fee_asset_policy = received` while the linear Perpetual BTC/USDT uses `quote`, so the two cannot
-share a book.
+Spot, Perpetual and Options each use **their own engine process and order book**. One engine
+process trades exactly one symbol (one option contract for options), and the pair script's Spot
+EUR/USD uses `fee_asset_policy = received` while the linear Perpetual BTC/USDT uses `quote`, so
+the two cannot share a book.
 
 ![Demo order desk](../docs/demo-order-desk.png)
 
@@ -109,6 +116,26 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
   the BFF reserves perp margin through the perp ledger instead of using the demo-only overlay.
 - `--perp-instrument`: replicated perp instrument id (default 1).
 - `--perp-target`: perp-ledger engine target id; defaults to the spot `--ledger-target` when set.
+- `--options-engine`: HTTP address of an engine serving one options contract; adds an options
+  target to the desk.
+- `--options-engine-id`: that engine's Raft id (default 1).
+- `--options-ledger-addr`: options-ledger API address. Required with `--options-engine`.
+- `--options-contract`: replicated option contract id served by that engine (default 1).
+- `--options-target`: options-ledger engine target id; defaults to the target-id hash.
+- `--options-pricer-addr`: optional `options-pricer` address for chain/mark/IV/Greeks/index reads.
+- `--options-underlying`: underlying API code for the legacy options target (default `QQQ`).
+- `--options-market-data`: optional market-data-service address for `/eapi/v1/klines`.
+- `--options-api-key user=secret[:mm]`: repeatable HMAC key for the `/eapi/v1` private routes.
+- `--options-api-allow-user-id`: explicit demo fallback that trusts the unsigned `userId` query.
+- `--options-api-max-weight`: per-minute request-weight budget (default 2400).
+- `--options-underlying`: Binance underlying (`QQQ`, `QQQUSD`, `btc/usdt`; default `QQQ`).
+- `--options-market-data`: optional market-data-service address for `/eapi/v1/klines`; the target
+  id is used as the market-data symbol unless the target sets `marketDataSymbol`.
+- `--options-api-key user=secret[:mm]`: repeatable API key for private `/eapi/v1` routes; `:mm`
+  marks a market-maker key eligible for the market-maker margin mode.
+- `--options-api-allow-user-id`: demo-only fallback that accepts a raw `userId` on private
+  `/eapi/v1` routes; off by default.
+- `--options-api-max-weight`: per-minute `/eapi/v1` request-weight budget (default 2400).
 - `--ledger-addr`: optional ledger API address. When set on a spot target, the BFF uses ledger-only
   order entry by default: it creates the intent and returns `202` with the intent status URL; the
   ledger dispatcher performs the engine write asynchronously. `--ledger-target` sets the stable
@@ -134,7 +161,12 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
    "ledgerAddr":"127.0.0.1:27000","ledgerTarget":11},
   {"id":"btcusdt","label":"BTC/USDT","engine":"127.0.0.1:21001","engineId":1,"product":"spot"},
   {"id":"perp-btcusdt","label":"BTC/USDT Perp","engine":"127.0.0.1:21003","engineId":1,
-   "product":"perpetual","perpLedgerAddr":"127.0.0.1:27200","perpInstrument":1,"perpTarget":1}
+   "product":"perpetual","perpLedgerAddr":"127.0.0.1:27200","perpInstrument":1,"perpTarget":1},
+  {"id":"qqq-options","label":"QQQ Options","engine":"127.0.0.1:21004","engineId":1,
+   "product":"options","optionsLedgerAddr":"127.0.0.1:27400","optionsContract":1,
+   "optionsTarget":1,"optionsPricerAddr":"127.0.0.1:24810",
+   "marketDataAddr":"127.0.0.1:24800","marketDataSymbol":"qqq-options",
+   "optionsUnderlying":"QQQ"}
 ]}
 ```
 
@@ -320,17 +352,55 @@ curl -s 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=de
 curl -s -X DELETE 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
 ```
 
-### Binance Options `/eapi/v1` surface (design)
+### Options BFF and Binance `/eapi/v1` surface
 
-The options BFF design adds a Binance Options-compatible private surface alongside the spot
-`/api/v3` adapter: `marginAccount`, `bill`, `position`, `order` (POST/DELETE/GET), `openOrders`,
-`historyOrders`, `userTrades`, `batchOrders`, `allOpenOrders`, `allOpenOrdersByUnderlying`,
-`commission`, `exerciseRecord` and `listenKey`, plus the `/private/stream` user-data WebSocket. It
-uses HMAC-SHA256 API keys (no raw `userId`), optional `leverage`/`marginMode` order extensions and
-the existing ledger-only intent/outbox path. Public `/eapi/v1` market data and `/market`/`/public`
-streams are served by `market_data_system`, not the BFF. The full contract, schemas, errors, rate
-limits and deviations are in [`docs/options/OPTIONS_BINANCE_API.md`](../docs/options/OPTIONS_BINANCE_API.md).
-This surface is design-only; the current demo still exposes only the spot `/api/v3` subset.
+An options target (`product: "options"`, `optionsLedgerAddr`, `optionsContract`, optional
+`optionsPricerAddr`/`marketDataAddr`/`optionsUnderlying`) uses the same ledger-only path as spot and
+perp: `PlaceOptionIntent`/`CancelOptionIntent`/`AmendOptionIntent` reserve premium or stress IM and
+create the replicated outbox record; `options-dispatcher` performs the only engine write and
+`options-ingestor` applies fills to the signed position. The BFF returns `202` with the durable
+intent status URL; `waitMs`/`newOrderRespType=RESULT` can wait for the dispatcher bind.
+
+Native reads and mutations:
+
+| Method/path | Purpose |
+|---|---|
+| `GET /options/v1/contract` | Contract terms, API symbol, tick/lot/status/leverage. |
+| `GET /options/v1/chain` | Pricer chain page with mark/IV/Greeks; falls back to the replicated contract/mark. |
+| `GET /options/v1/mark` | Mark, bid/ask IV, Greeks, stress IM/MM and price limits; the pre-existing ledger-only fallback also carries the risk checkpoint's underlying price/`underlyingTsMs` when no pricer is configured. |
+| `POST /options/v1/orders` | Durable premium/IM intent; `202` + status URL. |
+| `GET/DELETE /options/v1/orders/{id}` | Intent/engine-order projection and idempotent cancel. |
+| `POST /options/v1/orders/{id}/amend` | Ledger-side amend and hold delta. |
+| `GET /options/v1/orders` | Bounded user order history (`open=true` for open orders). |
+| `GET /options/v1/state` | One coherent account/positions/margin/mark/transfer view. |
+| `GET /options/v1/account`, `/positions`, `/margin`, `/margin/quote`, `/settlement` | Ledger reads and the exact stress-margin quote. |
+| `POST /options/v1/orders/cancel-all` | Cancel every open order for a user. |
+
+`POST /demo/api/wallet/transfer` also accepts an options target: it writes `BeginBridgeTransfer`
+with a deterministic per-user/client transfer id and returns the durable `202` record; the
+standalone `options-bridge` worker performs the spot → escrow → options legs (or the reverse for a
+withdrawal). The terminal's add-margin panel and the options Transactions tab use this path; the
+read is the `transfers` list in `GET /options/v1/state`.
+
+The Binance-compatible `/eapi/v1` surface is implemented for the common options client:
+
+- public: `ping`, `time`, `exchangeInfo`, `depth`, `trades`, `klines`, `mark`, `ticker`, `index`,
+  `openInterest`, `exerciseHistory`;
+- private: `marginAccount`/`account`, `position`, `order` (POST/DELETE/GET), `openOrders`,
+  `historyOrders`, `userTrades`, `batchOrders` (POST/DELETE), `allOpenOrders`,
+  `allOpenOrdersByUnderlying`, `commission`, `exerciseRecord`, `bill`, `listenKey`
+  (POST/PUT/DELETE).
+
+Private routes require `X-MBX-APIKEY` plus HMAC-SHA256 `timestamp`/`recvWindow`/`signature`;
+`--options-api-allow-user-id` is the explicit demo fallback. The per-minute `REQUEST_WEIGHT`
+budget returns `429` with `Retry-After` and `X-MBX-USED-WEIGHT-1M`. `depth`/`trades`/`ticker` are
+projected from the engine's replicated book and event window; `klines` delegates to
+`market_data_system` when `marketDataAddr` is set (a missing service returns a typed `-1006`);
+`mark`/`index` use `options-pricer` when configured and `mark` falls back to the replicated ledger
+mark. Public `/market`/`/public` streams and the private `/private/stream` user-data stream remain
+follow-ups (#49c for private WS; public WS aliases belong to the market-data service). The full
+contract, schemas, errors, rate limits and deviations are in
+[`docs/options/OPTIONS_BINANCE_API.md`](../docs/options/OPTIONS_BINANCE_API.md).
 
 ## 🛡️ Safety
 

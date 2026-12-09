@@ -1,0 +1,1033 @@
+//! Options-ledger and pricer integration for the BFF.
+//!
+//! An options target keeps the same ledger-only contract as spot and perp: the
+//! BFF writes a durable `PlaceOptionIntent` (premium for a buy, stress initial
+//! margin for a sell) and returns the intent. `options-dispatcher` is the sole
+//! engine writer; `options-ingestor` applies fills to the signed position.
+//! Pricing, IV and stress values stay off-ledger in `options-pricer`; the BFF
+//! only reads its chain/mark view for display and the Binance-compatible API.
+
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use actix_web::http::StatusCode;
+use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::risk::ChainPage;
+use matchengine_options_ledger::types::BRIDGE_REF_NAMESPACE;
+use matchengine_options_ledger::types::BridgeDirection;
+use matchengine_options_ledger::types::BridgeState;
+use matchengine_options_ledger::types::ContractStatus;
+use matchengine_options_ledger::types::MarginMode;
+use matchengine_options_ledger::types::OptionAccountRisk;
+use matchengine_options_ledger::types::OptionCommand;
+use matchengine_options_ledger::types::OptionContractSpec;
+use matchengine_options_ledger::types::OptionErrorCode;
+use matchengine_options_ledger::types::OptionMarginQuote;
+use matchengine_options_ledger::types::OptionOutcome;
+use matchengine_options_ledger::types::OptionPositionView;
+use matchengine_options_ledger::types::OptionRight;
+use matchengine_options_ledger::types::OptionRiskCheckpoint;
+use matchengine_options_ledger::types::OrderSide as OptionSide;
+use matchengine_options_ledger::types::OrderState;
+use matchengine_options_ledger::types::OrderView;
+use matchengine_options_ledger::types::UserStateView;
+use matchengine_raft::order_book::Fixed;
+use matchengine_raft::order_book::Order;
+use matchengine_raft::order_book::OrderSide;
+use matchengine_raft::order_book::OrderType;
+use matchengine_raft::order_book::TimeInForce;
+use matchengine_raft::order_book::VolumeUnit;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::state::ApiError;
+
+const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(1);
+/// Collision-resistant but Binance `orderId`-sized (i64 range).
+const ORDER_ID_MASK: u128 = (1 << 62) - 1;
+
+/// One durable options intent returned to the API layer.
+#[derive(Debug, Clone, Copy)]
+pub struct OptionsIntent {
+    pub order_id: u128,
+    pub state: OrderState,
+    pub available: Fixed,
+    pub held: Fixed,
+}
+
+/// Ledger + pricer handles for one options target.
+pub struct OptionsEnforcement {
+    client: OptionLedgerClient,
+    pricer: Option<PricerClient>,
+    target: u64,
+    contract_id: u32,
+    next_id: AtomicU64,
+    contract_cache: tokio::sync::Mutex<Option<(Instant, OptionContractSpec)>>,
+}
+
+impl OptionsEnforcement {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        addr: &str,
+        pricer_addr: Option<&str>,
+        target: u64,
+        contract: u32,
+    ) -> Result<Self, ApiError> {
+        if contract == 0 {
+            return Err(ApiError::not_configured(
+                "an options target needs a positive optionsContract id",
+            ));
+        }
+        let client = OptionLedgerClient::connect_lazy_uri(addr)
+            .map_err(|error| ApiError::decode(format!("options ledger client: {error}")))?;
+        let pricer = pricer_addr.map(PricerClient::new).transpose()?;
+        Ok(Self {
+            client,
+            pricer,
+            target,
+            contract_id: contract,
+            next_id: AtomicU64::new(1),
+            contract_cache: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn target(&self) -> u64 {
+        self.target
+    }
+
+    pub fn contract_id(&self) -> u32 {
+        self.contract_id
+    }
+
+    pub fn pricer(&self) -> Option<&PricerClient> {
+        self.pricer.as_ref()
+    }
+
+    pub async fn contract(&self) -> Result<OptionContractSpec, ApiError> {
+        {
+            let cache = self.contract_cache.lock().await;
+            if let Some((fetched_at, spec)) = cache.as_ref()
+                && fetched_at.elapsed() < CONTRACT_CACHE_TTL
+            {
+                return Ok(spec.clone());
+            }
+        }
+        let spec = self
+            .client
+            .contract(self.contract_id)
+            .await
+            .map_err(ledger_error)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "options_contract_missing",
+                    format!("option contract {} is not configured", self.contract_id),
+                )
+            })?;
+        if spec.target != self.target {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "options_target_mismatch",
+                format!(
+                    "contract {} belongs to target {}, not configured target {}",
+                    self.contract_id, spec.target, self.target
+                ),
+            ));
+        }
+        *self.contract_cache.lock().await = Some((Instant::now(), spec.clone()));
+        Ok(spec)
+    }
+
+    /// Reserve premium/margin and create the durable intent. Idempotent by
+    /// `(user, target, clientOrderId)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn place_intent(
+        &self,
+        user: u64,
+        client_order_id: Option<&str>,
+        side: OptionSide,
+        price: Fixed,
+        volume: Fixed,
+        margin_mode: MarginMode,
+        requested_leverage: u32,
+        reduce_only: bool,
+        expected_risk_epoch: u64,
+        max_initial_margin: Fixed,
+        tif: TimeInForce,
+        post_only: bool,
+    ) -> Result<OptionsIntent, ApiError> {
+        let spec = self.contract().await?;
+        if spec.status == ContractStatus::Draft {
+            return Err(ApiError::bad_request("option contract is not listed"));
+        }
+        if price <= Fixed::ZERO || volume <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "option price and quantity must be positive",
+            ));
+        }
+        let order_id = self.new_order_id(user, client_order_id);
+        let client_key = client_order_id.map_or(order_id, |key| {
+            matchengine_options_ledger::client::client_key(user, self.target, key)
+        });
+        let engine_side = match side {
+            OptionSide::Buy => OrderSide::Buy,
+            OptionSide::Sell => OrderSide::Sell,
+        };
+        let mut engine_order = Order::new(engine_side, price, volume, 0);
+        engine_order.symbol_id = spec.symbol_id;
+        engine_order.owner_id = Some(user);
+        engine_order.live = OrderType::Limit;
+        engine_order.tif = tif;
+        engine_order.post_only = post_only;
+        engine_order.volume_unit = VolumeUnit::Base;
+        engine_order.maker_fee_rate = spec.maker_fee_rate;
+        engine_order.taker_fee_rate = spec.taker_fee_rate;
+        engine_order.timestamp = now_ms();
+        let command = OptionCommand::PlaceOptionIntent {
+            order_id,
+            client_key,
+            user,
+            contract: self.contract_id,
+            side,
+            price,
+            volume,
+            margin_mode,
+            requested_leverage,
+            expected_risk_epoch,
+            max_initial_margin,
+            reduce_only,
+            hold_id: order_id,
+            now_ms: now_ms(),
+            engine_order,
+        };
+        let response = self.client.submit(&command).await.map_err(ledger_error)?;
+        match response.outcome {
+            OptionOutcome::Intent {
+                order_id,
+                state,
+                available,
+                held,
+                ..
+            } => Ok(OptionsIntent {
+                order_id,
+                state,
+                available,
+                held,
+            }),
+            OptionOutcome::Rejected { code } => Err(option_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected PlaceOptionIntent response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Create one durable collateral-bridge transfer. The standalone bridge
+    /// worker owns the spot/option legs; the BFF only records the request.
+    pub async fn begin_collateral_transfer(
+        &self,
+        user: u64,
+        amount: Fixed,
+        direction: BridgeDirection,
+        client_ref: &str,
+    ) -> Result<(u128, BridgeState, u32), ApiError> {
+        if amount <= Fixed::ZERO {
+            return Err(ApiError::bad_request(
+                "collateral transfer amount must be positive",
+            ));
+        }
+        let spec = self.contract().await?;
+        let transfer_id = self.new_transfer_id(user, client_ref);
+        let response = self
+            .client
+            .begin_bridge_transfer(
+                transfer_id,
+                user,
+                spec.settlement_asset,
+                amount,
+                direction,
+                now_ms(),
+            )
+            .await
+            .map_err(ledger_error)?;
+        match response.outcome {
+            OptionOutcome::BridgeTransfer {
+                transfer_id, state, ..
+            } => Ok((transfer_id, state, spec.settlement_asset)),
+            OptionOutcome::Rejected { code } => Err(option_error(code)),
+            other => Err(ApiError::decode(format!(
+                "unexpected BeginBridgeTransfer response: {other:?}"
+            ))),
+        }
+    }
+
+    fn new_transfer_id(&self, user: u64, client_ref: &str) -> u128 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"matchengine-options-collateral-v1");
+        hasher.update(&user.to_le_bytes());
+        hasher.update(&self.target.to_le_bytes());
+        hasher.update(client_ref.as_bytes());
+        let digest = hasher.finalize();
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest.as_bytes()[..16]);
+        (u128::from_le_bytes(bytes) & !BRIDGE_REF_NAMESPACE).max(1)
+    }
+
+    pub async fn risk_checkpoint(
+        &self,
+        underlying: u32,
+    ) -> Result<Option<OptionRiskCheckpoint>, ApiError> {
+        self.client
+            .risk_checkpoint(underlying)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn cancel_intent(&self, order_id: u128) -> Result<OrderView, ApiError> {
+        let response = self
+            .client
+            .cancel_intent(order_id)
+            .await
+            .map_err(ledger_error)?;
+        match response.outcome {
+            OptionOutcome::Rejected { code } => Err(option_error(code)),
+            _ => self
+                .client
+                .order(order_id)
+                .await
+                .map_err(ledger_error)?
+                .ok_or_else(|| option_error(OptionErrorCode::UnknownOrder)),
+        }
+    }
+
+    pub async fn amend_intent(
+        &self,
+        order_id: u128,
+        new_price: Fixed,
+        new_volume: Fixed,
+    ) -> Result<OrderView, ApiError> {
+        let response = self
+            .client
+            .amend_intent(order_id, new_price, new_volume, now_ms())
+            .await
+            .map_err(ledger_error)?;
+        match response.outcome {
+            OptionOutcome::Rejected { code } => Err(option_error(code)),
+            _ => self
+                .client
+                .order(order_id)
+                .await
+                .map_err(ledger_error)?
+                .ok_or_else(|| option_error(OptionErrorCode::UnknownOrder)),
+        }
+    }
+
+    pub async fn order(&self, order_id: u128) -> Result<Option<OrderView>, ApiError> {
+        self.client.order(order_id).await.map_err(ledger_error)
+    }
+
+    pub async fn find_by_client_key(
+        &self,
+        user: u64,
+        client_order_id: &str,
+    ) -> Result<Option<OrderView>, ApiError> {
+        let key =
+            matchengine_options_ledger::client::client_key(user, self.target, client_order_id);
+        self.client
+            .order_by_client_key(user, key)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn orders(
+        &self,
+        user: u64,
+        open_only: bool,
+        limit: usize,
+    ) -> Result<Vec<OrderView>, ApiError> {
+        self.client
+            .orders_for_user(user, open_only, limit)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn user_state(&self, user: u64) -> Result<UserStateView, ApiError> {
+        let spec = self.contract().await?;
+        self.client
+            .user_state(user, spec.settlement_asset, self.contract_id, 128)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn positions(&self, user: u64) -> Result<Vec<OptionPositionView>, ApiError> {
+        let mut rows = self.user_state(user).await?.positions;
+        rows.retain(|row| row.position.contract == self.contract_id);
+        Ok(rows)
+    }
+
+    pub async fn margin(&self, user: u64) -> Result<Option<OptionAccountRisk>, ApiError> {
+        self.client
+            .risk(user, self.contract_id)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn mark(
+        &self,
+    ) -> Result<Option<matchengine_options_ledger::types::OptionMark>, ApiError> {
+        self.client
+            .mark(self.contract_id)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn risk_view(
+        &self,
+    ) -> Result<Option<matchengine_options_ledger::types::OptionRiskView>, ApiError> {
+        self.client
+            .contract_risk(self.contract_id)
+            .await
+            .map_err(ledger_error)
+    }
+
+    pub async fn settlement(
+        &self,
+    ) -> Result<Option<matchengine_options_ledger::types::ExpirySettlement>, ApiError> {
+        self.client
+            .settlement(self.contract_id)
+            .await
+            .map_err(ledger_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn margin_quote(
+        &self,
+        user: u64,
+        side: OptionSide,
+        price: Fixed,
+        volume: Fixed,
+        reduce_only: bool,
+        margin_mode: MarginMode,
+        leverage: u32,
+    ) -> Result<OptionMarginQuote, ApiError> {
+        let side = match side {
+            OptionSide::Buy => "buy",
+            OptionSide::Sell => "sell",
+        };
+        let margin_mode = match margin_mode {
+            MarginMode::Standard => "standard",
+            MarginMode::MarketMaker => "market_maker",
+        };
+        let value = self
+            .client
+            .read_json(&format!(
+                "margin_quote:{user}:{}:{side}:{price}:{volume}:{reduce_only}:{margin_mode}:{leverage}:{}",
+                self.contract_id,
+                now_ms()
+            ))
+            .await
+            .map_err(ledger_error)?;
+        if let Some(code) = value.get("error").and_then(|value| value.as_str())
+            && let Ok(code) = code.parse::<OptionErrorCode>()
+        {
+            return Err(option_error(code));
+        }
+        serde_json::from_value(value)
+            .map_err(|error| ApiError::decode(format!("options margin quote: {error}")))
+    }
+
+    /// Cancel every open order for `user` (bounded by the ledger retention
+    /// page). Returns the cancelled order ids.
+    pub async fn cancel_all(&self, user: u64, limit: usize) -> Result<Vec<u128>, ApiError> {
+        let open = self.orders(user, true, limit.clamp(1, 128)).await?;
+        let mut cancelled = Vec::new();
+        for view in open {
+            if view.order.state.is_terminal() || view.order.cancel_pending {
+                continue;
+            }
+            self.cancel_intent(view.order.id).await?;
+            cancelled.push(view.order.id);
+        }
+        Ok(cancelled)
+    }
+
+    /// Underlying id from the replicated contract (the pricer's chain key).
+    pub async fn underlying_id(&self) -> Result<u32, ApiError> {
+        Ok(self.contract().await?.underlying_id)
+    }
+
+    /// Off-ledger chain page. The pricer is authoritative for the full chain;
+    /// without it the target contract is returned from replicated state.
+    pub async fn chain(
+        &self,
+        limit: usize,
+        offset: usize,
+        expiry_ts: Option<u64>,
+        right: Option<OptionRight>,
+    ) -> Result<ChainPage, ApiError> {
+        if let Some(pricer) = &self.pricer {
+            return pricer.chain(limit, offset, expiry_ts, right).await;
+        }
+        let spec = self.contract().await?;
+        if expiry_ts.is_some_and(|expiry| expiry != spec.expiry_ts)
+            || right.is_some_and(|wanted| wanted != spec.right)
+        {
+            return Ok(ChainPage {
+                total: 0,
+                offset,
+                limit: limit.clamp(1, 500),
+                contracts: Vec::new(),
+            });
+        }
+        let mark = self
+            .client
+            .mark(self.contract_id)
+            .await
+            .map_err(ledger_error)?;
+        let row = matchengine_options_ledger::risk::ChainRow {
+            contract: spec.contract_id,
+            expiry_ts: spec.expiry_ts,
+            right: spec.right,
+            strike: spec.strike,
+            bid: Fixed::ZERO,
+            ask: Fixed::ZERO,
+            last: Fixed::ZERO,
+            mark: mark.map_or(Fixed::ZERO, |mark| mark.mark),
+            iv: mark.map_or(Fixed::ZERO, |mark| mark.iv),
+            bid_iv: None,
+            ask_iv: None,
+            greeks: Default::default(),
+            open_interest: Fixed::ZERO,
+            volume: Fixed::ZERO,
+            stress_im_per_contract: mark.map_or(Fixed::ZERO, |mark| mark.stress_im_per_contract),
+            stress_mm_per_contract: mark.map_or(Fixed::ZERO, |mark| mark.stress_mm_per_contract),
+            ts_ms: now_ms(),
+        };
+        Ok(ChainPage {
+            total: 1,
+            offset: 0,
+            limit: limit.clamp(1, 500),
+            contracts: vec![row],
+        })
+    }
+
+    fn new_order_id(&self, user: u64, client_order_id: Option<&str>) -> u128 {
+        let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&user.to_le_bytes());
+        hasher.update(&self.target.to_le_bytes());
+        hasher.update(&counter.to_le_bytes());
+        hasher.update(&now.to_le_bytes());
+        if let Some(client_order_id) = client_order_id {
+            hasher.update(client_order_id.as_bytes());
+        }
+        let hash = hasher.finalize();
+        let id = u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("16-byte hash"))
+            & ORDER_ID_MASK;
+        id.max(1)
+    }
+}
+
+/// Thin client for the off-ledger `options-pricer` HTTP read model.
+pub struct PricerClient {
+    base: String,
+    http: reqwest::Client,
+}
+
+impl PricerClient {
+    pub fn new(addr: &str) -> Result<Self, ApiError> {
+        let base = if addr.starts_with("http://") || addr.starts_with("https://") {
+            addr.trim_end_matches('/').to_string()
+        } else {
+            format!("http://{}", addr.trim_end_matches('/'))
+        };
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1_500))
+            .build()
+            .map_err(|error| ApiError::decode(format!("pricer client: {error}")))?;
+        Ok(Self { base, http })
+    }
+
+    pub async fn chain(
+        &self,
+        limit: usize,
+        offset: usize,
+        expiry_ts: Option<u64>,
+        right: Option<OptionRight>,
+    ) -> Result<ChainPage, ApiError> {
+        let mut query = vec![
+            ("limit".to_string(), limit.clamp(1, 500).to_string()),
+            ("offset".to_string(), offset.to_string()),
+        ];
+        if let Some(expiry) = expiry_ts {
+            query.push(("expiry_ts".to_string(), expiry.to_string()));
+        }
+        if let Some(right) = right {
+            query.push((
+                "right".to_string(),
+                match right {
+                    OptionRight::Call => "call",
+                    OptionRight::Put => "put",
+                }
+                .to_string(),
+            ));
+        }
+        let query = serde_urlencoded::to_string(query)
+            .map_err(|error| ApiError::decode(format!("pricer query: {error}")))?;
+        let response = self
+            .http
+            .get(format!("{}/v1/chain?{query}", self.base))
+            .send()
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "options_pricer_unavailable",
+                    format!("pricer chain: {error}"),
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "options_pricer_unavailable",
+                format!("pricer chain returned {}", response.status()),
+            ));
+        }
+        let page = response
+            .json::<ChainPage>()
+            .await
+            .map_err(|error| ApiError::decode(format!("decode pricer chain: {error}")))?;
+        Ok(page)
+    }
+
+    pub async fn mark(&self, underlying: u32) -> Result<PricerMark, ApiError> {
+        let response = self
+            .http
+            .get(format!("{}/v1/mark/{underlying}", self.base))
+            .send()
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "options_pricer_unavailable",
+                    format!("pricer mark: {error}"),
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "options_pricer_unavailable",
+                format!("pricer mark returned {}", response.status()),
+            ));
+        }
+        response
+            .json::<PricerMark>()
+            .await
+            .map_err(|error| ApiError::decode(format!("decode pricer mark: {error}")))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricerMark {
+    pub underlying_price: Fixed,
+    pub ts_ms: u64,
+    pub healthy: bool,
+    #[serde(default)]
+    pub marks: Vec<PricerMarkEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricerMarkEntry {
+    pub contract: u32,
+    pub mark: Fixed,
+    pub iv: Fixed,
+    #[serde(default)]
+    pub bid_iv: Option<Fixed>,
+    #[serde(default)]
+    pub ask_iv: Option<Fixed>,
+    pub delta: Fixed,
+    pub gamma: Fixed,
+    pub vega: Fixed,
+    pub theta: Fixed,
+    pub rho: Fixed,
+    pub stress_im_per_contract: Fixed,
+    pub stress_mm_per_contract: Fixed,
+}
+
+/// Map a ledger error to the BFF status surface.
+pub fn ledger_error(error: matchengine_options_ledger::client::ClientError) -> ApiError {
+    match error {
+        matchengine_options_ledger::client::ClientError::Status(status) => {
+            if status.code() == tonic::Code::Unavailable
+                || status.code() == tonic::Code::DeadlineExceeded
+            {
+                ApiError::unavailable(format!("options ledger: {status}"))
+            } else {
+                ApiError::decode(format!("options ledger: {status}"))
+            }
+        }
+        other => ApiError::decode(format!("options ledger: {other}")),
+    }
+}
+
+pub fn option_error(code: OptionErrorCode) -> ApiError {
+    let (status, kind) = match code {
+        OptionErrorCode::UnknownContract | OptionErrorCode::ContractClosed => {
+            (StatusCode::BAD_REQUEST, "options_unknown_contract")
+        }
+        OptionErrorCode::UnknownOrder => (StatusCode::BAD_REQUEST, "options_unknown_order"),
+        OptionErrorCode::UnknownTarget | OptionErrorCode::UnknownSequence => {
+            (StatusCode::BAD_REQUEST, "options_unknown_target")
+        }
+        OptionErrorCode::InsufficientCollateral => {
+            (StatusCode::BAD_REQUEST, "options_insufficient_collateral")
+        }
+        OptionErrorCode::InvalidOrder => (StatusCode::BAD_REQUEST, "options_invalid_order"),
+        OptionErrorCode::DuplicateClientKey => {
+            (StatusCode::CONFLICT, "options_duplicate_client_key")
+        }
+        OptionErrorCode::AmendPending | OptionErrorCode::NoPendingAmend => {
+            (StatusCode::CONFLICT, "options_amend_pending")
+        }
+        OptionErrorCode::StaleRisk | OptionErrorCode::RiskCheckpointMissing => {
+            (StatusCode::BAD_REQUEST, "options_stale_risk")
+        }
+        OptionErrorCode::InvalidRiskPolicy | OptionErrorCode::InvalidRiskCheckpoint => {
+            (StatusCode::SERVICE_UNAVAILABLE, "options_risk_invalid")
+        }
+        OptionErrorCode::ContractNotTrading => {
+            (StatusCode::BAD_REQUEST, "options_contract_not_trading")
+        }
+        OptionErrorCode::ContractNotExpired | OptionErrorCode::ExpiryAlreadySettled => {
+            (StatusCode::BAD_REQUEST, "options_settlement")
+        }
+        OptionErrorCode::InvalidSettlementPrice => {
+            (StatusCode::BAD_REQUEST, "options_settlement_price")
+        }
+        OptionErrorCode::TargetClosed | OptionErrorCode::AccountCloseOnly => {
+            (StatusCode::BAD_REQUEST, "options_close_only")
+        }
+        OptionErrorCode::PositionLimit => (StatusCode::BAD_REQUEST, "options_position_limit"),
+        OptionErrorCode::BridgeNotBacked => (StatusCode::BAD_REQUEST, "options_bridge_not_backed"),
+        OptionErrorCode::QuoteExceeded => (StatusCode::BAD_REQUEST, "options_quote_exceeded"),
+        OptionErrorCode::LeverageAboveCap => {
+            (StatusCode::BAD_REQUEST, "options_leverage_above_cap")
+        }
+        OptionErrorCode::MarginTopUpRequired => (StatusCode::BAD_REQUEST, "options_margin_top_up"),
+        _ => (StatusCode::BAD_REQUEST, "options_rejected"),
+    };
+    ApiError::new(status, kind, format!("options rejected: {}", code.as_str()))
+}
+
+pub fn parse_side(value: &str) -> Result<OptionSide, ApiError> {
+    match value.to_ascii_uppercase().as_str() {
+        "BUY" | "BID" => Ok(OptionSide::Buy),
+        "SELL" | "ASK" => Ok(OptionSide::Sell),
+        other => Err(ApiError::bad_request(format!(
+            "invalid side {other:?}; expected BUY or SELL"
+        ))),
+    }
+}
+
+pub fn parse_margin_mode(value: Option<&str>, _leverage: u32) -> Result<MarginMode, ApiError> {
+    match value.map(str::to_ascii_uppercase).as_deref() {
+        None | Some("") | Some("MARGIN") | Some("STANDARD") | Some("CASH_SECURED") => {
+            Ok(MarginMode::Standard)
+        }
+        Some("MARKET_MAKER") | Some("MM") => Ok(MarginMode::MarketMaker),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "invalid marginMode {other:?}; expected MARGIN or MARKET_MAKER"
+        ))),
+    }
+}
+
+pub fn parse_tif(value: Option<&str>, post_only: bool) -> Result<TimeInForce, ApiError> {
+    if post_only {
+        return Ok(TimeInForce::Gtc);
+    }
+    match value.map(str::to_ascii_uppercase).as_deref() {
+        None | Some("") | Some("GTC") => Ok(TimeInForce::Gtc),
+        Some("IOC") => Ok(TimeInForce::Ioc),
+        Some("FOK") => Ok(TimeInForce::Fok),
+        Some("GTX") => Ok(TimeInForce::Gtc),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "invalid timeInForce {other:?}; expected GTC, IOC, FOK or GTX"
+        ))),
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+/// Binance option symbol `BASE-YYMMDD-STRIKE-C|P`.
+pub fn option_api_symbol(underlying: &str, spec: &OptionContractSpec) -> String {
+    option_symbol_parts(underlying, spec.expiry_ts, spec.strike, spec.right)
+}
+
+/// Symbol from the fields a chain row carries (no full contract needed).
+pub fn option_symbol_parts(
+    underlying: &str,
+    expiry_ts: u64,
+    strike: Fixed,
+    right: OptionRight,
+) -> String {
+    let base = underlying_base(underlying);
+    let expiry = yymmdd(expiry_ts);
+    let strike = strike_text(strike);
+    let right = match right {
+        OptionRight::Call => "C",
+        OptionRight::Put => "P",
+    };
+    format!("{base}-{expiry}-{strike}-{right}")
+}
+
+/// The underlying base code (`QQQ` for `QQQUSD`, `QQQ`, or `qqq/usd`).
+pub fn underlying_base(value: &str) -> String {
+    let compact: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    for suffix in ["USDT", "USDC", "USD"] {
+        if compact.len() > suffix.len() && compact.ends_with(suffix) {
+            return compact[..compact.len() - suffix.len()].to_string();
+        }
+    }
+    compact
+}
+
+/// Binance `underlying` field (`QQQUSD` for the QQQ/USD reference).
+pub fn api_underlying(value: &str) -> String {
+    let compact: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if compact.ends_with("USD") || compact.ends_with("USDT") || compact.ends_with("USDC") {
+        compact
+    } else {
+        format!("{compact}USD")
+    }
+}
+
+/// Parse `BASE-YYMMDD-STRIKE-C|P` and verify it against a replicated contract.
+pub fn parse_option_symbol(
+    symbol: &str,
+    underlying: &str,
+    spec: &OptionContractSpec,
+) -> Result<(), ApiError> {
+    let expected = option_api_symbol(underlying, spec);
+    if symbol.eq_ignore_ascii_case(&expected) {
+        return Ok(());
+    }
+    let mut parts = symbol.split('-');
+    let (Some(base), Some(_date), Some(_strike), Some(right), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(ApiError::bad_request(format!(
+            "invalid option symbol {symbol:?}"
+        )));
+    };
+    if !base.eq_ignore_ascii_case(&underlying_base(underlying)) {
+        return Err(ApiError::bad_request(format!(
+            "unknown underlying in symbol {symbol:?}"
+        )));
+    }
+    let right = match right.to_ascii_uppercase().as_str() {
+        "C" | "CALL" => "C",
+        "P" | "PUT" => "P",
+        _ => {
+            return Err(ApiError::bad_request(format!(
+                "invalid option right in symbol {symbol:?}"
+            )));
+        }
+    };
+    let expected_right = match spec.right {
+        OptionRight::Call => "C",
+        OptionRight::Put => "P",
+    };
+    if right != expected_right {
+        return Err(ApiError::bad_request(format!(
+            "symbol {symbol:?} does not match contract right"
+        )));
+    }
+    Ok(())
+}
+
+/// Binance order status for a ledger intent.
+pub fn binance_order_status(state: OrderState) -> &'static str {
+    match state {
+        OrderState::PendingSubmit => "NEW",
+        OrderState::Open => "ACCEPTED",
+        OrderState::PartiallyFilled => "PARTIALLY_FILLED",
+        OrderState::Filled => "FILLED",
+        OrderState::Cancelled => "CANCELED",
+        OrderState::Rejected => "REJECTED",
+        OrderState::Expired => "EXPIRED",
+        OrderState::Unknown => "EXPIRED",
+    }
+}
+
+pub fn binance_order_side(side: OptionSide) -> &'static str {
+    match side {
+        OptionSide::Buy => "BUY",
+        OptionSide::Sell => "SELL",
+    }
+}
+
+pub fn strike_text(strike: Fixed) -> String {
+    strike.to_string()
+}
+
+/// Convert Unix milliseconds to `YYMMDD` (UTC).
+pub fn yymmdd(ts_ms: u64) -> String {
+    let (year, month, day) = civil_from_days((ts_ms / 86_400_000) as i64);
+    format!("{:02}{:02}{:02}", year % 100, month, day)
+}
+
+/// Howard Hinnant's days-from-civil inverse, valid for the Unix epoch range.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_options_ledger::types::ExerciseStyle;
+    use matchengine_options_ledger::types::SettlementStyle;
+
+    fn spec(right: OptionRight) -> OptionContractSpec {
+        OptionContractSpec {
+            contract_id: 7,
+            target: 1,
+            symbol_id: 1,
+            underlying_id: 1,
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: 2,
+            settlement_asset: 2,
+            premium_asset: 2,
+            // 2026-12-25T00:00:00Z
+            expiry_ts: 1_798_156_800_000,
+            last_trade_ts: 1_798_070_400_000,
+            settlement_ts: 1_798_243_200_000,
+            strike: Fixed::from_units(500),
+            right,
+            exercise_style: ExerciseStyle::European,
+            settlement_style: SettlementStyle::Cash,
+            price_tick: Fixed::from_units(1) / Fixed::from_units(100),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(1_000),
+            max_position: Fixed::from_units(1_000),
+            max_exercise: Fixed::from_units(1_000),
+            status: ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 500,
+            max_leverage: 5,
+            margin_tiers: Vec::new(),
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::ZERO,
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        }
+    }
+
+    #[test]
+    fn option_symbols_match_the_binance_shape() {
+        let call = spec(OptionRight::Call);
+        assert_eq!("QQQ-261225-500-C", option_api_symbol("QQQUSD", &call));
+        assert_eq!("QQQ-261225-500-C", option_api_symbol("qqq", &call));
+        parse_option_symbol("QQQ-261225-500-C", "QQQUSD", &call).unwrap();
+        parse_option_symbol("qqq-261225-500-c", "QQQ", &call).unwrap();
+        let put = spec(OptionRight::Put);
+        assert_eq!("QQQ-261225-500-P", option_api_symbol("QQQ", &put));
+        assert!(parse_option_symbol("QQQ-261225-500-C", "QQQ", &put).is_err());
+        assert!(parse_option_symbol("SPY-261225-500-P", "QQQ", &put).is_err());
+        assert!(parse_option_symbol("not-a-symbol", "QQQ", &put).is_err());
+    }
+
+    #[test]
+    fn underlying_and_status_helpers_are_stable() {
+        assert_eq!("QQQ", underlying_base("QQQUSD"));
+        assert_eq!("QQQ", underlying_base("qqq/usd"));
+        assert_eq!("BTC", underlying_base("BTCUSDT"));
+        assert_eq!("QQQUSD", api_underlying("QQQ"));
+        assert_eq!("BTCUSDT", api_underlying("btc/usdt"));
+        assert_eq!("NEW", binance_order_status(OrderState::PendingSubmit));
+        assert_eq!("ACCEPTED", binance_order_status(OrderState::Open));
+        assert_eq!(
+            "PARTIALLY_FILLED",
+            binance_order_status(OrderState::PartiallyFilled)
+        );
+        assert_eq!("FILLED", binance_order_status(OrderState::Filled));
+        assert_eq!("CANCELED", binance_order_status(OrderState::Cancelled));
+        assert_eq!("REJECTED", binance_order_status(OrderState::Rejected));
+    }
+
+    #[test]
+    fn api_inputs_validate_like_binance() {
+        assert_eq!(OptionSide::Buy, parse_side("buy").unwrap());
+        assert_eq!(OptionSide::Sell, parse_side("SELL").unwrap());
+        assert!(parse_side("hold").is_err());
+        assert_eq!(MarginMode::Standard, parse_margin_mode(None, 5).unwrap());
+        assert_eq!(
+            MarginMode::MarketMaker,
+            parse_margin_mode(Some("market_maker"), 8).unwrap()
+        );
+        assert!(parse_margin_mode(Some("portfolio"), 5).is_err());
+        assert_eq!(TimeInForce::Gtc, parse_tif(None, false).unwrap());
+        assert_eq!(TimeInForce::Ioc, parse_tif(Some("ioc"), false).unwrap());
+        assert_eq!(TimeInForce::Fok, parse_tif(Some("FOK"), false).unwrap());
+        assert_eq!(TimeInForce::Gtc, parse_tif(Some("GTX"), false).unwrap());
+        assert_eq!(TimeInForce::Gtc, parse_tif(Some("IOC"), true).unwrap());
+        assert!(parse_tif(Some("DAY"), false).is_err());
+    }
+
+    #[test]
+    fn expiry_dates_convert_to_utc_yymmdd() {
+        assert_eq!("261225", yymmdd(1_798_156_800_000));
+        assert_eq!("250121", yymmdd(1_737_417_600_000));
+        assert_eq!("700101", yymmdd(0));
+        // A leap day and the day after.
+        assert_eq!("240229", yymmdd(1_709_164_800_000));
+        assert_eq!("240301", yymmdd(1_709_251_200_000));
+    }
+
+    #[test]
+    fn option_error_mapping_is_specific() {
+        let stale = option_error(OptionErrorCode::StaleRisk);
+        assert_eq!(StatusCode::BAD_REQUEST, stale.status);
+        assert_eq!("options_stale_risk", stale.kind);
+        let missing = option_error(OptionErrorCode::RiskCheckpointMissing);
+        assert_eq!("options_stale_risk", missing.kind);
+        let unknown = option_error(OptionErrorCode::UnknownOrder);
+        assert_eq!("options_unknown_order", unknown.kind);
+        let margin = option_error(OptionErrorCode::InsufficientCollateral);
+        assert_eq!("options_insufficient_collateral", margin.kind);
+    }
+}

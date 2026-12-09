@@ -20,7 +20,7 @@
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
 [![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v6-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
-[![Options wire/snapshot v1](https://img.shields.io/badge/options%20wire%2Fsnapshot-v1-blue.svg)](./options_ledger/README.md)
+[![Options wire/snapshot v2](https://img.shields.io/badge/options%20wire%2Fsnapshot-v2-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
 **Three exchange services — Spot, Perpetual and Options — on one Raft-replicated matching
@@ -34,55 +34,76 @@ trading terminal and Kubernetes control plane; each has its own Raft ledger, ord
 risk model. Every state change is observable: replay the log, dump a snapshot, reproduce a fill, or
 watch the book live in the operational console.
 
-**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 📈 [Options](#options-next-priority) · 🧱 [Shared foundation](#shared-foundation-for-both-services) ·
+**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 📈 [Options](#options-next-priority) · 🧱 [Shared foundation](#shared-foundation-for-all-services) ·
 🏗️ [Architecture](#architecture) · 🚀 [Quick start](#quick-start) · 🔐 [Security](#security-and-deployment-boundary) ·
 📊 [Performance](#performance) · 📚 [Documentation](#documentation-and-testing).
 
 <a name="two-services-one-platform"></a>
-## 🌐 Two services, one platform
+## 🌐 Three services, one platform
 
-| | ♾️ **Perpetual service** | 💱 **Spot service** |
-|---|---|---|
-| **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement |
-| **Status** | **V1 vertical slice landed and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill |
-| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** |
-| **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees |
-| **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk |
-| **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting |
-| **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` |
-| **Next** | [#46g product depth](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale |
+| | ♾️ **Perpetual service** | 💱 **Spot service** | 📈 **Options service** |
+|---|---|---|---|
+| **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement | European cash-settled single-leg options, one unchanged engine per contract, QQQ/USD reference |
+| **Status** | **V1 vertical slice landed and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live QQQ cell |
+| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v2** |
+| **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
+| **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk | Stress IM/MM, 5×/8× policy caps, close-only and forced liquidation |
+| **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | 500-strike windowed chain, chart/book, add-margin bridge, `OptionLedgerService`, contract-family discovery/listing lifecycle |
+| **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` | `kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml`; `./scripts/options-orbstack-smoke.sh` |
+| **Next** | [#46g product depth](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale | #49c private user-data WS, UI-4 strategy/IV surface, #53 live-contract billboard |
 
-The **Perpetual service is the primary product path**, and **options are the next build priority**:
-the recommended first shape is European, cash-settled, single-leg contracts on the same engine,
-market-data and control-plane foundation, with a separate options ledger. The V1 options ledger is
-landed in [`options_ledger/`](./options_ledger/README.md). The spot service is the
+The **Perpetual service is the landed primary product path**, and the **options V1 product surface is
+complete** on the same engine, market-data and control-plane foundation, with a separate options
+ledger. The V1 options ledger is
+landed in [`options_ledger/`](./options_ledger/README.md), with the off-ledger
+[`options-pricer`](./options_ledger/README.md) (#48) publishing marks/IV/Greeks and the replicated
+stress checkpoint. #47 dynamic market-data discovery, #49 the options BFF/Binance-compatible REST
+surface and #50 the expiry/risk-close workers are also complete, #51a added the options CRDs
+plus the `OptionLedgerService` control-plane renderer/API/GUI, #51b/#51c added the family
+supervisor and listing/expiry lifecycle, and #52a–#52c added the chain-first terminal with a
+windowed 500-strike chain, chart/book tab, WebSocket book/tape, add-margin flow and phone sheet.
+The options V1 product surface is complete; the strategy/IV builder (UI-4) and the private
+user-data WebSocket (#49c) remain. The spot
+service is the
 balance-owning foundation and the reference implementation of ledger-only order entry. See the
 [options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) and
 [survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the component architecture, feature inventory,
 reuse map and open decisions.
 
 <a name="options-next-priority"></a>
-### 📈 Options — the V1 ledger slice
+### 📈 Options — V1 ledger, pricing and terminal
 
-Options are the next product after the landed perpetual V1 slice. The V1 ledger is implemented in
+Options V1 is implemented after the landed perpetual V1 slice. The ledger is
+implemented in
 [`options_ledger/`](./options_ledger/README.md) as a separate OpenRaft group with its own wire and
 snapshot version, and supports the [design's](./docs/options/OPTIONS_SYSTEM_DESIGN.md) first shape:
 European, cash-settled, single-leg contracts on one liquid ETF/fiat underlying, using QQQ/USD as
 the reference example and settling in its quote asset (USD), with one unchanged engine/Raft group
-per contract. Each new
+per contract. The off-ledger
+[`options-pricer`](./options_ledger/README.md) (#48) computes Black-Scholes marks, bid/ask IV,
+Greeks and the QQQ/USD stress checkpoint, publishes a NATS mark/IV/Greeks view and serves the
+bounded `/v1/chain`/`/v1/surface` read model. The options BFF (#49) adds a ledger-only options
+target to [`order_system/`](./order_system/README.md), native `/options/v1` account/position/margin/
+chain/order reads and a signed `/eapi/v1` Binance-compatible REST subset. `options-expiry` and
+`options-risk` (#50) drive close-only/expiry settlement and the health-triggered forced close with
+the insurance/shortfall waterfall. Each new
 contract engine registers with the market-data service, which adds its feed, WebSocket streams and
-TDengine history without a restart. Option writers can post stress-based margin and lever short
-positions up to a policy cap (proposed 5× standard / 8× market maker); long options are paid in
-full and premium is never the margin base. The BFF and market-data service expose a Binance
-Options-compatible `/eapi/v1` REST and `/market`/`/public`/`/private` WebSocket surface, with
-native chain and margin extensions. The terminal becomes chain-first: expiry/strike filters, a
-two-sided call/put chain, a margin/leverage ticket and positions/orders/exercise history. Pricing,
-IV/Greeks and marks stay off-ledger; expiry, auto-exercise and cash settlement are deterministic
-ledger operations. Combos/RFQ, American exercise, physical delivery and portfolio
-margin are deliberately later phases.
+TDengine history without a restart. Option writers post stress-based margin and lever short
+positions up to the policy caps (5× standard / 8× market maker); long options are paid in full and
+premium is never the margin base. The market-data service serves each discovered contract's
+streams. The terminal is chain-first: expiry/strike filters, a windowed 500-strike
+two-sided call/put chain, a contract/underlying chart, a WebSocket book/tape with BFF fallback, a
+margin/leverage ticket, add-margin/collateral flow, positions/orders/exercise history and a phone
+bottom sheet. The `OptionLedgerService` control-plane cell renders the ledger, workers, discovery
+registration and listing lifecycle. Pricing, IV/Greeks and marks stay off-ledger; expiry,
+auto-exercise and cash settlement are deterministic ledger operations. The public options
+`/market`/`/public` stream aliases and the private `/private/stream` user-data WS remain
+follow-ups (#49c); combos/RFQ, American exercise, physical delivery and portfolio margin are
+deliberately later phases.
 
 [Options ledger →](./options_ledger/README.md) ·
 [Architecture and V1 design →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
+[Live-contract billboard (design) →](./docs/CONTRACT_BILLBOARD.md) ·
 [Trading UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance-compatible API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [Margin and writing leverage →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
@@ -90,13 +111,21 @@ margin are deliberately later phases.
 
 #### Options components
 
-| Binary / crate | Role |
+| Component | Role |
 |---|---|
 | [`options_ledger/`](./options_ledger/README.md) | Raft ledger: contracts, USD collateral/holds, signed positions, risk policy/checkpoint/mark, premium/IM reservation, intents/outbox and expiry settlement |
 | `options-dispatcher` | Sole engine writer: claims outbox records under a replicated lease, groups by target and coalesces one engine `Batch` per page |
 | `options-ingestor` | Ordered fill/lifecycle ingestor (`ApplyOptionEvents`), one loop per target in `--ingest` mode |
 | `options-bridge` | Spot escrow ↔ options collateral worker: deposit/withdraw, reconciliation, stuck-transfer reporting and the `bridge_not_backed` gate |
 | `options-cli` | Contract/account/position/risk/settlement admin, membership, stats, state digest and pending-outbox reads |
+| [`trading_terminal/`](./trading_terminal/README.md) | Chain-first options page: windowed chain, contract/underlying chart, live book/tape, margin ticket, add-margin flow and mobile sheet |
+| [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell, family/discovery gate, listing/expiry status and option backup |
+
+![Options 500-strike virtualization stress view](./docs/options/trading-terminal-options-stress.jpg)
+
+*Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes update every second; only 31 rows are mounted while the full 500-strike scroll height is preserved. This is a rendering/performance fixture, not live market data; the production page uses the live QQQ chain.*
+
+The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
@@ -370,17 +399,17 @@ ledger-backed wallet.*
 - Next: **#37g** signed exchange API, **#38** PostgreSQL projection and reconciliation, **#40**
   scoped auth/withdrawals, **#43** large-account storage/partitioning.
 
-<a name="shared-foundation-for-both-services"></a>
-## 🧱 Shared foundation for both services
+<a name="shared-foundation-for-all-services"></a>
+## 🧱 Shared foundation for all services
 
-Everything below is shared by the spot and perpetual services. The services differ in their ledger,
+Everything below is shared by the spot, perpetual and options services. The services differ in their ledger,
 order intent type and risk model, not in the matching/market-data/operations foundation.
 
 | Component | What it provides | Used by | README |
 |---|---|---|---|
 | [`match_engine/`](./match_engine/README.md) | Deterministic price-time book, full order-type lifecycle, exact 18-decimal arithmetic, Raft/WAL/snapshots, replicated events and the market-data tap | Both — one engine group per symbol per service | [Engine](./match_engine/README.md) |
 | [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL consumer, Binance-style WebSocket streams, TDengine historical bars and the public `markPrice` stream | Both — spot book/trades and perp mark/index | [Market data](./market_data_system/README.md) |
-| [`order_system/`](./order_system/README.md) | Stateless order-entry BFF/WebUI with spot and perp targets, wallet bridge, positions and a borrowed Binance-style REST subset | Both | [Order desk](./order_system/README.md) |
+| [`order_system/`](./order_system/README.md) | Stateless order-entry BFF/WebUI with spot, perp and options targets, wallet bridge, positions and borrowed Binance-style `/api/v3` + signed `/eapi/v1` REST subsets | Both | [Order desk](./order_system/README.md) |
 | [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance-style terminal with Spot/Perpetual switch, chart, wallet, positions and conditional orders | Both | [Terminal](./trading_terminal/README.md) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRDs, Lease-elected operator, rendering/rollouts, `LedgerService`, `PerpLedgerService`, market data, order systems, terminal and signed backups | Both | [Control plane](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | Segmented WAL, atomic snapshots, recovery and the portable backup/verify/restore bundle with service state digests | Both | [Storage](./docs/STORAGE.md) · [Backup drill](./docs/RAFT_BACKUP_RESTORE.md) |
@@ -453,8 +482,9 @@ status, upgrades and engine-console links, alongside market-data, order-system a
 This project extends the
 [example-raft-kv](https://github.com/datafuselabs/openraft/tree/main/example-raft-kv) with persistent
 storage, a gRPC transport and a live market-data path. Each service is a set of independent Raft
-groups: one group per spot symbol engine, one per perpetual symbol engine, one spot ledger group and
-one perp ledger group (plus per-cell groups when the D21 router is sharded).
+groups: one group per spot symbol engine, one per perpetual symbol engine, one per option contract
+engine, one spot ledger group, one perp ledger group and one options ledger group per underlying
+(plus per-cell groups when the D21 router is sharded).
 
 <p align="center"><strong>🏗️ Overall spot/perp architecture</strong></p>
 
@@ -462,7 +492,7 @@ one perp ledger group (plus per-cell groups when the D21 router is sharded).
   <a href="./docs/matchengine-raft-spot-perp.html"><img src="./docs/matchengine-raft-spot-perp.png" alt="matchengine-raft spot and perpetual platform: shared order BFF, separate spot and perp Raft ledgers and engines, NATS market-data bus, market-data service and TDengine, and the Kubernetes control plane" width="1000"></a>
 </p>
 
-<p align="center"><em>Spot and perpetual run separate Raft ledgers and symbol engines; the outbox dispatcher is the sole engine writer, and NATS carries engine and mark frames to the market-data plane. 🖼️ <a href="./docs/matchengine-raft-spot-perp.html">Open the interactive diagram</a>.</em></p>
+<p align="center"><em>Spot and perpetual run separate Raft ledgers and symbol engines; the outbox dispatcher is the sole engine writer, and NATS carries engine and mark frames to the market-data plane. Options uses the same pattern with one unchanged engine group per contract and a separate options ledger per underlying (<a href="./docs/options/OPTIONS_SYSTEM_DESIGN.md">options design</a>). 🖼️ <a href="./docs/matchengine-raft-spot-perp.html">Open the interactive diagram</a>.</em></p>
 
 <p align="center"><strong>⚙️ Runtime architecture</strong></p>
 
@@ -691,7 +721,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Perpetual design](./docs/perp/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and open decisions.
 - [Perpetual scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
 - [Perpetual industry notes](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
-- [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — next product priority: component architecture, contract-family supervisor, separate ledger, pricing/risk, expiry settlement and phased gates.
+- [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — V1 component architecture, contract-family supervisor, separate ledger, pricing/risk, expiry settlement and phased gates.
 - [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory, design principles, reuse map and open decisions O1–O12.
 - [Mark price](./docs/perp/MARK_PRICE.md) — formula, source policy, error codes and worked example.
 - [Liquidation and funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.

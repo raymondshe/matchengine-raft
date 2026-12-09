@@ -51,6 +51,7 @@ use crate::types::OptionContractSpec;
 use crate::types::OptionErrorCode;
 use crate::types::OptionEvent;
 use crate::types::OptionEventKind;
+use crate::types::OptionLiquidation;
 use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionOutcome;
@@ -185,6 +186,9 @@ pub struct OptionState {
     reduce_reserved: FxHashMap<(UserId, ContractId, OrderSide), Fixed>,
     orders: FxHashMap<OrderId, OrderIntent>,
     client_keys: FxHashMap<(UserId, ClientKey), OrderId>,
+    /// Derived newest-first per-user orders: `(created_seq, order_id)`. Rebuilt
+    /// from `orders` on load and never serialized.
+    user_orders: FxHashMap<UserId, BTreeSet<(u64, OrderId)>>,
     /// Derived `(target, engine sequence)` index, rebuilt on load.
     sequence_orders: FxHashMap<(TargetId, u64), OrderId>,
     outbox: FxHashMap<(OrderId, OutboxKind), OutboxRecord>,
@@ -201,6 +205,8 @@ pub struct OptionState {
     /// Derived per-contract settlement paging cursor: the last user written.
     settlement_cursor: FxHashMap<ContractId, UserId>,
     margin_decisions: FxHashMap<DecisionId, MarginAdjustment>,
+    /// Frozen forced-close decisions, idempotent by decision id.
+    liquidation_decisions: FxHashMap<DecisionId, OptionLiquidation>,
     bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
     bridge_backing: FxHashMap<AssetId, BridgeBacking>,
     /// Idempotency records for `CreditCollateral`/`DebitCollateral` and
@@ -223,10 +229,27 @@ impl OptionState {
     }
 
     pub fn stats(&self) -> OptionStats {
+        let mut contracts_trading = 0u64;
+        let mut contracts_close_only = 0u64;
+        let mut contracts_expired = 0u64;
+        let mut contracts_settled = 0u64;
+        for contract in self.contracts.values() {
+            match contract.status {
+                ContractStatus::Trading => contracts_trading += 1,
+                ContractStatus::CloseOnly => contracts_close_only += 1,
+                ContractStatus::ExpiryHalt | ContractStatus::Settling => contracts_expired += 1,
+                ContractStatus::Settled | ContractStatus::Delisted => contracts_settled += 1,
+                ContractStatus::Draft | ContractStatus::Listed => {}
+            }
+        }
         OptionStats {
             accounts: self.accounts.len() as u64,
             holds: self.holds.len() as u64,
             contracts: self.contracts.len() as u64,
+            contracts_trading,
+            contracts_close_only,
+            contracts_expired,
+            contracts_settled,
             positions: self.positions.len() as u64,
             orders: self.orders.len() as u64,
             pending_outbox: self
@@ -238,6 +261,7 @@ impl OptionState {
             insurance_pools: self.insurance.len() as u64,
             settlements: self.settlements.len() as u64,
             margin_decisions: self.margin_decisions.len() as u64,
+            liquidations: self.liquidation_decisions.len() as u64,
             bridge_pending: self.bridge_pending.len() as u64,
             bridge_complete: self
                 .bridge_transfers
@@ -350,6 +374,37 @@ impl OptionState {
         views
     }
 
+    /// Bounded risk sweep page. Closed positions are omitted; the cursor is
+    /// `(user, contract)` and callers resume with the last returned pair.
+    pub fn positions_page(
+        &self,
+        after: Option<(UserId, ContractId)>,
+        limit: usize,
+    ) -> Vec<OptionPositionView> {
+        self.user_positions
+            .iter()
+            .filter(|key| after.is_none_or(|after| **key > after))
+            .filter_map(|(user, contract)| self.position_view(*user, *contract))
+            .take(limit.clamp(1, 512))
+            .collect()
+    }
+
+    pub fn liquidation(&self, decision_id: DecisionId) -> Option<OptionLiquidation> {
+        self.liquidation_decisions.get(&decision_id).cloned()
+    }
+
+    pub fn liquidations_for_user(&self, user: UserId, limit: usize) -> Vec<OptionLiquidation> {
+        let mut rows: Vec<_> = self
+            .liquidation_decisions
+            .values()
+            .filter(|decision| decision.user == user)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|decision| decision.created_seq);
+        rows.truncate(limit.clamp(1, 512));
+        rows
+    }
+
     pub fn contract_risk(&self, contract: ContractId) -> Option<OptionRiskView> {
         let spec = self.contracts.get(&contract)?;
         let mark = self.mark_view(contract);
@@ -379,19 +434,11 @@ impl OptionState {
     pub fn account_risk(&self, user: UserId, contract: ContractId) -> Option<OptionAccountRisk> {
         let spec = self.contracts.get(&contract)?;
         let policy = self.risk_policies.get(&spec.underlying_id);
-        let mut initial = Fixed::ZERO;
-        let mut maintenance = Fixed::ZERO;
-        let mut margin = Fixed::ZERO;
-        for ((_, id), position) in &self.positions {
-            if *id != contract || !position.is_open() {
-                continue;
-            }
-            initial += position.im_per_contract * position.abs_size();
-            maintenance += position.mm_per_contract * position.abs_size();
-            margin += position.margin;
-        }
+        let checkpoint = self.risk_checkpoints.get(&spec.underlying_id);
+        let (initial, maintenance, margin, short_pnl) =
+            self.account_risk_requirements(user, spec, policy, checkpoint);
         let cash = self.available(user, spec.settlement_asset);
-        let equity = cash + margin;
+        let equity = cash + margin + short_pnl;
         let free_margin = equity - initial;
         let health = if maintenance > Fixed::ZERO {
             equity / maintenance
@@ -399,7 +446,7 @@ impl OptionState {
             Fixed::from_units(1_000)
         };
         let close_only = policy.is_some_and(|policy| {
-            health < policy.close_only_health || self.risk_is_stale(spec, self.seq)
+            health <= policy.close_only_health || self.risk_is_stale(spec, self.seq)
         });
         Some(OptionAccountRisk {
             user,
@@ -411,12 +458,77 @@ impl OptionState {
             free_margin,
             health,
             close_only,
-            risk_epoch: self
-                .risk_checkpoints
-                .get(&spec.underlying_id)
-                .map_or(0, |checkpoint| checkpoint.epoch),
+            liquidation_health: policy.map_or(Fixed::ZERO, |policy| policy.liquidation_health),
+            risk_ts_ms: checkpoint.map_or(0, |checkpoint| checkpoint.ts_ms),
+            risk_max_age_ms: policy.map_or(0, |policy| policy.max_risk_age_ms),
+            risk_epoch: checkpoint.map_or(0, |checkpoint| checkpoint.epoch),
             seq: self.seq,
         })
+    }
+
+    /// Current stress-based IM/MM for one user's short positions in `spec`.
+    /// Positions opened before a checkpoint change are re-marked from the
+    /// latest replicated stress values; a missing mark falls back to the
+    /// snapshot taken at fill so the ledger still reports a stable health.
+    fn account_risk_requirements(
+        &self,
+        user: UserId,
+        spec: &OptionContractSpec,
+        policy: Option<&OptionRiskPolicy>,
+        checkpoint: Option<&OptionRiskCheckpoint>,
+    ) -> (Fixed, Fixed, Fixed, Fixed) {
+        let mut initial = Fixed::ZERO;
+        let mut maintenance = Fixed::ZERO;
+        let mut margin = Fixed::ZERO;
+        let mut short_pnl = Fixed::ZERO;
+        for ((owner, id), position) in &self.positions {
+            if *owner != user
+                || *id != spec.contract_id
+                || !position.is_open()
+                || !position.is_short()
+            {
+                continue;
+            }
+            let mut im = position.im_per_contract;
+            let mut mm = position.mm_per_contract;
+            if let (Some(policy), Some(checkpoint)) = (policy, checkpoint)
+                && let Some(mark) = checkpoint.mark(spec.contract_id)
+            {
+                let cap = policy
+                    .leverage_cap(position.margin_mode)
+                    .min(spec.max_leverage)
+                    .max(1);
+                let leverage = position.requested_leverage.clamp(1, cap);
+                let per_contract_notional =
+                    checkpoint.underlying_price.max(spec.strike) * spec.contract_multiplier;
+                im = ceil_unit(
+                    policy.im_buffer
+                        * mark
+                            .stress_im_per_contract
+                            .max(policy.im_floor_rate * per_contract_notional)
+                            .max(per_contract_notional / Fixed::from_units(i128::from(leverage))),
+                );
+                mm = ceil_unit(
+                    policy.mm_buffer
+                        * mark
+                            .stress_mm_per_contract
+                            .max(policy.mm_floor_rate * per_contract_notional),
+                );
+            }
+            initial += im * position.abs_size();
+            maintenance += mm * position.abs_size();
+            margin += position.margin;
+            if let Some(checkpoint) = checkpoint
+                && let Some(mark) = checkpoint.mark(spec.contract_id)
+            {
+                // Shorts gain when the mark falls. Long option value is not
+                // counted as collateral in V1.
+                short_pnl += (position.entry_price - mark.mark)
+                    * spec.contract_multiplier
+                    * position.abs_size();
+            }
+        }
+        (initial, maintenance, margin, short_pnl)
     }
 
     pub fn order_view(&self, order_id: OrderId) -> Option<OrderView> {
@@ -441,6 +553,46 @@ impl OptionState {
     pub fn order_by_sequence(&self, target: TargetId, sequence: u64) -> Option<OrderView> {
         let order_id = self.sequence_orders.get(&(target, sequence))?;
         self.order_view(*order_id)
+    }
+
+    pub fn orders_by_contract(
+        &self,
+        contract: ContractId,
+        open_only: bool,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        let mut rows: Vec<_> = self
+            .orders
+            .values()
+            .filter(|order| order.contract == contract)
+            .filter(|order| !open_only || !order.state.is_terminal())
+            .map(|order| order.id)
+            .filter_map(|id| self.order_view(id))
+            .collect();
+        rows.sort_by_key(|view| view.order.created_seq);
+        rows.truncate(limit.clamp(1, 512));
+        rows
+    }
+
+    pub fn order_by_client_key(&self, user: UserId, client_key: ClientKey) -> Option<OrderView> {
+        let order_id = self.client_keys.get(&(user, client_key))?;
+        self.order_view(*order_id)
+    }
+
+    /// Newest-first bounded order history for one user. `open_only` keeps
+    /// non-terminal orders, which backs the BFF `openOrders` read; without it
+    /// the same index serves bounded history.
+    pub fn orders_for_user(&self, user: UserId, open_only: bool, limit: usize) -> Vec<OrderView> {
+        let Some(ids) = self.user_orders.get(&user) else {
+            return Vec::new();
+        };
+        let limit = limit.clamp(1, 512);
+        ids.iter()
+            .rev()
+            .filter_map(|(_, order_id)| self.order_view(*order_id))
+            .filter(|view| !open_only || !view.order.state.is_terminal())
+            .take(limit)
+            .collect()
     }
 
     pub fn order(&self, order_id: OrderId) -> Option<OrderIntent> {
@@ -784,6 +936,7 @@ pub struct CanonicalState {
     pub settlements: Vec<ExpirySettlement>,
     pub settlement_records: Vec<OptionSettlement>,
     pub margin_decisions: Vec<MarginAdjustment>,
+    pub liquidation_decisions: Vec<OptionLiquidation>,
     pub bridge_transfers: Vec<BridgeTransfer>,
     pub bridge_backing: Vec<BridgeBacking>,
     pub transfers: Vec<(TransferId, TransferRecord)>,
@@ -964,6 +1117,28 @@ impl OptionState {
                 *position_seq,
                 *target_initial_margin,
                 *risk_epoch,
+                seq,
+            ),
+            OptionCommand::LiquidateOptionPosition {
+                decision_id,
+                user,
+                contract,
+                position_seq,
+                mark_epoch,
+                execution_price,
+                reason,
+                evidence,
+                now_ms,
+            } => self.liquidate_position(
+                *decision_id,
+                *user,
+                *contract,
+                *position_seq,
+                *mark_epoch,
+                *execution_price,
+                reason,
+                evidence,
+                *now_ms,
                 seq,
             ),
             OptionCommand::SettleExpiryBatch {
@@ -1524,6 +1699,16 @@ impl OptionState {
             return Err(OptionErrorCode::InvalidRiskCheckpoint);
         }
 
+        // A close-only/liquidating account may only cancel or reduce; new
+        // opening orders (including paid-in-full buys) are refused.
+        if !reduce_only
+            && let Some(policy) = &policy
+            && let Some(account) = self.account_risk(user, spec.contract_id)
+            && account.health <= policy.close_only_health
+        {
+            return Err(OptionErrorCode::AccountCloseOnly);
+        }
+
         if side == OrderSide::Sell && !reduce_only && notional > Fixed::ZERO {
             if let Some(policy) = &policy
                 && policy.max_short_notional_per_account > Fixed::ZERO
@@ -1743,6 +1928,10 @@ impl OptionState {
         };
         self.orders.insert(order_id, order);
         self.client_keys.insert((user, client_key), order_id);
+        self.user_orders
+            .entry(user)
+            .or_default()
+            .insert((seq, order_id));
         if reduce_only {
             *self
                 .reduce_reserved
@@ -2600,6 +2789,9 @@ impl OptionState {
             }
         }
         if order.open_volume() == Fixed::ZERO {
+            // Persist the incremented copy before terminating: `terminate_order`
+            // re-reads the order and would otherwise reset `filled_volume`.
+            self.orders.insert(order_id, order);
             self.terminate_order(order_id, OrderState::Filled, seq);
         } else {
             order.state = OrderState::PartiallyFilled;
@@ -2712,6 +2904,194 @@ impl OptionState {
             user,
             contract,
             margin: target_initial_margin,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn liquidate_position(
+        &mut self,
+        decision_id: DecisionId,
+        user: UserId,
+        contract: ContractId,
+        position_seq: u64,
+        mark_epoch: u64,
+        execution_price: Fixed,
+        reason: &str,
+        evidence: &str,
+        now_ms: u64,
+        seq: u64,
+    ) -> Result<OptionOutcome, OptionErrorCode> {
+        if let Some(existing) = self.liquidation_decisions.get(&decision_id) {
+            if existing.user != user
+                || existing.contract != contract
+                || existing.position_seq != position_seq
+                || existing.mark_epoch != mark_epoch
+                || existing.execution_price != execution_price
+                || existing.reason != reason
+                || existing.evidence != evidence
+            {
+                return Err(OptionErrorCode::DecisionConflict);
+            }
+            return Ok(OptionOutcome::Liquidated {
+                decision_id,
+                user,
+                contract,
+                contracts: existing.contracts,
+                execution_price: existing.execution_price,
+                bankruptcy_price: existing.bankruptcy_price,
+                margin_released: existing.margin_released,
+                insurance_draw: existing.insurance_draw,
+                shortfall: existing.shortfall,
+            });
+        }
+        if decision_id == 0
+            || execution_price <= Fixed::ZERO
+            || reason.len() > MAX_REASON_TEXT
+            || evidence.len() > MAX_REASON_TEXT
+        {
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        let spec = self
+            .contracts
+            .get(&contract)
+            .ok_or(OptionErrorCode::UnknownContract)?
+            .clone();
+        let policy = self
+            .risk_policies
+            .get(&spec.underlying_id)
+            .ok_or(OptionErrorCode::InvalidRiskPolicy)?;
+        let checkpoint = self
+            .risk_checkpoints
+            .get(&spec.underlying_id)
+            .ok_or(OptionErrorCode::RiskCheckpointMissing)?;
+        if checkpoint.epoch != mark_epoch {
+            return Err(OptionErrorCode::StaleRisk);
+        }
+        if now_ms.saturating_sub(checkpoint.ts_ms) > policy.max_risk_age_ms
+            || checkpoint.ts_ms > now_ms.saturating_add(policy.max_risk_age_ms)
+        {
+            return Err(OptionErrorCode::StaleRisk);
+        }
+        let mark = checkpoint
+            .mark(contract)
+            .ok_or(OptionErrorCode::InvalidRiskCheckpoint)?
+            .mark;
+        if mark <= Fixed::ZERO {
+            return Err(OptionErrorCode::InvalidRiskCheckpoint);
+        }
+        let position = self
+            .positions
+            .get(&(user, contract))
+            .copied()
+            .ok_or(OptionErrorCode::UnknownPosition)?;
+        if !position.is_open() || !position.is_short() {
+            return Err(OptionErrorCode::UnknownPosition);
+        }
+        if position_seq != 0 && position.updated_seq != position_seq {
+            return Err(OptionErrorCode::DecisionConflict);
+        }
+        if self.orders.values().any(|order| {
+            order.user == user && order.contract == contract && !order.state.is_terminal()
+        }) {
+            return Err(OptionErrorCode::OpenOrdersRemain);
+        }
+        let account = self
+            .account_risk(user, contract)
+            .ok_or(OptionErrorCode::UnknownPosition)?;
+        if policy.liquidation_health <= Fixed::ZERO || account.health > policy.liquidation_health {
+            return Err(OptionErrorCode::AccountHealthy);
+        }
+        let deviation_bps =
+            (execution_price - mark).abs().raw().saturating_mul(10_000) / mark.raw().max(1);
+        if deviation_bps > i128::from(spec.price_band_bps) {
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+
+        let contracts = position.abs_size();
+        let denominator = spec.contract_multiplier * contracts;
+        if denominator <= Fixed::ZERO {
+            return Err(OptionErrorCode::UnknownPosition);
+        }
+        let base_equity = account.cash + position.margin;
+        let bankruptcy_price = position.entry_price + base_equity / denominator;
+        let cost = execution_price * denominator;
+        let fee_rate = spec.taker_fee_rate.max(Fixed::ZERO);
+        let fee = cost * fee_rate;
+        let margin_released = position.margin;
+        let asset = spec.settlement_asset;
+
+        if margin_released > Fixed::ZERO {
+            self.user_held(user, asset).held -= margin_released;
+            self.user_available(user, asset).available += margin_released;
+        }
+        let available = self.user_available(user, asset).available.max(Fixed::ZERO);
+        let pay = available.min(cost).max(Fixed::ZERO);
+        self.user_available(user, asset).available -= pay;
+        self.clearing(asset).available += pay;
+        let available = self.user_available(user, asset).available.max(Fixed::ZERO);
+        let pay_fee = available.min(fee).max(Fixed::ZERO);
+        self.user_available(user, asset).available -= pay_fee;
+        self.fee(asset).available += pay_fee;
+
+        let mut uncovered = (cost - pay) + (fee - pay_fee);
+        let mut insurance_draw = Fixed::ZERO;
+        if uncovered > Fixed::ZERO {
+            let balance = self
+                .insurance
+                .get(&spec.insurance_pool)
+                .map_or(Fixed::ZERO, |fund| fund.balance);
+            insurance_draw = balance.min(uncovered).max(Fixed::ZERO);
+            if insurance_draw > Fixed::ZERO {
+                if let Some(fund) = self.insurance.get_mut(&spec.insurance_pool) {
+                    fund.balance -= insurance_draw;
+                }
+                self.insurance_account(spec.insurance_pool, asset).available -= insurance_draw;
+                self.clearing(asset).available += insurance_draw;
+                uncovered -= insurance_draw;
+            }
+        }
+        let shortfall = uncovered;
+        let realized =
+            (position.entry_price - execution_price) * spec.contract_multiplier * contracts;
+        if let Some(open) = self.positions.get_mut(&(user, contract)) {
+            open.realized_pnl += realized;
+            open.size = Fixed::ZERO;
+            open.margin = Fixed::ZERO;
+            open.state = OptionPositionState::Closed;
+            open.updated_seq = seq;
+        }
+        self.liquidation_decisions.insert(
+            decision_id,
+            OptionLiquidation {
+                decision_id,
+                user,
+                contract,
+                position_seq,
+                mark_epoch,
+                mark,
+                execution_price,
+                bankruptcy_price,
+                contracts,
+                margin_released,
+                cost,
+                fee,
+                insurance_draw,
+                shortfall,
+                reason: reason.to_string(),
+                evidence: evidence.to_string(),
+                created_seq: seq,
+            },
+        );
+        Ok(OptionOutcome::Liquidated {
+            decision_id,
+            user,
+            contract,
+            contracts,
+            execution_price,
+            bankruptcy_price,
+            margin_released,
+            insurance_draw,
+            shortfall,
         })
     }
 
@@ -2971,6 +3351,13 @@ impl OptionState {
             return;
         };
         self.client_keys.remove(&(order.user, order.client_key));
+        let empty = self.user_orders.get_mut(&order.user).is_some_and(|ids| {
+            ids.remove(&(order.created_seq, order_id));
+            ids.is_empty()
+        });
+        if empty {
+            self.user_orders.remove(&order.user);
+        }
         for kind in [OutboxKind::Submit, OutboxKind::Cancel, OutboxKind::Amend] {
             self.outbox.remove(&(order_id, kind));
             self.outbox_leases.remove(&(order_id, kind));
@@ -3048,6 +3435,9 @@ impl OptionState {
         settlement_records.sort_by_key(|record| (record.contract, record.user));
         let mut margin_decisions: Vec<_> = self.margin_decisions.values().copied().collect();
         margin_decisions.sort_by_key(|decision| decision.decision_id);
+        let mut liquidation_decisions: Vec<_> =
+            self.liquidation_decisions.values().cloned().collect();
+        liquidation_decisions.sort_by_key(|decision| decision.decision_id);
         let mut bridge_transfers: Vec<_> = self.bridge_transfers.values().cloned().collect();
         bridge_transfers.sort_by_key(|transfer| (transfer.created_ms, transfer.transfer_id));
         let mut bridge_backing: Vec<_> = self.bridge_backing.values().cloned().collect();
@@ -3075,6 +3465,7 @@ impl OptionState {
             settlements,
             settlement_records,
             margin_decisions,
+            liquidation_decisions,
             bridge_transfers,
             bridge_backing,
             transfers,
@@ -3154,6 +3545,11 @@ impl OptionState {
                 .into_iter()
                 .map(|decision| (decision.decision_id, decision))
                 .collect(),
+            liquidation_decisions: state
+                .liquidation_decisions
+                .into_iter()
+                .map(|decision| (decision.decision_id, decision))
+                .collect(),
             bridge_transfers: state
                 .bridge_transfers
                 .into_iter()
@@ -3178,7 +3574,12 @@ impl OptionState {
         self.user_positions = self.positions.keys().copied().collect();
         self.sequence_orders.clear();
         self.reduce_reserved.clear();
+        self.user_orders.clear();
         for order in self.orders.values() {
+            self.user_orders
+                .entry(order.user)
+                .or_default()
+                .insert((order.created_seq, order.id));
             if let Some(sequence) = order.engine_sequence
                 && let Some(spec) = self.contracts.get(&order.contract)
             {

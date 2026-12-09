@@ -111,6 +111,26 @@ data:
             target_label: pod
           - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
             target_label: instance_name
+      - job_name: match-options-ledger
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [match-eu-1]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            action: keep
+            regex: match-options-ledger
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_ip, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            separator: ":"
+            action: replace
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_instance]
+            target_label: instance_name
       - job_name: ledger-probe
         kubernetes_sd_configs:
           - role: pod
@@ -228,6 +248,46 @@ data:
               severity: critical
             annotations:
               summary: "Perp ledger cell has no Raft leader"
+          - alert: OptionsLedgerNoLeader
+            expr: max(options_raft_has_leader) == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Options ledger cell has no Raft leader"
+              description: "Every option-ledger voter reports no leader; placements and settlement cannot commit."
+          - alert: OptionsLedgerOutboxBacklog
+            expr: max(options_pending_outbox) > 10000
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Options ledger outbox has a large pending backlog"
+              description: "The options dispatcher is not draining pending submit/cancel/amend records."
+          - alert: OptionsLedgerBridgeBacklog
+            expr: max(options_bridge_pending) > 100
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Options ledger collateral bridge has pending transfers"
+              description: "Spot-to-options collateral transfers are not completing; check the bridge worker and the spot ledger."
+          - alert: OptionsContractCloseOnly
+            expr: max(options_contracts_close_only) > 0
+            for: 1m
+            labels:
+              severity: warning
+            annotations:
+              summary: "An option contract is close-only"
+              description: "The last-trade/expiry window has started; new risk is refused while cancels and reductions remain available."
+          - alert: OptionsContractUnsettled
+            expr: max(options_contracts_expired) > 0 and max(options_contracts_settled) == 0
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "An expired option contract has not settled"
+              description: "The expiry worker or settlement source is stalled; check options-expiry logs and the settlement quorum."
           - alert: LedgerProbeDown
             expr: up{job="ledger-probe"} == 0
             for: 2m

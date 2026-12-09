@@ -401,6 +401,21 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     assert_eq!(writer.available, Fixed::from_units(100_000));
     assert_eq!(writer.held, Fixed::from_units(10_000));
 
+    // A fully filled order keeps its executed quantity: the terminal transition
+    // must not reset `filled_volume` from a stale pre-increment copy.
+    let buyer_order = option.order(20).await.unwrap().unwrap();
+    assert_eq!(buyer_order.order.filled_volume, Fixed::from_units(1));
+    assert_eq!(
+        buyer_order.order.state,
+        matchengine_options_ledger::types::OrderState::Filled
+    );
+    let writer_order = option.order(10).await.unwrap().unwrap();
+    assert_eq!(writer_order.order.filled_volume, Fixed::from_units(1));
+    assert_eq!(
+        writer_order.order.state,
+        matchengine_options_ledger::types::OrderState::Filled
+    );
+
     let stats = option.read_json("stats").await.unwrap();
     assert_eq!(stats["pending_outbox"], serde_json::json!(0));
     let risk = option.contract_risk(CONTRACT).await.unwrap().unwrap();

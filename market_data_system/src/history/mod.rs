@@ -20,6 +20,7 @@ pub mod tdengine;
 
 pub use catalog::HistoryCatalog;
 pub use decimal::BarRowValidationError;
+pub use runtime::HistoryControl;
 pub use runtime::HistoryRuntime;
 pub use runtime::HistoryStatus;
 pub use runtime::HistorySymbolStatus;

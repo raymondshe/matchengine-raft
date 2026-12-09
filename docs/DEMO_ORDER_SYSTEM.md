@@ -1333,3 +1333,24 @@ Implemented: **M0** and **M1** ship in `order_system/`. **M2** remains optional 
    buffer, and the demo rejects perpetual orders on a non-quote policy with a clear message.
 11. `cargo test --manifest-path order_system/Cargo.toml`, the demo fmt check and the demo Clippy run are
    clean; the engine's `cargo fmt`, Clippy and MSRV checks are unaffected.
+
+## 19. Options target and Binance-compatible surface
+
+The desk also serves an options target. Set `product: "options"` plus `optionsLedgerAddr` and
+`optionsContract` in the `--targets` file (or use `--options-engine`/`--options-ledger-addr`).
+Mutations reserve premium for a buy or stress initial margin for a sell through
+`PlaceOptionIntent`; the options dispatcher remains the only engine writer and the BFF returns
+`202` with the durable intent status URL. The native `GET /options/v1/*` routes cover
+contract/chain/mark/order/state/account/position/margin/quote/settlement reads.
+
+The signed `/eapi/v1` REST subset uses Binance field names and HMAC-SHA256
+(`X-MBX-APIKEY`, `timestamp`, `recvWindow`, `signature`). Configure one or more
+`--options-api-key user=secret[:mm]` entries; `:mm` marks a market-maker key. Public routes are
+`ping`, `time`, `exchangeInfo`, `depth`, `trades`, `klines`, `mark`, `ticker`, `index`,
+`openInterest` and `exerciseHistory`; private routes are `marginAccount`/`account`, `position`,
+`order` (POST/DELETE/GET), `openOrders`, `historyOrders`, `userTrades`, `batchOrders`,
+`allOpenOrders`, `allOpenOrdersByUnderlying`, `commission`, `exerciseRecord`, `bill` and
+`listenKey`. Depth/trades/ticker come from the engine's replicated book and event window; `mark`
+and `index` use `options-pricer`; `klines` delegates to `market_data_system` when
+`marketDataAddr` is set. The private `/private/stream` user-data WebSocket is not implemented yet
+(#49c).

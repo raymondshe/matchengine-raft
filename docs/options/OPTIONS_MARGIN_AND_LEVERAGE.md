@@ -1,8 +1,12 @@
 # Options margin and writing leverage
 
-**Status:** design proposal, 2026-12-09. The ledger-side margin model is implemented in
+**Status:** implemented V1 slices, 2026-12-09 (design document). The ledger-side margin model is implemented in
 [`options_ledger/`](../../options_ledger/README.md): stress IM/MM from the risk checkpoint, policy
-leverage caps, premium/IM holds, margin quotes and settlement releases. This document specifies how
+leverage caps, premium/IM holds, margin quotes and settlement releases. The off-ledger
+`options-pricer`/risk service is implemented as well: it computes the stress IM/MM per contract,
+publishes the replicated checkpoint and serves the chain. The options BFF (#49) exposes the exact
+stress quote at `/options/v1/margin/quote` and through the signed `/eapi/v1/marginAccount` and
+order routes, so a client can size a short before creating the intent. This document specifies how
 an options writer posts margin and how much leverage the product can offer. It is the detailed
 companion to [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md) §2.5 and §4.4.
 
@@ -332,12 +336,13 @@ bounded: the ledger does not rewrite every position on every mark tick.
 
 Add to the options ledger gRPC surface:
 
-- `SetOptionRiskPolicy` — replicated stress floors, leverage caps and buffers.
-- `SetOptionRiskCheckpoint` — mark/IV/IM/MM batch.
-- `QuoteOptionMargin` — local read; leader or follower with a `min_seq` barrier.
+- `SetRiskPolicy` — replicated stress floors, leverage caps and buffers.
+- `SetRiskCheckpoint` — mark/IV/IM/MM batch.
+- `margin_quote:<user>:<contract>:...` — local read; leader or follower with a `min_seq`
+  barrier.
 - `AdjustOptionMargin` — replicated hold adjustment.
-- `LiquidateOptionPosition` — replicated close-out decision.
-- `FundOptionInsurance` — seed/fund the insurance pool.
+- `LiquidateOptionPosition` — replicated forced-close decision with a frozen evidence record.
+- `FundInsurance` — seed/fund the insurance pool.
 
 `PlaceOptionIntent`, `CancelOptionIntent`, `AmendOptionIntent`, `ApplyOptionEvents` and
 `SettleExpiryBatch` gain the margin fields described above.
@@ -354,17 +359,21 @@ Add to the options ledger gRPC surface:
 
 ### 7.2 Close-out
 
-1. Submit a reduce-only IOC to buy back the short at the mark band edge, sized to the position and
-   under the account's bounded liquidation budget.
-2. If unfilled after `liquidation_retry_ms`, submit a **liquidation auction** (a flagged order or
-   RFQ to approved market makers) with a short deadline; the auction is risk infrastructure, not
-   the product RFQ/combo feature.
-3. If still unfilled, transfer the residual to the **backstop account** at the bankruptcy price
-   (the price where equity = 0), close the user's position and book the loss to the insurance pool.
-   The backstop may hedge or hold the position; it is owned by the clearing entity.
-4. If the insurance pool is insufficient, the V1 policy caps short open interest and raises an
-   alert; socialized loss/ADL is a later phase. The ledger must never silently create a negative
-   user balance.
+V1 uses the backstop path directly:
+
+1. `options-risk` proposes `LiquidateOptionPosition` at the worker's execution price (the option
+   mark by default, optionally a bounded band-edge premium) after cancelling the user's working
+   orders for the contract.
+2. The ledger validates fresh epoch/sequence/price-band/health, releases the position margin, pays
+   the close cost from available collateral and draws the insurance pool for any uncovered amount.
+3. The user's position is closed and a frozen `OptionLiquidation` record carries the mark, execution
+   price, bankruptcy price, margin released, insurance draw, shortfall, reason and evidence.
+4. If the insurance pool is insufficient, the residual is recorded as a non-negative `shortfall`
+   and an operator alert is expected; socialized loss/ADL is a later phase. The ledger never
+   silently creates a negative user balance.
+
+The later risk-infrastructure refinement is a reduce-only IOC followed by a flagged auction before
+the backstop; it is not required for the V1 waterfall or the no-negative-balance guarantee.
 
 A liquidation penalty (a configurable fraction of the closed notional) funds the insurance pool and
 discourages late top-ups.

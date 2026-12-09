@@ -1,6 +1,6 @@
 //! CRD-backed desired state.
 //!
-//! The manager never talks to etcd. It writes the nine catalog CRDs through the Kubernetes API
+//! The manager never talks to etcd. It writes the fifteen catalog CRDs through the Kubernetes API
 //! server, bootstraps its cache from list calls and keeps it fresh with one watcher per kind.
 //! Status is written through the CRD status subresource and is rate-limited; audit history stays
 //! in memory (an external append-only store in production) and is never persisted in etcd.
@@ -23,7 +23,8 @@ use tracing::{debug, warn};
 
 use crate::error::ApiError;
 use crate::model::{
-    Cell, LedgerService, MarketDataService, OrderSystem, PerpLedgerService, SymbolDeployment,
+    Cell, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService, OptionSeries,
+    OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService, SymbolDeployment,
     SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::store::{Catalog, CatalogStore};
@@ -33,7 +34,7 @@ pub const GROUP: &str = "matching.io";
 pub const VERSION: &str = "v1";
 pub const DEFAULT_NAMESPACE: &str = "match-eu-1";
 
-/// One of the ten catalog CRDs.
+/// One of the fifteen catalog CRDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CrdKind {
     Cell,
@@ -45,11 +46,16 @@ pub enum CrdKind {
     OrderSystem,
     LedgerService,
     PerpLedgerService,
+    OptionUnderlying,
+    OptionExpiry,
+    OptionSeries,
+    OptionsRiskPolicy,
+    OptionLedgerService,
     TradingTerminal,
 }
 
 impl CrdKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 15] = [
         Self::Cell,
         Self::Shard,
         Self::Symbol,
@@ -59,6 +65,11 @@ impl CrdKind {
         Self::OrderSystem,
         Self::LedgerService,
         Self::PerpLedgerService,
+        Self::OptionUnderlying,
+        Self::OptionExpiry,
+        Self::OptionSeries,
+        Self::OptionsRiskPolicy,
+        Self::OptionLedgerService,
         Self::TradingTerminal,
     ];
 
@@ -73,6 +84,11 @@ impl CrdKind {
             Self::OrderSystem => "OrderSystem",
             Self::LedgerService => "LedgerService",
             Self::PerpLedgerService => "PerpLedgerService",
+            Self::OptionUnderlying => "OptionUnderlying",
+            Self::OptionExpiry => "OptionExpiry",
+            Self::OptionSeries => "OptionSeries",
+            Self::OptionsRiskPolicy => "OptionsRiskPolicy",
+            Self::OptionLedgerService => "OptionLedgerService",
             Self::TradingTerminal => "TradingTerminal",
         }
     }
@@ -88,6 +104,11 @@ impl CrdKind {
             Self::OrderSystem => "ordersystems",
             Self::LedgerService => "ledgerservices",
             Self::PerpLedgerService => "perp-ledgerservices",
+            Self::OptionUnderlying => "optionunderlyings",
+            Self::OptionExpiry => "optionexpiries",
+            Self::OptionSeries => "optionseries",
+            Self::OptionsRiskPolicy => "optionsriskpolicies",
+            Self::OptionLedgerService => "option-ledgerservices",
             Self::TradingTerminal => "tradingterminals",
         }
     }
@@ -103,6 +124,11 @@ impl CrdKind {
             Self::OrderSystem => "ordersystem",
             Self::LedgerService => "ledgerservice",
             Self::PerpLedgerService => "perp-ledgerservice",
+            Self::OptionUnderlying => "optionunderlying",
+            Self::OptionExpiry => "optionexpiry",
+            Self::OptionSeries => "optionseries",
+            Self::OptionsRiskPolicy => "optionsriskpolicy",
+            Self::OptionLedgerService => "option-ledgerservice",
             Self::TradingTerminal => "tradingterminal",
         }
     }
@@ -132,13 +158,13 @@ pub fn object_kind(object: &DynamicObject) -> Option<CrdKind> {
         .and_then(|types| CrdKind::from_kind(&types.kind))
 }
 
-/// Generate the ten CustomResourceDefinition manifests.
+/// Generate the fifteen catalog CustomResourceDefinition manifests.
 ///
 /// The schema deliberately preserves unknown fields inside `spec`/`status`: the manager already
 /// validates the catalog before writing it, and the exact typed CRD schema is a follow-up. The
 /// important contract here is the group/version, names, namespacing and the status subresource.
 pub fn crd_manifests() -> Vec<Value> {
-    CrdKind::ALL
+    let mut manifests: Vec<Value> = CrdKind::ALL
         .into_iter()
         .map(|kind| {
             json!({
@@ -194,7 +220,73 @@ pub fn crd_manifests() -> Vec<Value> {
                 }
             })
         })
-        .collect()
+        .collect();
+    // Auxiliary CRD for the market-data data plane. The manager store does not
+    // model it yet; the operations plan/controller writes registrations and the
+    // market-data service lists them read-only through the API server.
+    manifests.push(json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {
+            "name": format!("marketdataregistrations.{GROUP}"),
+        },
+        "spec": {
+            "group": GROUP,
+            "scope": "Namespaced",
+            "names": {
+                "kind": "MarketDataRegistration",
+                "listKind": "MarketDataRegistrationList",
+                "plural": "marketdataregistrations",
+                "singular": "marketdataregistration",
+            },
+            "versions": [{
+                "name": VERSION,
+                "served": true,
+                "storage": true,
+                "additionalPrinterColumns": [
+                    {
+                        "name": "Symbol",
+                        "type": "string",
+                        "jsonPath": ".spec.symbol"
+                    },
+                    {
+                        "name": "Product",
+                        "type": "string",
+                        "jsonPath": ".spec.product"
+                    },
+                    {
+                        "name": "Feed",
+                        "type": "string",
+                        "jsonPath": ".spec.feed.transport"
+                    },
+                    {
+                        "name": "Age",
+                        "type": "date",
+                        "jsonPath": ".metadata.creationTimestamp"
+                    }
+                ],
+                "subresources": {
+                    "status": {}
+                },
+                "schema": {
+                    "openAPIV3Schema": {
+                        "type": "object",
+                        "properties": {
+                            "spec": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            },
+                            "status": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            }
+                        }
+                    }
+                }
+            }]
+        }
+    }));
+    manifests
 }
 
 /// Render the CRDs as a multi-document YAML file suitable for `kubectl apply -f`.
@@ -342,6 +434,70 @@ pub fn perp_ledger_service_object(
     )
 }
 
+pub fn option_underlying_object(
+    underlying: &OptionUnderlying,
+    default_namespace: &str,
+) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::OptionUnderlying,
+        &underlying.name,
+        &underlying.namespace,
+        &underlying.spec,
+        Some(&underlying.status),
+        default_namespace,
+    )
+}
+
+pub fn option_expiry_object(expiry: &OptionExpiry, default_namespace: &str) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::OptionExpiry,
+        &expiry.name,
+        &expiry.namespace,
+        &expiry.spec,
+        Some(&expiry.status),
+        default_namespace,
+    )
+}
+
+pub fn option_series_object(series: &OptionSeries, default_namespace: &str) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::OptionSeries,
+        &series.name,
+        &series.namespace,
+        &series.spec,
+        Some(&series.status),
+        default_namespace,
+    )
+}
+
+pub fn options_risk_policy_object(
+    policy: &OptionsRiskPolicy,
+    default_namespace: &str,
+) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::OptionsRiskPolicy,
+        &policy.name,
+        &policy.namespace,
+        &policy.spec,
+        Some(&policy.status),
+        default_namespace,
+    )
+}
+
+pub fn option_ledger_service_object(
+    service: &OptionLedgerService,
+    default_namespace: &str,
+) -> DynamicObject {
+    object_with_spec_status(
+        CrdKind::OptionLedgerService,
+        &service.name,
+        &service.namespace,
+        &service.spec,
+        Some(&service.status),
+        default_namespace,
+    )
+}
+
 pub fn trading_terminal_object(
     terminal: &TradingTerminal,
     default_namespace: &str,
@@ -461,6 +617,51 @@ pub fn perp_ledger_service_from_object(object: &DynamicObject) -> Option<PerpLed
     })
 }
 
+pub fn option_underlying_from_object(object: &DynamicObject) -> Option<OptionUnderlying> {
+    Some(OptionUnderlying {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
+pub fn option_expiry_from_object(object: &DynamicObject) -> Option<OptionExpiry> {
+    Some(OptionExpiry {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
+pub fn option_series_from_object(object: &DynamicObject) -> Option<OptionSeries> {
+    Some(OptionSeries {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
+pub fn options_risk_policy_from_object(object: &DynamicObject) -> Option<OptionsRiskPolicy> {
+    Some(OptionsRiskPolicy {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
+pub fn option_ledger_service_from_object(object: &DynamicObject) -> Option<OptionLedgerService> {
+    Some(OptionLedgerService {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
 pub fn trading_terminal_from_object(object: &DynamicObject) -> Option<TradingTerminal> {
     Some(TradingTerminal {
         name: parse_name(object)?,
@@ -470,7 +671,7 @@ pub fn trading_terminal_from_object(object: &DynamicObject) -> Option<TradingTer
     })
 }
 
-/// Convert a catalog to the ten CRD object sets, used for CRD/etcd backup and restore tests.
+/// Convert a catalog to the fifteen CRD object sets, used for CRD/etcd backup and restore tests.
 pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<DynamicObject> {
     let mut objects = Vec::new();
     objects.extend(
@@ -526,6 +727,36 @@ pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<Dyn
             .perp_ledger_services
             .values()
             .map(|service| perp_ledger_service_object(service, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .option_underlyings
+            .values()
+            .map(|underlying| option_underlying_object(underlying, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .option_expiries
+            .values()
+            .map(|expiry| option_expiry_object(expiry, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .option_series
+            .values()
+            .map(|series| option_series_object(series, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .options_risk_policies
+            .values()
+            .map(|policy| options_risk_policy_object(policy, default_namespace)),
+    );
+    objects.extend(
+        catalog
+            .option_ledger_services
+            .values()
+            .map(|service| option_ledger_service_object(service, default_namespace)),
     );
     objects.extend(
         catalog
@@ -623,6 +854,42 @@ fn upsert_object(
                     .insert(service.name.clone(), service);
             }
         }
+        CrdKind::OptionUnderlying => {
+            if let Some(mut underlying) = option_underlying_from_object(object) {
+                underlying.namespace = namespace.clone();
+                catalog
+                    .option_underlyings
+                    .insert(underlying.name.clone(), underlying);
+            }
+        }
+        CrdKind::OptionExpiry => {
+            if let Some(mut expiry) = option_expiry_from_object(object) {
+                expiry.namespace = namespace.clone();
+                catalog.option_expiries.insert(expiry.name.clone(), expiry);
+            }
+        }
+        CrdKind::OptionSeries => {
+            if let Some(mut series) = option_series_from_object(object) {
+                series.namespace = namespace.clone();
+                catalog.option_series.insert(series.name.clone(), series);
+            }
+        }
+        CrdKind::OptionsRiskPolicy => {
+            if let Some(mut policy) = options_risk_policy_from_object(object) {
+                policy.namespace = namespace.clone();
+                catalog
+                    .options_risk_policies
+                    .insert(policy.name.clone(), policy);
+            }
+        }
+        CrdKind::OptionLedgerService => {
+            if let Some(mut service) = option_ledger_service_from_object(object) {
+                service.namespace = namespace.clone();
+                catalog
+                    .option_ledger_services
+                    .insert(service.name.clone(), service);
+            }
+        }
         CrdKind::TradingTerminal => {
             if let Some(mut terminal) = trading_terminal_from_object(object) {
                 terminal.namespace = namespace.clone();
@@ -667,6 +934,21 @@ fn remove_object(catalog: &mut Catalog, kind: CrdKind, object: &DynamicObject) {
         CrdKind::PerpLedgerService => {
             catalog.perp_ledger_services.remove(name);
         }
+        CrdKind::OptionUnderlying => {
+            catalog.option_underlyings.remove(name);
+        }
+        CrdKind::OptionExpiry => {
+            catalog.option_expiries.remove(name);
+        }
+        CrdKind::OptionSeries => {
+            catalog.option_series.remove(name);
+        }
+        CrdKind::OptionsRiskPolicy => {
+            catalog.options_risk_policies.remove(name);
+        }
+        CrdKind::OptionLedgerService => {
+            catalog.option_ledger_services.remove(name);
+        }
         CrdKind::TradingTerminal => {
             catalog.trading_terminals.remove(name);
         }
@@ -684,6 +966,11 @@ fn remove_kind(catalog: &mut Catalog, kind: CrdKind) {
         CrdKind::OrderSystem => catalog.order_systems.clear(),
         CrdKind::LedgerService => catalog.ledger_services.clear(),
         CrdKind::PerpLedgerService => catalog.perp_ledger_services.clear(),
+        CrdKind::OptionUnderlying => catalog.option_underlyings.clear(),
+        CrdKind::OptionExpiry => catalog.option_expiries.clear(),
+        CrdKind::OptionSeries => catalog.option_series.clear(),
+        CrdKind::OptionsRiskPolicy => catalog.options_risk_policies.clear(),
+        CrdKind::OptionLedgerService => catalog.option_ledger_services.clear(),
         CrdKind::TradingTerminal => catalog.trading_terminals.clear(),
     }
 }
@@ -1187,8 +1474,13 @@ mod tests {
     #[test]
     fn manifests_have_status_subresources_and_namespacing() {
         let manifests = crd_manifests();
-        assert_eq!(manifests.len(), CrdKind::ALL.len());
-        for manifest in manifests {
+        assert_eq!(manifests.len(), CrdKind::ALL.len() + 1);
+        let (catalog, auxiliary) = manifests.split_at(CrdKind::ALL.len());
+        assert_eq!(
+            auxiliary[0]["spec"]["names"]["kind"],
+            "MarketDataRegistration"
+        );
+        for manifest in catalog {
             assert_eq!(manifest["apiVersion"], "apiextensions.k8s.io/v1");
             assert_eq!(manifest["kind"], "CustomResourceDefinition");
             assert_eq!(manifest["spec"]["group"], GROUP);
@@ -1213,10 +1505,11 @@ mod tests {
         let yaml = crd_manifest_yaml().unwrap();
         assert_eq!(
             yaml.matches("kind: CustomResourceDefinition").count(),
-            CrdKind::ALL.len()
+            CrdKind::ALL.len() + 1
         );
         assert!(yaml.contains("status: {}"));
         assert!(yaml.contains("marketdataservices.matching.io"));
+        assert!(yaml.contains("marketdataregistrations.matching.io"));
     }
 
     #[test]
@@ -1232,6 +1525,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: vec!["eurusd".to_string()],
                 feed_groups: vec![MarketDataFeedGroup {

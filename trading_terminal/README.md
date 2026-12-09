@@ -1,19 +1,20 @@
 # 🖥️ Trading terminal
 
-> **Shared UI:** one SPA with a **Spot / Perpetual** switch for both
+> **Shared UI:** one SPA with **Spot / Perpetual / Options** modes for the
 > [services](../README.md#two-services-one-platform).
 
-A Binance-style spot **and perpetual** trading terminal for the matchengine
-fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,
-collateral bridge and a positions panel, deployed to the OrbStack cluster as a
-static React SPA behind nginx.
+A Binance-style spot, perpetual **and options** trading terminal for the
+matchengine fleet: order book, trade tape, candlestick chart, order ticket,
+ledger wallet, collateral bridge, chain-first option workspace and positions
+panels, deployed to the OrbStack cluster as a static React SPA behind nginx.
 
-**Options are the next product build priority.** The Binance-referenced chain-first UI design extends
-this SPA with an underlying/expiry strip, strike filters, a two-sided call/put chain, an
-option margin/leverage ticket, payoff, and positions/orders/exercise history. See
+**Options V1 is implemented.** The chain-first options mode is implemented in this
+SPA: an underlying/expiry strip, strike filters, a two-sided call/put chain, an option
+margin/leverage ticket with payoff, and positions/open orders/history/exercise/transactions. See
 [`docs/options/OPTIONS_TRADING_UI.md`](../docs/options/OPTIONS_TRADING_UI.md) and the
-[interactive wireframe](../docs/options/options-terminal-wireframe.html); the options code is not
-implemented yet.
+[interactive wireframe](../docs/options/options-terminal-wireframe.html). The chain is windowed for
+hundreds of strikes, the chart/book tab streams the selected contract, and the mobile layout uses
+a trade bottom sheet. The strategy builder/IV surface and the private user-data stream remain.
 
 **First-run star gate.** The SPA opens with a blocking dialog that asks the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub. The
@@ -36,13 +37,15 @@ are lab/demo data, not exchange history.
 This is a **pure frontend project**: React + TypeScript with its own
 `package.json` and Vite build. There is no Rust here, no crate dependency, and
 the build is never embedded into a Rust binary. The terminal is a third client
-of two existing services and shares nothing with their embedded WebUIs except
-the wire contracts:
+of the existing engine-adjacent services (market data, order BFF, options
+ledger/pricer) and shares only their wire contracts:
 
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
 | Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
+| Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; public `/eapi/v1/depth`, `/trades`, `/klines` |
+| Options book | options market-data service (optional) | same-origin `/mdopt/ws`, `/mdopt/*`; the page falls back to the BFF depth/trades reads |
 
 The browser never talks to the matching engine directly; the order path is
 terminal → nginx → order-system BFF → engine. The BFF's same-origin
@@ -55,7 +58,8 @@ same-origin instead of using CORS.
 same-origin:
 
 - `/md/ws`, `/md/stream`, `/md/*` → the global market-data service
-- `/demo/api/*` → the order-system BFF
+- `/mdopt/ws`, `/mdopt/stream`, `/mdopt/*` → an optional dedicated options-cell feed
+- `/demo/api/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF
 - `Host $host` is preserved so the BFF's `X-Demo-Action`/Origin check passes.
 
 Upstreams resolve at request time through `resolver ${DNS_UPSTREAM}` (the
@@ -73,8 +77,12 @@ reinvented:
   gap → stale until resync) from the same page
 - `src/lib/desk.ts` — the order-desk REST client (`fetchJSON`/`postJSON`,
   ticket bodies) from `order_system/web/app.js`
+- `src/lib/options.ts` — options chain/contract/mark/state/order/margin
+  client, including the durable 202 intent and cancel path
 - `src/hooks/` — the desk's state poll (1 s), event cursor-follow (700 ms,
-  trim-aware reset) and debounced freeze preview (250 ms) as React hooks
+  trim-aware reset), debounced freeze preview (250 ms), options chain
+  (1 s), selected-contract market feed (WS or 700 ms REST), account/orders/
+  portfolio (1-2 s) and mark (1.5 s) hooks
 
 New in the terminal: the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
@@ -166,6 +174,67 @@ TERMINAL_DESK_UPSTREAM=http://127.0.0.1:24500 \
 npm run dev -- --port 24600
 ```
 
+### Options mode
+
+The **Options** page (`?view=options`, deep-linked as
+`?view=options&underlying=QQQ&expiry=…&contract=…`) is a pure client of the
+order-system options BFF and the off-ledger pricer:
+
+- the underlying strip shows the index price, ATM IV, expiry and a live
+  countdown; expiry tabs and the Around-ATM/strike-range filters are applied in
+  the browser;
+- the two-sided chain puts calls left of the sticky strike and puts right;
+  an ask click selects **Buy**, a bid click selects **Sell**, and the ATM row
+  keeps the accent marker;
+- the ticket quotes stress margin from
+  `GET /options/v1/margin/quote` before submitting, shows IM/MM/effective
+  leverage/max contracts for a write, hides the margin block for a buy, draws
+  the expiry payoff and polls the durable `202` intent until the dispatcher
+  binds it;
+- the bottom panel merges per-contract positions across the cell and shows
+  open orders, order history, expiry settlement/exercise records and USD
+  collateral transfers. Close pre-fills the reduce-only opposite side; cancel
+  writes a replicated `CancelOptionIntent`. The **Chain / Chart & book** tabs
+  keep the ticket in place: the chart draws the selected contract's candles
+  (service klines plus tape-derived bars) or a live underlying-price line, and
+  the book/tape consume `/mdopt/ws` when the deployment proxies the options
+  feed, otherwise the public BFF `/eapi/v1/depth|trades` reads. The selected
+  chain row is patched from the live BBO so the ticket reacts before the next
+  chain poll.
+- the ticket's **Add margin** panel deposits/withdraws USD collateral through
+  the options-ledger bridge; the Positions tab computes per-position leverage
+  and opens the same panel. A position keeps its opening leverage, so the
+  panel's lower-leverage choices apply to new orders and extra collateral
+  raises account health.
+- below 768 px the ticket becomes a floating **Trade** bottom sheet; the chain
+  keeps its sticky header/strike column and the expiry row scrolls
+  horizontally.
+
+With one pricer-backed target, `/options/v1/chain` returns all configured
+strikes; when the BFF only maps some contracts to engine targets the UI keeps
+only the tradeable rows. Without a pricer the ledger fallback still renders
+the selected contract with ledger marks. The chain body is windowed: a
+500-strike surface renders ~31 rows and updates every second without a long
+task over 50 ms in Chromium, with the full scroll height preserved by spacer
+rows.
+
+![Options terminal with the QQQ/USD chain, windowed table and margin ticket](../docs/options/trading-terminal-options.jpg)
+
+![Options chart and book tab with the contract/underlying chart, live book and trade tape](../docs/options/trading-terminal-options-chart.jpg)
+
+![Options 500-strike virtualization stress view](../docs/options/trading-terminal-options-stress.jpg)
+
+*The Vite dev-only `?optionsStress=500` fixture: 500 synthetic QQQ strikes, 31 mounted rows, ATM auto-scroll and a preserved 14.5k px scroll body. It is used for the long-task/performance proof and is not served live; the production page uses the live QQQ chain.*
+
+The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
+
+The QQQ/USD reference cell is
+[`k8s_control_plane/deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml);
+add its target to the shared BFF's `targets.json` (the same shape as the
+`order_system/README.md` options target) and deploy this terminal image. The
+terminal image must be rebuilt because nginx proxies `/options/v1/*`, `/eapi/v1/*` and
+`/mdopt/*`; the `/mdopt` route is optional and the page falls back to the BFF book/tape reads.
+
 ### Chart data path
 
 The engine's feed only publishes a kline bar when a later fill lands in the same
@@ -212,11 +281,11 @@ For the complete local spot+perp stack and the simulator commands, see
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v44 .
+docker build -t matchengine-trading-terminal:arm64-v52 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v44","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v52","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

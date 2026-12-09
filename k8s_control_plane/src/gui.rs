@@ -237,6 +237,10 @@ mod tests {
         assert!(INDEX.contains("id=\"marketDataView\""));
         assert!(INDEX.contains("id=\"marketDataTerminalPanel\""));
         assert!(INDEX.contains("id=\"marketDataFastPanel\""));
+        assert!(INDEX.contains("id=\"marketDataLivePanel\""));
+        assert!(INDEX.contains("data-md-tab=\"live\""));
+        assert!(INDEX.contains("mdLiveService"));
+        assert!(INDEX.contains("mdEditDiscovery"));
         assert!(INDEX.contains("id=\"terminalMarketDataCards\""));
         assert!(INDEX.contains("id=\"fastMarketDataCards\""));
         assert!(INDEX.contains("id=\"terminalMarketDataRows\""));
@@ -339,6 +343,20 @@ mod tests {
         assert!(INDEX.contains("function upgradePerpLedgerService"));
         assert!(INDEX.contains("spotLedger"));
         assert!(INDEX.contains("bridges"));
+    }
+
+    #[test]
+    fn options_view_lists_contracts_workers_and_actions() {
+        assert!(INDEX.contains("data-view=\"options\""));
+        assert!(INDEX.contains("id=\"optionsView\""));
+        assert!(INDEX.contains("function loadOptionLedgerServices"));
+        assert!(INDEX.contains("function renderOptionLedgerServices"));
+        assert!(INDEX.contains("/api/v1/option-ledger-services"));
+        assert!(INDEX.contains("function upgradeOptionLedgerService"));
+        assert!(INDEX.contains("function scaleOptionLedgerService"));
+        assert!(INDEX.contains("function rollbackOptionLedgerService"));
+        assert!(INDEX.contains("expiry"));
+        assert!(INDEX.contains("risk"));
     }
 
     #[test]

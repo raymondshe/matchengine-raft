@@ -211,6 +211,40 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         max_positions: u32,
     },
+    /// Force-close one short position through the replicated liquidation waterfall.
+    Liquidate {
+        #[arg(long)]
+        decision_id: u128,
+        #[arg(long)]
+        user: u64,
+        #[arg(long, default_value_t = 1)]
+        contract: u32,
+        #[arg(long, default_value_t = 0)]
+        position_seq: u64,
+        #[arg(long)]
+        mark_epoch: u64,
+        #[arg(long)]
+        execution_price: String,
+        #[arg(long, default_value = "operator liquidation")]
+        reason: String,
+        #[arg(long, default_value = "cli")]
+        evidence: String,
+        /// Replicated freshness tick; 0 uses the current wall clock.
+        #[arg(long, default_value_t = 0)]
+        now_ms: u64,
+    },
+    /// Print one frozen liquidation decision as JSON.
+    Liquidation {
+        #[arg(long)]
+        decision_id: u128,
+    },
+    /// List a user's frozen liquidation decisions as JSON.
+    Liquidations {
+        #[arg(long)]
+        user: u64,
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
     /// Print one grouped insurance pool as JSON.
     Insurance {
         #[arg(long, default_value_t = 1)]
@@ -497,6 +531,45 @@ async fn main() -> Result<()> {
                 })
                 .await?;
             println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::Liquidate {
+            decision_id,
+            user,
+            contract,
+            position_seq,
+            mark_epoch,
+            execution_price,
+            reason,
+            evidence,
+            now_ms,
+        } => {
+            let now_ms = if now_ms == 0 {
+                matchengine_options_ledger::bridge::now_ms()
+            } else {
+                now_ms
+            };
+            let response = client
+                .submit(&OptionCommand::LiquidateOptionPosition {
+                    decision_id,
+                    user,
+                    contract,
+                    position_seq,
+                    mark_epoch,
+                    execution_price: parse_fixed(&execution_price)?,
+                    reason,
+                    evidence,
+                    now_ms,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&response.outcome)?);
+        }
+        Command::Liquidation { decision_id } => {
+            let record = client.liquidation(decision_id).await?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        Command::Liquidations { user, limit } => {
+            let records = client.liquidations_for_user(user, limit).await?;
+            println!("{}", serde_json::to_string_pretty(&records)?);
         }
         Command::Insurance { pool } => {
             let insurance = client.insurance(pool).await?;

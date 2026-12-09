@@ -1,13 +1,18 @@
 mod api;
+mod eapi;
 mod engine_grpc;
 mod exchange_api;
 mod freeze;
 mod ledger_flow;
+mod options_api;
+mod options_flow;
 mod perp_flow;
 mod state;
 
 #[cfg(test)]
 mod ledger_order_entry_test;
+#[cfg(test)]
+mod options_order_entry_test;
 #[cfg(test)]
 mod perp_order_entry_test;
 
@@ -88,6 +93,54 @@ struct Opt {
     #[arg(long, env = "PERP_MARK_ADDR")]
     perp_mark_addr: Option<String>,
 
+    /// HTTP address of an engine serving one options contract. When set, an
+    /// options target is added to the desk.
+    #[arg(long, env = "OPTIONS_ENGINE")]
+    options_engine: Option<String>,
+
+    /// Raft node id of the options engine.
+    #[arg(long, default_value_t = 1)]
+    options_engine_id: u64,
+
+    /// Options-ledger API address (`host:port` or an `http://` URI).
+    #[arg(long, env = "OPTIONS_LEDGER_ADDR")]
+    options_ledger_addr: Option<String>,
+
+    /// Replicated option contract id served by the options engine.
+    #[arg(long, default_value_t = 1)]
+    options_contract: u32,
+
+    /// Options-ledger engine target id. Defaults to the hash of the target id.
+    #[arg(long)]
+    options_target: Option<u64>,
+
+    /// Off-ledger `options-pricer` address for the chain/mark/index view.
+    #[arg(long, env = "OPTIONS_PRICER_ADDR")]
+    options_pricer_addr: Option<String>,
+
+    /// Options underlying (`QQQ`, `QQQUSD` or `btc/usdt`).
+    #[arg(long, default_value = "QQQ")]
+    options_underlying: String,
+
+    /// Optional market-data-service address used for `/eapi/v1/klines`.
+    #[arg(long, env = "OPTIONS_MARKET_DATA")]
+    options_market_data: Option<String>,
+
+    /// Binance-compatible API key entries `user=secret[:mm]`. Repeat the flag
+    /// for multiple users. Private `/eapi/v1` routes require one unless
+    /// `--options-api-allow-user-id` is set.
+    #[arg(long = "options-api-key", action = clap::ArgAction::Append)]
+    options_api_key: Vec<String>,
+
+    /// Demo-only fallback: accept a raw `userId` parameter on private
+    /// `/eapi/v1` routes when no API key is supplied.
+    #[arg(long)]
+    options_api_allow_user_id: bool,
+
+    /// Per-minute request-weight budget for `/eapi/v1`.
+    #[arg(long, default_value_t = 2_400)]
+    options_api_max_weight: u64,
+
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
     ledger_target: Option<u64>,
@@ -157,6 +210,13 @@ async fn main() -> anyhow::Result<()> {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            options_ledger_addr: None,
+            options_contract: None,
+            options_target: None,
+            options_pricer_addr: None,
+            market_data_addr: None,
+            market_data_symbol: None,
+            options_underlying: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -173,6 +233,37 @@ async fn main() -> anyhow::Result<()> {
                 perp_instrument: Some(opt.perp_instrument),
                 perp_target: opt.perp_target.or(opt.ledger_target),
                 perp_mark_addr: opt.perp_mark_addr.clone(),
+                options_ledger_addr: None,
+                options_contract: None,
+                options_target: None,
+                options_pricer_addr: None,
+                market_data_addr: None,
+                market_data_symbol: None,
+                options_underlying: None,
+            });
+        }
+        if let Some(engine) = opt.options_engine.clone() {
+            targets.push(TargetSpec {
+                id: "options".to_string(),
+                label: format!("{} Options", opt.options_underlying),
+                engine,
+                engine_id: opt.options_engine_id,
+                product: Product::Options,
+                engine_members: Vec::new(),
+                ledger_addr: None,
+                ledger_target: None,
+                order_entry: None,
+                perp_ledger_addr: None,
+                perp_instrument: None,
+                perp_target: None,
+                perp_mark_addr: None,
+                options_ledger_addr: opt.options_ledger_addr.clone(),
+                options_contract: Some(opt.options_contract),
+                options_target: opt.options_target,
+                options_pricer_addr: opt.options_pricer_addr.clone(),
+                market_data_addr: opt.options_market_data.clone(),
+                market_data_symbol: None,
+                options_underlying: Some(opt.options_underlying.clone()),
             });
         }
         targets
@@ -214,12 +305,51 @@ async fn main() -> anyhow::Result<()> {
         if target.perp_mark_addr.is_some() && target.product != crate::freeze::Product::Perpetual {
             anyhow::bail!("target {} sets perpMarkAddr on a spot target", target.id);
         }
+        if target.product == crate::freeze::Product::Options {
+            if target
+                .options_ledger_addr
+                .as_deref()
+                .is_none_or(|addr| addr.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "options target {} needs a non-empty optionsLedgerAddr",
+                    target.id
+                );
+            }
+            if target.options_contract.unwrap_or(0) == 0 {
+                anyhow::bail!(
+                    "options target {} needs a positive optionsContract",
+                    target.id
+                );
+            }
+            if target.ledger_addr.is_some()
+                || target.perp_ledger_addr.is_some()
+                || target.perp_mark_addr.is_some()
+            {
+                anyhow::bail!(
+                    "options target {} must not set spot/perp ledger fields",
+                    target.id
+                );
+            }
+        } else if target.options_ledger_addr.is_some()
+            || target.options_contract.is_some()
+            || target.options_pricer_addr.is_some()
+            || target.market_data_addr.is_some()
+        {
+            anyhow::bail!(
+                "target {} sets options fields on a non-options target",
+                target.id
+            );
+        }
     }
     let app = state::DemoApp::new_with_config(
         targets,
         order_entry,
         Duration::from_millis(opt.order_wait_ms),
     );
+    let api_state = eapi::OptionsApiState::new(&opt.options_api_key, opt.options_api_allow_user_id)
+        .map_err(|error| anyhow::anyhow!(error))?
+        .with_max_weight(opt.options_api_max_weight);
     let target_summary = app
         .backends()
         .targets
@@ -237,12 +367,15 @@ async fn main() -> anyhow::Result<()> {
     // The engine may still be starting or uninitialized; the page polls until it
     // is ready and shows the connection error until then.
     let app = web::Data::new(app);
+    let api_state = web::Data::new(api_state);
 
     let builder = HttpServer::new(move || {
         App::new()
             .wrap(Logger::default())
             .app_data(app.clone())
+            .app_data(api_state.clone())
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
+            .app_data(web::PayloadConfig::new(1024 * 1024))
             .service(api::redirect)
             .service(api::redirect_demo)
             .service(api::index)
@@ -277,6 +410,51 @@ async fn main() -> anyhow::Result<()> {
             .service(exchange_api::account)
             .service(exchange_api::exchange_info)
             .service(exchange_api::server_time)
+            .service(options_api::contract_handler)
+            .service(options_api::chain_handler)
+            .service(options_api::mark_handler)
+            .service(options_api::orders_handler)
+            .service(options_api::place_handler)
+            .service(options_api::order_handler)
+            .service(options_api::cancel_handler)
+            .service(options_api::amend_handler)
+            .service(options_api::state_handler)
+            .service(options_api::account_handler)
+            .service(options_api::positions_handler)
+            .service(options_api::margin_handler)
+            .service(options_api::margin_quote_handler)
+            .service(options_api::settlement_handler)
+            .service(options_api::cancel_all_handler)
+            .service(eapi::ping)
+            .service(eapi::time)
+            .service(eapi::exchange_info_handler)
+            .service(eapi::depth_handler)
+            .service(eapi::trades_handler)
+            .service(eapi::klines_handler)
+            .service(eapi::mark_handler)
+            .service(eapi::ticker_handler)
+            .service(eapi::index_handler)
+            .service(eapi::open_interest)
+            .service(eapi::exercise_history)
+            .service(eapi::margin_account)
+            .service(eapi::account_alias)
+            .service(eapi::position_handler)
+            .service(eapi::place_order)
+            .service(eapi::cancel_order)
+            .service(eapi::query_order)
+            .service(eapi::open_orders)
+            .service(eapi::history_orders)
+            .service(eapi::user_trades)
+            .service(eapi::batch_orders)
+            .service(eapi::batch_cancel)
+            .service(eapi::all_open_orders)
+            .service(eapi::all_open_orders_by_underlying)
+            .service(eapi::commission)
+            .service(eapi::exercise_record)
+            .service(eapi::bill_handler)
+            .service(eapi::create_listen_key)
+            .service(eapi::keepalive_listen_key)
+            .service(eapi::close_listen_key)
     });
     let builder = if opt.workers > 0 {
         builder.workers(opt.workers)

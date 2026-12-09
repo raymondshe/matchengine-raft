@@ -373,6 +373,8 @@ pub struct Config {
     /// NATS URL for mark sources that subscribe to a `perp-mark` subject.
     /// Usually the same server as the engine feed.
     pub mark_nats_url: Option<String>,
+    /// Runtime symbol discovery (`--discovery-file` / `--discovery-nats-url`).
+    pub discovery: crate::discovery::DiscoveryConfig,
 }
 
 impl Config {
@@ -409,6 +411,7 @@ impl Config {
             history: HistoryConfig::default(),
             mark_sources: Vec::new(),
             mark_nats_url: None,
+            discovery: crate::discovery::DiscoveryConfig::default(),
         }
     }
 
@@ -424,6 +427,11 @@ impl Config {
             }],
         )
         .with_test_limits()
+    }
+
+    /// Test/CI configuration with no static symbols, for discovery tests.
+    pub fn for_discovery_test(addr: impl Into<String>) -> Self {
+        Self::new(addr, Vec::new()).with_test_limits()
     }
 
     fn with_test_limits(mut self) -> Self {

@@ -1206,6 +1206,13 @@ mod tests {
             perp_instrument: None,
             perp_target: None,
             perp_mark_addr: None,
+            options_ledger_addr: None,
+            options_contract: None,
+            options_target: None,
+            options_pricer_addr: None,
+            market_data_addr: None,
+            market_data_symbol: None,
+            options_underlying: None,
             order_entry: Some(OrderEntryMode::Inline),
         }];
         let app = web::Data::new(DemoApp::new_with_config(

@@ -55,6 +55,9 @@ struct Opt {
     /// Rendered by the Kubernetes control plane and mounted as a ConfigMap.
     #[arg(long)]
     bootstrap_contracts: Option<PathBuf>,
+    /// JSON risk policy to configure once this node is the leader.
+    #[arg(long)]
+    bootstrap_risk_policy: Option<PathBuf>,
     /// Snapshot after this many applied logs.
     #[arg(long, default_value_t = 100_000)]
     snapshot_logs: u64,
@@ -262,6 +265,20 @@ async fn main() -> anyhow::Result<()> {
             raft.clone(),
             opt.id,
             specs,
+        ));
+    }
+
+    if let Some(path) = &opt.bootstrap_risk_policy {
+        let policy = matchengine_options_ledger::bootstrap::load_risk_policy(path)?;
+        info!(
+            underlying = policy.underlying_id,
+            path = %path.display(),
+            "waiting for leadership to bootstrap the option risk policy"
+        );
+        tokio::spawn(matchengine_options_ledger::bootstrap::apply_risk_policy(
+            raft.clone(),
+            opt.id,
+            policy,
         ));
     }
 

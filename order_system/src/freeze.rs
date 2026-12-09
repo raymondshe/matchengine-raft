@@ -25,6 +25,10 @@ pub enum Product {
     /// Linear USDT-margined perpetual overlay. The engine still matches the
     /// order as its configured symbol; this demo only estimates margin.
     Perpetual,
+    /// European, cash-settled option contract. The options ledger owns
+    /// collateral, premium/margin holds, intents and positions; the engine
+    /// matches the contract as its configured symbol.
+    Options,
 }
 
 /// Direction of the perpetual position opened by the order.

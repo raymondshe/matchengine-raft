@@ -35,14 +35,18 @@ use crate::types::BridgeBacking;
 use crate::types::BridgeState;
 use crate::types::BridgeStats;
 use crate::types::BridgeTransfer;
+use crate::types::ClientKey;
 use crate::types::ContractId;
+use crate::types::DecisionId;
 use crate::types::ExpirySettlement;
 use crate::types::InsuranceFund;
 use crate::types::OptionAccountRisk;
 use crate::types::OptionContractSpec;
+use crate::types::OptionLiquidation;
 use crate::types::OptionMark;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
+use crate::types::OptionRiskCheckpoint;
 use crate::types::OptionRiskView;
 use crate::types::OptionSettlement;
 use crate::types::OptionStats;
@@ -52,6 +56,7 @@ use crate::types::OutboxRecord;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
 use crate::types::TransferId;
+use crate::types::UnderlyingId;
 use crate::types::UserId;
 use crate::types::UserStateView;
 
@@ -59,7 +64,7 @@ const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MROPTSNP";
 /// Options-ledger snapshot schema. It starts at 1: the crate is a new release
 /// train and does not share the spot ledger's snapshot lineage.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -192,6 +197,31 @@ impl OptionStateMachine {
             .order_by_sequence(target, sequence)
     }
 
+    pub async fn order_by_client_key(
+        &self,
+        user: UserId,
+        client_key: ClientKey,
+    ) -> Option<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .order_by_client_key(user, client_key)
+    }
+
+    pub async fn orders_for_user(
+        &self,
+        user: UserId,
+        open_only: bool,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .orders_for_user(user, open_only, limit)
+    }
+
     pub async fn engine_cursor(
         &self,
         target: TargetId,
@@ -248,12 +278,56 @@ impl OptionStateMachine {
             .user_state_view(user, asset, contract, transfer_limit)
     }
 
+    pub async fn positions_page(
+        &self,
+        after: Option<(UserId, ContractId)>,
+        limit: usize,
+    ) -> Vec<OptionPositionView> {
+        self.inner.lock().await.state.positions_page(after, limit)
+    }
+
+    pub async fn orders_by_contract(
+        &self,
+        contract: ContractId,
+        open_only: bool,
+        limit: usize,
+    ) -> Vec<OrderView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .orders_by_contract(contract, open_only, limit)
+    }
+
+    pub async fn liquidation(&self, decision_id: DecisionId) -> Option<OptionLiquidation> {
+        self.inner.lock().await.state.liquidation(decision_id)
+    }
+
+    pub async fn liquidations_for_user(
+        &self,
+        user: UserId,
+        limit: usize,
+    ) -> Vec<OptionLiquidation> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .liquidations_for_user(user, limit)
+    }
+
     pub async fn contract_view(&self, contract: ContractId) -> Option<OptionContractSpec> {
         self.inner.lock().await.state.contract(contract)
     }
 
     pub async fn mark_view(&self, contract: ContractId) -> Option<OptionMark> {
         self.inner.lock().await.state.mark_view(contract)
+    }
+
+    pub async fn risk_checkpoint_view(
+        &self,
+        underlying: UnderlyingId,
+    ) -> Option<OptionRiskCheckpoint> {
+        self.inner.lock().await.state.risk_checkpoint(underlying)
     }
 
     pub async fn insurance_view(&self, pool: u32) -> Option<InsuranceFund> {

@@ -4,6 +4,8 @@
 //! (camelCase). The manager is the writer of desired state; the operator writes status.
 //! Everything here is plain data so it can be persisted as JSON, validated, and rendered.
 
+use serde::de::{self, Visitor};
+use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -114,6 +116,20 @@ pub enum Phase {
     Reserved,
     /// The deployment has been shut down; its data and slot are retained.
     Disabled,
+    /// An option expiry/series is listed but has not reached its trading window.
+    Listed,
+    /// The option contract accepts new risk.
+    Trading,
+    /// The option contract accepts cancels and reductions only.
+    CloseOnly,
+    /// The last trade time passed; settlement is pending.
+    Expired,
+    /// Expiry reached; the settlement worker is running.
+    Settling,
+    /// The expiry settlement record is final.
+    Settled,
+    /// The contract has been delisted after settlement.
+    Delisted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -293,6 +309,16 @@ pub struct ShardSpec {
     pub upgrade: UpgradeSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSchedule>,
+    /// Explicit NATS publisher endpoint for a family whose symbol is added by
+    /// market-data runtime discovery instead of a static feed group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_nats_url: Option<String>,
+    /// Canonical NATS subject prefix for the dynamic symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_nats_subject_prefix: Option<String>,
+    /// First stream id for the dynamic symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_stream_base: Option<u16>,
     #[serde(default)]
     pub paused: bool,
 }
@@ -323,6 +349,9 @@ impl Default for ShardSpec {
             network: NetworkSettings::default(),
             upgrade: UpgradeSettings::default(),
             backup: None,
+            market_data_nats_url: None,
+            market_data_nats_subject_prefix: None,
+            market_data_stream_base: None,
             paused: false,
         }
     }
@@ -1000,6 +1029,32 @@ pub struct MarketDataServiceSpec {
     /// Optional perpetual index/mark sources served as `<symbol>@markPrice`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mark_sources: Vec<MarketDataMarkSource>,
+    /// Optional runtime symbol discovery (`MarketDataRegistration` CRs in etcd).
+    #[serde(default)]
+    pub discovery: MarketDataDiscovery,
+}
+
+/// Runtime symbol discovery for a market-data service.
+///
+/// The controller writes `MarketDataRegistration` CRs; this service reads them
+/// through the Kubernetes API server (etcd is never contacted directly).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketDataDiscovery {
+    /// Enable registration-CR discovery.
+    #[serde(default)]
+    pub k8s: bool,
+    /// Namespace holding the registration CRs; empty uses the service namespace.
+    #[serde(default)]
+    pub namespace: String,
+    /// API-server CIDR for the NetworkPolicy egress rule. Empty falls back to
+    /// `0.0.0.0/0` because a service ClusterIP is DNATed before policy
+    /// evaluation on this lab CNI; production sets the API endpoint CIDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_cidr: Option<String>,
+    /// API-server ports for the NetworkPolicy egress rule (default 443).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_ports: Option<Vec<u16>>,
 }
 
 /// One perpetual mark source polled by the market-data service.
@@ -1527,6 +1582,27 @@ pub struct OrderSystemTarget {
     /// out-of-band limit price before the ledger or engine write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perp_mark_addr: Option<String>,
+    /// Options-ledger API address for an options target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_ledger_addr: Option<String>,
+    /// Replicated options contract id served by the target engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_contract: Option<u32>,
+    /// Options-ledger engine target id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_target: Option<u64>,
+    /// Off-ledger pricer/chain read model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_pricer_addr: Option<String>,
+    /// Optional market-data service for option klines/mark projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_addr: Option<String>,
+    /// Market-data symbol for a dynamically registered option contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_data_symbol: Option<String>,
+    /// Underlying API code, for example `QQQ`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_underlying: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1535,6 +1611,7 @@ pub enum OrderSystemProduct {
     #[default]
     Spot,
     Perpetual,
+    Options,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,7 +1895,11 @@ pub struct PerpLedgerServiceSpec {
     /// worker resolves `<name>.<namespace>.svc.cluster.local:<apiPort>`.
     pub spot_ledger: String,
     /// Reserved spot user that holds the perp escrow balance.
-    #[serde(default = "default_escrow_user")]
+    #[serde(
+        default = "default_escrow_user",
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
     pub escrow_user: u64,
     /// Collateral asset code (for example USDT).
     #[serde(default = "default_perp_asset")]
@@ -2004,6 +2085,44 @@ fn default_perp_ledger_instance_prefix() -> String {
 
 fn default_escrow_user() -> u64 {
     u64::MAX
+}
+
+/// Kubernetes' JSON number path rounds integers above 2^53, so the reserved
+/// escrow user is stored as a decimal string. Accept a number too for older
+/// API clients and existing manifests.
+fn serialize_u64_string<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&value.to_string())
+}
+
+fn deserialize_u64_flexible<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    struct U64Visitor;
+    impl Visitor<'_> for U64Visitor {
+        type Value = u64;
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a u64 or decimal string")
+        }
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+            Ok(value)
+        }
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<u64, E> {
+            u64::try_from(value).map_err(|_| E::custom("escrow user must be non-negative"))
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<u64, E> {
+            value
+                .parse()
+                .map_err(|_| E::custom("escrow user must be a decimal u64"))
+        }
+        fn visit_string<E: de::Error>(self, value: String) -> Result<u64, E> {
+            self.visit_str(&value)
+        }
+    }
+    deserializer.deserialize_any(U64Visitor)
 }
 
 fn default_perp_asset() -> String {
@@ -2485,6 +2604,551 @@ pub fn desired_config_hash(deployment: &SymbolDeployment, symbol: &TradingSymbol
     }
 }
 
+// ---------------------------------------------------------------------------
+// Options reference data and ledger cells
+// ---------------------------------------------------------------------------
+
+/// One options underlying/index identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionUnderlying {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: OptionUnderlyingSpec,
+    #[serde(default)]
+    pub status: PhaseStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionUnderlyingSpec {
+    /// Base/index code, e.g. `QQQ`.
+    pub code: String,
+    /// Premium/settlement asset, e.g. `USD`.
+    #[serde(default = "default_option_quote")]
+    pub quote: String,
+    #[serde(default = "default_option_quote")]
+    pub settlement: String,
+    #[serde(default)]
+    pub index_sources: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_option_quote() -> String {
+    "USD".to_string()
+}
+
+/// One expiry calendar entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionExpiry {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: OptionExpirySpec,
+    #[serde(default)]
+    pub status: PhaseStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionExpirySpec {
+    pub expiry_ts: u64,
+    pub last_trade_ts: u64,
+    pub settlement_ts: u64,
+    /// Close-only lead time before `lastTradeTs`.
+    #[serde(default = "default_option_cutoff_ms")]
+    pub cutoff_ms: u64,
+    #[serde(default)]
+    pub settlement_delay_ms: u64,
+    #[serde(default)]
+    pub delist_after_ms: u64,
+    /// Settlement source URLs returning `{price,tsMs}`.
+    #[serde(default)]
+    pub settlement_sources: Vec<String>,
+    /// Optional static settlement price for a lab/demo cell.
+    #[serde(default)]
+    pub settlement_price: String,
+    #[serde(default = "default_option_min_sources")]
+    pub min_sources: usize,
+    #[serde(default = "default_option_quorum_bps")]
+    pub quorum_bps: f64,
+    #[serde(default = "default_option_source_age_ms")]
+    pub max_source_age_ms: u64,
+    #[serde(default = "default_true")]
+    pub auto_exercise: bool,
+}
+
+fn default_option_cutoff_ms() -> u64 {
+    300_000
+}
+
+fn default_option_min_sources() -> usize {
+    2
+}
+
+fn default_option_quorum_bps() -> f64 {
+    50.0
+}
+
+fn default_option_source_age_ms() -> u64 {
+    5_000
+}
+
+/// One strike/series contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionSeries {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: OptionSeriesSpec,
+    #[serde(default)]
+    pub status: PhaseStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionSeriesSpec {
+    /// `OptionUnderlying` name.
+    pub underlying: String,
+    /// `OptionExpiry` name.
+    pub expiry: String,
+    /// `TradingSymbol` name for the dedicated engine.
+    pub symbol: String,
+    /// Strike price in the quote asset per share.
+    pub strike: String,
+    /// `call` or `put`.
+    pub right: String,
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: String,
+    pub price_tick: String,
+    #[serde(default = "default_option_qty_step")]
+    pub qty_step: String,
+    #[serde(default = "default_option_min_order")]
+    pub min_order: String,
+    #[serde(default = "default_option_max_order")]
+    pub max_order: String,
+    #[serde(default = "default_option_max_position")]
+    pub max_position: String,
+    #[serde(default = "default_option_max_order")]
+    pub max_exercise: String,
+    #[serde(default = "default_zero")]
+    pub maker_fee: String,
+    #[serde(default = "default_zero")]
+    pub taker_fee: String,
+    #[serde(default = "default_zero")]
+    pub exercise_fee: String,
+    #[serde(default = "default_zero")]
+    pub settlement_fee: String,
+    #[serde(default = "default_option_price_band_bps")]
+    pub price_band_bps: u32,
+    #[serde(default = "default_option_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_option_insurance_pool")]
+    pub insurance_pool: u32,
+    #[serde(default)]
+    pub exercise_style: String,
+    #[serde(default)]
+    pub settlement_style: String,
+    #[serde(default = "default_generation")]
+    pub generation: u32,
+}
+
+fn default_option_multiplier() -> String {
+    "100".to_string()
+}
+fn default_option_qty_step() -> String {
+    "1".to_string()
+}
+fn default_option_min_order() -> String {
+    "1".to_string()
+}
+fn default_option_max_order() -> String {
+    "1000".to_string()
+}
+fn default_option_max_position() -> String {
+    "10000".to_string()
+}
+fn default_option_price_band_bps() -> u32 {
+    500
+}
+fn default_option_max_leverage() -> u32 {
+    5
+}
+fn default_option_insurance_pool() -> u32 {
+    1
+}
+
+/// Per-underlying options margin policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionsRiskPolicy {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: OptionsRiskPolicySpec,
+    #[serde(default)]
+    pub status: PhaseStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionsRiskPolicySpec {
+    /// `OptionUnderlying` name.
+    pub underlying: String,
+    #[serde(default = "default_option_standard_leverage")]
+    pub max_leverage_standard: u32,
+    #[serde(default = "default_option_mm_leverage")]
+    pub max_leverage_market_maker: u32,
+    #[serde(default = "default_option_im_floor")]
+    pub im_floor_rate: String,
+    #[serde(default = "default_option_mm_floor")]
+    pub mm_floor_rate: String,
+    #[serde(default = "default_one")]
+    pub im_buffer: String,
+    #[serde(default = "default_one")]
+    pub mm_buffer: String,
+    #[serde(default = "default_zero")]
+    pub max_short_notional_per_account: String,
+    #[serde(default = "default_zero")]
+    pub max_short_contracts_per_contract: String,
+    #[serde(default = "default_zero")]
+    pub max_open_interest_per_contract: String,
+    #[serde(default = "default_option_close_only_health")]
+    pub close_only_health: String,
+    #[serde(default = "default_option_liquidation_health")]
+    pub liquidation_health: String,
+    #[serde(default = "default_zero")]
+    pub liquidation_penalty: String,
+    #[serde(default = "default_option_risk_age_ms")]
+    pub max_risk_age_ms: u64,
+}
+
+fn default_option_standard_leverage() -> u32 {
+    5
+}
+fn default_option_mm_leverage() -> u32 {
+    8
+}
+fn default_option_im_floor() -> String {
+    "0.05".to_string()
+}
+fn default_option_mm_floor() -> String {
+    "0.03".to_string()
+}
+fn default_option_close_only_health() -> String {
+    "1.25".to_string()
+}
+fn default_option_liquidation_health() -> String {
+    "1.00".to_string()
+}
+fn default_option_risk_age_ms() -> u64 {
+    5_000
+}
+fn default_one() -> String {
+    "1".to_string()
+}
+
+fn default_zero() -> String {
+    "0".to_string()
+}
+
+fn default_engine_id() -> u64 {
+    1
+}
+
+/// One contract binding in an options ledger cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionContractBinding {
+    pub contract: u32,
+    /// Replicated options-ledger target id.
+    pub target: u64,
+    /// `OptionSeries` name.
+    pub series: String,
+    /// Engine Raft node id for the single-target dispatcher/ingestor.
+    #[serde(default = "default_engine_id")]
+    pub engine_id: u64,
+}
+
+/// Options ledger Raft cell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionLedgerService {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: OptionLedgerServiceSpec,
+    #[serde(default)]
+    pub status: OptionLedgerServiceStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionLedgerServiceSpec {
+    pub cell: String,
+    pub image: String,
+    #[serde(default)]
+    pub release: OptionLedgerRelease,
+    #[serde(default = "default_option_ledger_replicas")]
+    pub replicas: u16,
+    #[serde(default = "default_ledger_storage")]
+    pub storage: StorageSpec,
+    #[serde(default = "default_option_ledger_api_port")]
+    pub api_port: u16,
+    #[serde(default = "default_option_ledger_instance_prefix")]
+    pub instance_prefix: String,
+    /// `LedgerService` name that holds the spot escrow account.
+    pub spot_ledger: String,
+    #[serde(
+        default = "default_escrow_user",
+        serialize_with = "serialize_u64_string",
+        deserialize_with = "deserialize_u64_flexible"
+    )]
+    pub escrow_user: u64,
+    #[serde(default = "default_option_asset")]
+    pub asset: String,
+    #[serde(default = "default_true")]
+    pub wal_sync: bool,
+    #[serde(default = "default_perp_snapshot_logs")]
+    pub snapshot_logs: u64,
+    #[serde(default = "default_perp_snapshot_interval_ms")]
+    pub snapshot_interval_ms: u64,
+    #[serde(default = "default_perp_max_snapshot_bytes")]
+    pub max_snapshot_bytes: u64,
+    /// `OptionsRiskPolicy` name published by the ledger bootstrap.
+    #[serde(default)]
+    pub risk_policy: String,
+    /// Contract bindings. Each contract has one dedicated engine shard.
+    #[serde(default)]
+    pub contracts: Vec<OptionContractBinding>,
+    #[serde(default)]
+    pub workers: OptionLedgerWorkers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionLedgerRelease {
+    pub wire_version: u16,
+    pub snapshot_version: u16,
+}
+
+impl Default for OptionLedgerRelease {
+    fn default() -> Self {
+        Self {
+            wire_version: 2,
+            snapshot_version: 2,
+        }
+    }
+}
+
+impl OptionLedgerRelease {
+    pub fn can_roll_to(&self, target: &Self) -> bool {
+        self.wire_version == target.wire_version && self.snapshot_version == target.snapshot_version
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionLedgerWorkers {
+    #[serde(default = "default_true")]
+    pub ingestor: bool,
+    #[serde(default = "default_true")]
+    pub dispatcher: bool,
+    #[serde(default = "default_true")]
+    pub bridge: bool,
+    #[serde(default = "default_true")]
+    pub expiry: bool,
+    #[serde(default = "default_true")]
+    pub risk: bool,
+    #[serde(default = "default_option_page_limit")]
+    pub page_limit: usize,
+    #[serde(default = "default_option_poll_ms")]
+    pub poll_ms: u64,
+    #[serde(default = "default_option_risk_interval_ms")]
+    pub risk_interval_ms: u64,
+    #[serde(default = "default_option_risk_max_decisions")]
+    pub risk_max_decisions: usize,
+    #[serde(default = "default_option_expiry_max_positions")]
+    pub expiry_max_positions: u32,
+    #[serde(default)]
+    pub risk_execution_bps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+}
+
+impl Default for OptionLedgerWorkers {
+    fn default() -> Self {
+        Self {
+            ingestor: true,
+            dispatcher: true,
+            bridge: true,
+            expiry: true,
+            risk: true,
+            page_limit: 128,
+            poll_ms: 250,
+            risk_interval_ms: 1_000,
+            risk_max_decisions: 32,
+            expiry_max_positions: 1_000,
+            risk_execution_bps: 0,
+            resources: None,
+        }
+    }
+}
+
+fn default_option_page_limit() -> usize {
+    128
+}
+fn default_option_poll_ms() -> u64 {
+    250
+}
+fn default_option_risk_interval_ms() -> u64 {
+    1_000
+}
+fn default_option_risk_max_decisions() -> usize {
+    32
+}
+
+fn default_option_expiry_max_positions() -> u32 {
+    1_000
+}
+fn default_option_ledger_replicas() -> u16 {
+    3
+}
+fn default_option_ledger_api_port() -> u16 {
+    7400
+}
+fn default_option_ledger_instance_prefix() -> String {
+    "options".to_string()
+}
+fn default_option_asset() -> String {
+    "USD".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionLedgerServiceStatus {
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default)]
+    pub replicas: u16,
+    #[serde(default)]
+    pub ready_replicas: u16,
+    #[serde(default)]
+    pub contracts: u32,
+    /// Number of derived MarketDataRegistration objects currently present.
+    #[serde(default)]
+    pub registered_contracts: u32,
+    /// Every contract is registered and its market-data symbol reports ready.
+    #[serde(default)]
+    pub discovery_ready: bool,
+    /// Per-contract listing/expiry phase.
+    #[serde(default)]
+    pub listings: Vec<OptionListingStatus>,
+    #[serde(default)]
+    pub previous_image: Option<String>,
+    #[serde(default)]
+    pub previous_release: Option<OptionLedgerRelease>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Minimal phase/status wrapper for reference-data CRDs.
+/// One contract's listing/expiry phase in an options ledger status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingStatus {
+    pub contract: u32,
+    pub target: u64,
+    pub series: String,
+    pub phase: Phase,
+    pub expiry_ts: u64,
+    pub message: String,
+}
+
+impl Default for OptionListingStatus {
+    fn default() -> Self {
+        Self {
+            contract: 0,
+            target: 0,
+            series: String::new(),
+            phase: Phase::Pending,
+            expiry_ts: 0,
+            message: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseStatus {
+    #[serde(default)]
+    pub phase: Phase,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// Derive the contract lifecycle phase from the expiry calendar. The ledger
+/// remains authoritative for risk; this is the control-plane listing status
+/// used by the manager, alerts and the terminal's contract header.
+pub fn option_expiry_phase(spec: &OptionExpirySpec, now_ms: u64) -> (Phase, String) {
+    let close_only_at = spec.last_trade_ts.saturating_sub(spec.cutoff_ms);
+    let settled_at = spec.settlement_ts.saturating_add(spec.settlement_delay_ms);
+    let delisted_at = settled_at.saturating_add(spec.delist_after_ms);
+    if spec.delist_after_ms > 0 && now_ms >= delisted_at {
+        (
+            Phase::Delisted,
+            format!("delisted at {delisted_at}; settlement {settled_at}"),
+        )
+    } else if now_ms >= settled_at {
+        (
+            Phase::Settled,
+            format!("settled at {settled_at}; settlement price is final"),
+        )
+    } else if now_ms >= spec.expiry_ts {
+        (
+            Phase::Settling,
+            format!(
+                "expiry reached at {}; settlement worker running",
+                spec.expiry_ts
+            ),
+        )
+    } else if now_ms >= spec.last_trade_ts {
+        (
+            Phase::Expired,
+            format!(
+                "last trade passed at {}; awaiting expiry",
+                spec.last_trade_ts
+            ),
+        )
+    } else if now_ms >= close_only_at {
+        (
+            Phase::CloseOnly,
+            format!(
+                "close-only from {close_only_at}; last trade {}",
+                spec.last_trade_ts
+            ),
+        )
+    } else {
+        (
+            Phase::Trading,
+            format!(
+                "trading until {close_only_at}; last trade {}",
+                spec.last_trade_ts
+            ),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2516,6 +3180,30 @@ mod tests {
         assert_eq!(WalFsync::every().env_value().as_deref(), Some("0"));
         assert_eq!(WalFsync::none().env_value(), None);
         assert_eq!(WalFsync::interval(100).env_value().as_deref(), Some("100"));
+    }
+
+    #[test]
+    fn option_expiry_phase_follows_the_listing_calendar() {
+        let spec = OptionExpirySpec {
+            expiry_ts: 1_000_000,
+            last_trade_ts: 900_000,
+            settlement_ts: 1_100_000,
+            cutoff_ms: 50_000,
+            settlement_delay_ms: 20_000,
+            delist_after_ms: 100_000,
+            settlement_sources: Vec::new(),
+            settlement_price: "0".to_string(),
+            min_sources: 1,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            auto_exercise: true,
+        };
+        assert_eq!(Phase::Trading, option_expiry_phase(&spec, 800_000).0);
+        assert_eq!(Phase::CloseOnly, option_expiry_phase(&spec, 860_000).0);
+        assert_eq!(Phase::Expired, option_expiry_phase(&spec, 950_000).0);
+        assert_eq!(Phase::Settling, option_expiry_phase(&spec, 1_050_000).0);
+        assert_eq!(Phase::Settled, option_expiry_phase(&spec, 1_125_000).0);
+        assert_eq!(Phase::Delisted, option_expiry_phase(&spec, 1_230_000).0);
     }
 
     #[test]

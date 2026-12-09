@@ -1,11 +1,26 @@
 # Options trading system — architecture and V1 design
 
-**Status:** design proposal, 2026-12-09. The V1 options ledger slice is implemented in
+**Status:** implemented V1 slices, 2026-12-09 (design document). The V1 options ledger slice is implemented in
 [`options_ledger/`](../../options_ledger/README.md): contracts/bootstrap, USD collateral and the
 spot bridge, risk policy/checkpoint/mark, premium and stress-IM reservation, the intent/outbox with
-dispatcher and ingestor, signed positions and paged expiry settlement. The remaining components
-described here — the contract-family supervisor, off-ledger pricer/risk service, order-entry BFF,
-chain-first terminal and `OptionLedgerService` CRD — are not implemented. The product survey and
+dispatcher and ingestor, signed positions and paged expiry settlement. The off-ledger pricer/risk
+service (`options-pricer`) is implemented as well: Black-Scholes marks, IV/Greeks, the stress
+checkpoint, source guards, NATS mark view and the HTTP chain/surface read model. The order-entry
+BFF and its Binance-compatible `/eapi/v1` REST subset are implemented as well
+(`order_system/src/options_api.rs`, `order_system/src/eapi.rs`): options targets reserve
+premium/stress IM through the intent outbox, the dispatcher remains the sole engine writer, and
+account/position/margin/chain/order reads are exposed natively and through the compatibility
+surface. The `options-expiry` and `options-risk` workers are implemented as well: close-only/expiry
+halt and order cancellation, source-quorum settlement price, paged settlement, and the
+health-triggered forced close with the insurance/shortfall waterfall. The options control-plane
+CRDs and the `OptionLedgerService` cell renderer/API/GUI are implemented (#51a); the family
+supervisor's discovery registration/ready gate, dynamic NATS feed and drain/restart behavior
+(#51b) and the listing/expiry lifecycle with metrics/alerts (#51c) are landed. The chain-first
+terminal is implemented through #52c: windowed 500-strike chain, contract/underlying chart,
+WebSocket book/tape with BFF fallback, add-margin/collateral flow, mobile bottom sheet and the
+live QQQ/USD walkthrough. The strategy builder/IV surface and the private user-data stream remain
+future work.
+The product survey and
 feature inventory are in [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md); this document
 turns the recommended shape into components, data contracts, lifecycle flows and acceptance gates.
 
@@ -107,9 +122,11 @@ monitors, restarts and shuts down the group of engines for one `(underlying, exp
   `/ready` and `/pretrade/status` → publish the contract's market-data registration and wait for
   the feed-ready ack → register the target in the BFF/ledger → serve. Shutdown is a graceful
   SIGTERM/drain followed by a bounded wait; data is retained for restart.
-- The supervisor announces the contract on the market-data discovery bus before the target is
-  enabled, so the first trade, depth change and bar are captured without a market-data rollout.
-  Registration/retirement and the ready gate are in [`../MARKET_DATA_DISCOVERY.md`](../MARKET_DATA_DISCOVERY.md).
+- The supervisor registers the contract before the target is enabled by creating a Kubernetes
+  `MarketDataRegistration` CR (stored in etcd, listed read-only by every market-data instance) or,
+  on bare metal, by publishing on the NATS discovery bus. The first trade, depth change and bar are
+  captured without a market-data rollout. Registration/retirement and the ready gate are in
+  [`../MARKET_DATA_DISCOVERY.md`](../MARKET_DATA_DISCOVERY.md).
 - Scaling and maintenance reuse the existing membership operations (`AddLearner`,
   `ChangeMembership`, `TransferLeader`) and never mix incompatible engine releases.
 - On Kubernetes the existing `SymbolShard`/operator pattern is reused with one engine shard per
@@ -172,7 +189,7 @@ and settlement, never the engine or PostgreSQL.
 
 ### 2.5 Pricing, volatility and risk
 
-`options-pricer` is an off-ledger service:
+`options-pricer` is an implemented off-ledger service ([`options_ledger/`](../../options_ledger/README.md)):
 
 - consumes underlying/index quotes, forward/rate/dividend inputs and current option quotes;
 - computes bid/ask IV, a per-expiry/right surface, fair/mark premiums and Greeks;
@@ -227,7 +244,8 @@ A missing settlement source blocks settlement and alerts; it never invents a pri
 ### 2.7 Market data and chain
 
 **New contracts must not require a market-data restart.** The family supervisor registers every
-contract on the discovery bus (`md.discovery.<cell>.*`) before enabling it for trading. Each
+contract — in Kubernetes by creating a `MarketDataRegistration` CR (etcd-backed, read through the
+API server), on bare metal on the NATS discovery bus — before enabling it for trading. Each
 market-data instance reconciles the registration, creates the symbol runtime, subscribes to its
 feed prefix/stream range, exposes its WebSocket streams and (if it wins the per-symbol history
 Lease) creates the TDengine child tables and bar writer. The service acknowledges `ready` after
@@ -235,7 +253,11 @@ the first reset snapshot and a history-writer Lease; the supervisor only then en
 ledger/BFF target. Retirement stops
 the live feed but keeps the contract's history queryable. Static `--symbol` configuration remains
 the bootstrap path. The full protocol, validation, failure model and gates are in
-[`../MARKET_DATA_DISCOVERY.md`](../MARKET_DATA_DISCOVERY.md).
+[`../MARKET_DATA_DISCOVERY.md`](../MARKET_DATA_DISCOVERY.md). The registration is the options
+feed slice of the proposed normalized live-contract billboard
+([`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md)); the billboard adds the common
+terms/engine/ledger/risk/grouping/phase/settlement view and a monotonic revision gate while the
+registration document remains the feed contract.
 
 The option-aware schema and read model add:
 
@@ -248,7 +270,8 @@ The option-aware schema and read model add:
 
 ### 2.8 BFF and terminal
 
-The shared order BFF adds an options target and a chain-aware ticket:
+The shared order BFF and terminal implement an options target and chain-aware ticket
+(2026-12-09); the full target contract is:
 
 - chain/expiry/strike/right selection, premium and payoff preview, Greeks;
 - a Sell/Write mode with cash-secured or margin writing, requested/effective leverage, initial and
@@ -361,12 +384,13 @@ step continues from the last committed phase; the final state is idempotent.
 
 ### 4.4 Margin call and risk close
 
-The risk worker recomputes margin and health from the latest replicated checkpoint, scans accounts
-in bounded pages and records a decision. A breached account enters close-only at health ≤ 1.25; at
-health ≤ 1 the worker submits reduce-only IOC/auction orders through the ledger/outbox under a
-bounded budget. An unfilled auction transfers the residual to the backstop at the bankruptcy price
-and draws the insurance pool; it never leaves a negative user balance. A missing/stale mark blocks
-new risk-increasing entry and liquidation decisions, while cancels and reductions remain allowed.
+The risk worker recomputes mark-to-market margin and health from the latest replicated checkpoint,
+scans positions in bounded pages and records a decision. A breached account enters close-only at
+health ≤ 1.25; at health ≤ 1 `options-risk` proposes a deterministic `LiquidateOptionPosition`
+backstop decision. The ledger releases margin, pays from available collateral, draws the insurance
+pool and records any shortfall; it never leaves a negative user balance. A missing/stale mark
+blocks new risk-increasing entry and liquidation decisions, while cancels and reductions remain
+allowed. Reduce-only IOC/auction before the backstop is a later risk-infrastructure refinement.
 The detailed waterfall, expiry pin handling and insurance accounting are in
 [`OPTIONS_MARGIN_AND_LEVERAGE.md`](./OPTIONS_MARGIN_AND_LEVERAGE.md).
 
@@ -455,31 +479,53 @@ pod at a time only within a compatible release.
 
 ## 7. Phased plan and acceptance gates
 
-1. **Contract model/reference data** — OptionContract, status machine, listing calendar, fee/margin
-   policy; deterministic IDs; snapshot/wire plan. Gate: create/load/settle a contract; invalid terms
-   rejected; replay identical.
-2. **Contract-family supervisor** — one existing engine per contract; supervisor allocates
-   IDs/ports/directories, initializes Raft, applies the symbol envelope, waits for readiness,
-   registers the contract with market data, drains and restarts. Gate: start/stop/restart a family
-   with unique IDs/ports; init + `ConfigureSymbol`; registration + ready ack; graceful SIGTERM;
-   matching smoke tests pass with no engine code change.
+The ledger slice (phase 4) is already implemented; the remaining phases are tracked as ranked
+vertical slices `#47`–`#52` in [`TODO.md`](../../TODO.md). Numbers below are the logical dependency
+order, not the current working ranks.
+
+1. **Contract model/reference data (implemented, 2026-12-09)** — `OptionUnderlying`,
+   `OptionExpiry`, `OptionSeries` and `OptionsRiskPolicy` carry the contract terms; the ledger
+   bootstrap loads and validates them. The operator writes the listing calendar
+   (`Trading → CloseOnly → Expired → Settling → Settled → Delisted`) and the cell status mirrors
+   each contract phase. Gate: create/load/settle a contract; invalid terms rejected; replay
+   identical.
+2. **Contract-family supervisor (implemented, 2026-12-09)** — the control plane resolves each
+   `OptionSeries` to one dedicated `TradingSymbol`/`SymbolShard`, rejects duplicate
+   contract/target/series and non-dedicated shards, renders the options cell/workers and
+   bootstraps the contract/risk policy. The operator uses the existing shard lifecycle for engine
+   init/`ConfigureSymbol`/readiness/drain, derives one `MarketDataRegistration` per contract,
+   keeps discovery-only services running, observes their live `/ready` symbol map (so a service
+   with no static symbol list reports `Ready` once the discovered contract is live), gates cell
+   `Ready` on the market-data `/ready` symbol acknowledgement and supports an explicit shard NATS
+   prefix for dynamically registered symbols.
+   Gate: start/stop/restart a family with unique IDs/ports; registration + ready ack; graceful
+   SIGTERM; matching smoke tests pass with no engine code change.
 3. **Market-data discovery** — register/retire protocol, dynamic symbol runtime, feed/WS catalogue,
    history child tables and writer Lease, ready ack and quarantine. Gate: add a contract without a
    restart; first trade/depth/bar captured; service restart rediscovers; retire keeps history.
 4. **Options ledger** — premium/collateral accounts, positions, intents/outbox, dispatcher/ingestor.
    Gate: buy/sell premium, short collateral, partial fills, restart/retry idempotency, zero-sum.
-5. **Pricing/mark/chain** — pricer, surface, marks/Greeks, chain snapshots, NATS/WS/TDengine.
-   Gate: IV round-trip, mark/Greek consistency, chain paging/allocation cap, stale halt.
-6. **Expiry/cash settlement** — cutoff/halt/cancel, settlement record, auto-exercise, cash postings,
-   delisting. Gate: ITM/OTM, exact payoff, zero-sum, restart at every phase, no double settlement.
-7. **Margin/leverage/risk** — stress IM/MM, 5×/8× policy caps, quote/apply parity, account health,
-   margin calls, close-only, liquidation IOC/auction/backstop and the insurance pool. Gate: stress
-   tables, leverage caps, health 1.25/1.00, liquidation waterfall, expiry pin/shortfall, decision
-   replay and zero-sum.
-8. **BFF/terminal/control plane** — chain UI, option ticket, positions/exercise, CRDs, rollouts,
-   backups, alerts; Binance-compatible `/eapi/v1` REST and `/market`/`/public`/`/private` WS plus
-   native `/options/v1` chain/margin extensions. Gate: end-to-end demo, SDK smoke, operator
-   listing/expiry, backup/restore drill.
+5. **Pricing/mark/chain (implemented, 2026-12-09)** — `options-pricer`: Black-Scholes/IV/Greeks,
+   stress checkpoint, surface, bounded `/v1/chain`, NATS mark view. Gate: IV round-trip,
+   mark/Greek consistency, chain paging/allocation cap and the stale-risk short block are covered
+   by pricing/risk unit tests and `tests/pricer.rs`.
+6. **Expiry/cash settlement (implemented, 2026-12-09)** — `options-expiry`: cutoff/close-only,
+   halt/cancel, source-quorum settlement price, settlement record, auto-exercise, cash postings and
+   optional delisting. Gate: ITM/OTM, exact payoff, zero-sum, restart at every phase and no double
+   settlement are covered by `tests/workers.rs` and the ledger settlement tests.
+7. **Margin/leverage/risk (implemented, 2026-12-09)** — stress IM/MM, 5×/8× policy caps,
+   quote/apply parity, mark-to-market account health, close-only at 1.25, forced close at 1.00 and
+   the insurance/shortfall waterfall. `options-risk` proposes deterministic
+   `LiquidateOptionPosition` decisions. Gate: stress tables, leverage caps, health 1.25/1.00,
+   liquidation waterfall, expiry pin/shortfall, decision replay and zero-sum are covered by
+   `tests/workers.rs`, `options_e2e` and the ledger unit tests.
+8. **BFF/terminal/control plane** — the options BFF, native `/options/v1`, the Binance-compatible
+   `/eapi/v1` **REST** surface and the chain-first terminal (#52a–#52c) are implemented
+   (2026-12-09); the signed REST smoke suite, rejected-amend hold conservation, the 500-strike
+   long-task check and the live QQQ/USD walkthrough pass. Remaining: the strategy builder/IV
+   surface, the private `/private/stream` user-data WS and the public `/market`/`/public`
+   stream aliases. Gate: end-to-end demo, SDK smoke, operator listing/expiry,
+   backup/restore drill.
 9. **Later** — portfolio-margin aggregator, RFQ/block, combos/auctions, American/physical if needed.
 
 ---

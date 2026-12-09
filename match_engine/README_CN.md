@@ -12,8 +12,9 @@
 
 两套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
 
-**期权（Options）是下一个重点建设方向。** 引擎将增加 contract-family 层（一个 Raft group 承载多个
-合约订单簿）和期权校验；推荐形态和复用映射见 [期权调研](../docs/options/OPTIONS_SYSTEM_SURVEY.md)。
+**期权（Options）是当前最高优先级的产品建设方向。** V1 保持每个合约一个不变的 engine 进程/Raft
+group，由 contract-family supervisor 管理，引擎本身不需要期权字段或多合约订单簿；推荐形态和复用映射见
+[期权设计](../docs/options/OPTIONS_SYSTEM_DESIGN.md) 与 [期权调研](../docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 ## 🏗️ 架构
 

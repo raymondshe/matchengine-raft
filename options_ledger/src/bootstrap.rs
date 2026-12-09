@@ -22,6 +22,7 @@ use crate::types::ExerciseStyle;
 use crate::types::OptionContractSpec;
 use crate::types::OptionErrorCode;
 use crate::types::OptionRight;
+use crate::types::OptionRiskPolicy;
 use crate::types::SettlementStyle;
 use crate::types::asset_id;
 use matchengine_raft::order_book::Fixed;
@@ -236,6 +237,154 @@ pub async fn apply(raft: OptionRaft, node_id: u64, specs: Vec<OptionContractSpec
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Control-plane risk policy document. The control plane writes asset codes and
+/// decimal strings; the ledger converts them to the numeric `OptionRiskPolicy`
+/// shape after startup.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapRiskPolicy {
+    pub underlying: String,
+    #[serde(default = "default_option_standard_leverage")]
+    pub max_leverage_standard: u32,
+    #[serde(default = "default_option_mm_leverage")]
+    pub max_leverage_market_maker: u32,
+    #[serde(default = "default_option_im_floor")]
+    pub im_floor_rate: String,
+    #[serde(default = "default_option_mm_floor")]
+    pub mm_floor_rate: String,
+    #[serde(default = "default_one")]
+    pub im_buffer: String,
+    #[serde(default = "default_one")]
+    pub mm_buffer: String,
+    #[serde(default = "default_zero")]
+    pub max_short_notional_per_account: String,
+    #[serde(default = "default_zero")]
+    pub max_short_contracts_per_contract: String,
+    #[serde(default = "default_zero")]
+    pub max_open_interest_per_contract: String,
+    #[serde(default = "default_option_close_only_health")]
+    pub close_only_health: String,
+    #[serde(default = "default_option_liquidation_health")]
+    pub liquidation_health: String,
+    #[serde(default = "default_zero")]
+    pub liquidation_penalty: String,
+    #[serde(default = "default_option_risk_age_ms")]
+    pub max_risk_age_ms: u64,
+}
+
+impl BootstrapRiskPolicy {
+    pub fn policy(&self) -> Result<OptionRiskPolicy> {
+        if self.underlying.trim().is_empty() {
+            anyhow::bail!("underlying is required");
+        }
+        let policy = OptionRiskPolicy {
+            underlying_id: asset_id(&self.underlying),
+            max_leverage_standard: self.max_leverage_standard,
+            max_leverage_market_maker: self.max_leverage_market_maker,
+            im_floor_rate: parse_fixed("imFloorRate", &self.im_floor_rate)?,
+            mm_floor_rate: parse_fixed("mmFloorRate", &self.mm_floor_rate)?,
+            im_buffer: parse_fixed("imBuffer", &self.im_buffer)?,
+            mm_buffer: parse_fixed("mmBuffer", &self.mm_buffer)?,
+            max_short_notional_per_account: parse_fixed(
+                "maxShortNotionalPerAccount",
+                &self.max_short_notional_per_account,
+            )?,
+            max_short_contracts_per_contract: parse_fixed(
+                "maxShortContractsPerContract",
+                &self.max_short_contracts_per_contract,
+            )?,
+            max_open_interest_per_contract: parse_fixed(
+                "maxOpenInterestPerContract",
+                &self.max_open_interest_per_contract,
+            )?,
+            close_only_health: parse_fixed("closeOnlyHealth", &self.close_only_health)?,
+            liquidation_health: parse_fixed("liquidationHealth", &self.liquidation_health)?,
+            liquidation_penalty: parse_fixed("liquidationPenalty", &self.liquidation_penalty)?,
+            max_risk_age_ms: self.max_risk_age_ms,
+        };
+        policy
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid risk policy: {}", error.as_str()))?;
+        Ok(policy)
+    }
+}
+
+pub fn load_risk_policy(path: &Path) -> Result<OptionRiskPolicy> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("read bootstrap risk policy {}", path.display()))?;
+    let policy: BootstrapRiskPolicy = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse bootstrap risk policy {}", path.display()))?;
+    policy.policy()
+}
+
+/// Configure the declared risk policy on the current leader. A leadership
+/// change loops until this node leads again; a rejection is retried.
+pub async fn apply_risk_policy(raft: OptionRaft, node_id: u64, policy: OptionRiskPolicy) {
+    loop {
+        if raft.metrics().borrow_watched().current_leader == Some(node_id) {
+            match raft
+                .client_write(OptionCommand::SetRiskPolicy {
+                    policy: policy.clone(),
+                })
+                .await
+            {
+                Ok(response) => match response.data.outcome {
+                    OptionOutcome::RiskPolicy { underlying, epoch } => {
+                        info!(
+                            underlying,
+                            epoch, "option risk policy configured from bootstrap"
+                        );
+                        return;
+                    }
+                    OptionOutcome::Rejected { code } => {
+                        warn!(
+                            code = code.as_str(),
+                            "option risk policy bootstrap rejected; retrying"
+                        );
+                    }
+                    outcome => {
+                        warn!(
+                            ?outcome,
+                            "unexpected option risk policy bootstrap response; retrying"
+                        );
+                    }
+                },
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))
+                | Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_))) => {}
+                Err(error) => {
+                    warn!(%error, "option risk policy bootstrap write failed; retrying");
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn default_option_standard_leverage() -> u32 {
+    5
+}
+fn default_option_mm_leverage() -> u32 {
+    8
+}
+fn default_option_im_floor() -> String {
+    "0.05".to_string()
+}
+fn default_option_mm_floor() -> String {
+    "0.03".to_string()
+}
+fn default_option_close_only_health() -> String {
+    "1.25".to_string()
+}
+fn default_option_liquidation_health() -> String {
+    "1.00".to_string()
+}
+fn default_option_risk_age_ms() -> u64 {
+    5_000
+}
+fn default_one() -> String {
+    "1".to_string()
 }
 
 fn default_contract_multiplier() -> String {

@@ -2,7 +2,7 @@
 
 **Shared foundation for the [Perpetual](../README.md#perpetual-service) and
 [Spot](../README.md#spot-service) services.** The engine is the Raft-replicated, deterministic
-matching core both services run: it owns the replicated order book, WAL/snapshots, gRPC Raft
+matching core all three services run: it owns the replicated order book, WAL/snapshots, gRPC Raft
 transport, event log and market-data feed. It is deliberately balance-agnostic: the
 [spot ledger](../ledger/README.md) and [perp ledger](../perp_ledger/README.md) own balances, holds or
 margin, and settlement.
@@ -12,12 +12,14 @@ margin, and settlement.
 | ♾️ **Perpetual** | Executes perp limit/market/reduce-only orders; fills feed the perp ingestor and the position/margin core |
 | 💱 **Spot** | Executes spot orders; fills feed the spot ingestor and hold/fee settlement |
 
-See the [root README](../README.md) for the two-service overview, demos, Kubernetes control plane,
+See the [root README](../README.md) for the multi-service overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
-**Options are the next build priority.** The engine will need a contract-family layer (many contract
-books in one Raft group) and option-specific validation; the
-[options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) covers the recommended shape and reuse map.
+**Options V1 is implemented.** It keeps one unchanged engine process/Raft group per contract,
+managed by a contract-family supervisor, so the engine itself has no option fields or multi-book
+state; the [options design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
+[survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
+[live-contract billboard](../docs/CONTRACT_BILLBOARD.md) cover the shape and reuse map.
 
 ## 🏗️ Architecture
 

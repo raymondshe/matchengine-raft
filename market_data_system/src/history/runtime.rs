@@ -39,6 +39,7 @@ use super::SEC_MS;
 use super::SEC_US;
 use super::builder::Builder;
 use super::lease::LeaseConfig;
+use super::lease::LeaseHandle;
 use super::lease::LeaseManager;
 use super::query;
 use super::rest;
@@ -77,13 +78,32 @@ type PendingRows = BTreeMap<u64, BarRow>;
 
 pub struct HistoryRuntime {
     pub tx: mpsc::Sender<HistoryEvent>,
+    /// Control channel for symbols discovered after startup.
+    pub control: mpsc::Sender<HistoryControl>,
     pub store: Arc<HistoryStore>,
     pub status: HistoryStatus,
+    /// Lease control handle for dynamic symbols; `None` without Leases.
+    pub lease_handle: Option<LeaseHandle>,
     handle: JoinHandle<()>,
     spool: JoinHandle<()>,
     lease: Option<LeaseManager>,
     rest: Option<JoinHandle<()>>,
     rest_stop: Option<watch::Sender<bool>>,
+}
+
+/// Runtime add/remove for symbols discovered after the history writer started.
+pub enum HistoryControl {
+    AddSymbol {
+        spec: SymbolSpec,
+        shared: Arc<Mutex<SharedState>>,
+        /// Lease ownership flag for the new symbol (`true` without Leases).
+        owns: Arc<AtomicBool>,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    RemoveSymbol {
+        symbol: String,
+        reply: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -119,6 +139,14 @@ impl HistoryStatus {
 
     fn update(&self, symbol: &str, status: HistorySymbolStatus) {
         self.seed(symbol, status);
+    }
+
+    /// Drops a retired symbol's live progress; durable rows remain queryable.
+    fn remove(&self, symbol: &str) {
+        self.inner
+            .lock()
+            .expect("history status lock")
+            .remove(symbol);
     }
 
     /// Adjust the live blocked-window count between checkpoints. The next
@@ -214,6 +242,8 @@ pub async fn start(
         }
         _ => None,
     };
+    let lease_handle = lease.as_ref().map(LeaseManager::handle);
+    let (control_tx, control_rx) = mpsc::channel::<HistoryControl>(64);
     let owns: HashMap<String, Arc<AtomicBool>> = symbols
         .iter()
         .map(|spec| {
@@ -233,7 +263,7 @@ pub async fn start(
         ..WriterState::default()
     };
     let merge_locks = super::MergeLocks::default();
-    let specs: HashMap<String, SymbolSpec> = symbols
+    let mut specs: HashMap<String, SymbolSpec> = symbols
         .iter()
         .map(|spec| (spec.symbol.clone(), spec.clone()))
         .collect();
@@ -424,13 +454,17 @@ pub async fn start(
 
     let task_store = store.clone();
     let task_epoch = epoch.clone();
-    let task_owns = owns.clone();
+    let mut task_owns = owns.clone();
     let task_stats = stats.clone();
     let task_status = history_status.clone();
     let task_merge_locks = merge_locks.clone();
+    let mut task_shared = shared;
+    let task_config = config.clone();
+    let task_registry = registry;
     let writer_fence = writer.fence;
     let batch_rows = config.batch_rows;
     let task_health_writer = task_health.clone();
+    let mut control_rx = control_rx;
     let handle = tokio::spawn(async move {
         let _guard = task_health_writer.guard("history-writer");
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -441,6 +475,51 @@ pub async fn start(
             tokio::select! {
                 _ = stop.changed(), if !stopping => {
                     stopping = *stop.borrow_and_update();
+                }
+                control = control_rx.recv() => {
+                    match control {
+                        Some(HistoryControl::AddSymbol {
+                            spec,
+                            shared,
+                            owns,
+                            reply,
+                        }) => {
+                            let result = add_symbol_state(
+                                &mut writer,
+                                &task_store,
+                                &mut specs,
+                                &mut task_owns,
+                                &mut task_shared,
+                                &task_status,
+                                &task_config,
+                                spec,
+                                shared,
+                                owns,
+                            )
+                            .await;
+                            let _ = reply.send(result);
+                        }
+                        Some(HistoryControl::RemoveSymbol { symbol, reply }) => {
+                            remove_symbol_state(
+                                &mut writer,
+                                &task_store,
+                                &mut specs,
+                                &mut task_owns,
+                                &mut task_shared,
+                                &task_status,
+                                &task_merge_locks,
+                                &task_stats,
+                                &task_registry,
+                                seal_lag_us,
+                                &task_epoch,
+                                batch_rows,
+                                &symbol,
+                            )
+                            .await;
+                            let _ = reply.send(());
+                        }
+                        None => {}
+                    }
                 }
                 event = rx.recv() => {
                     let Some(event) = event else { break };
@@ -521,8 +600,8 @@ pub async fn start(
                                 &mut writer,
                                 &task_merge_locks,
                                 &task_owns,
-                                &shared,
-                                &registry,
+                                &task_shared,
+                                &task_registry,
                                 &task_stats,
                                 &specs,
                                 batch_rows,
@@ -601,8 +680,8 @@ pub async fn start(
                                 &mut writer,
                                 &task_merge_locks,
                                 &task_owns,
-                                &shared,
-                                &registry,
+                                &task_shared,
+                                &task_registry,
                                 &task_stats,
                                 &specs,
                                 batch_rows,
@@ -652,8 +731,8 @@ pub async fn start(
                     &mut writer,
                     &task_merge_locks,
                     &task_owns,
-                    &shared,
-                    &registry,
+                    &task_shared,
+                    &task_registry,
                     &task_stats,
                     &specs,
                     batch_rows,
@@ -708,8 +787,10 @@ pub async fn start(
 
     Ok(HistoryRuntime {
         tx,
+        control: control_tx,
         store,
         status: history_status,
+        lease_handle,
         handle,
         spool: spool_task,
         lease,
@@ -727,6 +808,237 @@ struct PersistedHistory {
     latest_bars: HashMap<PendingKey, BarRow>,
     /// Watermark actually published in `bar_state`.
     watermarks: HashMap<String, u64>,
+}
+
+/// Seeds the writer state for a symbol discovered after startup.
+///
+/// New contracts have no durable rows and seed empty. A symbol that already has
+/// durable history (for example after a market-data restart rediscovers a live
+/// CR) keeps its durable cursor and records an open gap for the window between
+/// the last sealed bar and discovery, so finality is never claimed over data
+/// this process never consumed.
+#[allow(clippy::too_many_arguments)]
+async fn add_symbol_state(
+    writer: &mut WriterState,
+    store: &HistoryStore,
+    specs: &mut HashMap<String, SymbolSpec>,
+    owns: &mut HashMap<String, Arc<AtomicBool>>,
+    shared: &mut HashMap<String, Arc<Mutex<SharedState>>>,
+    status: &HistoryStatus,
+    config: &HistoryConfig,
+    spec: SymbolSpec,
+    symbol_shared: Arc<Mutex<SharedState>>,
+    lease: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let symbol = spec.symbol.clone();
+    if specs.contains_key(&symbol) {
+        return Ok(());
+    }
+    store
+        .ensure_schema(config, std::slice::from_ref(&spec))
+        .await?;
+    let state = state::read_state(store, &symbol).await?;
+    writer.repair_floor_seq.insert(
+        symbol.clone(),
+        state.as_ref().map_or(0, |value| value.repair_floor_seq),
+    );
+    let open_gaps: BTreeSet<GapKey> = state::load_gaps(store, &symbol)
+        .await?
+        .into_iter()
+        .filter(|gap| gap.open)
+        .map(|gap| (gap.interval_ms, gap.start_us, gap.end_us))
+        .collect();
+    let mut has_open_gap = !open_gaps.is_empty();
+    if has_open_gap {
+        writer.durable_gap_symbols.insert(symbol.clone());
+        writer.open_gaps.insert(symbol.clone(), open_gaps);
+    }
+    let cursor = state
+        .as_ref()
+        .map_or((0, 0), |value| (value.last_log, value.last_ord));
+    writer.revisions.insert(
+        symbol.clone(),
+        state.as_ref().map_or(0, |value| value.revision),
+    );
+    let state_first_ts = state.as_ref().map_or(0, |value| value.first_ts_us);
+    let earliest_ts = store.earliest_ts(MIN_MS, &symbol).await?;
+    let first_ts = reconcile_first_ts(state_first_ts, earliest_ts);
+    writer.first_ts.insert(symbol.clone(), first_ts);
+    let sealed_through_us = state.as_ref().map_or(0, |value| value.sealed_through_us);
+    writer
+        .persisted
+        .watermarks
+        .insert(symbol.clone(), sealed_through_us);
+    let mut builder = Builder::new(
+        symbol.clone(),
+        u64::from(spec.symbol_id),
+        config.seal_lag_ms,
+    );
+    builder.restore_watermark_us(sealed_through_us);
+    writer.builders.insert(symbol.clone(), builder);
+    for interval_ms in INTERVALS {
+        let key = (symbol.clone(), interval_ms);
+        let latest = store.latest_bar(interval_ms, &symbol).await?;
+        let interval_cursor = latest
+            .as_ref()
+            .and_then(row_cursor)
+            .map_or((0, 0), |latest_cursor| cursor.min(latest_cursor));
+        writer.persisted.cursors.insert(key, interval_cursor);
+        if let Some(row) = latest {
+            writer
+                .persisted
+                .latest_bars
+                .insert((symbol.clone(), interval_ms), row);
+        }
+    }
+    let replay_cursor = INTERVALS
+        .iter()
+        .filter_map(|interval| {
+            writer
+                .persisted
+                .cursors
+                .get(&(symbol.clone(), *interval))
+                .copied()
+        })
+        .min()
+        .unwrap_or((0, 0));
+    writer.cursors.insert(symbol.clone(), replay_cursor);
+    if cursor == (0, 0) || replay_cursor < cursor {
+        writer.gap_repair_pending.insert(symbol.clone());
+    }
+    if replay_cursor < cursor {
+        writer.recovery_targets.insert(symbol.clone(), cursor);
+    }
+    // Durable history exists but this process started after it: the trades
+    // between the last sealed window and discovery were never consumed here.
+    if sealed_through_us > 0 {
+        let end = now_us();
+        if sealed_through_us < end {
+            if let Err(error) = state::append_gap(
+                store,
+                &symbol,
+                sealed_through_us,
+                end,
+                true,
+                None,
+                state::GAP_REASON_FEED,
+                "symbol discovered after history started",
+            )
+            .await
+            {
+                tracing::warn!(%error, %symbol, "dynamic discovery gap record failed");
+            }
+            writer.open_gaps.entry(symbol.clone()).or_default().insert((
+                None,
+                sealed_through_us,
+                end,
+            ));
+            writer.durable_gap_symbols.insert(symbol.clone());
+            has_open_gap = true;
+        }
+    }
+    let owned = lease.load(Ordering::Acquire);
+    status.seed(
+        &symbol,
+        HistorySymbolStatus {
+            observed_watermark_us: sealed_through_us,
+            durable_sealed_through_us: sealed_through_us,
+            observed_cursor: replay_cursor,
+            durable_cursor: replay_cursor,
+            recovery_target_cursor: (replay_cursor < cursor).then_some(cursor),
+            pending_rows: 0,
+            blocked_windows: 0,
+            input_incomplete: has_open_gap,
+            lagging: replay_cursor < cursor || has_open_gap || !owned,
+            authoritative_finality: owned
+                && replay_cursor >= cursor
+                && !has_open_gap
+                && sealed_through_us > 0,
+        },
+    );
+    specs.insert(symbol.clone(), spec);
+    owns.insert(symbol.clone(), lease);
+    shared.insert(symbol, symbol_shared);
+    Ok(())
+}
+
+/// Flushes and drops one symbol's writer state on retirement.
+#[allow(clippy::too_many_arguments)]
+async fn remove_symbol_state(
+    writer: &mut WriterState,
+    store: &HistoryStore,
+    specs: &mut HashMap<String, SymbolSpec>,
+    owns: &mut HashMap<String, Arc<AtomicBool>>,
+    shared: &mut HashMap<String, Arc<Mutex<SharedState>>>,
+    status: &HistoryStatus,
+    merge_locks: &super::MergeLocks,
+    stats: &Arc<Stats>,
+    registry: &Arc<Mutex<Registry>>,
+    seal_lag_us: u64,
+    epoch: &str,
+    batch_rows: usize,
+    symbol: &str,
+) {
+    let keys: Vec<PendingKey> = writer
+        .pending
+        .keys()
+        .filter(|key| key.0 == symbol)
+        .cloned()
+        .collect();
+    for key in keys {
+        if owns
+            .get(symbol)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            flush_one(
+                store,
+                &key,
+                writer,
+                merge_locks,
+                owns,
+                shared,
+                registry,
+                stats,
+                specs,
+                batch_rows,
+            )
+            .await;
+        }
+    }
+    // Persist the final durable cursor while the builder still exists.
+    writer
+        .checkpoint(store, owns, stats, seal_lag_us, epoch, status)
+        .await;
+    writer.builders.remove(symbol);
+    writer.cursors.remove(symbol);
+    writer.revisions.remove(symbol);
+    writer.first_ts.remove(symbol);
+    writer.repair_floor_seq.remove(symbol);
+    writer.repair_floor_at_us.remove(symbol);
+    writer.recovery_targets.remove(symbol);
+    writer.gap_probe_at.remove(symbol);
+    writer.lagging_notified.remove(symbol);
+    writer.pending.retain(|key, _| key.0 != symbol);
+    writer.failed_flushes.retain(|key| key.0 != symbol);
+    writer.blocked_windows.retain(|key, _| key.0 != symbol);
+    writer.recovery_windows.retain(|key, _| key.0 != symbol);
+    writer.open_gaps.remove(symbol);
+    writer.durable_gap_symbols.remove(symbol);
+    writer.gap_repair_pending.remove(symbol);
+    writer.incomplete_symbols.remove(symbol);
+    writer.incomplete_at.remove(symbol);
+    writer.loss_gap_at.remove(symbol);
+    writer.observed_dropped_events.remove(symbol);
+    writer.persisted.watermarks.remove(symbol);
+    writer.persisted.cursors.retain(|key, _| key.0 != symbol);
+    writer
+        .persisted
+        .latest_bars
+        .retain(|key, _| key.0 != symbol);
+    status.remove(symbol);
+    specs.remove(symbol);
+    owns.remove(symbol);
+    shared.remove(symbol);
 }
 
 #[derive(Default)]

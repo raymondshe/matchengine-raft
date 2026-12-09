@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AssetsPanel } from "./components/AssetsPanel";
 import { Chart } from "./components/Chart";
 import { ContractStats } from "./components/ContractStats";
@@ -10,6 +10,7 @@ import { StarGate, hasStarred, rememberStarred } from "./components/StarGate";
 import { Ticket } from "./components/Ticket";
 import { Trades } from "./components/Trades";
 import { WalletPage } from "./components/WalletPage";
+import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
 
@@ -17,13 +18,35 @@ import { useMarketFeed } from "./hooks/useMarketFeed";
 //   left column   order book over the trade tape
 //   center column candlestick chart over the order tabs
 //   right column  buy/sell ticket
+function initialView(): TerminalView {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("view") === "options" || window.location.pathname === "/options") {
+    return "options";
+  }
+  return params.get("view") === "wallet" ? "wallet" : "trade";
+}
+
 export function App() {
   const feed = useMarketFeed();
   const [userId, setUserId] = useState(1);
   const desk = useDesk(feed.symbol, userId);
   const [pendingPrice, setPendingPrice] = useState<string | null>(null);
-  const [view, setView] = useState<TerminalView>("trade");
+  const [view, setView] = useState<TerminalView>(initialView);
   const [starred, setStarred] = useState(hasStarred);
+  // `useDesk` receives a fresh backends object from the state poll every
+  // second. Key the target list by content so the options hooks (which reset
+  // on a target-list identity change) do not tear down their intervals.
+  const targetsKey = JSON.stringify(desk.backends?.targets ?? []);
+  const targets = useMemo(() => desk.backends?.targets ?? [], [targetsKey]);
+
+  // Keep the page URL-addressable for deep links. The options page owns the
+  // underlying/expiry/contract parameters; this effect only owns `view`.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (view === "options") url.searchParams.set("view", "options");
+    else url.searchParams.delete("view");
+    window.history.replaceState(null, "", url);
+  }, [view]);
 
   const onPrice = useCallback((price: string) => setPendingPrice(price), []);
   const consumePrice = useCallback(() => setPendingPrice(null), []);
@@ -42,19 +65,19 @@ export function App() {
   return (
     <>
       <div className="terminal" aria-hidden={starred ? undefined : true}>
-        <Header
-          isPerp={desk.isPerp}
-          targets={desk.backends?.targets ?? []}
-          view={view}
-          onView={setView}
-        />
-        {desk.warning ? <div className="warning-banner">{desk.warning}</div> : null}
+        <Header isPerp={desk.isPerp} targets={targets} view={view} onView={setView} />
+        {view !== "options" && desk.warning ? (
+          <div className="warning-banner">{desk.warning}</div>
+        ) : null}
         {view === "trade" && desk.isPerp ? (
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
         ) : null}
         {view === "wallet" ? (
-          <WalletPage
-            backends={desk.backends}
+          <WalletPage backends={desk.backends} userId={userId} onUserId={setUserId} />
+        ) : view === "options" ? (
+          <OptionsPage
+            targets={targets}
+            ready={desk.backends !== null}
             userId={userId}
             onUserId={setUserId}
           />
@@ -92,9 +115,11 @@ export function App() {
         <footer className="terminal-footer">
           <span>matchengine terminal · demo</span>
           <span>
-            {desk.state?.node
-              ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
-              : "connecting to the order desk…"}
+            {view === "options"
+              ? "options chain · ledger-only entry · pricer marks"
+              : desk.state?.node
+                ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
+                : "connecting to the order desk…"}
           </span>
         </footer>
       </div>

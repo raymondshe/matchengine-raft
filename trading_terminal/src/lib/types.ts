@@ -361,6 +361,15 @@ export interface DeskTarget {
   label?: string;
   http_addr: string;
   product?: string;
+  /** Present on options targets; contract id served by the engine. */
+  options_ledger?: boolean;
+  options_contract?: number | null;
+  options_target?: number | null;
+  options_pricer?: boolean;
+  options_underlying?: string;
+  /** Market-data symbol for the target (defaults to the target id). */
+  market_data?: boolean;
+  market_data_symbol?: string;
 }
 
 export interface DeskBackends {

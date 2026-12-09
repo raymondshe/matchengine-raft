@@ -186,14 +186,28 @@ Metrics include `perp_raft_has_leader`, `perp_raft_last_applied`, `perp_state_se
 startup/readiness/liveness probes: `/ready` is 503 without a known leader or applied state machine.
 All perp binaries drain on SIGTERM, so a voter roll does not wait out the 30 s grace period.
 
+### Options-ledger scrape
+
+The `OptionLedgerService` renderer adds the same scrape annotations to every option-ledger voter,
+using `statusPort = apiPort + 2` (7402 in the QQQ reference cell). The `match-options-ledger`
+Prometheus job discovers pods labelled `app.kubernetes.io/name=match-options-ledger` and scrapes
+the read-only status listener. Metrics include `options_raft_has_leader`,
+`options_raft_last_applied`, `options_state_seq`, `options_contracts`, `options_positions`,
+`options_pending_outbox`, `options_outbox_leases`, `options_bridge_pending`,
+`options_liquidations`, `options_contracts_trading`, `options_contracts_close_only`,
+`options_contracts_expired`, `options_contracts_settled`, `options_submit_*` and
+`options_await_pending_*`. `/ready` is 503 without a known leader or an applied state machine, and
+every options binary drains on SIGTERM.
+
 ### Alerts and dashboard
 
 `prometheus-rules` ConfigMap defines `BridgeScrapeFailed`, `MarketDataGap`,
 `MarketDataSymbolNotReady`, `OperatorLeaderless`, `OperatorReconcileFailures`,
 `OperatorSlowReconcile`, `EngineLeaderMissing`, `LedgerNoLeader`, `LedgerTargetCloseOnly`,
 `LedgerOutboxQuarantined`, `LedgerOutboxLag`, `LedgerHandoffProbeFailed`,
-`LedgerClearingImbalance`, `LedgerProbeStale`, `PerpLedgerNoLeader` and
-`PerpLedgerOutboxBacklog`.
+`LedgerClearingImbalance`, `LedgerProbeStale`, `PerpLedgerNoLeader`,
+`PerpLedgerOutboxBacklog`, `OptionsLedgerNoLeader`, `OptionsLedgerOutboxBacklog`,
+`OptionsLedgerBridgeBacklog`, `OptionsContractCloseOnly` and `OptionsContractUnsettled`.
 `LedgerTargetCloseOnly` aggregates across voters so a replicated close-only gate produces one alert,
 not one per replica. HPA health itself has no Prometheus rule here: it is checked directly with
 `kubectl get hpa` because `metrics-server` does not expose HPA status as Prometheus samples in this

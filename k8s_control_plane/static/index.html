@@ -240,6 +240,7 @@
     <button class="view" type="button" data-view="ordersystem" aria-selected="false" title="User-ID sharded order-entry services">order systems</button>
     <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated ledger cells and workers">ledger</button>
     <button class="view" type="button" data-view="perp" aria-selected="false" title="Raft-replicated perpetual ledger cells, bridge and workers">perpetual</button>
+    <button class="view" type="button" data-view="options" aria-selected="false" title="Options ledger cells, expiry and risk-close workers">options</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
   </nav>
   <div class="stats" id="stats"></div>
@@ -392,6 +393,7 @@
     <div class="tabs md-tabs" role="tablist" aria-label="Market-data tiers">
       <button class="md-tab active" type="button" data-md-tab="terminal" role="tab" aria-selected="true">terminal market data</button>
       <button class="md-tab" type="button" data-md-tab="fast" role="tab" aria-selected="false">fast market data</button>
+      <button class="md-tab" type="button" data-md-tab="live" role="tab" aria-selected="false">live symbols</button>
       <button class="md-tab" type="button" data-md-tab="plan" role="tab" aria-selected="false">preview plan</button>
     </div>
 
@@ -426,6 +428,26 @@
           </div>
         </div>
         <div id="fastMarketDataRows"></div>
+      </div>
+    </div>
+
+    <div id="marketDataLivePanel" class="md-panel" role="tabpanel" aria-label="Live market-data symbols">
+      <div class="card">
+        <div class="aside-head">
+          <div>
+            <h3>Live symbols</h3>
+            <p class="muted" style="margin:0">Read directly from the selected service's
+              <span class="mono">/discovery/status</span> and <span class="mono">/ready</span>.
+              This includes discovered contracts that are not yet in the CR status, quarantine
+              reasons and the static/discovered split.</p>
+          </div>
+          <label class="field">Service
+            <select id="mdLiveService"></select>
+          </label>
+          <button id="mdLiveRefresh" title="Reload live symbols">refresh</button>
+        </div>
+        <div class="grid" id="mdLiveCards" style="margin-bottom:14px"></div>
+        <div id="mdLiveRows"></div>
       </div>
     </div>
 
@@ -526,6 +548,30 @@
         </div>
       </div>
       <div id="perpRows"></div>
+    </div>
+  </section>
+</main>
+
+<main id="optionsView" class="workspace market-view" hidden>
+  <section class="content">
+    <div class="headline">
+      <h2>Options ledger services</h2>
+      <span class="sub">contract-family cells, expiry settlement and risk-close workers</span>
+      <button id="optionsRefresh" title="Reload the options-ledger list" style="margin-left:auto">refresh</button>
+    </div>
+    <div class="grid" id="optionsCards" style="margin-bottom:14px"></div>
+    <div class="card">
+      <div class="aside-head">
+        <div>
+          <h3>Option contracts</h3>
+          <p class="muted" style="margin:0">Each <span class="mono">OptionLedgerService</span> renders an
+            options-ledger StatefulSet, contract/risk bootstrap ConfigMaps, the
+            dispatcher/ingestor/bridge workers and one expiry/risk-close worker per contract.
+            Create or edit the cell through <span class="mono">/api/v1/option-ledger-services</span>;
+            the operator applies and rolls it.</p>
+        </div>
+      </div>
+      <div id="optionsRows"></div>
     </div>
   </section>
 </main>
@@ -800,6 +846,7 @@
         <label><input id="mdEditFastOnly" type="checkbox"> fast only</label>
         <label><input id="mdEditPaused" type="checkbox"> paused</label>
         <label><input id="mdEditHistory" type="checkbox"> historical bars</label>
+        <label><input id="mdEditDiscovery" type="checkbox"> Kubernetes discovery</label>
       </div>
       <details class="advanced"><summary>Advanced JSON (merged over the form fields)</summary>
         <textarea id="mdEditJson" rows="6" spellcheck="false" placeholder='{"transport":{"mode":"nats",...}}'></textarea>
@@ -957,6 +1004,8 @@ let ledgerItems = [];
 let ledgerLoading = false;
 let perpItems = [];
 let perpLoading = false;
+let optionItems = [];
+let optionLoading = false;
 let tradingTerminalItems = [];
 let tradingTerminalLoading = false;
 
@@ -965,7 +1014,7 @@ function isMarketDataView(view) {
 }
 
 function setMarketDataTab(tab, updateHash = true) {
-  marketDataTab = tab === "fast" || tab === "plan" ? tab : "terminal";
+  marketDataTab = tab === "fast" || tab === "plan" || tab === "live" ? tab : "terminal";
   document.querySelectorAll(".md-tab").forEach((button) => {
     const active = button.dataset.mdTab === marketDataTab;
     button.classList.toggle("active", active);
@@ -973,8 +1022,13 @@ function setMarketDataTab(tab, updateHash = true) {
   });
   $("marketDataTerminalPanel").classList.toggle("active", marketDataTab === "terminal");
   $("marketDataFastPanel").classList.toggle("active", marketDataTab === "fast");
+  $("marketDataLivePanel").classList.toggle("active", marketDataTab === "live");
   $("marketDataPlanPanel").classList.toggle("active", marketDataTab === "plan");
   if (marketDataTab === "plan") refreshMarketDataPlanServices();
+  if (marketDataTab === "live") {
+    refreshLiveServices();
+    loadMarketDataLive();
+  }
   if (updateHash && currentView === "marketdata") {
     history.replaceState(null, "", "#marketdata-" + marketDataTab);
   }
@@ -982,6 +1036,7 @@ function setMarketDataTab(tab, updateHash = true) {
 
 function marketDataTabFromView(view) {
   if (view === "marketdata-fast") return "fast";
+  if (view === "marketdata-live") return "live";
   if (view === "marketdata-plan") return "plan";
   return "terminal";
 }
@@ -1000,7 +1055,7 @@ function fastMarketDataItems() {
 
 function setView(view) {
   const marketView = isMarketDataView(view) || view === "marketdata-terminal" || view === "marketdata-fast"
-    || view === "marketdata-plan";
+    || view === "marketdata-live" || view === "marketdata-plan";
   if (marketView) {
     if (view !== "marketdata") setMarketDataTab(marketDataTabFromView(view), false);
     currentView = "marketdata";
@@ -1025,6 +1080,7 @@ function setView(view) {
   $("orderSystemView").hidden = currentView !== "ordersystem";
   $("ledgerView").hidden = currentView !== "ledger";
   $("perpView").hidden = currentView !== "perp";
+  $("optionsView").hidden = currentView !== "options";
   $("tradingTerminalView").hidden = currentView !== "tradingterminal";
   if (currentView === "marketdata") {
     setMarketDataTab(marketDataTab, false);
@@ -1054,6 +1110,8 @@ async function loadMarketData() {
     const result = await api("/api/v1/market-data-services");
     marketDataItems = result.items || [];
     renderMarketData();
+    refreshLiveServices();
+    if (marketDataTab === "live") loadMarketDataLive();
   } catch (error) {
     const issue = `<div class="issue warning">cannot load market-data services: ${esc(error.message)}</div>`;
     $("terminalMarketDataRows").innerHTML = issue;
@@ -1061,6 +1119,92 @@ async function loadMarketData() {
   } finally {
     marketDataLoading = false;
   }
+}
+
+let marketDataLive = null;
+let marketDataLiveLoading = false;
+
+function refreshLiveServices() {
+  const select = $("mdLiveService");
+  const current = select.value;
+  const names = marketDataItems.map((service) => service.name);
+  select.innerHTML = names
+    .map((name) => `<option value="${esc(name)}">${esc(name)}</option>`)
+    .join("");
+  if (current && names.includes(current)) select.value = current;
+  else if (names.length) select.value = names[0];
+}
+
+async function loadMarketDataLive() {
+  const name = $("mdLiveService").value;
+  if (!name || marketDataLiveLoading) return;
+  marketDataLiveLoading = true;
+  try {
+    marketDataLive = await api(`/api/v1/market-data-services/${encodeURIComponent(name)}/symbols`);
+    renderMarketDataLive();
+  } catch (error) {
+    $("mdLiveRows").innerHTML =
+      `<div class="issue warning">cannot load live symbols: ${esc(error.message)}</div>`;
+  } finally {
+    marketDataLiveLoading = false;
+  }
+}
+
+function renderMarketDataLive() {
+  const result = marketDataLive;
+  if (!result) return;
+  const symbols = result.symbols || [];
+  const ready = symbols.filter((symbol) => symbol.ready).length;
+  const discovered = symbols.filter((symbol) => symbol.discovered).length;
+  const historyReady = symbols.filter((symbol) => symbol.history_ready === true).length;
+  $("mdLiveCards").innerHTML = [
+    ["reachable", result.reachable ? "yes" : "no", result.error || result.namespace],
+    ["live symbols", symbols.length, `${discovered} discovered`],
+    ["feed-ready", `${ready}/${symbols.length}`, "reset snapshot/BBO"],
+    ["history-ready", historyReady, "TDengine writer"],
+  ].map(([label, value, note]) =>
+    `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
+  ).join("");
+  if (!result.reachable) {
+    $("mdLiveRows").innerHTML =
+      `<div class="issue warning">${esc(result.error || "market-data service unreachable")}</div>`;
+    return;
+  }
+  if (!symbols.length) {
+    $("mdLiveRows").innerHTML =
+      '<div class="muted" style="padding:18px 0">no symbols registered on this service yet</div>';
+    return;
+  }
+  const rows = symbols.map((symbol) => {
+    const readyBadge = symbol.ready
+      ? '<span class="badge ok">ready</span>'
+      : '<span class="badge err">waiting</span>';
+    const discoveredBadge = symbol.discovered
+      ? '<span class="badge ok">discovered</span>'
+      : '<span class="badge">static</span>';
+    const history = symbol.history_ready === true
+      ? '<span class="badge ok">history</span>'
+      : symbol.history_ready === false
+        ? '<span class="badge err">no history</span>'
+        : '<span class="badge">n/a</span>';
+    const age = Number.isFinite(Number(symbol.age_ms))
+      ? `${Math.round(Number(symbol.age_ms) / 1000)}s`
+      : "—";
+    const feed = symbol.feed
+      ? `${esc(symbol.feed.transport || "")} ${esc(symbol.feed.subject_prefix || symbol.feed.channel || "")} @${esc(symbol.feed.stream_base ?? "—")}`
+      : "—";
+    return `<tr>
+      <td><div class="service-name mono">${esc(symbol.symbol)}</div>${discoveredBadge}
+        <div class="muted mono">${esc(symbol.registration_id || "")}</div></td>
+      <td>${readyBadge} ${history}<div class="muted">${esc(symbol.state || "")}${symbol.depth_stale ? " · stale" : ""}${symbol.snapshot_seen === false ? " · no snapshot" : ""}</div></td>
+      <td class="mono">${feed}</td>
+      <td class="mono">${esc(symbol.family || "—")}<div class="muted">${esc(symbol.product || "")} · id ${esc(symbol.symbol_id ?? "—")}</div></td>
+      <td class="mono">${age}<div class="muted">last ${esc(symbol.last_ts_ms ?? "—")}</div></td>
+      <td class="mono">${esc(symbol.subscribers ?? "—")}<div class="muted">${symbol.heartbeat_fresh === false ? "heartbeat stale" : ""}</div></td>
+    </tr>`;
+  }).join("");
+  $("mdLiveRows").innerHTML =
+    `<div class="table-scroll"><table class="market-table"><thead><tr><th>Symbol</th><th>Readiness</th><th>Feed</th><th>Family</th><th>Frame age</th><th>Subscribers</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function marketDataPhase(service) {
@@ -1360,6 +1504,11 @@ function marketDataSpecFromForm() {
       readOnly: $("mdEditFastOnly").checked,
     };
   }
+  const existing = marketDataEditName ? marketDataServiceByName(marketDataEditName) : null;
+  spec.discovery = {
+    ...(existing?.spec?.discovery || {}),
+    k8s: $("mdEditDiscovery").checked,
+  };
   const advanced = $("mdEditJson").value.trim();
   if (!advanced) return spec;
   let override;
@@ -1397,6 +1546,7 @@ function openMarketDataEdit(name) {
     $("mdEditFastOnly").checked = Boolean(spec.websocket?.fastOnly);
     $("mdEditPaused").checked = Boolean(spec.paused);
     $("mdEditHistory").checked = Boolean(spec.history);
+    $("mdEditDiscovery").checked = Boolean(spec.discovery?.k8s);
   } else {
     const sample = marketDataItems[0]?.spec || {};
     $("mdEditName").value = "";
@@ -1621,7 +1771,8 @@ function renderLedgerServices() {
       <td>${targetRows || "—"}</td>
       <td>${leader}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
-        <div class="muted">${esc(status.message || "")}</div></td>
+        <div class="muted">${esc(status.message || "")}</div>
+        <div class="muted mono">discovery ${status.discoveryReady ? "ready" : "pending"} · ${esc(status.registeredContracts ?? 0)}/${esc((spec.contracts || []).length)} registered</div></td>
     </tr>`;
   }).join("");
   $("ledgerRows").innerHTML = rows
@@ -1742,6 +1893,142 @@ async function upgradePerpLedgerService(name) {
     });
     toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
     loadPerpLedgerServices();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function loadOptionLedgerServices() {
+  if (optionLoading) return;
+  optionLoading = true;
+  try {
+    const result = await api("/api/v1/option-ledger-services");
+    optionItems = result.items || [];
+    renderOptionLedgerServices();
+  } catch (error) {
+    $("optionsRows").innerHTML = `<div class="issue warning">cannot load option ledger services: ${esc(error.message)}</div>`;
+  } finally {
+    optionLoading = false;
+  }
+}
+
+function renderOptionLedgerServices() {
+  const ready = optionItems.filter((service) => (service.status?.phase || "") === "Ready").length;
+  const voters = optionItems.reduce((count, service) => count + Number(service.status?.readyReplicas ?? 0), 0);
+  const contracts = optionItems.reduce((count, service) => count + (service.spec?.contracts || []).length, 0);
+  const risks = optionItems.filter((service) => service.spec?.workers?.risk !== false).length;
+  const registered = optionItems.reduce((count, service) => count + Number(service.status?.registeredContracts ?? 0), 0);
+  const cards = [
+    ["cells", optionItems.length, `${ready} ready`],
+    ["ready voters", voters, `${optionItems.reduce((count, service) => count + Number(service.spec?.replicas ?? 0), 0)} desired`],
+    ["contracts", contracts, `${registered} registered`],
+    ["risk workers", risks, "forced close"],
+  ];
+  $("optionsCards").innerHTML = cards.map(([label, value, note]) =>
+    `<div class="card"><h3>${esc(label)}</h3><div style="font:600 22px/1.1 var(--mono)">${esc(value)}</div><div class="muted">${esc(note)}</div></div>`
+  ).join("");
+  const rows = optionItems.map((service) => {
+    const spec = service.spec || {};
+    const status = service.status || {};
+    const phase = status.phase || (spec.paused ? "Paused" : "Pending");
+    const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
+    const listings = new Map((status.listings || []).map((listing) => [listing.series, listing]));
+    const contractRows = (spec.contracts || []).map((contract) => {
+      const listing = listings.get(contract.series);
+      const phase = listing?.phase ? `<span class="badge ${listing.phase === "Trading" ? "ok" : listing.phase === "CloseOnly" ? "warn" : listing.phase === "Settled" ? "" : "warn"}">${esc(listing.phase)}</span> ` : "";
+      return `${phase}${esc(contract.series)} <span class="muted mono">contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</span>`;
+    }).join("<br>");
+    const workers = [
+      spec.workers?.dispatcher !== false ? "dispatcher" : null,
+      spec.workers?.ingestor !== false ? "ingestor" : null,
+      spec.workers?.bridge !== false ? "bridge" : null,
+      spec.workers?.expiry !== false ? "expiry" : null,
+      spec.workers?.risk !== false ? "risk" : null,
+    ].filter(Boolean).join(" · ") || "none";
+    return `<tr>
+      <td><div class="service-name">${esc(service.name)}</div>
+        <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
+        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono">wire/snapshot ${esc(spec.release?.wireVersion ?? "—")}/${esc(spec.release?.snapshotVersion ?? "—")}</div>
+        <a class="mono" href="/api/v1/option-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
+          <button type="button" data-option-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
+          <button type="button" data-option-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">scale</button>
+          <button type="button" data-option-rollback="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">rollback</button>
+        </div></td>
+      <td>${esc(status.readyReplicas ?? 0)}/${esc(status.replicas ?? spec.replicas ?? 0)} voters</td>
+      <td>${contractRows || "—"}</td>
+      <td>${esc(workers)}<div class="muted mono">escrow ${esc(spec.spotLedger || "—")}</div></td>
+      <td><span class="badge ${phaseClass}">${esc(phase)}</span>
+        <div class="muted">${esc(status.message || "")}</div></td>
+    </tr>`;
+  }).join("");
+  $("optionsRows").innerHTML = rows
+    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="muted" style="padding:18px 0">No <span class="mono">OptionLedgerService</span> objects yet. Create one with
+       <span class="mono">POST /api/v1/option-ledger-services</span>.</div>`;
+  document.querySelectorAll("[data-option-upgrade]").forEach((button) => {
+    button.addEventListener("click", () => upgradeOptionLedgerService(button.dataset.optionUpgrade));
+  });
+  document.querySelectorAll("[data-option-scale]").forEach((button) => {
+    button.addEventListener("click", () => scaleOptionLedgerService(button.dataset.optionScale));
+  });
+  document.querySelectorAll("[data-option-rollback]").forEach((button) => {
+    button.addEventListener("click", () => rollbackOptionLedgerService(button.dataset.optionRollback));
+  });
+}
+
+async function upgradeOptionLedgerService(name) {
+  const service = optionItems.find((item) => item.name === name);
+  let current = service?.spec?.image || "";
+  try {
+    const inventory = await api(`/api/v1/images?optionLedgerService=${encodeURIComponent(name)}`);
+    const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
+    if (choices.length) current = choices.slice(0, 3).join("\n");
+  } catch (_) {}
+  const image = window.prompt(`Target options-ledger image for ${name}`, current);
+  if (!image || image.trim() === "") return;
+  try {
+    const result = await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/upgrade`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ image: image.trim() }),
+    });
+    toast(result.changed ? `upgrade requested for ${name}` : `${name} already uses that image`);
+    loadOptionLedgerServices();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function scaleOptionLedgerService(name) {
+  const service = optionItems.find((item) => item.name === name);
+  const current = service?.spec?.replicas ?? 3;
+  const replicas = Number(window.prompt(`Voter count for ${name} (odd, 1–9)`, current));
+  if (!Number.isInteger(replicas) || replicas < 1) return;
+  try {
+    await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/scale`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ replicas }),
+    });
+    toast(`scale requested for ${name}`);
+    loadOptionLedgerServices();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function rollbackOptionLedgerService(name) {
+  if (!window.confirm(`Roll ${name} back to its previous image/release?`)) return;
+  try {
+    await api(`/api/v1/option-ledger-services/${encodeURIComponent(name)}/rollback`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    toast(`rollback requested for ${name}`);
+    loadOptionLedgerServices();
   } catch (error) {
     toast(error.message, true);
   }
@@ -3080,6 +3367,8 @@ function bind() {
   $("planBtn").addEventListener("click", loadPlan);
   $("backupRefresh").addEventListener("click", loadBackupStatus);
   $("marketDataRefresh").addEventListener("click", loadMarketData);
+  $("mdLiveRefresh").addEventListener("click", loadMarketDataLive);
+  $("mdLiveService").addEventListener("change", loadMarketDataLive);
   $("newMarketDataBtn").addEventListener("click", () => openMarketDataEdit(null));
   $("marketDataPlanBtn").addEventListener("click", openMarketDataPlan);
   $("marketDataEditForm").addEventListener("submit", submitMarketDataEdit);
@@ -3088,6 +3377,7 @@ function bind() {
   $("orderSystemRefresh").addEventListener("click", loadOrderSystems);
   $("ledgerRefresh").addEventListener("click", loadLedgerServices);
   $("perpRefresh").addEventListener("click", loadPerpLedgerServices);
+  $("optionsRefresh").addEventListener("click", loadOptionLedgerServices);
   $("tradingTerminalRefresh").addEventListener("click", loadTradingTerminals);
   document.querySelectorAll(".md-tab").forEach((tab) => {
     tab.addEventListener("click", () => setMarketDataTab(tab.dataset.mdTab));

@@ -28,6 +28,11 @@ rules:
       - ordersystems
       - ledgerservices
       - perp-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["matching.io"]
@@ -41,6 +46,11 @@ rules:
       - ordersystems/status
       - ledgerservices/status
       - perp-ledgerservices/status
+      - optionunderlyings/status
+      - optionexpiries/status
+      - optionseries/status
+      - optionsriskpolicies/status
+      - option-ledgerservices/status
       - tradingterminals/status
     verbs: ["get", "update", "patch"]
   # Read-only image inventory for the manager's upgrade picker. The manager lists nodes to read
@@ -111,8 +121,18 @@ rules:
       - ordersystems
       - ledgerservices
       - perp-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "patch", "update"]
+  # The operations plan/contract-family supervisor writes registrations. The
+  # market-data service identity stays read-only (match-marketdata-registrations).
+  - apiGroups: ["matching.io"]
+    resources: ["marketdataregistrations"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["matching.io"]
     resources:
       - cells/status
@@ -124,6 +144,11 @@ rules:
       - ordersystems/status
       - ledgerservices/status
       - perp-ledgerservices/status
+      - optionunderlyings/status
+      - optionexpiries/status
+      - optionseries/status
+      - optionsriskpolicies/status
+      - option-ledgerservices/status
       - tradingterminals/status
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
@@ -292,6 +317,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: match-marketdata-lease
+subjects:
+  - kind: ServiceAccount
+    name: match-marketdata
+    namespace: match-eu-1
+---
+# Read-only symbol-registration discovery (MarketDataRegistration CRs in etcd).
+# The operator renders the same Role/RoleBinding for each MarketDataService
+# with spec.discovery.k8s enabled; this lab entry keeps the shared
+# match-marketdata ServiceAccount usable when the Deployment is applied by hand.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: match-marketdata-registrations
+  namespace: match-eu-1
+rules:
+  - apiGroups: ["matching.io"]
+    resources: ["marketdataregistrations"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: match-marketdata-registrations
+  namespace: match-eu-1
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: match-marketdata-registrations
 subjects:
   - kind: ServiceAccount
     name: match-marketdata
