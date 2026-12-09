@@ -2,7 +2,7 @@
 
 **Status:** design proposal; the foundation, the dispatcher/ingestor vertical slice, the
 **#46d position/margin core** and the #46e lease/coalescing/multi-target hardening are implemented
-in [`perp_ledger/`](../perp_ledger/README.md)
+in [`perp_ledger/`](../../perp_ledger/README.md)
 (instruments, USDT collateral, perp intents/outbox, ordered engine-event apply, isolated position
 margin, PnL, liquidation prices, a long/short per-instrument risk index, price-weighted funding
 sweeps, insurance-pool registration, mark checkpoints, snapshots, gRPC, `perp-dispatcher` as sole
@@ -49,10 +49,10 @@ used until the measured apply rate, memory or snapshot size requires sharding.
 **Scope:** a perpetual-futures layer on the existing match engine, spot ledger, BFF, market-data and
 control-plane stack, with an in-memory perp ledger for positions, margin and risk.
 
-**Related:** [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md), [`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md),
-[`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md),
-[`LEDGER_SCALING.md`](./LEDGER_SCALING.md), [`ORDER_TYPES_V11.md`](./ORDER_TYPES_V11.md),
-[`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`VOTER_SIZING.md`](./VOTER_SIZING.md).
+**Related:** [`FEE_DEDUCTION.md`](../spot/FEE_DEDUCTION.md), [`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md),
+[`IN_MEMORY_ASSET_MANAGEMENT.md`](../spot/IN_MEMORY_ASSET_MANAGEMENT.md),
+[`LEDGER_SCALING.md`](../LEDGER_SCALING.md), [`ORDER_TYPES_V11.md`](../ORDER_TYPES_V11.md),
+[`MATCH_RESULTS.md`](../MATCH_RESULTS.md), [`VOTER_SIZING.md`](../VOTER_SIZING.md).
 
 ---
 
@@ -981,7 +981,7 @@ and snapshot budget, terminal-order/position retention (including a bounded `cli
 map, bounded `decisions`/conditional records, and removal of terminal orders from
 `user_orders`/`sequence_orders`), and either a snapshot cap above the current
 256 MiB gRPC limit or user cells of ~100k positions. See §7.4 and
-`docs/PERPETUAL_SCALE_AUDIT.md` §4–§5.
+`docs/perp/PERPETUAL_SCALE_AUDIT.md` §4–§5.
 
 ### 7.2 Commands and APIs
 
@@ -1148,7 +1148,7 @@ The perp ledger is in-memory and deterministic:
   throughput, mass-liquidation queue age and insurance shortfall. Targets are 100k fills/s per
   cell, p99 amortized apply < 10 µs per fill (entry-level p99 at the chosen page size) and 1M open
   positions; they remain hypotheses until measured. See
-  `docs/PERPETUAL_SCALE_AUDIT.md`.
+  `docs/perp/PERPETUAL_SCALE_AUDIT.md`.
 
 ### 7.5 Durability, recovery and release independence
 
@@ -1249,7 +1249,7 @@ The perp ledger is in-memory and deterministic:
 | Workstream | Deliverables | Done when |
 |---|---|---|
 | **0. Decisions and contract spec** | D1, D2, D11, D18 and D21 are decided; sign off §10 D3–D10, D12–D17 and D19–D20; publish the v1 contract spec (linear, isolated, USDT, leverage tiers, funding, liquidation, oracle, bridge, user-range sharding, mark transport, event routing) and the capacity budget from the scale audit. | The spec is versioned and the implementation workstreams can start without reopening P0 decisions. |
-| **1. Perp ledger foundation** | New `matchengine-perp-ledger` crate/service: Raft type config, WAL/snapshot (independent, currently v6), accounts/holds, outbox, gRPC API, state hash, per-cell capacity metrics. **Foundation landed in [`perp_ledger/`](../perp_ledger/README.md)**: instruments, USDT collateral, idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC/read and e2e tests. | A perp ledger boots, snapshots, restarts and survives a leader kill without touching the spot ledger; the snapshot cap and memory budget are configurable. |
+| **1. Perp ledger foundation** | New `matchengine-perp-ledger` crate/service: Raft type config, WAL/snapshot (independent, currently v6), accounts/holds, outbox, gRPC API, state hash, per-cell capacity metrics. **Foundation landed in [`perp_ledger/`](../../perp_ledger/README.md)**: instruments, USDT collateral, idempotent bridge credit/debit, perp intents/outbox, ordered engine-event apply, mark checkpoints, snapshots, gRPC/read and e2e tests. | A perp ledger boots, snapshots, restarts and survives a leader kill without touching the spot ledger; the snapshot cap and memory budget are configurable. |
 | **2. Instrument and target registry** | `InstrumentSpec`, `ConfigureInstrument`, `ConfigureTarget`, control-plane CRD/settings, BFF reads. | A perp target resolves to one instrument/spec; a bad/unknown target is rejected before Raft. |
 | **3. Collateral bridge** | Spot escrow account/transfer, perp credit/debit commands, idempotent `transfer_id`, worker, reconciliation report and alerts. **Landed (#46b, snapshot/wire v6)**: reserved spot escrow user, existing-call spot legs, replicated `BridgeTransfer` table, `perp-bridge` worker/CLI, crash-resumable stages, `bridge_not_backed` gate and stuck/failed reporting. | Spot→perp→spot round trips are exactly-once across restart; escrow equals perp liabilities; a stuck transfer alerts and blocks new risk. |
 | **4. Mark/index service** | Oracle sources, robust aggregation, three-reference median + deviation guard, 1–3 s live cadence, stale/deviation guards, sharded symbol loops; risk/trigger decisions carry the mark; optional coarse `SetMarkCheckpoint`. | The live mark is deterministic per epoch and blocks new risk on stale/divergence; normal placements/fills write zero mark bytes; only decisions + the optional checkpoint touch the WAL. |
@@ -1319,7 +1319,7 @@ The user-facing MVP verifies the architecture end to end, not the full productio
 - **D8:** mark-price partial-first liquidation with bankruptcy-price settlement, grouped
   insurance pool absorption, engine-order ADL plus an insurance-vault backstop auction at the
   bankruptcy price, then the margin-clawback and pro-rata socialized-loss fallback. The 100k drill
-  and latency SLO are in `docs/LIQUIDATION_AND_FUNDING.md`; cross-margin and dynamic curves remain
+  and latency SLO are in `docs/perp/LIQUIDATION_AND_FUNDING.md`; cross-margin and dynamic curves remain
   later policy slices.
 
 ### The next decisions to schedule
@@ -1400,12 +1400,12 @@ the deferred scenarios are tracked in `TODO.md` under #46f/#46g.
   positions, capacity and WAL/snapshot math.
 - [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/
   dYdX/Deribit mechanics and sources.
-- [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §3.2 — derivatives fees/instrument metadata and the
+- [`FEE_DEDUCTION.md`](../spot/FEE_DEDUCTION.md) §3.2 — derivatives fees/instrument metadata and the
   “risk layer owns margin/PnL/liquidation” boundary.
-- [`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md) — current demo perpetual overlay and its limits.
-- [`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md) — single-writer, journal +
+- [`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md) — current demo perpetual overlay and its limits.
+- [`IN_MEMORY_ASSET_MANAGEMENT.md`](../spot/IN_MEMORY_ASSET_MANAGEMENT.md) — single-writer, journal +
   snapshot, database-as-projection principles.
-- [`LEDGER_SCALING.md`](./LEDGER_SCALING.md) — user-range cells and cross-cell clearing accounts.
-- [`ORDER_TYPES_V11.md`](./ORDER_TYPES_V11.md) — existing order/STP semantics to reuse.
-- [`MATCH_RESULTS.md`](./MATCH_RESULTS.md) — event cursor, idempotency and retention.
-- [`VOTER_SIZING.md`](./VOTER_SIZING.md) — three/five-voter deployment constraints.
+- [`LEDGER_SCALING.md`](../LEDGER_SCALING.md) — user-range cells and cross-cell clearing accounts.
+- [`ORDER_TYPES_V11.md`](../ORDER_TYPES_V11.md) — existing order/STP semantics to reuse.
+- [`MATCH_RESULTS.md`](../MATCH_RESULTS.md) — event cursor, idempotency and retention.
+- [`VOTER_SIZING.md`](../VOTER_SIZING.md) — three/five-voter deployment constraints.

@@ -1,0 +1,22 @@
+# Perpetual documentation
+
+Perpetual-market design, risk and operations documents. Platform-wide documents stay one level up
+in [`docs/`](../).
+
+- [Perpetual design](PERPETUAL_DESIGN.md) — product scope, separate perp ledger, margin, mark,
+  funding, liquidation/ADL, bridge and open decisions.
+- [Perpetual V1 MVP](PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position
+  walkthrough.
+- [Perpetual scale audit](PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, cell
+  sizing, snapshots and sharding.
+- [Perpetual industry notes](PERPETUAL_INDUSTRY_NOTES.md) — competitive review of mark/funding,
+  liquidation, margin and architecture.
+- [Mark price](MARK_PRICE.md) — three-reference index/mark, source policy, guards, API and worked
+  example.
+- [Liquidation and funding](LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss
+  and funding sweeps.
+- [HA architecture](perp-ha.html) — interactive perpetual service architecture with HA modes.
+
+The shared spot/perp ledger scale and storage design is
+[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md). The `perp_ledger/` crate README remains
+the implementation guide.

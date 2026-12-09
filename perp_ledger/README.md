@@ -23,11 +23,11 @@ shared with the spot ledger (same store/cell/migration contract; separate Raft g
 version and release train) and its implementation is deferred:
 [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). **Options are the next product build
 priority** across the platform (see the
-[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
+[options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
 
-[![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
+[![Perpetual architecture with HA design highlighted](../docs/perp/perp-ha.png)](../docs/perp/perp-ha.html)
 
-*Interactive [architecture diagram](../docs/perp-ha.html) — HA modes are shown on each component.*
+*Interactive [architecture diagram](../docs/perp/perp-ha.html) — HA modes are shown on each component.*
 
 ## 🗺️ Service map
 
@@ -38,10 +38,10 @@ The service is one product slice over the shared Raft platform:
 | **Perp ledger** | Raft state machine: instruments, USDT collateral/holds, positions, isolated margin, funding, insurance, conditionals, liquidation/ADL, bridge transfers and bindings | this README |
 | **`perp-dispatcher`** | Sole engine writer. Claims pending submit/cancel/amend records under a replicated lease, groups by engine target and coalesces one engine `Batch` + one ledger `Batch` | this README · [run](#run) |
 | **`perp-ingestor`** | Ordered fill/lifecycle ingestion; `PerpIngestorSet` covers many targets and the D21 `PerpRouter` splits cross-cell fills into idempotent postings | this README · [run](#run) |
-| **`perp-mark`** | Multi-venue index/mark, NATS publisher, optional checkpoint and live TP/SL trigger worker | this README · [mark price](../docs/MARK_PRICE.md) |
-| **`perp-funding`** | Funding-rate producer and chunked sweep driver | this README · [liquidation and funding](../docs/LIQUIDATION_AND_FUNDING.md) |
-| **`perp-liquidator`** | Liquidation auction proposer with exact per-instrument/cell/notional budgets | this README · [liquidation and funding](../docs/LIQUIDATION_AND_FUNDING.md) |
-| **`perp-bridge`** | Spot escrow ↔ perp collateral worker with reconciliation and the `bridge_not_backed` gate | this README · [perpetual MVP](../docs/PERPETUAL_MVP.md) |
+| **`perp-mark`** | Multi-venue index/mark, NATS publisher, optional checkpoint and live TP/SL trigger worker | this README · [mark price](../docs/perp/MARK_PRICE.md) |
+| **`perp-funding`** | Funding-rate producer and chunked sweep driver | this README · [liquidation and funding](../docs/perp/LIQUIDATION_AND_FUNDING.md) |
+| **`perp-liquidator`** | Liquidation auction proposer with exact per-instrument/cell/notional budgets | this README · [liquidation and funding](../docs/perp/LIQUIDATION_AND_FUNDING.md) |
+| **`perp-bridge`** | Spot escrow ↔ perp collateral worker with reconciliation and the `bridge_not_backed` gate | this README · [perpetual MVP](../docs/perp/PERPETUAL_MVP.md) |
 | **`perp-cli`** | Read/admin CLI for instruments, accounts, positions, funding, liquidations, risk orders, backstop and membership | this README |
 | **Order entry BFF** | Reserves perp margin via `PlacePerpIntent`, returns a durable pending intent and exposes wallet/positions/risk | [`order_system/`](../order_system/README.md) |
 | **Matching engine** | Executes the perp order as a normal limit/market/reduce-only engine order | [`match_engine/`](../match_engine/README.md) |
@@ -174,7 +174,7 @@ position + margin + entry/realized/unrealized PnL
   The BFF rejects a stale, unhealthy or
   out-of-band risk-increasing perp placement before the ledger or engine write;
   reduce-only orders skip the gate. See
-  [`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md).
+  [`docs/perp/MARK_PRICE.md`](../docs/perp/MARK_PRICE.md).
 - **Funding producer (#46f):** `perp-funding` computes
   `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative
   price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/
@@ -196,7 +196,7 @@ position + margin + entry/realized/unrealized PnL
   fill, the actual-vs-settlement delta goes to the grouped insurance pool, then
   profitable positions ranked by leveraged PnL (ADL margin clawback), then a
   pro-rata socialized loss. `FundInsurance` seeds a pool; `perp-cli backstop`
-  reads the vault. See [`docs/LIQUIDATION_AND_FUNDING.md`](../docs/LIQUIDATION_AND_FUNDING.md).
+  reads the vault. See [`docs/perp/LIQUIDATION_AND_FUNDING.md`](../docs/perp/LIQUIDATION_AND_FUNDING.md).
 - **Ingest recovery:** an unbound lifecycle event (cancel/rest/reject/expire/
   trigger) is ignored and advances the cursor; a fill for an unbound sequence
   still waits for the bind grace and then closes the target. This prevents a
@@ -466,7 +466,7 @@ cargo run --bin perp-mark -- --probe
 
 A perp `OrderSystem` target sets
 `"perpMarkAddr": "<host>:7300"` to enable the pre-trade gate. See
-[`docs/MARK_PRICE.md`](../docs/MARK_PRICE.md) for the formula, source policy,
+[`docs/perp/MARK_PRICE.md`](../docs/perp/MARK_PRICE.md) for the formula, source policy,
 error codes and the worked example.
 
 Lab order-flow simulator:
@@ -551,7 +551,7 @@ ingestor + bridge + demo BFF) is one command from the repository root:
 MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh
 ```
 
-See [`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md).
+See [`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md).
 
 The API is the gRPC `LedgerApi` (protobuf envelope, postcard payloads).
 `GetUserState` returns one coherent per-user postcard view (account, positions,
@@ -645,7 +645,7 @@ indexes keep those reads O(rows), not O(cell).
 
 ## 🧭 Next slices (priority order)
 
-The next product build priority is **options** ([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); the
+The next product build priority is **options** ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); the
 perp-specific slices below continue alongside it.
 
 1. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the

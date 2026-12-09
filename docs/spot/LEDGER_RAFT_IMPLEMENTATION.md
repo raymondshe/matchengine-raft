@@ -1,6 +1,6 @@
 # Ledger Raft implementation plan
 
-**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF defaults to ledger-only mutation for targets with a ledger address; [`ENGINE_WRITE_OWNERSHIP.md`](./ENGINE_WRITE_OWNERSHIP.md) records the handoff and the outbox dispatcher is the sole engine writer (#37f). A standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v7), while the clearing policy service and projector remain.
+**Status:** implementation blueprint; slices 0–4 are implemented in `ledger/` (one-node state machine, order intents/outbox and lifecycle, engine event ingestion and cursor, batch settlement, gRPC API, three-voter Raft transport and snapshot install). The order-system BFF defaults to ledger-only mutation for targets with a ledger address; [`ENGINE_WRITE_OWNERSHIP.md`](../ENGINE_WRITE_OWNERSHIP.md) records the handoff and the outbox dispatcher is the sole engine writer (#37f). A standalone `dispatcher` drains committed intents with a replicated claim/lease (snapshot v7), while the clearing policy service and projector remain.
 
 **Date:** 2026-12-01
 
@@ -9,7 +9,7 @@
 **Decision:** the ledger service is an OpenRaft group (3 voters in production, 1 in development), reusing the MatchEngine's proven Raft patterns and, where possible, its code.
 
 **Storage scaling:** the in-memory state/full-snapshot strategy and the TiKV/durable-state
-alternatives are analysed in [`LEDGER_SCALING.md`](./LEDGER_SCALING.md); tracked as TODO #43.
+alternatives are analysed in [`LEDGER_SCALING.md`](../LEDGER_SCALING.md); tracked as TODO #43.
 
 **Implemented:** `ledger/` has `LedgerTypeConfig`, fixed-width command/response fields (the command
 enum is `Clone`; batch commands carry one `Vec`), a double-entry `LedgerState` with `FxHashMap`
@@ -92,7 +92,7 @@ is not one ledger per user and not one per symbol. A fill between users in the s
 atomic entry. A fill between two cells is two idempotent postings, each consuming a pre-trade hold,
 with a per-cell clearing account absorbing the counterparty; the projector reconciles the clearing
 sub-accounts to zero per asset. The v1 deployment is a single cell; the scale-out axis is a
-user-range cell (see `docs/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1 and §11.5), not asset or symbol
+user-range cell (see `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1 and §11.5), not asset or symbol
 sharding. The group is fixed-size; HPA applies to the stateless API/BFF/clearing tiers and to
 partitioned projectors, not to the voters.
 
@@ -735,7 +735,7 @@ Port the MatchEngine cluster-test discipline:
 | Read policy | `min_seq` read-your-writes with a follower→leader redirect (implemented); `PreferFollower` queries serve locally and `prefer_follower_reads_serve_local_state_without_the_leader` proves a follower read after the leader and another voter stop; `read_index`/lease Raft reads remain a throughput design item |
 | Status | `/health` reports the Raft core, `/ready` requires a leader plus an applied durable tail, `/metrics` exports term/log/applied/leader/voters/state and `ledger_seq`/balance-row/hold/order/outbox/lease counts |
 | Restart | WAL replay + snapshot; state hash identical |
-| Membership | Add/remove voter/learner; in-flight change rejected; sizing and commands in [`VOTER_SIZING.md`](./VOTER_SIZING.md) |
+| Membership | Add/remove voter/learner; in-flight change rejected; sizing and commands in [`VOTER_SIZING.md`](../VOTER_SIZING.md) |
 | Admission | 429/backpressure; in-flight cap |
 | Projector | Replay, duplicate batches, leader change, checkpoint recovery |
 | Clearing/dispatch | Duplicate fill/intent, HPA handoff, per-target lease |
@@ -806,7 +806,7 @@ the benchmark is stable.
   `spec.replicas` so the HPA owns the scale.
 - Open: a separate clearing policy service and PostgreSQL projector + reconciliation. The outbox
   has a replicated quarantine state; the ingestor has the close-only gate and the durable event
-  archive/resync path is `docs/LEDGER_RECOVERY_MATRIX.md`.
+  archive/resync path is `docs/spot/LEDGER_RECOVERY_MATRIX.md`.
 
 ### Slice 5 — HA evidence
 

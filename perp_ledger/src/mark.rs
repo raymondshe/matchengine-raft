@@ -871,7 +871,7 @@ mod tests {
         );
     }
 
-    /// The worked example in `docs/MARK_PRICE.md`; keep the two in sync.
+    /// The worked example in `docs/perp/MARK_PRICE.md`; keep the two in sync.
     #[test]
     fn documented_worked_example_matches_to_the_last_decimal() {
         let mut engine = MarkEngine::new();

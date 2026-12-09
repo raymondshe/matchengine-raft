@@ -146,7 +146,7 @@ ingestor, every-append ledger fsync), p50/p99:
 | both | 18-23 / 27 ms | 39-40 / 42-46 ms |
 
 The watch is the placement win; the persistent stream alone was neutral on this
-low-rate workload. See `docs/LEDGER_PIPELINE_LATENCY.md` and
+low-rate workload. See `docs/spot/LEDGER_PIPELINE_LATENCY.md` and
 `ledger/tests/pipeline_latency.rs` (ignored; run with `--ignored --nocapture`).
 
 End-to-end BFF placement, measured in-cluster with `fortio` against the `orders`

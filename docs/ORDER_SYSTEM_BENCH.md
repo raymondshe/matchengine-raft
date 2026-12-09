@@ -271,7 +271,7 @@ ledger-side batch ceiling is in
 [`RAFT_3NODE_COMPARISON.md`](./RAFT_3NODE_COMPARISON.md). End-to-end
 intent → engine → ledger latency for the `AwaitPending` watch and ingestor
 retry/stream options is in
-[`LEDGER_PIPELINE_LATENCY.md`](./LEDGER_PIPELINE_LATENCY.md).
+[`LEDGER_PIPELINE_LATENCY.md`](./spot/LEDGER_PIPELINE_LATENCY.md).
 
 **Terminal race check (v24/v28):** one no-fill market buy produced a cancelled
 event; the ledger order was `cancelled` with `engineSequence: null`, price

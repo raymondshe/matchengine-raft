@@ -1,6 +1,6 @@
 # Project Structure
 
-The repository is a set of five sibling projects. Four are Rust crates, each with its own
+The repository is a set of eight sibling projects. Seven are Rust crates, each with its own
 `Cargo.toml`, lockfile and README; `trading_terminal/` is a standalone React/TS frontend with its
 own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerfiles stay at the root.
 
@@ -32,6 +32,22 @@ own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerf
 │   ├── tests/
 │   ├── benches/
 │   └── web/
+├── ledger/                       # spot ledger: accounts/holds, intent/outbox, dispatcher and ingestor
+│   ├── Cargo.toml
+│   ├── src/
+│   ├── proto/                    # ledger gRPC service
+│   └── docker/
+├── perp_ledger/                  # perpetual ledger: collateral, positions, margin/risk, funding, ADL
+│   ├── Cargo.toml
+│   ├── src/
+│   ├── proto/                    # perp ledger gRPC service
+│   ├── benches/
+│   └── docker/
+├── options_ledger/               # options ledger: contracts, collateral, premium/IM, expiry settlement
+│   ├── Cargo.toml
+│   ├── src/
+│   ├── proto/                    # options ledger gRPC service
+│   └── docker/
 ├── order_system/                 # standalone demo order desk
 │   ├── Cargo.toml
 │   ├── src/
@@ -40,7 +56,10 @@ own Vite build and no Rust dependency. Repository-wide docs, scripts and Dockerf
 │   ├── src/
 │   ├── nginx/                    # same-origin /md and /demo/api proxies
 │   └── Dockerfile
-├── docs/                         # cross-project design, API, runbook and performance notes
+├── docs/                         # common design, API, runbook and performance notes
+│   ├── spot/                     # spot-specific fee, ledger and pipeline docs
+│   ├── perp/                     # perpetual design, MVP, scale, mark and liquidation docs
+│   └── options/                  # options ledger pointer, survey, API/architecture design and diagrams
 ├── scripts/                      # cluster, lab and demo orchestration
 ├── .github/workflows/            # CI, fuzz and benchmark workflows
 ├── README.md

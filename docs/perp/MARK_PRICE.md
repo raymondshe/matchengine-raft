@@ -256,4 +256,4 @@ perp target to enable the BFF gate.
 | optional coarse checkpoint | `--checkpoint-ms` + `SetMarkCheckpoint` |
 | live trigger worker | `perp-mark --trigger` → `trigger_once`; pipeline test triggers a TP conditional |
 | normal trading writes zero mark bytes | BFF e2e asserts the ledger mark is `None` after a placement; intents/fills have no mark field |
-| published Binance/OKX/Bybit examples reproduce | parser fixtures + `docs/MARK_PRICE.md` worked example + live `--probe` sample |
+| published Binance/OKX/Bybit examples reproduce | parser fixtures + `docs/perp/MARK_PRICE.md` worked example + live `--probe` sample |

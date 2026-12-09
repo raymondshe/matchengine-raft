@@ -1,0 +1,384 @@
+# Options trading UI — Binance-referenced design
+
+**Status:** design proposal, 2026-12-09. No options UI code is implemented. This document specifies
+the options trading screen for the existing React terminal, using
+[Binance Options](https://www.binance.com/en/eoptions) as the interaction reference and **QQQ/USD**
+as the concrete instrument (100 shares per contract, USD premium/settlement).
+
+**Companion documents:** [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md) §2.8 and §5,
+[`OPTIONS_MARGIN_AND_LEVERAGE.md`](./OPTIONS_MARGIN_AND_LEVERAGE.md),
+[`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md).
+
+**Prototype:** [interactive HTML wireframe](./options-terminal-wireframe.html).
+
+![Options terminal wireframe — QQQ/USD chain and margin ticket](./options-terminal-wireframe.jpg)
+
+---
+
+## 1. Design goals
+
+- **Chain first.** The option chain is the home screen, as on Binance: underlying, expiry, strikes,
+  IV and Greeks are visible before the ticket.
+- **One-click contract selection.** Clicking a call/put premium selects the contract and opens the
+  ticket on the matching side; the chain row stays highlighted.
+- **Margin is visible before the order.** A sell ticket shows IM, MM, effective leverage, health and
+  max contracts; a buy ticket shows premium and fees.
+- **Dense but readable.** Compact, tabular numbers; calls left and puts right around the strike;
+  IV and premium stacked in the same cell.
+- **Fast under a live chain.** Hundreds of strikes update from the 1 s mark stream without
+  re-rendering the whole table or the ticket.
+- **Same visual language as the existing terminal.** Reuse the dark theme, fonts, green/red
+  buy/sell colors and the existing header/wallet/ticket patterns.
+
+The Binance page is the reference for **information hierarchy**, not a pixel copy. The QQQ/USD
+product adds margin/leverage and a chain-native ticket that Binance's public page leaves to its
+trade panel.
+
+---
+
+## 2. Information architecture
+
+```text
+Terminal header
+  brand · Spot | Perpetual | Options · user/wallet · connection
+Options header
+  underlying strip (QQQ/USD 500.00 · ATM IV 25%) · expiry tabs · time to expiry
+  filter row (Around ATM · Strike Range · Distance · Expected Range · settings)
+Main area
+  ┌──────────────────────────────────────────────┬──────────────────────┐
+  │ Chain / Chart / Strategy tabs                 │ Contract + ticket    │
+  │ two-sided option chain (calls left, puts right)│ Buy/Sell, price      │
+  │ sticky strike column, ATM marker              │ contracts, margin    │
+  │                                              │ leverage, payoff     │
+  └──────────────────────────────────────────────┴──────────────────────┘
+Bottom panel
+  Positions · Open Orders · Order History · Trade History · Exercise History ·
+  Transaction History
+Footer
+  engine/feed status · demo label
+```
+
+Routes:
+
+- `/options` → default underlying and nearest expiry.
+- `/options?underlying=QQQUSD&expiry=261225&contract=QQQ-261225-500-C` → deep link.
+- `/options?view=chart` → chain/chart tab; the ticket remains selected.
+
+State is URL-addressable for underlying, expiry, selected contract and tab; column/filter
+preferences are persisted in `localStorage`.
+
+---
+
+## 3. Desktop layout
+
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Header: brand · Spot / Perpetual / Options · wallet · user · feed status     │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ QQQ/USD 500.00  ATM IV 25.0%   │ All  12-11  12-18  12-25  01-29           │
+│ Time to expiry 16d 03:12:44    │ Around ATM  Strike Range  Distance  ⚙     │
+├──────────────────────────────────────────────────────────────┬───────────────┤
+│ Chain | Chart | Strategy                                     │ QQQ-261225-   │
+│                                                              │ 500-C  CALL   │
+│ Calls                                  Strike      Puts     │ 500 · 16d     │
+│ OI  Δ  Ask/IV Mark/IV Bid/IV Pos  │     │ Pos Bid/IV Mark/IV Ask/IV Δ  OI  │
+│ ...                               │ 450 │ ...                              │
+│ ...                               │ 500 │ ...                              │
+│ ...                               │ 550 │ ...                              │
+│                                                              │ [Buy][Sell]   │
+│                                                              │ Limit 10.00   │
+│                                                              │ Contracts 1   │
+│                                                              │ [Margin 5x]   │
+│                                                              │ IM 10,000     │
+│                                                              │ MM 6,911      │
+│                                                              │ Health 1.45   │
+│                                                              │ Payoff chart  │
+│                                                              │ [Sell / Write]│
+├──────────────────────────────────────────────────────────────┴───────────────┤
+│ Positions(1)  Open Orders  Order History  Trade History  Exercise  Transactions│
+│ [positions / orders table]                                                   │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 Header and underlying strip
+
+- Reuse the existing terminal header and add **Options** to the product switch (Spot / Perpetual /
+  Options).
+- Underlying tabs: `QQQ/USD 500.00`, optionally `SPY/USD`, `IWM/USD`; each shows the index price
+  and **ATM IV** (a VQQQ-style index can replace ATM IV later).
+- Show the quote asset, 24 h change and feed freshness as a tooltip.
+
+### 3.2 Expiry tabs
+
+- `All` plus each listed expiry, sorted ascending.
+- `All` shows expiry sections in one scrollable chain (or a compact term-structure matrix); a
+  single expiry shows one chain. Default is the **nearest non-expired expiry**, not `All`, to keep
+  the first paint small.
+- Each tab shows `Daily`/`Weekly`/`Monthly` and the time to expiry; the active expiry header shows a
+  live countdown (`16d 03:12:44`) and the settlement timezone.
+
+### 3.3 Filter row
+
+| Filter | Behaviour |
+|---|---|
+| Around ATM | Show N strikes above/below the nearest strike (5/10/20/50) |
+| Strike Range | Explicit min/max strike, remembered per underlying |
+| Strike to Index Price Distance | Keep strikes within ±% of the index |
+| Expected Price Range | Draw a ±1σ expiry range from ATM IV; highlight strikes inside it |
+| Settings | Columns (OI, volume, Greeks, IV), compact/comfortable density, calls/puts visibility |
+
+Filters apply to the chain only; the ticket keeps its selected contract even when it is filtered
+out, with a "selected contract hidden by filter" chip.
+
+### 3.4 Two-sided chain
+
+Calls are on the left, puts on the right, strike in the middle. This is the Binance layout and
+keeps the ATM strike anchored.
+
+**Call columns:** Open Interest, Delta, Ask price / Ask IV, Mark price / Mark IV, Bid price / Bid IV,
+Position. **Put columns:** Position, Bid price / Bid IV, Mark price / Mark IV, Ask price / Ask IV,
+Delta, Open Interest. Strike column is sticky.
+
+- Each price cell shows premium on the first line and IV on the second line; the mark cell shows
+  mark price/mark IV with a subtle background.
+- The bid cell is a **Sell** affordance; the ask cell is a **Buy** affordance. Clicking a price
+  selects the contract and pre-fills the ticket side.
+- OI is shown in contracts with a USD tooltip; delta is signed; IV is a percentage.
+- The nearest strike to the index is the **ATM row**, highlighted with an `ATM` badge and a thin
+  accent line. A floating spot label sits between the two strikes around the index, like Binance's
+  `47,395.9` marker.
+- A position cell shows the user's long/short contracts and highlights when non-zero.
+- Rows are virtualized; the header and strike column stay sticky.
+
+### 3.5 Contract and ticket panel
+
+The right panel is 320–360 px on desktop and contains:
+
+1. **Contract header:** `QQQ-261225-500-C`, `CALL`, strike `500`, expiry `2026-12-25`, `16d`.
+2. **Mark strip:** mark price, mark IV, delta/gamma/vega/theta, last/BVol; stale mark tagged.
+3. **Buy/Sell segmented control** (green/red), default side from the clicked cell.
+4. **Order type:** Limit / Market (extension); limit price in USD per share; contracts; TIF
+   (`GTC`, `IOC`, `FOK`, `GTX`); reduce-only toggle.
+5. **Account strip:** available USD, free margin, IM/MM, health; "Add margin" link to the wallet.
+6. **Sell-only margin block:** margin mode (`Cash-secured` / `Margin`), leverage slider 1–8,
+   IM, MM, effective leverage, max contracts, post-trade health, indicative liquidation price.
+7. **Preview:** premium received/paid, fee, payoff at expiry, breakeven, max profit/loss (short call
+   `Unlimited`). A compact SVG payoff chart.
+8. **Action:** `Buy` / `Sell / Write`; disabled with a reason when stale, close-only, insufficient
+   margin, expired or no contract. After submit: `Pending` (202), then status updates through the
+   user-data stream; a link opens Open Orders.
+
+**Buy mode:** hide margin mode/leverage; show premium cost, fee and max contracts by available
+USD. **Sell mode:** show stress margin; cash-secured puts hide leverage; short calls always margin.
+
+### 3.6 Bottom panel
+
+Tabs match Binance:
+
+| Tab | Columns |
+|---|---|
+| Positions | contract, side, contracts, entry, mark, uPnL, IM, MM, health, liquidation, **Close** |
+| Open Orders | contract, side, type, price, quantity, filled, status, **Cancel** |
+| Order History | contract, side, type, price, quantity, filled, avg, status, time |
+| Trade History | contract, side, price, quantity, fee, liquidity, realized PnL, time |
+| Exercise History | contract, exercise price, quantity, amount, fee, position side, time |
+| Transaction History | asset, amount, type, symbol, time |
+
+Positions show `CALL`/`PUT` badges, long/short signed contracts and a health bar; a row click
+selects the contract in the chain/ticket. Pending 202 intents appear in Open Orders with a `Pending`
+badge until the dispatcher binds.
+
+---
+
+## 4. Interaction rules
+
+### 4.1 Selecting a contract
+
+- Clicking a call ask → select call, ticket `Buy`.
+- Clicking a call bid → select call, ticket `Sell`.
+- Clicking a put ask → select put, `Buy`; put bid → `Sell`.
+- Clicking the strike or row background → select contract, keep the last side.
+- Double-click / Enter → focus the ticket amount.
+- Arrow keys move row selection; `B`/`S` switch side; `Esc` clears; `/` focuses the filter.
+- The chain keeps the selected row visible when filters change; if it is filtered out, show a
+  removable chip above the table.
+
+### 4.2 Ticket submission
+
+1. Validate contract status, precision, TIF, reduce-only and side.
+2. For a sell, call `/options/v1/margin/quote`; show IM/MM/effective leverage/health.
+3. For a buy, compute premium = price × 100 × contracts + fee.
+4. Submit through the BFF (`/eapi/v1/order` or the native intent path); show `Pending`.
+5. Follow `/demo/api/orders/{id}` or the private stream until `FILLED`/`CANCELED`/`REJECTED`;
+   refresh positions/account.
+6. A stale `risk_epoch` refreshes the quote and asks the user to re-submit; never silently submit
+   a different margin.
+
+### 4.3 Chain updates
+
+- Mark/IV/Greeks arrive at ~1 s from `@optionMarkPrice`; the chain patches only the affected
+  contract row.
+- BBO/ticker updates patch the selected row and its premium cells; the full chain is not re-fetched
+  on every tick.
+- Expiry/index changes trigger a new chain fetch; in-flight responses for an old expiry are
+  discarded by request generation.
+- A stale feed dims the affected cells and shows a banner; the ticket disables new risk.
+
+---
+
+## 5. Data mapping
+
+| UI element | Source |
+|---|---|
+| Underlying index/24 h | `!index@arr` / `@optionTicker` / `/md` feed |
+| Expiry calendar | `GET /options/v1/expiries` / `GET /eapi/v1/exchangeInfo` |
+| Chain rows | `GET /options/v1/chain?underlying=QQQUSD&expiry=...` |
+| Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice`) and `GET /eapi/v1/mark` |
+| BBO/depth | `@bookTicker` / `@depth` for the selected contract |
+| Contract spec | `GET /eapi/v1/exchangeInfo` (`unit=100`, tick/lot, filters) |
+| Account/positions | `GET /eapi/v1/marginAccount`, `GET /eapi/v1/position` |
+| Margin quote | `GET /options/v1/margin/quote` |
+| Orders/history/trades | `GET /eapi/v1/openOrders`, `/historyOrders`, `/userTrades` |
+| Exercise/transactions | `GET /eapi/v1/exerciseRecord`, `/bill` |
+| Private updates | `/private/stream` (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `RISK_LEVEL_CHANGE`) |
+
+The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
+full chain or every position.
+
+---
+
+## 6. States and errors
+
+| State | UI |
+|---|---|
+| Loading chain | Skeleton rows around ATM; ticket skeleton; expiry tabs already visible |
+| Empty expiry | Empty state with "No listed strikes"; offer the next expiry |
+| Feed stale | Amber banner, cells dim, ticket submit disabled with `risk_stale` |
+| Disconnected | Reconnect banner; chain/ticket keep the last snapshot with a stale timestamp |
+| Close-only account | Red/amber account chip, Buy/Sell disabled for risk-increasing sides, reduce-only allowed |
+| Insufficient margin | Ticket shows the shortfall and a "Deposit USD" link; submit disabled |
+| Expired contract | `Expired` badge, ticket disabled, exercise history link |
+| Pending intent | `Pending` badge, status link, cancel allowed while pending |
+| Rejected order | Toast plus inline reason (`price band`, `leverage cap`, `close-only`) |
+| No account/key | Public chain remains; ticket shows a sign-in/API-key prompt |
+
+---
+
+## 7. Responsive behaviour
+
+- **≥1280 px:** chain + 320–360 px ticket; bottom panel 240–320 px.
+- **768–1279 px:** chain full width; ticket in a right drawer opened by row click; bottom panel
+  tabs become a horizontal scroller.
+- **<768 px:** chain becomes a strike list (calls/puts segmented), floating `Trade` button opens a
+  bottom-sheet ticket; expiry tabs scroll horizontally; positions/orders are full-screen tabs.
+- The strike column and expiry header stay sticky on all sizes.
+
+---
+
+## 8. Visual system
+
+- Reuse the terminal's CSS variables: `--bg #0b0e11`, `--panel #181a20`, `--panel-2 #1e2329`,
+  `--border #2b3139`, `--text #eaecef`, `--muted #848e9c`, `--accent #f0b90b`, `--buy #2ebd85`,
+  `--sell #f6465d`.
+- Prices/quantities: tabular mono, right-aligned; premium 2 decimals, IV 2 decimals with `%`,
+  Greeks 4–6 significant decimals, contracts integer, USD with thousands separators.
+- Buy/sell are color + sign + label, never color alone. ATM uses an accent outline and `ATM` text.
+- Row height 28–32 px comfortable; 24–26 px compact. Sticky header with a 1 px bottom border.
+- Motion: 120–160 ms row highlight; no animated price flashes that obscure numbers; respect
+  `prefers-reduced-motion`.
+- Dark theme only in V1; the terminal's light theme is a later item.
+
+---
+
+## 9. Performance
+
+- Virtualize the chain (one expiry can have hundreds of strikes; `All` can have thousands).
+- Keep a normalized `Map<contract, row>` and patch rows by contract; `React.memo` on rows and
+  ticket; do not re-create the chain array on every mark tick.
+- Coalesce mark updates to one animation frame; the 1 s stream should not trigger a 60 fps render.
+- Fetch chain on underlying/expiry/filter change with request generation; abort stale requests.
+- Ticket state is independent of chain updates; only the selected row and mark strip subscribe to
+  the selected contract.
+- Target: 500 visible strikes, 1 s mark updates, no long tasks >50 ms on a mid-range laptop.
+
+---
+
+## 10. Implementation map (`trading_terminal/`)
+
+| Area | Change |
+|---|---|
+| `src/App.tsx` | Product switch `spot`/`perp`/`options`; render `OptionsPage`; keep header/wallet/footer |
+| `src/components/Header.tsx` | Add **Options**; keep wallet/user/connection |
+| `src/components/options/OptionsHeader.tsx` | Underlying strip, expiry tabs, filters |
+| `src/components/options/OptionsChain.tsx` | Two-sided virtualized chain, ATM marker, row selection |
+| `src/components/options/OptionTicket.tsx` | Buy/Sell, margin/leverage, preview, submit |
+| `src/components/options/PayoffChart.tsx` | Expiry payoff SVG |
+| `src/components/options/OptionsBottomTabs.tsx` | Positions/orders/history/exercise/transactions |
+| `src/components/options/GreeksPanel.tsx` | IV/Greeks/mark strip |
+| `src/lib/options.ts` | Chain/expiry/margin/account API client and normalization |
+| `src/hooks/useOptionsChain.ts` | Chain fetch, filters, request generation, mark patching |
+| `src/hooks/useOptionsAccount.ts` | Margin account/positions/orders + private stream |
+| `src/styles.css` | Options grid, chain table, ticket, responsive breakpoints |
+
+Reuse `Chart` for the underlying chart tab, `format` for decimals, `useMarketFeed` for the
+underlying/selected contract streams, and the wallet/transfer components for USD collateral.
+
+---
+
+## 11. Accessibility
+
+- Use `role="grid"`/`row`/`gridcell` with `aria-selected`; the strike column has `aria-rowheader`.
+- Full keyboard path: tabs → filters → chain → ticket; arrows move rows; Enter selects; B/S switch
+  side; `Esc` closes the drawer/sheet.
+- Announce order state changes (`Pending`, `Filled`, `Rejected`) with `aria-live="polite"`.
+- Do not rely on red/green alone; include `+/-`, `LONG`/`SHORT`, `CALL`/`PUT`.
+- Minimum contrast 4.5:1 for text; focus rings visible on the dark theme.
+- The payoff chart has a text summary (`max profit`, `max loss`, `breakeven`) for screen readers.
+
+---
+
+## 12. Phased delivery and acceptance
+
+1. **UI-1 — read-only chain.** Underlying/expiry/filters, two-sided chain, mark/IV/Greeks, ATM
+   marker, underlying chart tab. Gate: QQQ/USD 500 strikes render and scroll at 60 fps; deep link
+   works.
+2. **UI-2 — trade and margin.** Ticket, buy/sell, limit/market, margin quote, payoff, pending
+   intents, positions/open orders. Gate: ticket quote/apply parity; 5×/8× caps; health; 202 handoff.
+3. **UI-3 — history and wallet.** Order/trade/exercise/transaction history, USD wallet, add
+   margin/reduce leverage, responsive drawer/sheet. Gate: reconnect resync; mobile flows.
+4. **UI-4 — advanced.** Strategy builder, option chart, IV surface, RFQ/blocks later.
+
+Acceptance checks:
+
+- Deep link restores underlying, expiry, contract and tab.
+- A call ask click opens Buy; a call bid click opens Sell; put clicks mirror.
+- Sell shows IM/MM/effective leverage/health; Buy hides them and shows premium.
+- 500-strike chain with 1 s mark updates does not re-render the ticket or the full table.
+- Stale feed/close-only/expired/insufficient margin disable the right action with a reason.
+- Keyboard-only and screen-reader paths cover selection, side, amount and submit.
+- Mobile bottom-sheet ticket keeps the selected strike and side.
+
+---
+
+## 13. Open decisions
+
+1. **Default landing** — nearest expiry vs `All`; V1 recommends nearest expiry.
+2. **Chain vs chart priority** — chain-first; chart as a tab or collapsible panel.
+3. **ATM volatility index** — reuse an external BVOL/VQQQ or compute ATM IV from the surface.
+4. **All-expiry layout** — sections vs term-structure matrix; performance and clarity.
+5. **Column defaults** — OI, delta, IV and premium; Greeks optional.
+6. **Demo identity** — API key/session vs the current demo `user_id`; the UI must not expose raw
+   `user_id` once API keys are live.
+7. **Expired contract view** — read-only chain section vs hidden with an exercise-history link.
+8. **Order ticket placement** — fixed right panel vs bottom sheet on mobile; the design uses both.
+
+---
+
+## 14. References
+
+- Binance Options: <https://www.binance.com/en/eoptions> (accessed 2026-12-09).
+- [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) — REST/WS contracts used by the UI.
+- [`OPTIONS_MARGIN_AND_LEVERAGE.md`](./OPTIONS_MARGIN_AND_LEVERAGE.md) — ticket margin fields.
+- [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md) — component architecture and gates.
+- [`../../trading_terminal/README.md`](../../trading_terminal/README.md) — existing spot/perp
+  terminal and reuse map.

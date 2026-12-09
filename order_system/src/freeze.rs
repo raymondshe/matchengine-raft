@@ -3,7 +3,7 @@
 //! The matching engine is balance-agnostic: it never holds a freeze. The demo
 //! therefore reconstructs the order-system policy from the replicated symbol
 //! configuration, the order fields and the fee rates, and labels the result as
-//! an estimate. The rules mirror `docs/FEE_DEDUCTION.md` §6.6.
+//! an estimate. The rules mirror `docs/spot/FEE_DEDUCTION.md` §6.6.
 
 use std::collections::BTreeMap;
 

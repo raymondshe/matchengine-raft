@@ -193,7 +193,7 @@ pub struct MatchEngineResponse {
 法币、稳定币、加密货币、ETF 和股票等标的的 base/quote 数量语义与按资产扣费已实现。
 ETF/股票 base 的费用始终以 quote 资产结算；加密货币和法币对法币（FX）默认使用收到资产，
 加密货币也可显式选择 quote 或 base。quote 数量仅支持普通限价单和市价单；quote iceberg 和 FOK
-在准入时被拒绝。完整模型见 [`docs/FEE_DEDUCTION.md`](../FEE_DEDUCTION.md)；第三资产 fee token
+在准入时被拒绝。完整模型见 [`docs/spot/FEE_DEDUCTION.md`](../spot/FEE_DEDUCTION.md)；第三资产 fee token
 和衍生品不在引擎范围内，交易时段、结算、公司行为以及固定/监管/最低/税费由外部订单系统负责。
 
 其他订单类型字段（`tif`、`post_only`、`stop_price`、`display_volume`、`hidden_volume`、

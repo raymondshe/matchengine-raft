@@ -11,10 +11,10 @@ cross-cell settlement and migration contracts are common; the two ledgers keep s
 schemas, Raft groups, wire/snapshot versions and release trains.
 
 **Related:** [`LEDGER_SCALING.md`](./LEDGER_SCALING.md) (earlier investigation),
-[`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md) (D6/D7 cell model),
-[`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md) (current spot ledger),
+[`IN_MEMORY_ASSET_MANAGEMENT.md`](./spot/IN_MEMORY_ASSET_MANAGEMENT.md) (D6/D7 cell model),
+[`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) (current spot ledger),
 [`ledger/README.md`](../ledger/README.md), [`perp_ledger/README.md`](../perp_ledger/README.md),
-[`PERPETUAL_SCALE_AUDIT.md`](./PERPETUAL_SCALE_AUDIT.md) (perp cell sizing), `#38` (projection),
+[`PERPETUAL_SCALE_AUDIT.md`](./perp/PERPETUAL_SCALE_AUDIT.md) (perp cell sizing), `#38` (projection),
 `#41` (ledger performance), `#43d` (1M-account restart/soak, complete).
 
 **Diagram:** [interactive target architecture](./ledger-scale-design.html) · [static SVG](./ledger-scale-design.svg)
@@ -560,10 +560,10 @@ work.** The current cell remains in-memory and within the measured envelope.
 
 - [`LEDGER_SCALING.md`](./LEDGER_SCALING.md) — TiKV/Region/MVCC analysis and earlier migration
   options.
-- [`IN_MEMORY_ASSET_MANAGEMENT.md`](./IN_MEMORY_ASSET_MANAGEMENT.md) — D6 one writer per cell, D7
+- [`IN_MEMORY_ASSET_MANAGEMENT.md`](./spot/IN_MEMORY_ASSET_MANAGEMENT.md) — D6 one writer per cell, D7
   user-range cells, holds and clearing accounts.
-- [`PERPETUAL_SCALE_AUDIT.md`](./PERPETUAL_SCALE_AUDIT.md) — the sequence→cell router, cross-cell
+- [`PERPETUAL_SCALE_AUDIT.md`](./perp/PERPETUAL_SCALE_AUDIT.md) — the sequence→cell router, cross-cell
   fill completeness and per-cell capacity lessons.
-- [`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md) — current Raft, WAL, snapshot,
+- [`LEDGER_RAFT_IMPLEMENTATION.md`](./spot/LEDGER_RAFT_IMPLEMENTATION.md) — current Raft, WAL, snapshot,
   ingestor and dispatcher implementation.
 - [`PERFORMANCE.md`](./PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d) — #43d measurements.

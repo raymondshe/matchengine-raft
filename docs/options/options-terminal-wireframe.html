@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Options terminal wireframe — QQQ/USD</title>
+  <style>
+    :root {
+      --bg: #0b0e11;
+      --panel: #181a20;
+      --panel-2: #1e2329;
+      --panel-3: #2b3139;
+      --border: #2b3139;
+      --text: #eaecef;
+      --muted: #848e9c;
+      --accent: #f0b90b;
+      --buy: #2ebd85;
+      --sell: #f6465d;
+      --mono: "SFMono-Regular", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+      --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 12px/1.45 var(--sans);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    .mono, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--muted); }
+    .buy { color: var(--buy); }
+    .sell { color: var(--sell); }
+    .shell { height: 100vh; display: grid; grid-template-rows: 50px auto 1fr 170px 22px; min-width: 0; }
+
+    /* Header */
+    .topbar {
+      display: flex; align-items: center; gap: 14px;
+      padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--bg);
+    }
+    .brand { display: flex; align-items: baseline; gap: 7px; font-weight: 800; letter-spacing: .02em; }
+    .brand .mark { color: var(--accent); }
+    .brand .badge {
+      font-size: 9px; letter-spacing: .12em; color: var(--accent);
+      border: 1px solid rgba(240,185,11,.35); border-radius: 4px; padding: 2px 5px;
+    }
+    .product-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    .product-switch button {
+      background: transparent; border: 0; color: var(--muted); padding: 6px 12px; font-weight: 600; font-size: 11px;
+    }
+    .product-switch button.active { color: var(--text); background: var(--panel-2); }
+    .topbar .spacer { flex: 1; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 5px; padding: 5px 8px; color: var(--muted); font-size: 11px; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--buy); box-shadow: 0 0 0 2px rgba(46,189,133,.12); }
+    .status { color: var(--muted); font-size: 11px; }
+
+    /* Options header */
+    .options-head { border-bottom: 1px solid var(--border); background: var(--panel); }
+    .underlying-row { display: flex; align-items: center; gap: 6px; padding: 5px 12px 0; overflow-x: auto; }
+    .underlying {
+      display: flex; align-items: baseline; gap: 8px; padding: 6px 10px; border: 1px solid transparent;
+      border-radius: 5px; color: var(--muted); white-space: nowrap; background: transparent;
+    }
+    .underlying.active { color: var(--text); background: var(--panel-2); border-color: var(--border); }
+    .underlying strong { font-weight: 600; }
+    .underlying .px { font-family: var(--mono); color: var(--text); }
+    .underlying .vol { font-family: var(--mono); color: var(--accent); font-size: 11px; }
+    .expiry-row { display: flex; align-items: center; gap: 3px; padding: 5px 12px 0; border-top: 1px solid rgba(43,49,57,.45); overflow-x: auto; }
+    .expiry {
+      border: 0; background: transparent; color: var(--muted); padding: 6px 9px; border-radius: 4px; white-space: nowrap;
+    }
+    .expiry.active { color: var(--text); background: var(--panel-2); box-shadow: inset 0 -1px 0 var(--accent); }
+    .expiry-row .stats { margin-left: auto; display: flex; gap: 14px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+    .expiry-row .stats b { color: var(--text); font-family: var(--mono); font-weight: 500; }
+    .filter-row { display: flex; align-items: center; gap: 12px; padding: 7px 12px; border-top: 1px solid rgba(43,49,57,.45); color: var(--muted); overflow-x: auto; white-space: nowrap; }
+    .filter-row label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .filter-row input[type="number"] { width: 62px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; color: var(--text); }
+    .filter-row select { background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; color: var(--text); }
+    .filter-row .spacer { flex: 1; }
+    .icon-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 4px; padding: 4px 8px; }
+    .icon-btn:hover { color: var(--text); border-color: #474d57; }
+    .chain-meta { display: flex; gap: 14px; align-items: center; padding: 0 12px 6px; color: var(--muted); font-size: 11px; }
+    .chain-meta b { color: var(--text); font-family: var(--mono); font-weight: 500; }
+    .chain-meta .spacer { flex: 1; }
+
+    /* Main */
+    .main { display: grid; grid-template-columns: minmax(0, 1fr) 350px; min-height: 0; }
+    .chain-panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+    .view-tabs { display: flex; align-items: center; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--bg); }
+    .view-tabs button { background: transparent; border: 0; color: var(--muted); padding: 8px 10px; font-weight: 600; font-size: 11px; }
+    .view-tabs button.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+    .view-tabs .hint { margin-left: auto; color: var(--muted); font-size: 10px; }
+    .chain-scroll { overflow: auto; min-height: 0; flex: 1; }
+    table.chain { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; }
+    .chain { min-width: 980px; }
+    .chain th, .chain td { padding: 3px 6px; border-bottom: 1px solid rgba(43,49,57,.55); vertical-align: middle; }
+    .chain thead th {
+      position: sticky; top: 0; z-index: 3; background: var(--bg); color: var(--muted);
+      font-weight: 500; font-size: 10px; line-height: 1.15; text-align: right; white-space: nowrap;
+    }
+    .chain thead th.strike-h { text-align: center; }
+    .chain th.calls-h { color: var(--text); background: rgba(46,189,133,.06); }
+    .chain th.puts-h { color: var(--text); background: rgba(246,70,93,.06); }
+    .chain td { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 11px; height: 36px; }
+    .chain td.strike { text-align: center; font-weight: 600; font-size: 12px; position: sticky; left: 0; z-index: 2; background: var(--bg); }
+    .chain tbody tr { cursor: pointer; }
+    .chain tbody tr:hover td { background: rgba(240,185,11,.04); }
+    .chain tbody tr.selected td { background: rgba(240,185,11,.09); }
+    .chain tbody tr.atm td { background: rgba(240,185,11,.045); }
+    .chain td.calls-cell { background: rgba(46,189,133,.025); }
+    .chain td.puts-cell { background: rgba(246,70,93,.025); }
+    .chain td .iv { display: block; color: var(--muted); font-size: 10px; line-height: 1.15; }
+    .chain td .px { display: block; line-height: 1.25; }
+    .chain td .pos { color: var(--muted); }
+    .chain .atm-badge { display: inline-block; font-size: 8px; letter-spacing: .08em; color: var(--accent); border: 1px solid rgba(240,185,11,.4); border-radius: 3px; padding: 1px 3px; margin-left: 5px; vertical-align: 1px; }
+    .spot-pill {
+      display: inline-flex; align-items: center; gap: 5px; margin-top: 2px; padding: 1px 6px;
+      border-radius: 3px; background: var(--panel-3); color: var(--text); font-size: 10px; font-weight: 600;
+    }
+    .spot-pill::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+    .chain .selected-contract { color: var(--accent); }
+
+    /* Ticket */
+    .ticket { min-height: 0; overflow: hidden; background: var(--panel); display: flex; flex-direction: column; }
+    .ticket-scroll { min-height: 0; overflow: auto; flex: 1; }
+    .ticket-footer { padding: 8px 12px 10px; border-top: 1px solid var(--border); background: var(--panel); flex: none; display: grid; gap: 6px; }
+    .ticket-head { padding: 10px 12px 9px; border-bottom: 1px solid var(--border); }
+    .contract-line { display: flex; align-items: center; gap: 7px; }
+    .contract-line .symbol { font: 600 13px/1.2 var(--mono); }
+    .tag { font-size: 9px; letter-spacing: .08em; border-radius: 3px; padding: 2px 5px; border: 1px solid var(--border); color: var(--muted); }
+    .tag.call { color: var(--buy); border-color: rgba(46,189,133,.35); background: rgba(46,189,133,.07); }
+    .tag.put { color: var(--sell); border-color: rgba(246,70,93,.35); background: rgba(246,70,93,.07); }
+    .contract-meta { display: flex; gap: 12px; margin-top: 4px; color: var(--muted); font-size: 10px; }
+    .contract-meta b { color: var(--text); font-family: var(--mono); font-weight: 500; }
+    .mark-strip { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; background: var(--border); border-bottom: 1px solid var(--border); }
+    .mark-strip div { background: var(--panel); padding: 5px 7px; }
+    .mark-strip span { display: block; color: var(--muted); font-size: 9px; }
+    .mark-strip b { font-family: var(--mono); font-size: 11px; font-weight: 500; }
+    .ticket-body { padding: 10px 12px 14px; display: grid; gap: 9px; }
+    .side-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+    .side-switch button { border: 1px solid var(--border); background: transparent; color: var(--muted); padding: 7px; border-radius: 4px; font-weight: 700; }
+    .side-switch button.active.buy { color: var(--buy); border-color: rgba(46,189,133,.5); background: rgba(46,189,133,.08); }
+    .side-switch button.active.sell { color: var(--sell); border-color: rgba(246,70,93,.5); background: rgba(246,70,93,.08); }
+    .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .field { display: grid; gap: 3px; }
+    .field label, .field .label { color: var(--muted); font-size: 10px; }
+    .field input, .field select { width: 100%; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 6px 7px; font-family: var(--mono); font-size: 11px; }
+    .field input:focus, .field select:focus { outline: none; border-color: var(--accent); }
+    .input-suffix { position: relative; }
+    .input-suffix .suffix { position: absolute; right: 7px; top: 6px; color: var(--muted); font-size: 10px; }
+    .account-strip { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+    .account-strip div { background: var(--panel-2); padding: 5px 7px; }
+    .account-strip span { display: block; color: var(--muted); font-size: 9px; }
+    .account-strip b { font-family: var(--mono); font-size: 11px; font-weight: 500; }
+    .margin-box { border: 1px solid var(--border); border-radius: 4px; padding: 8px; display: grid; gap: 7px; background: rgba(30,35,41,.5); }
+    .margin-box.hidden { display: none; }
+    .leverage-row { display: flex; align-items: center; gap: 7px; }
+    .leverage-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .leverage-row output { font-family: var(--mono); color: var(--text); min-width: 28px; text-align: right; }
+    .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px; font-size: 10px; }
+    .kv span { color: var(--muted); }
+    .kv b { font-family: var(--mono); font-weight: 500; text-align: right; }
+    .payoff { border: 1px solid var(--border); border-radius: 4px; padding: 6px 7px; background: rgba(11,14,17,.35); }
+    .payoff-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 10px; margin-bottom: 2px; }
+    .payoff svg { display: block; width: 100%; height: 74px; }
+    .summary { display: flex; justify-content: space-between; color: var(--muted); font-size: 9px; gap: 6px; }
+    .summary b { color: var(--text); font-family: var(--mono); font-weight: 500; }
+    .action { border: 0; border-radius: 4px; padding: 9px; font-weight: 800; letter-spacing: .01em; color: #101418; }
+    .action.sell { background: var(--sell); color: #fff; }
+    .action.buy { background: var(--buy); color: #08120e; }
+    .action:disabled { opacity: .45; cursor: not-allowed; }
+    .ticket-note { color: var(--muted); font-size: 9px; text-align: center; }
+    .ticket-margin-line { display: flex; justify-content: space-between; gap: 6px; color: var(--muted); font-size: 9px; }
+    .ticket-margin-line b { color: var(--text); font-family: var(--mono); font-weight: 500; }
+
+    /* Bottom panel */
+    .bottom { border-top: 1px solid var(--border); background: var(--panel); min-height: 0; display: flex; flex-direction: column; }
+    .bottom-tabs { display: flex; align-items: center; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    .bottom-tabs button { background: transparent; border: 0; color: var(--muted); padding: 8px 9px; font-size: 11px; white-space: nowrap; }
+    .bottom-tabs button.active { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent); }
+    .bottom-tabs .count { color: var(--accent); font-family: var(--mono); margin-left: 3px; }
+    .bottom-table { overflow: auto; min-height: 0; }
+    table.positions { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    .positions th, .positions td { text-align: right; padding: 6px 9px; border-bottom: 1px solid rgba(43,49,57,.5); font-size: 11px; }
+    .positions th { color: var(--muted); font-weight: 500; text-align: right; }
+    .positions th:first-child, .positions td:first-child { text-align: left; }
+    .positions td { font-family: var(--mono); }
+    .positions th:first-child, .positions td:first-child { width: 220px; white-space: nowrap; }
+    .positions .contract { font-family: var(--sans); font-weight: 600; }
+    .positions .pos-side { font-weight: 700; }
+    .health { display: inline-block; min-width: 70px; }
+    .health .bar { height: 4px; border-radius: 2px; background: var(--panel-3); margin-top: 3px; overflow: hidden; }
+    .health .bar i { display: block; height: 100%; width: 72%; background: var(--buy); }
+    .close-btn { background: transparent; border: 1px solid var(--border); border-radius: 3px; color: var(--muted); padding: 2px 8px; font-size: 10px; }
+    .close-btn:hover { color: var(--text); border-color: #474d57; }
+
+    .footer { display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 10px; background: var(--bg); }
+    .footer b { color: var(--buy); font-weight: 500; }
+
+    @media (max-width: 1250px) {
+      .chain { min-width: 0; }
+      .chain th:nth-child(1), .chain td:nth-child(1),
+      .chain th:nth-child(6), .chain td:nth-child(6),
+      .chain th:nth-child(8), .chain td:nth-child(8),
+      .chain th:nth-child(13), .chain td:nth-child(13) { display: none; }
+    }
+    @media (max-width: 900px) {
+      .shell { min-width: 0; }
+      .main { grid-template-columns: minmax(0, 1fr); }
+      .ticket { border-top: 1px solid var(--border); max-height: 52vh; }
+      .chain-panel { border-right: 0; }
+    }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand"><span class="mark">MATCHENGINE</span><span class="badge">OPTIONS</span></div>
+    <div class="product-switch" role="tablist" aria-label="Product">
+      <button role="tab" aria-selected="false">Spot</button>
+      <button role="tab" aria-selected="false">Perpetual</button>
+      <button class="active" role="tab" aria-selected="true">Options</button>
+    </div>
+    <div class="spacer"></div>
+    <span class="pill"><span class="dot"></span> QQQ/USD · USD</span>
+    <span class="pill">Demo user 1</span>
+    <span class="pill">Wallet $100,000.00</span>
+    <span class="status">feed connected</span>
+  </header>
+
+  <section class="options-head" aria-label="Options market and expiry">
+    <div class="underlying-row">
+      <button class="underlying active"><strong>QQQ/USD</strong><span class="px">500.00</span><span class="vol">ATM IV 25.0%</span></button>
+      <button class="underlying"><strong>SPY/USD</strong><span class="px">612.40</span><span class="vol">ATM IV 18.4%</span></button>
+      <button class="underlying"><strong>IWM/USD</strong><span class="px">228.10</span><span class="vol">ATM IV 22.7%</span></button>
+      <span class="muted" style="font-size:10px; margin-left:4px">+ watchlist</span>
+    </div>
+    <div class="expiry-row">
+      <button class="expiry">All</button>
+      <button class="expiry">2026-12-11</button>
+      <button class="expiry">2026-12-18</button>
+      <button class="expiry active">2026-12-25</button>
+      <button class="expiry">2027-01-29</button>
+      <button class="expiry">2027-02-26</button>
+      <div class="stats"><span>Time to expiry <b>16d 03:12:44</b></span><span>QQQ/USD <b>500.00</b></span><span>ATM Vol <b>25.0%</b></span></div>
+    </div>
+    <div class="filter-row">
+      <label><input type="checkbox" checked> Around ATM</label>
+      <label>Strikes <select><option>±5</option><option selected>±10</option><option>±20</option></select></label>
+      <label>Strike Range <input type="number" value="400"> – <input type="number" value="600"></label>
+      <label>Distance <select><option>±5%</option><option selected>±10%</option><option>±20%</option></select></label>
+      <label><input type="checkbox"> Expected Price Range</label>
+      <div class="spacer"></div>
+      <button class="icon-btn" title="Columns and density">⚙</button>
+    </div>
+    <div class="chain-meta">
+      <span>QQQ/USD Price <b>500.00</b></span><span>ATM Vol <b>25.0%</b></span>
+      <span class="spacer"></span>
+      <span>2026-12-25 · Monthly · 16d</span>
+    </div>
+  </section>
+
+  <main class="main">
+    <section class="chain-panel" aria-label="Option chain">
+      <div class="view-tabs" role="tablist">
+        <button class="active" role="tab" aria-selected="true">Chain</button>
+        <button role="tab" aria-selected="false">Chart</button>
+        <button role="tab" aria-selected="false">Strategy</button>
+        <span class="hint">Calls left · puts right · click a bid/ask to trade</span>
+      </div>
+      <div class="chain-scroll">
+        <table class="chain" role="grid" aria-label="QQQ/USD option chain">
+          <thead>
+            <tr>
+              <th class="calls-h" title="Open interest">OI</th>
+              <th class="calls-h">Δ</th>
+              <th class="calls-h">Ask / IV</th>
+              <th class="calls-h">Mark / IV</th>
+              <th class="calls-h">Bid / IV</th>
+              <th class="calls-h">Pos</th>
+              <th class="strike-h">Strike</th>
+              <th class="puts-h">Pos</th>
+              <th class="puts-h">Bid / IV</th>
+              <th class="puts-h">Mark / IV</th>
+              <th class="puts-h">Ask / IV</th>
+              <th class="puts-h">Δ</th>
+              <th class="puts-h">OI</th>
+            </tr>
+          </thead>
+          <tbody id="chain-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <aside class="ticket" aria-label="Option order ticket">
+      <div class="ticket-head">
+        <div class="contract-line">
+          <span class="symbol" id="t-symbol">QQQ-261225-500-C</span>
+          <span class="tag call" id="t-type">CALL</span>
+          <span class="tag">USD</span>
+        </div>
+        <div class="contract-meta"><span>Strike <b id="t-strike">500</b></span><span>Expiry <b>2026-12-25</b></span><span>Unit <b>100</b></span><span id="t-dte">16d</span></div>
+      </div>
+      <div class="mark-strip">
+        <div><span>Mark</span><b id="t-mark">14.30</b></div>
+        <div><span>Mark IV</span><b id="t-iv">25.0%</b></div>
+        <div><span>Δ</span><b id="t-delta">0.50</b></div>
+        <div><span>Γ</span><b id="t-gamma">0.01</b></div>
+        <div><span>Vega</span><b id="t-vega">0.10</b></div>
+      </div>
+      <div class="ticket-scroll">
+      <div class="ticket-body">
+        <div class="side-switch" role="tablist" aria-label="Side">
+          <button class="buy" id="btn-buy" role="tab" aria-selected="false">Buy</button>
+          <button class="sell active" id="btn-sell" role="tab" aria-selected="true">Sell / Write</button>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="order-type">Type</label><select id="order-type"><option>Limit</option><option>Market</option></select></div>
+          <div class="field"><label for="tif">TIF</label><select id="tif"><option>GTC</option><option>IOC</option><option>FOK</option><option>GTX</option></select></div>
+        </div>
+        <div class="field-row">
+          <div class="field"><label for="price">Price (USD / share)</label><div class="input-suffix"><input id="price" value="14.30"><span class="suffix">USD</span></div></div>
+          <div class="field"><label for="qty">Contracts</label><div class="input-suffix"><input id="qty" value="1"><span class="suffix">×100</span></div></div>
+        </div>
+        <div class="account-strip">
+          <div><span>Avbl</span><b>$90,000.00</b></div>
+          <div><span>Free margin</span><b id="free-margin">$0.00</b></div>
+          <div><span>Health</span><b id="health-top">1.45</b></div>
+        </div>
+        <div class="margin-box" id="margin-box">
+          <div class="field-row">
+            <div class="field"><label for="margin-mode">Margin mode</label><select id="margin-mode"><option selected>Margin</option><option>Cash-secured</option></select></div>
+            <div class="field"><label for="leverage">Leverage</label>
+              <div class="leverage-row"><input id="leverage" type="range" min="1" max="8" step="1" value="5"><output id="lev-out">5×</output></div>
+            </div>
+          </div>
+          <div class="kv">
+            <span>Initial margin</span><b id="im">$10,000.00</b>
+            <span>Maintenance margin</span><b id="mm">$6,911.00</b>
+            <span>Effective leverage</span><b id="eff-lev">5.00×</b>
+            <span>Max contracts</span><b id="max-qty">9</b>
+            <span>Post-trade health</span><b id="post-health">1.45</b>
+            <span>Liq. price (ind.)</span><b id="liq-price">620.00</b>
+          </div>
+        </div>
+        <div class="payoff">
+          <div class="payoff-head"><span>Payoff at expiry</span><span id="payoff-side">Short 1</span></div>
+          <svg id="payoff-svg" viewBox="0 0 300 74" preserveAspectRatio="none" aria-label="Payoff at expiry"></svg>
+          <div class="summary"><span>Max profit <b id="max-profit">$1,430</b></span><span>Breakeven <b id="breakeven">514.30</b></span><span>Max loss <b id="max-loss">Unlimited</b></span></div>
+        </div>
+        <div class="kv" style="grid-template-columns:1fr 1fr 1fr;">
+          <span>Premium <b id="premium" style="display:block;color:var(--text)">$1,430.00</b></span>
+          <span>Fee <b id="fee" style="display:block;color:var(--text)">$0.24</b></span>
+          <span>Order value <b id="order-value" style="display:block;color:var(--text)">$1,430.00</b></span>
+        </div>
+      </div>
+      </div>
+      <div class="ticket-footer">
+        <div class="ticket-margin-line" id="ticket-margin-line"><span>IM <b>$10,000.00</b></span><span>MM <b>$6,911.00</b></span><span><b>5.00×</b></span><span>health <b>1.45</b></span></div>
+        <button class="action sell" id="action">Sell / Write</button>
+        <div class="ticket-note" id="ticket-note">Margin quote refreshes with the mark · 202 intent handoff · demo data</div>
+      </div>
+    </aside>
+  </main>
+
+  <section class="bottom" aria-label="Positions and orders">
+    <div class="bottom-tabs" role="tablist">
+      <button class="active" role="tab" aria-selected="true">Positions <span class="count">1</span></button>
+      <button role="tab" aria-selected="false">Open Orders</button>
+      <button role="tab" aria-selected="false">Order History</button>
+      <button role="tab" aria-selected="false">Trade History</button>
+      <button role="tab" aria-selected="false">Exercise History</button>
+      <button role="tab" aria-selected="false">Transaction History</button>
+    </div>
+    <div class="bottom-table">
+      <table class="positions">
+        <thead><tr><th>Contract</th><th>Side</th><th>Contracts</th><th>Entry</th><th>Mark</th><th>uPnL</th><th>IM</th><th>MM</th><th>Health</th><th>Liq.</th><th></th></tr></thead>
+        <tbody>
+          <tr>
+            <td class="contract">QQQ-261225-500-C</td>
+            <td class="pos-side sell">SHORT</td>
+            <td>1</td><td>14.30</td><td>14.30</td><td>$0.00</td><td>$10,000.00</td><td>$6,911.00</td>
+            <td><span class="health">1.45<span class="bar"><i></i></span></span></td>
+            <td>620.00</td><td><button class="close-btn">Close</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer class="footer"><span>matchengine terminal · options wireframe · QQQ/USD</span><span><b>feed connected</b> · mark 1s · private stream demo</span></footer>
+</div>
+
+<script>
+  const strikes = [
+    { k: 400, call: { bid: 100.10, mark: 100.20, ask: 100.30, iv: 27.0, delta: 0.95, oi: 120 }, put: { bid: 0.75, mark: 0.80, ask: 0.85, iv: 27.5, delta: -0.05, oi: 300 } },
+    { k: 425, call: { bid: 75.40, mark: 75.50, ask: 75.60, iv: 26.0, delta: 0.88, oi: 180 }, put: { bid: 2.15, mark: 2.20, ask: 2.25, iv: 26.8, delta: -0.12, oi: 260 } },
+    { k: 450, call: { bid: 52.20, mark: 52.30, ask: 52.40, iv: 25.5, delta: 0.78, oi: 260 }, put: { bid: 6.45, mark: 6.50, ask: 6.55, iv: 26.2, delta: -0.22, oi: 380 } },
+    { k: 475, call: { bid: 31.70, mark: 31.80, ask: 31.90, iv: 25.2, delta: 0.65, oi: 420 }, put: { bid: 15.95, mark: 16.00, ask: 16.05, iv: 25.5, delta: -0.35, oi: 460 } },
+    { k: 500, call: { bid: 14.25, mark: 14.30, ask: 14.35, iv: 25.0, delta: 0.50, oi: 710 }, put: { bid: 14.00, mark: 14.05, ask: 14.10, iv: 25.0, delta: -0.50, oi: 690 } },
+    { k: 525, call: { bid: 4.75, mark: 4.80, ask: 4.85, iv: 25.4, delta: 0.31, oi: 520 }, put: { bid: 24.75, mark: 24.80, ask: 24.85, iv: 24.8, delta: -0.69, oi: 400 } },
+    { k: 550, call: { bid: 1.55, mark: 1.60, ask: 1.65, iv: 25.8, delta: 0.17, oi: 340 }, put: { bid: 39.45, mark: 39.50, ask: 39.55, iv: 25.0, delta: -0.83, oi: 280 } },
+    { k: 575, call: { bid: 0.55, mark: 0.60, ask: 0.65, iv: 26.3, delta: 0.08, oi: 210 }, put: { bid: 56.95, mark: 57.00, ask: 57.05, iv: 25.4, delta: -0.92, oi: 160 } },
+    { k: 600, call: { bid: 0.15, mark: 0.20, ask: 0.25, iv: 26.8, delta: 0.04, oi: 140 }, put: { bid: 75.95, mark: 76.00, ask: 76.05, iv: 26.0, delta: -0.96, oi: 90 } }
+  ];
+  const spot = 500;
+  const unit = 100;
+  const state = { strike: 500, side: 'sell', right: 'C', qty: 1, price: null };
+
+  const fmt = (n, d = 2) => Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const money = (n) => '$' + fmt(n, 2);
+  const pct = (n) => fmt(n, 2) + '%';
+  const q = (sel) => document.querySelector(sel);
+
+  function rowFor(s) {
+    const selected = s.k === state.strike ? ' selected' : '';
+    const atm = s.k === 500 ? ' atm' : '';
+    return `<tr class="chain-row${selected}${atm}" data-strike="${s.k}" tabindex="0" aria-selected="${s.k === state.strike}">
+      <td class="calls-cell">${s.call.oi}</td>
+      <td class="calls-cell">${fmt(s.call.delta, 2)}</td>
+      <td class="calls-cell" data-side="buy" data-right="C" data-price="${s.call.ask}"><span class="px buy">${fmt(s.call.ask)}</span><span class="iv">${pct(s.call.iv)}</span></td>
+      <td class="calls-cell"><span class="px">${fmt(s.call.mark)}</span><span class="iv">${pct(s.call.iv)}</span></td>
+      <td class="calls-cell" data-side="sell" data-right="C" data-price="${s.call.bid}"><span class="px sell">${fmt(s.call.bid)}</span><span class="iv">${pct(s.call.iv - 0.2)}</span></td>
+      <td class="calls-cell pos">—</td>
+      <td class="strike">${s.k === 500 ? '<span class="spot-pill">' + fmt(spot) + '</span><br>' : ''}${s.k}${s.k === 500 ? '<span class="atm-badge">ATM</span>' : ''}</td>
+      <td class="puts-cell pos">—</td>
+      <td class="puts-cell" data-side="sell" data-right="P" data-price="${s.put.bid}"><span class="px sell">${fmt(s.put.bid)}</span><span class="iv">${pct(s.put.iv - 0.2)}</span></td>
+      <td class="puts-cell"><span class="px">${fmt(s.put.mark)}</span><span class="iv">${pct(s.put.iv)}</span></td>
+      <td class="puts-cell" data-side="buy" data-right="P" data-price="${s.put.ask}"><span class="px buy">${fmt(s.put.ask)}</span><span class="iv">${pct(s.put.iv)}</span></td>
+      <td class="puts-cell">${fmt(s.put.delta, 2)}</td>
+      <td class="puts-cell">${s.put.oi}</td>
+    </tr>`;
+  }
+
+  function contract() {
+    const s = strikes.find(x => x.k === state.strike);
+    const right = state.right;
+    return { s, c: right === 'C' ? s.call : s.put, type: right === 'C' ? 'CALL' : 'PUT', right };
+  }
+
+  function margin() {
+    const { s } = contract();
+    const N = Math.max(spot, s.k) * unit * state.qty;
+    const cap = state.side === 'sell' ? 8 : 1;
+    const lev = Number(q('#leverage').value);
+    const stress = N * 0.1728;
+    const im = state.side === 'sell' ? Math.max(stress * 1.1, 0.10 * N, N / lev) : N / 1;
+    const mm = state.side === 'sell' ? Math.max(stress * 0.8, 0.08 * N) : 0;
+    return { N, im, mm, lev, health: mm ? im / mm : Infinity };
+  }
+
+  function updateTicket() {
+    const { s, c, type, right } = contract();
+    const m = margin();
+    q('#t-symbol').textContent = `QQQ-261225-${s.k}-${right}`;
+    q('#t-type').textContent = type;
+    q('#t-type').className = 'tag ' + (type === 'CALL' ? 'call' : 'put');
+    q('#t-strike').textContent = s.k;
+    q('#t-mark').textContent = fmt(c.mark);
+    q('#t-iv').textContent = pct(c.iv);
+    q('#t-delta').textContent = fmt(c.delta, 2);
+    q('#t-gamma').textContent = '0.01';
+    q('#t-vega').textContent = '0.10';
+    if (state.price == null) state.price = c.mark;
+    q('#price').value = fmt(state.price);
+    const lev = Number(q('#leverage').value);
+    q('#lev-out').textContent = lev + '×';
+    q('#im').textContent = money(m.im);
+    q('#mm').textContent = money(m.mm);
+    q('#eff-lev').textContent = fmt(m.N / m.im, 2) + '×';
+    q('#max-qty').textContent = Math.max(0, Math.floor(90000 / Math.max(m.im, 1)));
+    q('#post-health').textContent = fmt(Math.min(2.5, m.health), 2);
+    const premium = state.price * unit * state.qty;
+    const fee = premium * 0.00024;
+    q('#premium').textContent = money(premium);
+    q('#fee').textContent = money(fee);
+    q('#order-value').textContent = money(premium);
+    if (state.side === 'buy') {
+      const maxBuy = Math.max(0, Math.floor(90000 / Math.max(state.price * unit, 1)));
+      q('#ticket-margin-line').innerHTML = `<span>Cost <b>${money(premium)}</b></span><span>Fee <b>${money(fee)}</b></span><span>Max <b>${maxBuy}</b> contracts</span><span>health <b>—</b></span>`;
+      q('#health-top').textContent = '—';
+      q('#ticket-note').textContent = 'Premium is paid in full · 202 intent handoff · demo data';
+    } else {
+      q('#ticket-margin-line').innerHTML = `<span>IM <b>${money(m.im)}</b></span><span>MM <b>${money(m.mm)}</b></span><span><b>${fmt(m.N / m.im, 2)}×</b></span><span>health <b>${fmt(Math.min(2.5, m.health), 2)}</b></span>`;
+      q('#health-top').textContent = fmt(Math.min(2.5, m.health), 2);
+      q('#ticket-note').textContent = 'Margin quote refreshes with the mark · 202 intent handoff · demo data';
+    }
+    q('#margin-box').classList.toggle('hidden', state.side === 'buy');
+    q('#payoff-side').textContent = `${state.side === 'buy' ? 'Long' : 'Short'} ${state.qty}`;
+    q('#action').textContent = state.side === 'buy' ? 'Buy' : 'Sell / Write';
+    q('#action').className = 'action ' + state.side;
+    q('#btn-buy').classList.toggle('active', state.side === 'buy');
+    q('#btn-sell').classList.toggle('active', state.side === 'sell');
+    q('#btn-buy').setAttribute('aria-selected', state.side === 'buy');
+    q('#btn-sell').setAttribute('aria-selected', state.side === 'sell');
+    const intrinsicMax = type === 'CALL' ? Infinity : s.k * unit * state.qty;
+    q('#max-profit').textContent = state.side === 'buy'
+      ? (type === 'CALL' ? 'Unlimited' : money(intrinsicMax - premium))
+      : money(premium);
+    q('#max-loss').textContent = state.side === 'buy'
+      ? money(premium)
+      : (type === 'CALL' ? 'Unlimited' : money(intrinsicMax - premium));
+    q('#breakeven').textContent = fmt(type === 'CALL' ? s.k + state.price : s.k - state.price);
+    drawPayoff(s, premium, type);
+    document.querySelectorAll('.chain-row').forEach(tr => {
+      const on = Number(tr.dataset.strike) === state.strike;
+      tr.classList.toggle('selected', on);
+      tr.setAttribute('aria-selected', on);
+    });
+  }
+
+  function drawPayoff(s, premium, type) {
+    const svg = q('#payoff-svg');
+    const width = 300, height = 74, pad = 4;
+    const min = Math.max(0, s.k - 80), max = s.k + 80;
+    const intrinsic = (px) => type === 'CALL' ? Math.max(0, px - s.k) : Math.max(0, s.k - px);
+    const pnl = (px) => state.side === 'buy'
+      ? (intrinsic(px) * unit * state.qty - premium)
+      : (premium - intrinsic(px) * unit * state.qty);
+    const vals = [];
+    for (let px = min; px <= max; px += 2) vals.push({ px, y: pnl(px) });
+    const yMin = Math.min(-4000, ...vals.map(v => v.y));
+    const yMax = Math.max(2000, ...vals.map(v => v.y));
+    const x = (px) => pad + ((px - min) / (max - min)) * (width - pad * 2);
+    const y = (v) => pad + (1 - (v - yMin) / (yMax - yMin)) * (height - pad * 2);
+    const path = vals.map((v, i) => `${i ? 'L' : 'M'}${x(v.px).toFixed(1)},${y(v.y).toFixed(1)}`).join(' ');
+    const zero = y(0);
+    const be = type === 'CALL' ? s.k + premium / (unit * state.qty) : s.k - premium / (unit * state.qty);
+    svg.innerHTML = `
+      <line x1="${pad}" y1="${zero}" x2="${width - pad}" y2="${zero}" stroke="#2b3139" stroke-width="1"/>
+      <line x1="${x(be)}" y1="${pad}" x2="${x(be)}" y2="${height - pad}" stroke="#848e9c" stroke-dasharray="3 3" stroke-width="1"/>
+      <path d="${path}" fill="none" stroke="${state.side === 'buy' ? '#2ebd85' : '#f6465d'}" stroke-width="2"/>
+      <text x="${x(be)}" y="${height - 2}" fill="#848e9c" font-size="7" text-anchor="middle">BE ${fmt(be)}</text>`;
+  }
+
+  function render() {
+    q('#chain-body').innerHTML = strikes.map(rowFor).join('');
+    updateTicket();
+  }
+
+  q('#chain-body').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr');
+    if (!tr) return;
+    state.strike = Number(tr.dataset.strike);
+    const cell = e.target.closest('td[data-side]');
+    if (cell) {
+      state.side = cell.dataset.side === 'buy' ? 'buy' : 'sell';
+      state.right = cell.dataset.right || state.right;
+      state.price = Number(cell.dataset.price) || null;
+    } else {
+      state.price = null;
+    }
+    render();
+  });
+  q('#chain-body').addEventListener('keydown', (e) => {
+    const tr = e.target.closest('tr');
+    if (!tr) return;
+    if (e.key === 'Enter') { state.strike = Number(tr.dataset.strike); render(); }
+    if (e.key.toLowerCase() === 'b') { state.side = 'buy'; render(); }
+    if (e.key.toLowerCase() === 's') { state.side = 'sell'; render(); }
+  });
+  q('#btn-buy').addEventListener('click', () => { state.side = 'buy'; updateTicket(); });
+  q('#btn-sell').addEventListener('click', () => { state.side = 'sell'; updateTicket(); });
+  q('#leverage').addEventListener('input', updateTicket);
+  q('#qty').addEventListener('input', (e) => { state.qty = Math.max(1, Number(e.target.value) || 1); updateTicket(); });
+  q('#price').addEventListener('input', (e) => { state.price = Number(e.target.value) || 0; updateTicket(); });
+  document.querySelectorAll('.expiry').forEach(b => b.addEventListener('click', () => {
+    document.querySelectorAll('.expiry').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+  }));
+  document.querySelectorAll('.underlying').forEach(b => b.addEventListener('click', () => {
+    document.querySelectorAll('.underlying').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+  }));
+  render();
+</script>
+</body>
+</html>

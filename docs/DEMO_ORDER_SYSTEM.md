@@ -10,7 +10,7 @@ listener; the engine binary and its routes are unchanged. M2 polish remains opti
 Last updated: 2026-11-04.
 
 Related documents: [`OPERATIONAL_CONSOLE.md`](./OPERATIONAL_CONSOLE.md),
-[`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md),
+[`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`FEE_DEDUCTION.md`](./spot/FEE_DEDUCTION.md),
 [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md), [`AGENTS.md`](../AGENTS.md).
 
 ## 1. Summary
@@ -102,7 +102,7 @@ The design reuses the operational console's architecture:
 - Show the **complete** resting book on demand for debugging: every resting order, every price
   level and every parked stop, while keeping the normal polling view small.
 - Estimate the order-system freeze and the maker/taker settlement legs per order from the
-  replicated symbol configuration, so the fee policy in [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md)
+  replicated symbol configuration, so the fee policy in [`FEE_DEDUCTION.md`](./spot/FEE_DEDUCTION.md)
   §6.6 becomes visible. Every figure is labelled a demo estimate.
 - Offer a **perpetual product toggle with leverage selection** backed by a **separate engine and
   order book**. This is a demo-only linear quote-margined overlay: orders are ordinary engine orders
@@ -128,7 +128,7 @@ The design reuses the operational console's architecture:
   quote-margined perpetual with a zero maintenance buffer is modelled.
 The design for the real perpetual/position system — linear isolated v1, position/margin ledger,
 mark price, funding, liquidation and the open decisions — is
-[`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md).
+[`PERPETUAL_DESIGN.md`](./perp/PERPETUAL_DESIGN.md).
 - Multi-symbol trading inside one engine. One engine process/cluster = one symbol, per the engine's
   contract; the desk reaches a second symbol by running a second engine and backend.
 - Historical charts, market-data Aeron integration, long-term storage or reporting.
@@ -431,7 +431,7 @@ state refresh, event-feed poll with the current cursor, and a flash on the affec
 The engine is balance-agnostic and holds no freeze, so every figure in this section is a
 **demo estimate** derived from the replicated `SymbolConfig`, the order fields and the entered fee
 rates. The UI labels it as such wherever it appears; the engine remains authoritative for fills and
-fees only. The policy being estimated is [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6.
+fees only. The policy being estimated is [`FEE_DEDUCTION.md`](./spot/FEE_DEDUCTION.md) §6.6.
 
 **Ticket preview.** While the ticket has a volume, the demo debounces a `POST /demo/api/freeze` and
 shows the estimated freeze before submit. For a restable limit order the preview uses the **worse**
@@ -589,7 +589,7 @@ The Trade tab's **Collateral wallet** panel uses the three wallet/position route
 transfer returns immediately as `pending`; the `perp-bridge` worker completes it asynchronously and
 the panel polls until `complete` or `failed`. The V1 stack is launched by
 [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
-[`docs/PERPETUAL_MVP.md`](PERPETUAL_MVP.md).
+[`docs/perp/PERPETUAL_MVP.md`](perp/PERPETUAL_MVP.md).
 
 ### 7.2 State endpoint
 

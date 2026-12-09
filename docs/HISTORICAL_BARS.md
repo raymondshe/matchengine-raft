@@ -26,6 +26,13 @@ series is materialized by the deterministic owner of that feed rather than once 
 replica. Upserts are keyed by `(symbol, ts)`, so overlapping lifecycle-test symbols remain
 idempotent; the single-Lease writer/failover contract in §4.2 remains the production target.
 
+**Dynamic symbols (design, [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md)):** the
+history writer must accept a symbol at runtime, not only the startup `--symbol` list. An
+`AddSymbol` command ensures `bars_1s`/`bars_1m`/`bars_5m` child tables, loads `bar_state`/gaps,
+seeds the `Builder`/cursor, replays the per-symbol spool and acquires the per-symbol Lease; a
+retired contract keeps its rows and stays queryable through the history catalogue. This is
+required for options, where the contract-family supervisor creates one engine per contract.
+
 Implemented after P0: a rolling local trade spool (`--spool-dir`, `--spool-days`) with cursor-based
 replay on restart, `bar_state` cursor/watermark writes, `bar_gaps` / `bar_revisions` / `bar_imports`
 tables and accessors, late-sealed-window revision auditing, and the native `GET /bars` API with

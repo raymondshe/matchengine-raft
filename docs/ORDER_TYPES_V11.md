@@ -274,7 +274,7 @@ step 8.
 - `Order` accepts the new optional fields; `OrderType` is unchanged.
 - `SymbolConfig` accepts `stp` (`"off"`, `"cancel_resting"`, `"cancel_aggressor"`,
   `"cancel_both"`).
-- `docs/API.md`, `docs/MATCHING.md`, `docs/MATCH_RESULTS.md`, `docs/FEE_DEDUCTION.md` (quote-volume
+- `docs/API.md`, `docs/MATCHING.md`, `docs/MATCH_RESULTS.md`, `docs/spot/FEE_DEDUCTION.md` (quote-volume
   exclusions), `docs/STORAGE.md`, `docs/MARKET_DATA_PLAN.md`, `README.md`, `README_CN.md` and
   `AGENTS.md` are updated in the same change.
 - Clients that omit the new fields get the exact v10 behaviour: plain limit/market orders, no

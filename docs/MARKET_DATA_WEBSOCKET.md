@@ -656,6 +656,16 @@ Geographic reach is the one thing multicast does not provide by itself: instance
 the channel reaches. Cross-DC distribution uses one relay (or the P3 Kafka/NATS bridge) per DC
 subscribing once and re-publishing locally — the WS tier is unchanged.
 
+### 4.14 Dynamic symbol discovery
+
+The catalogue above is built from `--symbol` at startup. Options and contract families add symbols
+continuously, so the service also accepts runtime registrations: a supervisor announces a new
+symbol/feed/stream range, every instance creates the symbol runtime and adds it to the same hub
+without a restart, and retired symbols stop live streams but keep their history. The registration
+document, validation, ready gate and history implications are specified in
+[`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md). Static symbols remain the bootstrap path;
+discovery does not change the WS protocol or the per-symbol stream names.
+
 ## 5. Endpoints, stream names and control protocol
 
 All served by the **market-data system** (not the engine). One instance may consume several
@@ -698,6 +708,11 @@ connection.
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | assembler cache from 2003/2004 | `@depthN@speed` | P1 |
 | `<symbol>@kline_<interval>` | 2007 `BAR` | `@kline_<interval>` | P1 |
 | `<symbol>@miniTicker` / `@ticker` | service 24 h rolling window | `@miniTicker` / `@ticker` | P2 |
+
+The Binance **Options** aliases (`optionTrade`, `optionTicker`, `optionMarkPrice`,
+`optionOpenInterest`, `!optionSymbol`) and their payloads are specified in
+[`docs/options/OPTIONS_BINANCE_API.md`](./options/OPTIONS_BINANCE_API.md); the hub normalizes them
+to the same assembler data and keeps the native names above.
 | `<symbol>@lifecycle` | 2005 `LIFECYCLE` | — (extension, ops) | P1 |
 | `<symbol>@status` | 2006 `STATUS` + heartbeat | — (extension) | P1 |
 | `resync` notice | service on gap/reset | — (extension) | P1 |

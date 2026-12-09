@@ -1,0 +1,19 @@
+# Spot documentation
+
+Spot-specific design, ledger and settlement documents. Platform-wide documents stay one level up
+in [`docs/`](../).
+
+- [Fee deduction](FEE_DEDUCTION.md) — base/quote volume semantics, asset metadata, tick/lot rules,
+  fee assets and freeze policy.
+- [In-memory asset management](IN_MEMORY_ASSET_MANAGEMENT.md) — spot ledger accounts/holds,
+  double-entry postings, order intents, settlement and the database projection contract.
+- [Ledger Raft implementation](LEDGER_RAFT_IMPLEMENTATION.md) — the spot ledger's OpenRaft group,
+  gRPC transport, snapshots and implemented slices.
+- [Ledger recovery matrix](LEDGER_RECOVERY_MATRIX.md) — submission/event eviction, quarantine,
+  restart and archive resync scenarios.
+- [Ledger pipeline latency](LEDGER_PIPELINE_LATENCY.md) — placement-to-settlement latency and the
+  applied-sequence watch.
+
+The shared spot/perp ledger scale and storage design is
+[`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); the spot service's operational and
+deployment docs remain in the common documentation tree.

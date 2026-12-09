@@ -8,9 +8,12 @@ fleet: order book, trade tape, candlestick chart, order ticket, ledger wallet,
 collateral bridge and a positions panel, deployed to the OrbStack cluster as a
 static React SPA behind nginx.
 
-**Options are the next product build priority.** The chain view, Greeks/payoff, option ticket and
-exercise/positions history will extend this SPA; see the
-[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md).
+**Options are the next product build priority.** The Binance-referenced chain-first UI design extends
+this SPA with an underlying/expiry strip, strike filters, a two-sided call/put chain, an
+option margin/leverage ticket, payoff, and positions/orders/exercise history. See
+[`docs/options/OPTIONS_TRADING_UI.md`](../docs/options/OPTIONS_TRADING_UI.md) and the
+[interactive wireframe](../docs/options/options-terminal-wireframe.html); the options code is not
+implemented yet.
 
 **First-run star gate.** The SPA opens with a blocking dialog that asks the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub. The
@@ -19,7 +22,7 @@ stored in `localStorage` under `matchengine-terminal-starred`. GitHub does not e
 verification from a public browser session without OAuth, so this is an explicit local
 acknowledgement rather than a server-side check.
 
-![Spot trading terminal with order book, trade tape and live candles](../docs/trading-terminal-spot.png)
+![Spot trading terminal with order book, trade tape and live candles](../docs/spot/trading-terminal-spot.png)
 
 The screenshot is the live OrbStack lab at
 `http://terminal.match-eu-1.example/`: the spot GBP/USD page with the order
@@ -119,7 +122,7 @@ and the same service projects Binance-shaped `/md/fapi/v1/premiumIndex`,
 `/md/fapi/v1/markPriceKlines` and `/md/fapi/v1/indexPriceKlines` from the
 durable TDengine tick history. The strip appears only for a perpetual target.
 
-![Perpetual trading terminal with the mark/index strip, order book and positions](../docs/trading-terminal-perp.png)
+![Perpetual trading terminal with the mark/index strip, order book and positions](../docs/perp/trading-terminal-perp.png)
 
 The capture is the shared terminal on `btcusdt-perp`: public mark/index from
 `/md/ws`, the maker ladder, the 1m chart with the dashed mark line, and the

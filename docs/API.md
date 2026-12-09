@@ -299,7 +299,7 @@ Base/quote volume semantics and asset-aware fee deduction for fiat, stablecoin, 
 equity pairs are implemented. ETF/equity bases always settle fees in the quote asset; crypto/spot
 and fiat-to-fiat pairs default to the received asset, and crypto can explicitly select quote or
 base. Quote volume is limited to plain limit and market orders; quote icebergs and FOK are rejected
-at admission. The full model is in [`docs/FEE_DEDUCTION.md`](./FEE_DEDUCTION.md); third-asset fee
+at admission. The full model is in [`docs/spot/FEE_DEDUCTION.md`](./spot/FEE_DEDUCTION.md); third-asset fee
 tokens and derivatives remain outside the engine, and sessions, settlement, corporate actions and
 fixed/regulatory/minimum/tax fees are owned by the external order system.
 

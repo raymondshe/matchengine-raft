@@ -119,7 +119,7 @@ curl -s -u root:taosdata -X POST http://tdengine.match-eu-1.example/rest/sql \
 
 TDengine manifest 是单 dnode 实验配置：`emptyDir` 存储、`taosadapter` 监听 6042，一个 Node
 sidecar 持有 IPv4 `0.0.0.0:6041`（Service/NetworkPolicy 端口）。它不是三节点 `REPLICA 3`
-生产拓扑，后者见 [HISTORICAL_BARS.md](./HISTORICAL_BARS.md)。
+生产拓扑，后者见 [HISTORICAL_BARS.md](../HISTORICAL_BARS.md)。
 
 `tdengine-ingress.yaml` 只把 HTTP REST（6041）以 `tdengine.match-eu-1.example` 暴露出去，复用第 5 步
 安装的 class-less ingress-nginx 和 80 端口 front door，工作站工具不再需要 `kubectl port-forward`。
@@ -215,8 +215,8 @@ TDENGINE_URL=http://tdengine.match-eu-1.example ./scripts/seed-history-lab.py
 
 种子脚本为每个 symbol 使用不同的实验价格量级（GBPUSD ~1.10、AUDUSD ~0.65、USDJPY ~150、
 BTCUSDT ~50000），因此切换交易对时图表会明显不同。刷新终端：即使没有新成交，标题也会显示
-`HISTORY 500` 并出现蜡烛图，效果见[截图](./trading-terminal-history.png)。交互式架构可打开
-[导出的 Archify 图](./historical-bars-tdengine.html)。
+`HISTORY 500` 并出现蜡烛图，效果见[截图](../trading-terminal-history.png)。交互式架构可打开
+[导出的 Archify 图](../historical-bars-tdengine.html)。
 
 ### 11. 清理
 

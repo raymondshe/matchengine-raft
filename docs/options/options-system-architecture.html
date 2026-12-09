@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark light">
-  <meta name="generator" content="archify 3.3.4">
+  <meta name="generator" content="archify 3.3.5">
   <meta name="archify-reader-contract" content="declared-wide-v1">
-  <title>Perpetual Trading — Overall Architecture Diagram</title>
+  <title>Options trading system Diagram</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -6092,52 +6092,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       .focus-chip[data-explaining="true"] { overflow: hidden; }
     }
   </style>
-  <style id="code-analysis-entry-style">
-    /* The Code Analysis entry in the diagram toolbar: the static information
-       button, the live launcher before a run and the layer toggle after it
-       (#btn-bauify, overlay.js). It sits before Export, drawn as its own capsule
-       like the tool group, so Export stays the one primary action at the end. */
-    .toolbar .analysis-entry { padding-inline: 0.75rem 0.8rem; color: var(--text); }
-    .toolbar .analysis-entry::before {
-      inset: 0.25rem 0;
-      border: 1px solid color-mix(in srgb, var(--panel-border) 85%, transparent);
-      border-radius: 0.6875rem;
-      background: color-mix(in srgb, var(--panel) 78%, transparent);
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 20px -14px rgba(15, 23, 42, 0.22);
-      backdrop-filter: blur(12px);
-    }
-    .toolbar .analysis-entry:hover::before,
-    .toolbar .analysis-entry[aria-expanded="true"]::before { background: color-mix(in srgb, var(--text) 6%, var(--panel)); }
-    .toolbar .analysis-entry[aria-pressed="true"]::before {
-      border-color: color-mix(in srgb, var(--backend-stroke, #34D399) 55%, transparent);
-      background: color-mix(in srgb, var(--backend-stroke, #34D399) 14%, var(--panel));
-    }
-    .toolbar .analysis-entry:disabled { cursor: default; color: var(--text-muted); }
-    .toolbar .analysis-entry[aria-busy="true"] { cursor: progress; }
-    .analysis-entry-icon {
-      width: 0.95rem; height: 0.95rem; flex: 0 0 auto; background: currentColor;
-      -webkit-mask: var(--analysis-entry-icon) center / contain no-repeat;
-      mask: var(--analysis-entry-icon) center / contain no-repeat;
-      --analysis-entry-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12h4l3-8 4 16 3-8h4'/%3E%3C/svg%3E");
-    }
-    .analysis-entry[aria-pressed="true"] .analysis-entry-icon { color: var(--backend-stroke, #34D399); }
-    .analysis-entry[aria-busy="true"] .analysis-entry-icon {
-      --analysis-entry-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='M12 3a9 9 0 1 0 9 9'/%3E%3C/svg%3E");
-      animation: analysis-entry-spin 0.9s linear infinite;
-    }
-    @keyframes analysis-entry-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) { .analysis-entry[aria-busy="true"] .analysis-entry-icon { animation: none; } }
-    /* The finding count is generated content, so the button's text stays its label. */
-    .analysis-entry[data-count]::after {
-      content: attr(data-count);
-      min-width: 1.25rem; padding: 0.0625rem 0.375rem; box-sizing: border-box;
-      border-radius: 999px; text-align: center;
-      font-size: 0.6875rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1rem;
-      color: var(--text-muted); background: color-mix(in srgb, var(--text) 9%, transparent);
-    }
-    .analysis-entry[aria-pressed="true"][data-count]::after { color: var(--text); background: color-mix(in srgb, var(--backend-stroke, #34D399) 22%, transparent); }
-    .analysis-entry[data-tone="error"][data-count]::after { color: #fff; background: #E11D48; }
-  </style>
 <script type="application/json" id="archify-software-notices">"NOTICE\nArchify\nCopyright (c) 2026 tt-a1i (Archify)\nCopyright (c) 2025 Cocoon AI\n\nArchify is distributed under the Apache License, Version 2.0 (LICENSE),\nexcept where a file, package manifest, or third-party notice specifies otherwise.\nThe separately versioned DeepSeek Harness adapter remains MIT; its bundled\nSkill retains the license of the immutable source selected in release.json.\n\nCode and contributions received under the MIT License through pre-transition\ncommit 82c7e0f089a02a4d514714adf37dc2061682da5f remain available under their\noriginal terms. Previously published releases keep their existing licenses. The complete historical MIT\ncopyright and permission notice is preserved in LICENSE-MIT. This transition\ndoes not revoke existing MIT grants or assert a new patent grant on behalf\nof historical contributors.\n\nArchify originated from Cocoon-AI/architecture-diagram-generator:\nhttps://github.com/Cocoon-AI/architecture-diagram-generator\n\nThird-party components retain their own licenses; see THIRD_PARTY_NOTICES.md\nand the license files beside those components. Names and logos do not imply\nofficial endorsement, and the software license grants no general trademark\npermission.\n\nThese software licenses cover Archify's embedded runtime and templates, not\nownership of a user's authored content, business data, or source repository.\n\nLICENSE\n\n                                 Apache License\n                           Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n\n   1. Definitions.\n\n      \"License\" shall mean the terms and conditions for use, reproduction,\n      and distribution as defined by Sections 1 through 9 of this document.\n\n      \"Licensor\" shall mean the copyright owner or entity authorized by\n      the copyright owner that is granting the License.\n\n      \"Legal Entity\" shall mean the union of the acting entity and all\n      other entities that control, are controlled by, or are under common\n      control with that entity. For the purposes of this definition,\n      \"control\" means (i) the power, direct or indirect, to cause the\n      direction or management of such entity, whether by contract or\n      otherwise, or (ii) ownership of fifty percent (50%) or more of the\n      outstanding shares, or (iii) beneficial ownership of such entity.\n\n      \"You\" (or \"Your\") shall mean an individual or Legal Entity\n      exercising permissions granted by this License.\n\n      \"Source\" form shall mean the preferred form for making modifications,\n      including but not limited to software source code, documentation\n      source, and configuration files.\n\n      \"Object\" form shall mean any form resulting from mechanical\n      transformation or translation of a Source form, including but\n      not limited to compiled object code, generated documentation,\n      and conversions to other media types.\n\n      \"Work\" shall mean the work of authorship, whether in Source or\n      Object form, made available under the License, as indicated by a\n      copyright notice that is included in or attached to the work\n      (an example is provided in the Appendix below).\n\n      \"Derivative Works\" shall mean any work, whether in Source or Object\n      form, that is based on (or derived from) the Work and for which the\n      editorial revisions, annotations, elaborations, or other modifications\n      represent, as a whole, an original work of authorship. For the purposes\n      of this License, Derivative Works shall not include works that remain\n      separable from, or merely link (or bind by name) to the interfaces of,\n      the Work and Derivative Works thereof.\n\n      \"Contribution\" shall mean any work of authorship, including\n      the original version of the Work and any modifications or additions\n      to that Work or Derivative Works thereof, that is intentionally\n      submitted to Licensor for inclusion in the Work by the copyright owner\n      or by an individual or Legal Entity authorized to submit on behalf of\n      the copyright owner. For the purposes of this definition, \"submitted\"\n      means any form of electronic, verbal, or written communication sent\n      to the Licensor or its representatives, including but not limited to\n      communication on electronic mailing lists, source code control systems,\n      and issue tracking systems that are managed by, or on behalf of, the\n      Licensor for the purpose of discussing and improving the Work, but\n      excluding communication that is conspicuously marked or otherwise\n      designated in writing by the copyright owner as \"Not a Contribution.\"\n\n      \"Contributor\" shall mean Licensor and any individual or Legal Entity\n      on behalf of whom a Contribution has been received by Licensor and\n      subsequently incorporated within the Work.\n\n   2. Grant of Copyright License. Subject to the terms and conditions of\n      this License, each Contributor hereby grants to You a perpetual,\n      worldwide, non-exclusive, no-charge, royalty-free, irrevocable\n      copyright license to reproduce, prepare Derivative Works of,\n      publicly display, publicly perform, sublicense, and distribute the\n      Work and such Derivative Works in Source or Object form.\n\n   3. Grant of Patent License. Subject to the terms and conditions of\n      this License, each Contributor hereby grants to You a perpetual,\n      worldwide, non-exclusive, no-charge, royalty-free, irrevocable\n      (except as stated in this section) patent license to make, have made,\n      use, offer to sell, sell, import, and otherwise transfer the Work,\n      where such license applies only to those patent claims licensable\n      by such Contributor that are necessarily infringed by their\n      Contribution(s) alone or by combination of their Contribution(s)\n      with the Work to which such Contribution(s) was submitted. If You\n      institute patent litigation against any entity (including a\n      cross-claim or counterclaim in a lawsuit) alleging that the Work\n      or a Contribution incorporated within the Work constitutes direct\n      or contributory patent infringement, then any patent licenses\n      granted to You under this License for that Work shall terminate\n      as of the date such litigation is filed.\n\n   4. Redistribution. You may reproduce and distribute copies of the\n      Work or Derivative Works thereof in any medium, with or without\n      modifications, and in Source or Object form, provided that You\n      meet the following conditions:\n\n      (a) You must give any other recipients of the Work or\n          Derivative Works a copy of this License; and\n\n      (b) You must cause any modified files to carry prominent notices\n          stating that You changed the files; and\n\n      (c) You must retain, in the Source form of any Derivative Works\n          that You distribute, all copyright, patent, trademark, and\n          attribution notices from the Source form of the Work,\n          excluding those notices that do not pertain to any part of\n          the Derivative Works; and\n\n      (d) If the Work includes a \"NOTICE\" text file as part of its\n          distribution, then any Derivative Works that You distribute must\n          include a readable copy of the attribution notices contained\n          within such NOTICE file, excluding those notices that do not\n          pertain to any part of the Derivative Works, in at least one\n          of the following places: within a NOTICE text file distributed\n          as part of the Derivative Works; within the Source form or\n          documentation, if provided along with the Derivative Works; or,\n          within a display generated by the Derivative Works, if and\n          wherever such third-party notices normally appear. The contents\n          of the NOTICE file are for informational purposes only and\n          do not modify the License. You may add Your own attribution\n          notices within Derivative Works that You distribute, alongside\n          or as an addendum to the NOTICE text from the Work, provided\n          that such additional attribution notices cannot be construed\n          as modifying the License.\n\n      You may add Your own copyright statement to Your modifications and\n      may provide additional or different license terms and conditions\n      for use, reproduction, or distribution of Your modifications, or\n      for any such Derivative Works as a whole, provided Your use,\n      reproduction, and distribution of the Work otherwise complies with\n      the conditions stated in this License.\n\n   5. Submission of Contributions. Unless You explicitly state otherwise,\n      any Contribution intentionally submitted for inclusion in the Work\n      by You to the Licensor shall be under the terms and conditions of\n      this License, without any additional terms or conditions.\n      Notwithstanding the above, nothing herein shall supersede or modify\n      the terms of any separate license agreement you may have executed\n      with Licensor regarding such Contributions.\n\n   6. Trademarks. This License does not grant permission to use the trade\n      names, trademarks, service marks, or product names of the Licensor,\n      except as required for reasonable and customary use in describing the\n      origin of the Work and reproducing the content of the NOTICE file.\n\n   7. Disclaimer of Warranty. Unless required by applicable law or\n      agreed to in writing, Licensor provides the Work (and each\n      Contributor provides its Contributions) on an \"AS IS\" BASIS,\n      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or\n      implied, including, without limitation, any warranties or conditions\n      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A\n      PARTICULAR PURPOSE. You are solely responsible for determining the\n      appropriateness of using or redistributing the Work and assume any\n      risks associated with Your exercise of permissions under this License.\n\n   8. Limitation of Liability. In no event and under no legal theory,\n      whether in tort (including negligence), contract, or otherwise,\n      unless required by applicable law (such as deliberate and grossly\n      negligent acts) or agreed to in writing, shall any Contributor be\n      liable to You for damages, including any direct, indirect, special,\n      incidental, or consequential damages of any character arising as a\n      result of this License or out of the use or inability to use the\n      Work (including but not limited to damages for loss of goodwill,\n      work stoppage, computer failure or malfunction, or any and all\n      other commercial damages or losses), even if such Contributor\n      has been advised of the possibility of such damages.\n\n   9. Accepting Warranty or Additional Liability. While redistributing\n      the Work or Derivative Works thereof, You may choose to offer,\n      and charge a fee for, acceptance of support, warranty, indemnity,\n      or other liability obligations and/or rights consistent with this\n      License. However, in accepting such obligations, You may act only\n      on Your own behalf and on Your sole responsibility, not on behalf\n      of any other Contributor, and only if You agree to indemnify,\n      defend, and hold each Contributor harmless for any liability\n      incurred by, or claims asserted against, such Contributor by reason\n      of your accepting any such warranty or additional liability.\n\n   END OF TERMS AND CONDITIONS\n\n   APPENDIX: How to apply the Apache License to your work.\n\n      To apply the Apache License to your work, attach the following\n      boilerplate notice, with the fields enclosed by brackets \"[]\"\n      replaced with your own identifying information. (Don't include\n      the brackets!)  The text should be enclosed in the appropriate\n      comment syntax for the file format. We also recommend that a\n      file or class name and description of purpose be included on the\n      same \"printed page\" as the copyright notice for easier\n      identification within third-party archives.\n\n   Copyright [yyyy] [name of copyright owner]\n\n   Licensed under the Apache License, Version 2.0 (the \"License\");\n   you may not use this file except in compliance with the License.\n   You may obtain a copy of the License at\n\n       http://www.apache.org/licenses/LICENSE-2.0\n\n   Unless required by applicable law or agreed to in writing, software\n   distributed under the License is distributed on an \"AS IS\" BASIS,\n   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n   See the License for the specific language governing permissions and\n   limitations under the License.\n\nLICENSE-MIT\nMIT License\n\nCopyright (c) 2026 tt-a1i (Archify)\nCopyright (c) 2025 Cocoon AI\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n\nTHIRD_PARTY_NOTICES.md\n# Third-party notices\n\nArchify includes optional vector data for third-party brand marks. These marks\nare provided only to identify technologies and services in user-authored\ndiagrams. Their inclusion does not imply sponsorship, endorsement, partnership,\nor affiliation with Archify.\n\nArchify's license and historical MIT grants are described in LICENSE, NOTICE,\nand LICENSE-MIT. The software license does not\nreplace the copyright licenses, trademark policies, or brand guidelines that\napply to third-party marks. Users are responsible for confirming that their\nparticular use is permitted.\n\n## Simple Icons\n\nMost of the built-in vector paths and their metadata were generated from\n[Simple Icons 16.28.0](https://github.com/simple-icons/simple-icons/tree/16.28.0).\nSimple Icons makes its collection work available under\n[CC0 1.0 Universal](https://github.com/simple-icons/simple-icons/blob/16.28.0/LICENSE.md).\n\nAs Simple Icons explains in its\n[disclaimer](https://github.com/simple-icons/simple-icons/blob/16.28.0/DISCLAIMER.md),\nCC0 for the collection does not mean that every underlying icon is CC0. License\nand brand-guideline metadata may be incomplete or change over time. The absence\nof an individual license entry is not a grant of permission.\n\nArchify embeds the selected icons as vector-path data and may render them in a\nuser-selected color. The following individual licenses were recorded in the\npinned Simple Icons 16.28.0 metadata:\n\n| Mark | Recorded source | Recorded license | Archify treatment |\n|---|---|---|---|\n| Angular | [Angular press kit](https://angular.dev/press-kit) | [`CC-BY-4.0`](https://creativecommons.org/licenses/by/4.0/) | Embedded as vector-path data; color may be changed by the authored diagram. |\n| Apache Airflow | [Apache logos](https://apache.org/logos) | [`Apache-2.0`](https://www.apache.org/licenses/LICENSE-2.0) | Embedded as vector-path data; Apache trademarks remain subject to the [ASF trademark policy](https://www.apache.org/foundation/marks/). |\n| Apache Kafka | [Apache logos](https://apache.org/logos) | [`Apache-2.0`](https://www.apache.org/licenses/LICENSE-2.0) | Embedded as vector-path data; Apache trademarks remain subject to the [ASF trademark policy](https://www.apache.org/foundation/marks/). |\n| .NET | [.NET brand repository](https://github.com/dotnet/brand/blob/c7d0f51b8ec59531332d05fb27a5b758a7a3d689/logo/dotnet-logo.svg) | [`CC0-1.0`](https://creativecommons.org/publicdomain/zero/1.0/) | Embedded as vector-path data; color may be changed by the authored diagram. |\n| JavaScript | [JS community logo](https://github.com/voodootikigod/logo.js/blob/1544bdeed6d618a6cfe4f0650d04ab8d9cfa76d9/js.svg) | [`MIT`](https://github.com/voodootikigod/logo.js/blob/1544bdeed6d618a6cfe4f0650d04ab8d9cfa76d9/LICENSE) | Embedded as vector-path data; color may be changed by the authored diagram. |\n| Jenkins | [Jenkins artwork source](https://get.jenkins.io/art/) | [`CC-BY-SA-3.0`](https://creativecommons.org/licenses/by-sa/3.0/) | Embedded as vector-path data; color may be changed by the authored diagram. Jenkins retains its trademark rights. |\n| Rust | [Rust project](https://www.rust-lang.org) | [`CC-BY-SA-4.0`](https://creativecommons.org/licenses/by-sa/4.0/) | Embedded as vector-path data; color may be changed by the authored diagram. See the [Rust media guide](https://www.rust-lang.org/policies/media-guide). |\n| Vue.js | [Vue logo source](https://github.com/vuejs/art/blob/a1c78b74569b70a25300925b4eacfefcc143b8f6/logo.svg) | [`CC-BY-NC-SA-4.0`](https://creativecommons.org/licenses/by-nc-sa/4.0/) | Embedded as vector-path data; color may be changed by the authored diagram. The non-commercial and share-alike conditions remain applicable; see the [Vue artwork terms](https://github.com/vuejs/art/blob/a1c78b74569b70a25300925b4eacfefcc143b8f6/README.md). |\n\nThe source, guideline, and known license fields for every packaged mark are\npreserved in `renderers/shared/generated-brand-marks.mjs`.\n\n## OpenAI mark\n\nThe OpenAI vector path is recorded from the\n[OpenAI brand guidelines](https://openai.com/brand/), not from Simple Icons.\nUse remains subject to those current guidelines and any applicable trademark\nrights. Its inclusion does not state or imply endorsement by OpenAI.\n\n## JetBrains Mono\n\nDelivered Archify viewer artifacts embed the JetBrains Mono variable font\nsubsets served by Google Fonts. For characters covered by these subsets, font\nselection does not depend on a network request or a locally installed copy.\nUncovered characters (including CJK) still use the system fallback stack;\nbrowser and operating-system rasterization can differ.\nJetBrains Mono is maintained at\n[github.com/JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono)\nand is distributed under the SIL Open Font License 1.1. The complete license\ntext is preserved in `assets/JetBrainsMono-OFL.txt` in the packaged Skill and\nin the font CSS carried by standalone HTML and SVG exports.\n\n## Pele\n\nThe explainer renders Mermaid chart fences with an unmodified subset of\n[Pele 1.3.0](https://github.com/obsidianmd/pele), copyright (c) 2026 kepano,\ndistributed under the MIT License. The subset and its license text are in\n`explainer/vendor/pele/` in the packaged Skill. Charts are rendered to static\nSVG when a page is built; delivered pages contain no Pele code.\n\n## No additional rights granted\n\nBrand names, logos, and trademarks remain the property of their respective\nowners. This notice records provenance and known terms; it does not grant rights\nthat Archify does not hold, and it does not state that every packaged mark has\nbeen cleared for every commercial, promotional, or redistributive use.\n\n## Story HTML parser\n\nThe Node story scanner and builder include parse5 7.3.0 (MIT) and entities\n6.0.1 (BSD-2-Clause), bundled into `story/vendor/html-parser.mjs`. The parser is\nnot embedded in generated HTML. Pinned sources, rebuild instructions and the\ncomplete licenses are in `story/vendor/`.\n\n## Code Analysis external diagnostics\n\nThe Code Analysis module includes the unmodified\n[OASIS SARIF 2.1.0 schema](https://github.com/oasis-tcs/sarif-spec/blob/1742a253eb654bf8a4ed7c60eaef7412b2c23553/sarif-2.1/schema/sarif-schema-2.1.0.json)\nfrom revision `1742a253`. Its repository content is governed by the\n[OASIS license terms and policies](https://github.com/oasis-tcs/sarif-spec/blob/1742a253eb654bf8a4ed7c60eaef7412b2c23553/LICENSE.md),\nincluding RF on RAND Terms Mode. The original terms are preserved in\n`modules/code-analysis/import/vendor/OASIS-LICENSE.md` in the packaged Skill.\n\nThe line-context fingerprint algorithm is adapted from\n[github/codeql-action](https://github.com/github/codeql-action/blob/592d162ba3b2f5a3411d2cbf01df9f82c492f269/src/fingerprints.ts),\nrevision `592d162b`, copyright (c) 2020 GitHub, under the MIT License.\nThe complete license is preserved in\n`modules/code-analysis/import/vendor/CODEQL-LICENSE.txt` in the packaged Skill.\n\n## Code Analysis Atlas 3D\n\nThe Atlas 3D view includes the unmodified minified build of\n[three.js](https://github.com/mrdoob/three.js) r128 (`three@0.128.0` on npm,\n`build/three.min.js`), copyright 2010-2021 three.js authors, under the MIT\nLicense. It is embedded in the analysis page and runs only when Atlas 3D is\nopened. The complete license is preserved in\n`modules/code-analysis/overlay/vendor/THREE-LICENSE.txt` in the packaged Skill."</script>
 </head>
 <body>
@@ -6204,11 +6158,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <span id="present-label">Present</span>
     </button>
     </div>
-    <button id="code-analysis-info" class="analysis-entry" type="button"
-            aria-haspopup="dialog" aria-expanded="false" aria-controls="code-analysis-dialog">
-      <span class="analysis-entry-icon" aria-hidden="true"></span>
-      <span>Code Analysis</span>
-    </button>
     <div class="export-wrap">
       <button id="btn-export" type="button"
               title="Export diagram (E)"
@@ -6260,21 +6209,21 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
            data-preset-badge-blueprint="BLUEPRINT / REV 01"
            data-preset-badge-editorial="EDITORIAL / FIELD NOTE">
         <div class="pulse-dot"></div>
-        <h1>Perpetual Trading — Overall Architecture</h1>
+        <h1>Options trading system</h1>
       </div>
-      <p class="subtitle">HA design highlighted per component</p>
+      <p class="subtitle">Contract-family supervisor, dynamic market-data discovery, separate options ledger and deterministic expiry settlement</p>
     </div>
 
-    <script id="archify-explanations-data" type="application/json">{"bff":"A client of both ledgers. Perp routes write PlacePerpIntent and read positions/risk; the BFF does not own authoritative perp state.","spot_ledger":"Keeps spot balances and the perp-escrow account. No perp fill is applied to this ledger; it sees only collateral transfers.","bridge":"Moves USDT between the spot escrow and the perp account. Both sides are idempotent by transfer_id and a periodic job reconciles escrow against perp liabilities.","perp_ledger":"The position service. It owns perp collateral, holds, positions, margin, PnL, funding, insurance and the per-instrument risk index in one Raft state machine.","dispatcher":"Claims the perp outbox under a replicated lease, rebuilds the engine order, and coalesces records per target into one engine batch before binding the result.","engine":"The only matcher. For linear v1 it needs no matcher change: it matches limit/market/IOC/FOK/stop orders and emits fills and lifecycle events; leverage and positions stay outside.","ingestor":"Consumes the match-event streams with one cursor per engine target and applies ordered pages to the perp ledger. A single process covers many targets; fills update position, margin, PnL and risk in one apply.","mark_service":"Aggregates independent index sources and publishes a composite mark: the median of smoothed basis, funding-time basis and contract reference. The live mark is not a ledger tick stream.","liquidation_worker":"Queries the instrument's risk index, first emits an incremental IOC/market reduce-only liquidation, then re-checks and escalates only if still under-margined. The ledger appends the proposal; the worker does not own positions.","funding_timer":"Schedules 1/2/4/8 h funding boundaries and submits bounded settlement chunks. Each position records the last settled cumulative index; the sweep is resumable and never one entry over every position."}</script>
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"git@github.com:raymondshe/matchengine-raft","revision":"9f514c58c1c8cc80b674b949053faeb8467ad7f1","shortRevision":"9f514c5","label":"raymondshe/matchengine-raft","linkMode":"local-only"},"referenceCount":20,"nodes":{"traders":[{"path":"docs/PERPETUAL_DESIGN.md","line":1021,"endLine":1042,"label":"BFF/API surface"}],"bff":[{"path":"docs/PERPETUAL_DESIGN.md","line":1021,"endLine":1042,"label":"BFF, dispatcher and ingestor"},{"path":"docs/PERPETUAL_DESIGN.md","line":412,"endLine":436,"label":"order lifecycle"}],"spot_ledger":[{"path":"docs/PERPETUAL_DESIGN.md","line":1013,"endLine":1020,"label":"spot ledger and bridge"},{"path":"docs/PERPETUAL_DESIGN.md","line":739,"endLine":761,"label":"collateral bridge"}],"bridge":[{"path":"docs/PERPETUAL_DESIGN.md","line":739,"endLine":761,"label":"collateral bridge"}],"perp_ledger":[{"path":"docs/PERPETUAL_DESIGN.md","line":377,"endLine":411,"label":"components"},{"path":"docs/PERPETUAL_DESIGN.md","line":762,"endLine":819,"label":"perp state"},{"path":"docs/PERPETUAL_DESIGN.md","line":611,"endLine":628,"label":"total order and sharding"}],"dispatcher":[{"path":"docs/PERPETUAL_DESIGN.md","line":1021,"endLine":1042,"label":"multi-target dispatcher"},{"path":"docs/PERPETUAL_DESIGN.md","line":820,"endLine":879,"label":"commands and APIs"}],"engine":[{"path":"docs/PERPETUAL_DESIGN.md","line":997,"endLine":1012,"label":"match engine integration"}],"ingestor":[{"path":"docs/PERPETUAL_DESIGN.md","line":1021,"endLine":1042,"label":"multi-target ingestor"},{"path":"docs/PERPETUAL_DESIGN.md","line":412,"endLine":436,"label":"fill apply"}],"mark_service":[{"path":"docs/PERPETUAL_DESIGN.md","line":454,"endLine":610,"label":"mark, funding and liquidation"},{"path":"docs/PERPETUAL_DESIGN.md","line":1043,"endLine":1057,"label":"oracle and market data"}],"liquidation_worker":[{"path":"docs/PERPETUAL_DESIGN.md","line":454,"endLine":610,"label":"liquidation and insurance"},{"path":"docs/PERPETUAL_DESIGN.md","line":611,"endLine":692,"label":"ordering and routing"}],"funding_timer":[{"path":"docs/PERPETUAL_DESIGN.md","line":454,"endLine":610,"label":"funding index and sweeps"}],"oracle_sources":[{"path":"docs/PERPETUAL_DESIGN.md","line":454,"endLine":610,"label":"index aggregation"}]}}</script>
+
+
     <script id="archify-i18n-data" type="application/json">{"locale":"en","messages":{"viewer.kind.frontend":"Frontend","viewer.kind.backend":"Backend","viewer.kind.database":"Database","viewer.kind.cloud":"Cloud","viewer.kind.security":"Security","viewer.kind.messagebus":"Message bus","viewer.kind.external":"External","viewer.kind.neutral":"Neutral","viewer.kind.node":"Node","viewer.kind.start":"Start","viewer.kind.active":"Active","viewer.kind.waiting":"Waiting","viewer.kind.decision":"Decision","viewer.kind.success":"Success","viewer.kind.failure":"Failure","viewer.toolbar.actions":"Diagram actions","viewer.diagnosis.button":"Code Analysis","viewer.diagnosis.title":"Architecture Diagnosis","viewer.diagnosis.local":"Built into Archify, runs locally","viewer.diagnosis.starMapTitle":"Radial star map","viewer.diagnosis.starMap":"Explore dependencies across files and functions in a radial star map.","viewer.diagnosis.modelTitle":"Rotatable 3D model","viewer.diagnosis.model":"Rotate a 3D model to see how modules connect.","viewer.diagnosis.countsTitle":"Issues per component","viewer.diagnosis.counts":"See issue counts on each component in this diagram, including the most crowded areas, dependency cycles, and dependencies the diagram doesn’t show.","viewer.diagnosis.findingsTitle":"Source and AI fixes","viewer.diagnosis.findings":"Open the source behind each finding and hand it to an AI as a fix task.","viewer.diagnosis.ask":"Ask your AI assistant:","viewer.diagnosis.prompt":"Use Archify to create an architecture diagram for this project and start Architecture Diagnosis.","viewer.diagnosis.copy":"Copy prompt","viewer.theme.toggle.title":"Toggle theme (T)","viewer.theme.toggle":"Toggle color theme","viewer.theme.dark":"Dark","viewer.theme.light":"Light","viewer.preset.choose.title":"Choose visual style (S cycles)","viewer.preset.choose":"Choose visual style","viewer.preset.style":"Style","viewer.preset.menu":"Visual style","viewer.preset.identity":"Visual identity","viewer.preset.cycles":"to cycle","viewer.preset.classic":"Classic","viewer.preset.classic.short":"Classic","viewer.preset.classic.hint":"Stable technical default","viewer.preset.flow":"Signal Flow","viewer.preset.flow.short":"Flow","viewer.preset.flow.hint":"Motion-forward presentation","viewer.preset.blueprint":"Blueprint","viewer.preset.blueprint.hint":"Engineering review","viewer.preset.editorial":"Editorial","viewer.preset.editorial.hint":"Publication and launch notes","viewer.preset.badge.signalFlow":"SIGNAL FLOW","viewer.preset.badge.blueprint":"BLUEPRINT / REV 01","viewer.preset.badge.editorial":"EDITORIAL / FIELD NOTE","viewer.preset.badge.editorialPlate":"ARCHIFY / PLATE 04","viewer.preset.current":"Visual style: {style}. Choose visual style","viewer.motion.live":"Live","viewer.motion.still":"Still","viewer.motion.pause":"Pause motion","viewer.motion.resume":"Resume motion","viewer.motion.reduced":"Motion paused by reduced-motion preference","viewer.motion.hidden":"Motion paused while this page is hidden","viewer.motion.yielding":"Pause motion; currently yielding to {owner}","viewer.motion.yielding.title":"Live preview enabled · yielding to {owner}","viewer.owner.route":"Route Probe","viewer.owner.lens":"Semantic Lens","viewer.owner.relationship":"Relationship Preview","viewer.owner.intent":"Intent Trace","viewer.owner.focus":"semantic focus","viewer.owner.legend":"legend preview","viewer.owner.reader":"reader interaction","viewer.present.enter":"Enter presentation stage","viewer.present.enter.title":"Presentation stage (F)","viewer.present.exit":"Exit presentation stage","viewer.present.exit.title":"Exit presentation stage (F or Escape)","viewer.present.present":"Present","viewer.present.exit.label":"Exit","viewer.export.button":"Export","viewer.export.button.title":"Export diagram (E)","viewer.export.diagram":"Export diagram","viewer.export.menu":"Export","viewer.export.subtitle":"Portable, clean outputs","viewer.export.share":"Share","viewer.export.shareCard":"Share Card","viewer.export.routeShareCard":"Route Share Card","viewer.export.reachShareCard":"Reach Share Card","viewer.export.copyDiagram":"Copy diagram","viewer.export.clipboardPng":"PNG to clipboard","viewer.export.raster":"Raster images","viewer.export.image":"Image","viewer.export.lossless":"Lossless image","viewer.export.compact":"Compact image","viewer.export.modern":"Modern image","viewer.export.vectorMotion":"Vector and motion","viewer.export.vectorMotion.heading":"Vector \u0026 motion","viewer.export.editable":"Editable vector","viewer.export.svg.auto":"SVG · Auto","viewer.export.svg.auto.hint":"Matches host theme","viewer.export.svg.light":"SVG · Light","viewer.export.svg.light.hint":"Always light","viewer.export.svg.dark":"SVG · Dark","viewer.export.svg.dark.hint":"Always dark","viewer.export.motion6s":"6s motion","viewer.export.unsupported":"Not supported by this browser","viewer.export.clipboardUnsupported":"Clipboard image write not supported by this browser","viewer.export.clipboardUnsupported.short":"Clipboard image write not supported in this browser.","viewer.export.motionUnavailable":"Motion capture unavailable in this browser","viewer.export.webmUnavailable":"WebM unavailable in this browser","viewer.export.failed":"Export failed: {message}","viewer.export.unknownVariant":"Unknown Share Card variant: {variant}","viewer.export.routeRequired":"Trace a route before exporting a Route Share Card","viewer.export.reachRequired":"Trace authored reach before exporting a Reach Share Card","viewer.export.unknown":"unknown","viewer.export.routeFailed":"Route Share Card export failed: {message}","viewer.export.reachFailed":"Reach Share Card export failed: {message}","viewer.export.copyFailed":"Copy failed: {message}","viewer.export.copiedPng":"Copied PNG to clipboard","viewer.export.downloadedRoute":"Downloaded Route Share Card","viewer.export.downloadedReach":"Downloaded Reach Share Card","viewer.export.downloadedWebm":"Downloaded WebM","viewer.export.recording":"Recording 6 seconds of motion…","viewer.export.card.routeSummary.one":"Path: {source} → {target} · {count} step","viewer.export.card.routeSummary.other":"Path: {source} → {target} · {count} steps","viewer.export.card.reachSummary":"Authored {direction} from {origin} · {nodes} · {links} · max {hops}","viewer.export.card.node.one":"{count} node","viewer.export.card.node.other":"{count} nodes","viewer.export.card.link.one":"{count} link","viewer.export.card.link.other":"{count} links","viewer.export.card.hop.one":"{count} hop","viewer.export.card.hop.other":"{count} hops","viewer.export.card.routeBadge":"ARCHIFY · ROUTE · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction} REACH","viewer.export.direction.upstream":"Upstream","viewer.export.direction.downstream":"Downstream","viewer.export.error.canvasUnavailable":"Canvas unavailable for {label}","viewer.export.error.contextUnavailable":"2D canvas context unavailable for {label}","viewer.export.error.toBlobUnavailable":"canvas.toBlob unavailable for {label}","viewer.export.error.toBlobNull":"canvas.toBlob returned no data for {label}","viewer.export.error.variantsCombined":"Share Card variants cannot be combined","viewer.export.error.viewerState":"Share Card export could not remove temporary viewer state","viewer.export.error.routeState":"Route Card export could not preserve the resolved route safely","viewer.export.error.reachState":"Reach Card export could not preserve authored reach safely","viewer.export.error.webmRequirements":"WebM motion export requires a trace animation and browser MediaRecorder support","viewer.export.error.mediaRecorder":"MediaRecorder failed","viewer.export.error.emptyWebm":"MediaRecorder produced an empty WebM","viewer.export.error.webmBackground":"SVG background could not be loaded for WebM export","viewer.guide.title":"Explore this system","viewer.focus.selectedNodes":"{count} selected nodes","viewer.guide.eyebrow":"Diagram guide","viewer.guide.close":"Close diagram guide","viewer.guide.inspecting":"Inspecting compiled semantics","viewer.guide.actions":"Diagram exploration actions","viewer.guide.find":"Find any node","viewer.guide.find.hint":"Search labels, responsibilities, kinds, and stable IDs.","viewer.guide.route":"Trace a route","viewer.guide.route.aria":"Trace a directed route","viewer.guide.route.hint":"Ask how two semantic nodes connect in authored direction.","viewer.guide.map":"See the whole system","viewer.guide.map.hint":"Open Semantic Radar with a live viewport and stable nodes.","viewer.guide.lens":"Compare semantic kinds","viewer.guide.lens.hint":"Count roles, reveal their traffic, and compare direct authored links.","viewer.guide.present":"Enter Presentation Stage","viewer.guide.present.hint":"Give the live diagram the viewport without changing export.","viewer.guide.shortcuts":"Additional keyboard shortcuts","viewer.guide.shortcut.export":"Export","viewer.guide.shortcut.theme":"Theme","viewer.guide.shortcut.style":"Style","viewer.guide.shortcut.reset":"Reset","viewer.guide.shortcut.zoomIn":"Zoom in","viewer.guide.shortcut.zoomOut":"Zoom out","viewer.guide.shortcut.close":"Close","viewer.guide.credit":"Find Archify useful? A star on GitHub helps","viewer.guide.star":"Star","viewer.feedback.label":"Feedback and support","viewer.feedback.tagline":"Turn anything you want to understand, plan, or share into an interactive visual.","viewer.feedback.trigger":"Feedback","viewer.feedback.issue":"Open an issue","viewer.feedback.issueHint":"Bug report or suggestion","viewer.feedback.email":"Send email","viewer.feedback.copyEmail":"Copy email address","viewer.feedback.starPrompt":"If Archify helped you","viewer.feedback.star":"Star","viewer.feedback.starLabel":"Star Archify on GitHub","viewer.feedback.starTitle":"Support Archify on GitHub","viewer.feedback.starBody":"Every star helps us keep building and sharing it openly.","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} semantic node","viewer.guide.fact.node.other":"{count} semantic nodes","viewer.guide.fact.relationship.one":"{count} relationship","viewer.guide.fact.relationship.other":"{count} relationships","viewer.guide.open":"Open diagram guide","viewer.finder.title":"Find a node","viewer.finder.close":"Close node finder","viewer.finder.placeholder":"Search labels or IDs","viewer.finder.search":"Search diagram nodes","viewer.finder.results":"Diagram nodes","viewer.finder.empty":"No matching nodes","viewer.finder.result.focus":"Focus {label}","viewer.finder.result.routeStart":"Choose {label} as route start","viewer.finder.result.routeTarget":"Choose {label} as route destination, {links}","viewer.finder.status.empty":"No matching nodes","viewer.finder.status.count.one":"{count} matching node","viewer.finder.status.count.other":"{count} matching nodes","viewer.finder.noun.nodes":"nodes","viewer.finder.link.one":"{count} link","viewer.finder.link.other":"{count} links","viewer.finder.result.focus.one":"Focus {label}, {count} related connection","viewer.finder.result.focus.other":"Focus {label}, {count} related connections","viewer.finder.status.filtered":"{visible} of {available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"Semantic passport","viewer.passport.metadata":"Node metadata","viewer.passport.evidence":"Verified source evidence","viewer.passport.verified":"Verified source","viewer.passport.verificationScope":"Verified against local Git at the pinned revision. Remote access has not been checked.","viewer.passport.payload":"Payload","viewer.passport.payload.role.request":"Request","viewer.passport.payload.role.response":"Response","viewer.passport.payload.role.flow":"Flow","viewer.passport.payload.diff":"{added} added · {removed} removed · {modified} changed · {unchanged} unchanged","viewer.passport.payload.unchanged":"{count} unchanged fields","viewer.passport.payload.sample":"Sample payload (read-only)","viewer.passport.payload.after":"Payload after this change (read-only)","viewer.passport.payload.before":"Payload before this change (read-only)","viewer.passport.payload.field.added":"Added {path}: {after}","viewer.passport.payload.field.removed":"Removed {path}: {before}","viewer.passport.payload.field.modified":"Changed {path}: {before} → {after}","viewer.passport.payload.field.unchanged":"{path}: {after}","viewer.passport.reach":"Authored reach","viewer.passport.reach.trace":"Trace authored reachability","viewer.passport.upstream":"Upstream","viewer.passport.downstream":"Downstream","viewer.passport.upstream.trace":"Trace upstream authored reachability","viewer.passport.downstream.trace":"Trace downstream authored reachability","viewer.passport.close":"Close semantic passport","viewer.passport.move":"Move semantic passport. Drag, use arrow keys, or press Home to reset.","viewer.passport.copy":"Copy link","viewer.passport.copy.focus":"Copy link to focused node","viewer.passport.relations":"Relations","viewer.passport.relations.show":"Show connected relationships","viewer.passport.relations.hide":"Hide connected relationships","viewer.passport.relations.list":"Connected relationships","viewer.passport.copyRelation":"Copy relation","viewer.passport.copyNode":"Copy node","viewer.passport.copyPinned":"Copy link to pinned relationship","viewer.passport.copySource":"Copy link to source node","viewer.passport.copy.focused.success":"Focused node link copied","viewer.passport.copy.pinned.success":"Pinned relationship link copied","viewer.passport.copy.focused.failed":"Could not copy focused node link","viewer.passport.copy.pinned.failed":"Could not copy pinned relationship link","viewer.passport.relationship.none":"No connected relationships","viewer.passport.relationship.count.one":"{count} relation","viewer.passport.relationship.count.other":"{count} relations","viewer.passport.relationship.show.one":"Show {count} connected relationship","viewer.passport.relationship.show.other":"Show {count} connected relationships","viewer.passport.relationship.summary":"{out} outgoing · {in} incoming{loops}","viewer.passport.relationship.loops":" · {count} loop","viewer.passport.relationship.explorer":"Direct relationship explorer","viewer.passport.relationship.help":"Use arrow keys to explore relationships. Press Enter or Space to pin details; Escape clears.","viewer.passport.relationship.loopsBack":"loops back","viewer.passport.relationship.connectsTo":"connects to","viewer.passport.relationship.connectsFrom":"connects from","viewer.passport.relationship.pinned":"Pinned relationship · {from} → {to} · {label}","viewer.passport.relationship.inspect":"Inspect relationship {index} of {total}: {from} to {to}, {label}. Press Enter for details.","viewer.passport.relationship.group.out":"Outgoing","viewer.passport.relationship.group.in":"Incoming","viewer.passport.relationship.group.loop":"Self loops","viewer.passport.relationship.row":"{group}: {relationship}, {neighbor}","viewer.passport.relationship.direction.out":"OUT →","viewer.passport.relationship.direction.in":"← IN","viewer.passport.relationship.direction.loop":"LOOP","viewer.passport.sourceCount.one":"{count} verified source reference","viewer.passport.sourceCount.other":"{count} verified source references","viewer.passport.repository.open":"Open verified repository revision {revision}","viewer.passport.source.open":"Open verified source {path} at revision {revision}","viewer.passport.source.openLink":"Open ↗","viewer.passport.reach.upstream.one":"Trace {count} upstream authored node","viewer.passport.reach.upstream.other":"Trace {count} upstream authored nodes","viewer.passport.reach.downstream.one":"Trace {count} downstream authored node","viewer.passport.reach.downstream.other":"Trace {count} downstream authored nodes","viewer.passport.reach.noUpstream":"No upstream authored nodes","viewer.passport.reach.noDownstream":"No downstream authored nodes","viewer.passport.reach.status":"{direction} · {nodes} nodes · {links} links · max {hops} hops","viewer.route.eyebrow":"Path","viewer.route.start":"Click where the path starts","viewer.route.start.find":"Find start","viewer.route.start.find.aria":"Find a route start","viewer.route.copy":"Copy link","viewer.route.copy.aria":"Copy link to traced route","viewer.route.clear":"Clear","viewer.route.clear.aria":"Clear route probe","viewer.route.traced":"Path","viewer.route.pickTwo":"Click two nodes on the diagram","viewer.route.pickOne":"Click a node on the diagram","viewer.route.controls":"Route journey controls","viewer.route.previous":"Previous route position","viewer.route.play":"Play route journey","viewer.route.pause":"Pause route journey","viewer.route.replay":"Replay route journey","viewer.route.next":"Next route position","viewer.route.journey":"Journey","viewer.route.pause.label":"Pause","viewer.route.replay.label":"Replay","viewer.route.overview":"Overview","viewer.route.overview.aria":"Show complete route overview","viewer.route.instructions":"Click a start, then an end. Paths follow the arrows.","viewer.route.destination":"Where does the path from {label} end?","viewer.route.destination.find":"Find target","viewer.route.destination.find.aria":"Find a reachable route destination","viewer.route.differentDestination":"Choose a different destination","viewer.route.distinct":"Pick two different nodes.","viewer.route.unreachable":"Cannot reach {label} from here","viewer.route.unreachable.detail":"{target} cannot be reached from {source} along the arrows. Pick a highlighted node.","viewer.route.start.instructions":"Next, pick the end. Only nodes you can reach will light up.","viewer.route.copy.success":"Traced route link copied","viewer.route.copy.failed":"Could not copy traced route link","viewer.route.position":"Route position {index} of {total}: {label}","viewer.route.step":"Step {index} of {total} · {phase} · {label}","viewer.route.motionRequired":"Automatic journey requires Live motion","viewer.route.trigger.clear":"Clear traced route","viewer.route.overview.status":"{nodes} · {hops} · shortest path","viewer.route.overview.node.one":"{count} node","viewer.route.overview.node.other":"{count} nodes","viewer.route.overview.hop.one":"{count} step","viewer.route.overview.hop.other":"{count} steps","viewer.route.phase.playing":"Playing","viewer.route.phase.complete":"Complete","viewer.route.phase.inspecting":"Inspecting","viewer.route.destination.count.one":"{count} reachable node is highlighted. Click it.","viewer.route.destination.count.other":"{count} reachable nodes are highlighted. Click one.","viewer.route.noOutgoing":"No arrows lead out of this node. Clear it and pick another start.","viewer.route.result.title":"{source} to {target}","viewer.route.finder.source.title":"Choose route start","viewer.route.finder.source.placeholder":"Search route sources","viewer.route.finder.source.empty":"No matching route sources","viewer.route.finder.source.results":"Nodes that can start a route","viewer.route.finder.source.noun":"route sources","viewer.route.finder.source.badge":"start","viewer.route.finder.target.title":"Destination from {label}","viewer.route.finder.target.placeholder":"Search reachable destinations","viewer.route.finder.target.empty":"No matching reachable destinations","viewer.route.finder.target.results":"Reachable route destinations","viewer.route.finder.target.noun":"reachable destinations","viewer.route.hop.one":"{count} hop","viewer.route.hop.other":"{count} hops","viewer.lens.eyebrow":"Semantic lens","viewer.lens.title":"Compare system roles","viewer.lens.close":"Close semantic lens","viewer.lens.instruction":"Choose up to two semantic kinds. One reveals its real traffic; two compare only direct authored relationships.","viewer.lens.kinds":"Semantic kinds","viewer.lens.choose":"Choose a kind to inspect its nodes and touching relationships.","viewer.lens.copy":"Copy link to semantic lens","viewer.lens.clear":"Clear semantic lens","viewer.lens.open":"Open semantic lens","viewer.lens.openActive":"Open active semantic lens","viewer.lens.legend":"Semantic legend","viewer.lens.legend.inspect.one":"Inspect {label}, {count} node","viewer.lens.legend.inspect.other":"Inspect {label}, {count} nodes","viewer.lens.kind.count.one":"{label}, {count} node","viewer.lens.kind.count.other":"{label}, {count} nodes","viewer.lens.compare.one":"{first} → {second}: {forward} · {second} → {first}: {reverse} · {count} direct relationship","viewer.lens.compare.other":"{first} → {second}: {forward} · {second} → {first}: {reverse} · {count} direct relationships","viewer.lens.single":"{nodes} · {relationships} · connected peers remain visible","viewer.lens.node.one":"{count} {label} node","viewer.lens.node.other":"{count} {label} nodes","viewer.lens.relationship.one":"{count} touching relationship","viewer.lens.relationship.other":"{count} touching relationships","viewer.radar.title":"Semantic radar","viewer.radar.building":"Building overview","viewer.radar.openFull":"Open full semantic radar","viewer.radar.open":"Open radar","viewer.radar.close":"Close semantic radar","viewer.radar.surface":"Diagram overview. Click a node to focus it, or use arrow keys to pan.","viewer.radar.click":"Click node","viewer.radar.drag":"Drag to pan","viewer.radar.space":"Semantic radar needs more MAP space.","viewer.radar.nodes":"Semantic diagram radar nodes","viewer.radar.focus":"Focus {label} from Semantic Radar","viewer.radar.status":"{count} nodes · {viewport}","viewer.radar.fullMap":"{count} nodes · full map","viewer.radar.compacted":"Radar compacted to avoid covering the Semantic Passport or MAP controls.","viewer.radar.cancelWaiting":"Cancel semantic radar waiting for more MAP space","viewer.radar.needsSpace":"Semantic radar needs more visible MAP space","viewer.radar.viewport.full":"full map","viewer.radar.viewport.width":"{percent}% width","viewer.radar.viewport.scale":"{percent}% viewport","viewer.nav.controls":"Diagram view controls","viewer.nav.route":"Trace a directed route","viewer.nav.route.title":"Trace route (R)","viewer.nav.route.short":"ROUTE","viewer.nav.radar":"Open semantic radar","viewer.nav.radar.title":"Semantic radar (M)","viewer.nav.radar.short":"MAP","viewer.nav.lens":"Open semantic lens","viewer.nav.lens.title":"Semantic lens (L)","viewer.nav.lens.short":"LENS","viewer.nav.find":"Find a node","viewer.nav.find.title":"Find a node (/)","viewer.outline.title":"Node index","viewer.rail.show":"Notes \u0026 index","viewer.rail.controls":"Side panel","viewer.rail.collapse":"Collapse side panel","viewer.rail.bottom":"Move panel below the diagram","viewer.rail.right":"Move panel beside the diagram","viewer.nav.guide":"Open diagram guide","viewer.nav.guide.title":"Diagram guide (?)","viewer.nav.zoomOut":"Zoom out","viewer.nav.zoomOut.title":"Zoom out (-)","viewer.nav.reset":"Reset diagram view","viewer.nav.reset.title":"Reset view (0)","viewer.nav.read":"READ","viewer.nav.zoomIn":"Zoom in","viewer.nav.zoomIn.title":"Zoom in (+)","viewer.nav.camera":"{hint}. Reset diagram view","viewer.nav.camera.title":"{semantic}{hint} · reset view (0)","viewer.nav.camera.semantic":"Semantic camera active · ","viewer.nav.level.map":"MAP","viewer.nav.level.read":"READ","viewer.nav.level.full":"FULL","viewer.nav.level.auto":"AUTO","viewer.nav.detail.map":"Zoom in to reveal relationship labels and node context","viewer.nav.detail.read":"Zoom in again to reveal tags and annotations","viewer.nav.detail.full":"Full diagram detail","viewer.intent.summary":"{label}. {out} outgoing, {in} incoming{loops}. {total} connections. Press Enter for details.","viewer.intent.loops":", {count} self loop","viewer.common.copied":"Copied","viewer.common.copyFailed":"Copy failed","viewer.common.copyLink":"Copy link","viewer.common.clear":"Clear","viewer.common.close":"Close","viewer.passport.explain":"Explain","viewer.passport.explain.show":"Show the explanation for this node","viewer.passport.explanation":"Explanation","viewer.passport.explanation.back":"{label} explanation. Activate to return to the passport","viewer.passport.explanation.backLink":"Back to passport","viewer.passport.drilldowns":"Child diagrams","viewer.passport.drilldowns.list":"Open a child diagram","viewer.passport.drilldowns.hint":"Ctrl+click or double-click opens the first entry","viewer.passport.drilldowns.open":"Open {label}","viewer.passport.back":"Back to parent","viewer.passport.back.aria":"Return to the parent diagram","viewer.nav.back":"Back","viewer.nav.back.title":"Return to the parent diagram"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
-      <svg viewBox="0 0 1140 552" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
-        <title id="archify-diagram-title">Perpetual Trading — Overall Architecture</title>
-        <desc id="archify-diagram-description">HA design highlighted per component</desc>
+      <svg viewBox="0 0 1348 1296" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-node-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
+        <title id="archify-diagram-title">Options trading system</title>
+        <desc id="archify-diagram-description">Contract-family supervisor, dynamic market-data discovery, separate options ledger and deterministic expiry settlement</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -6319,316 +6268,482 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Boundaries (behind everything) -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="Spot Raft group (unchanged)" x="62" y="376" width="216" height="108" rx="12" class="c-region" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="1" data-composition-frame-label="Perp Raft group (authoritative clearing)" x="402" y="206" width="266" height="134" rx="12" class="c-region" stroke-width="1"/>
 
         <!-- Connection paths (before components for correct z-order) -->
         <g data-graph-role="automatic-crossover" style="--step:0">
-          <path data-graph-role="automatic-crossover-underlay" d="M 95 300 L 95 316 Q 95 324 103 324 L 208 324 Q 216 324 216 316 L 216 304" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="traders" data-edge-to="bff" data-edge-label="HTTPS / gRPC" data-edge-key="0" data-composition-points="95,300;95,324;216,324;216,304" data-composition-crossover="halo" data-composition-independent="true" d="M 95 300 L 95 316 Q 95 324 103 324 L 208 324 Q 216 324 216 316 L 216 304" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 678.95 1088 L 678.95 1156" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="clients" data-edge-to="bff" data-edge-label="chain + order ticket" data-edge-key="0" data-edge-id="clients-bff" data-composition-points="678.95,1088;678.95,1156" data-composition-crossover="halo" data-composition-independent="true" d="M 678.95 1088 L 678.95 1156" class="a-emphasis" data-animate="edge" style="--step:0" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:1">
-          <path data-graph-role="automatic-crossover-underlay" d="M 244 304 L 244 400" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="bff" data-edge-to="spot_ledger" data-edge-label="spot routes" data-edge-key="1" data-composition-points="244,304;244,400" data-composition-crossover="halo" data-composition-independent="true" d="M 244 304 L 244 400" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 694 1156 L 694 1140 Q 694 1132 702 1132 L 856 1132 Q 864 1132 864 1124 L 864 1033 Q 864 1025 872 1025 L 1049 1025 Q 1057 1025 1057 1017 L 1057 386 Q 1057 378 1049 378 L 840 378" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="bff" data-edge-to="ledger" data-edge-label="PlaceOptionIntent / 202" data-edge-key="1" data-edge-id="bff-ledger" data-composition-points="694,1156;694,1132;864,1132;864,1025;1057,1025;1057,378;840,378" data-composition-crossover="halo" data-composition-independent="true" d="M 694 1156 L 694 1140 Q 694 1132 702 1132 L 856 1132 Q 864 1132 864 1124 L 864 1033 Q 864 1025 872 1025 L 1049 1025 Q 1057 1025 1057 1017 L 1057 386 Q 1057 378 1049 378 L 840 378" class="a-default" data-animate="edge" style="--step:1" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:2">
-          <path data-graph-role="automatic-crossover-underlay" d="M 290 240 L 290 224 Q 290 216 298 216 L 382 216 Q 390 216 390 224 L 390 267 Q 390 275 398 275 L 420 275" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="bff" data-edge-to="perp_ledger" data-edge-label="PlacePerpIntent / reads" data-edge-key="2" data-composition-points="290,240;290,216;390,216;390,275;420,275" data-composition-crossover="halo" data-composition-independent="true" d="M 290 240 L 290 224 Q 290 216 298 216 L 382 216 Q 390 216 390 224 L 390 267 Q 390 275 398 275 L 420 275" class="a-emphasis" data-animate="edge" style="--step:2" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 712 400 L 712 468" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ledger" data-edge-to="dispatcher" data-edge-label="claim outbox" data-edge-key="2" data-edge-id="ledger-dispatcher" data-composition-points="712,400;712,468" data-composition-crossover="halo" data-composition-independent="true" d="M 712 400 L 712 468" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:3">
-          <path data-graph-role="automatic-crossover-underlay" d="M 380 279 L 402 279 Q 410 279 410 287 L 410 420 Q 410 425 415 425 L 420 425" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="bff" data-edge-to="bridge" data-edge-label="collateral transfer" data-edge-key="3" data-composition-points="380,279;410,279;410,425;420,425" data-composition-crossover="halo" data-composition-independent="true" d="M 380 279 L 402 279 Q 410 279 410 287 L 410 420 Q 410 425 415 425 L 420 425" class="a-dashed" data-animate="edge" style="--step:3" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 719.5 540 L 719.5 608" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="place / cancel / amend" data-edge-key="3" data-edge-id="dispatcher-engine" data-composition-points="719.5,540;719.5,608" data-composition-crossover="halo" data-composition-independent="true" d="M 719.5 540 L 719.5 608" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:4">
-          <path data-graph-role="automatic-crossover-underlay" d="M 420 439 L 260 439" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="bridge" data-edge-to="spot_ledger" data-edge-label="escrow debit/credit" data-edge-key="4" data-composition-points="420,439;260,439" data-composition-crossover="halo" data-composition-independent="true" d="M 420 439 L 260 439" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 591 644 L 488.5 644 Q 480.5 644 480.5 652 L 480.5 748" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="engine" data-edge-to="ingestor" data-edge-label="ordered fills" data-edge-key="4" data-edge-id="engine-ingestor" data-composition-points="591,644;480.5,644;480.5,748" data-composition-crossover="halo" data-composition-independent="true" d="M 591 644 L 488.5 644 Q 480.5 644 480.5 652 L 480.5 748" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:5">
-          <path data-graph-role="automatic-crossover-underlay" d="M 510 400 L 510 320" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="bridge" data-edge-to="perp_ledger" data-edge-label="Credit/DebitPerpCollateral" data-edge-key="5" data-composition-points="510,400;510,320" data-composition-crossover="halo" data-composition-independent="true" d="M 510 400 L 510 320" class="a-emphasis" data-animate="edge" style="--step:5" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 377 764 L 342 764 Q 334 764 334 756 L 334 392 Q 334 384 342 384 L 584 384" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ingestor" data-edge-to="ledger" data-edge-label="ApplyOptionEvents" data-edge-key="5" data-edge-id="ingestor-ledger" data-composition-points="377,764;334,764;334,384;584,384" data-composition-crossover="halo" data-composition-independent="true" d="M 377 764 L 342 764 Q 334 764 334 756 L 334 392 Q 334 384 342 384 L 584 384" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:6">
-          <path data-graph-role="automatic-crossover-underlay" d="M 650 272.9 L 672 272.9 Q 680 272.9 680 264.9 L 680 224 Q 680 216 688 216 L 765.9 216 Q 773.9 216 773.9 224 L 773.9 240" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="perp_ledger" data-edge-to="dispatcher" data-edge-label="pending outbox" data-edge-key="6" data-composition-points="650,272.9;680,272.9;680,216;773.9,216;773.9,240" data-composition-crossover="halo" data-composition-independent="true" d="M 650 272.9 L 672 272.9 Q 680 272.9 680 264.9 L 680 224 Q 680 216 688 216 L 765.9 216 Q 773.9 216 773.9 224 L 773.9 240" class="a-emphasis" data-animate="edge" style="--step:6" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 600 400 L 600 496 Q 600 504 592 504 L 543 504" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ledger" data-edge-to="ledger_store" data-edge-label="atomic batch" data-edge-key="6" data-edge-id="ledger-store" data-composition-points="600,400;600,504;543,504" data-composition-crossover="halo" data-composition-independent="true" d="M 600 400 L 600 496 Q 600 504 592 504 L 543 504" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:7">
-          <path data-graph-role="automatic-crossover-underlay" d="M 790 240 L 790 224 Q 790 216 798 216 L 888 216 Q 896 216 896 224 L 896 254.89999999999998 Q 896 262.9 904 262.9 L 920 262.9" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="Place / Cancel / Batch" data-edge-key="7" data-composition-points="790,240;790,216;896,216;896,262.9;920,262.9" data-composition-crossover="halo" data-composition-independent="true" d="M 790 240 L 790 224 Q 790 216 798 216 L 888 216 Q 896 216 896 224 L 896 254.89999999999998 Q 896 262.9 904 262.9 L 920 262.9" class="a-emphasis" data-animate="edge" style="--step:7" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 824 400 L 824 482 Q 824 490 832 490 L 875 490" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ledger" data-edge-to="postgres" data-edge-label="committed log" data-edge-key="7" data-edge-id="ledger-postgres" data-composition-points="824,400;824,490;875,490" data-composition-crossover="halo" data-composition-independent="true" d="M 824 400 L 824 482 Q 824 490 832 490 L 875 490" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:8">
-          <path data-graph-role="automatic-crossover-underlay" d="M 936 304 L 936 408 Q 936 416 928 416 L 890 416" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="engine" data-edge-to="ingestor" data-edge-label="MatchEvent pages" data-edge-key="8" data-composition-points="936,304;936,416;890,416" data-composition-crossover="halo" data-composition-independent="true" d="M 936 304 L 936 408 Q 936 416 928 416 L 890 416" class="a-emphasis" data-animate="edge" style="--step:8" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 840 358 L 1193.5 358 Q 1201.5 358 1201.5 366 L 1201.5 468" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="ledger" data-edge-to="bridge" data-edge-label="transfer / release" data-edge-key="8" data-edge-id="ledger-bridge" data-composition-points="840,358;1201.5,358;1201.5,468" data-composition-crossover="halo" data-composition-independent="true" d="M 840 358 L 1193.5 358 Q 1201.5 358 1201.5 366 L 1201.5 468" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:9">
-          <path data-graph-role="automatic-crossover-underlay" d="M 700 432 L 688 432 Q 680 432 680 424 L 680 297 Q 680 289 672 289 L 650 289" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="ingestor" data-edge-to="perp_ledger" data-edge-label="ApplyPerpEvents" data-edge-key="9" data-composition-points="700,432;680,432;680,289;650,289" data-composition-crossover="halo" data-composition-independent="true" d="M 700 432 L 688 432 Q 680 432 680 424 L 680 297 Q 680 289 672 289 L 650 289" class="a-emphasis" data-animate="edge" style="--step:9" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 1201.5 540 L 1201.5 614" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="bridge" data-edge-to="spot" data-edge-label="escrow deposit / withdraw" data-edge-key="9" data-edge-id="bridge-spot" data-composition-points="1201.5,540;1201.5,614" data-composition-crossover="halo" data-composition-independent="true" d="M 1201.5 540 L 1201.5 614" class="a-default" data-animate="edge" style="--step:9" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:10">
-          <path data-graph-role="automatic-crossover-underlay" d="M 105 120 L 105 70" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="oracle_sources" data-edge-to="mark_service" data-edge-label="index feeds" data-edge-key="10" data-composition-points="105,120;105,70" data-composition-crossover="halo" data-composition-independent="true" d="M 105 120 L 105 70" class="a-dashed" data-animate="edge" style="--step:10" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 160.5 114 L 160.5 188" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="index" data-edge-to="pricer" data-edge-label="venue quotes" data-edge-key="10" data-edge-id="index-pricer" data-composition-points="160.5,114;160.5,188" data-composition-crossover="halo" data-composition-independent="true" d="M 160.5 114 L 160.5 188" class="a-default" data-animate="edge" style="--step:10" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:11">
-          <path data-graph-role="automatic-crossover-underlay" d="M 200 33 L 420 33" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="mark_service" data-edge-to="liquidation_worker" data-edge-label="live mark 1–3 s" data-edge-key="11" data-composition-points="200,33;420,33" data-composition-crossover="halo" data-composition-independent="true" d="M 200 33 L 420 33" class="a-dashed" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 128 260 L 128 830 Q 128 838 136 838 L 690 838 Q 698 838 698 830 L 698 814" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="pricer" data-edge-to="nats" data-edge-label="mark / IV / Greeks" data-edge-key="11" data-edge-id="pricer-nats" data-composition-points="128,260;128,838;698,838;698,814" data-composition-crossover="halo" data-composition-independent="true" d="M 128 260 L 128 830 Q 128 838 136 838 L 690 838 Q 698 838 698 830 L 698 814" class="a-default" data-animate="edge" style="--step:11" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:12">
-          <path data-graph-role="automatic-crossover-underlay" d="M 184 70 L 184 87 Q 184 95 192 95 L 708 95 Q 716 95 716 103 L 716 120" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="mark_service" data-edge-to="funding_timer" data-edge-label="funding premium" data-edge-key="12" data-composition-points="184,70;184,95;716,95;716,120" data-composition-crossover="halo" data-composition-independent="true" d="M 184 70 L 184 87 Q 184 95 192 95 L 708 95 Q 716 95 716 103 L 716 120" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 712 814 L 712 888" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="nats" data-edge-to="marketdata" data-edge-label="latest views" data-edge-key="12" data-edge-id="nats-marketdata" data-composition-points="712,814;712,888" data-composition-crossover="halo" data-composition-independent="true" d="M 712 814 L 712 888" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:13">
-          <path data-graph-role="automatic-crossover-underlay" d="M 520 70 L 520 230" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="liquidation_worker" data-edge-to="perp_ledger" data-edge-label="StartLiquidation(mark, seq)" data-edge-key="13" data-composition-points="520,70;520,230" data-composition-crossover="halo" data-composition-independent="true" d="M 520 70 L 520 230" class="a-security" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 712.5 680 L 712.5 754" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="engine" data-edge-to="nats" data-edge-label="depth / trades" data-edge-key="13" data-edge-id="engine-nats" data-composition-points="712.5,680;712.5,754" data-composition-crossover="halo" data-composition-independent="true" d="M 712.5 680 L 712.5 754" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
         <g data-graph-role="automatic-crossover" style="--step:14">
-          <path data-graph-role="automatic-crossover-underlay" d="M 700 168 L 642 168 Q 634 168 634 176 L 634 230" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="funding_timer" data-edge-to="perp_ledger" data-edge-label="SettleFundingChunk(index)" data-edge-key="14" data-composition-points="700,168;634,168;634,230" data-composition-crossover="halo" data-composition-independent="true" d="M 700 168 L 642 168 Q 634 168 634 176 L 634 230" class="a-dashed" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+          <path data-graph-role="automatic-crossover-underlay" d="M 689.5 960 L 689.5 1028" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="marketdata" data-edge-to="clients" data-edge-label="chain WS" data-edge-key="14" data-edge-id="marketdata-clients" data-composition-points="689.5,960;689.5,1028" data-composition-crossover="halo" data-composition-independent="true" d="M 689.5 960 L 689.5 1028" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:15">
+          <path data-graph-role="automatic-crossover-underlay" d="M 789 944 L 887 944 Q 895 944 895 952 L 895 1028" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="marketdata" data-edge-to="tdengine" data-edge-label="bars / ticks" data-edge-key="15" data-edge-id="marketdata-tdengine" data-composition-points="789,944;895,944;895,1028" data-composition-crossover="halo" data-composition-independent="true" d="M 789 944 L 887 944 Q 895 944 895 952 L 895 1028" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:16">
+          <path data-graph-role="automatic-crossover-underlay" d="M 824 98 L 848 98 Q 856 98 856 106 L 856 336 Q 856 344 848 344 L 840 344" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="control" data-edge-to="ledger" data-edge-label="series / expiry config" data-edge-key="16" data-edge-id="control-ledger" data-composition-points="824,98;856,98;856,344;840,344" data-composition-crossover="halo" data-composition-independent="true" d="M 824 98 L 848 98 Q 856 98 856 106 L 856 336 Q 856 344 848 344 L 840 344" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:17">
+          <path data-graph-role="automatic-crossover-underlay" d="M 712.5 114 L 712.5 188" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="control" data-edge-to="expiry" data-edge-label="expiry calendar" data-edge-key="17" data-edge-id="control-expiry" data-composition-points="712.5,114;712.5,188" data-composition-crossover="halo" data-composition-independent="true" d="M 712.5 114 L 712.5 188" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:18">
+          <path data-graph-role="automatic-crossover-underlay" d="M 719 260 L 719 328" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="expiry" data-edge-to="ledger" data-edge-label="exercise / settlement" data-edge-key="18" data-edge-id="expiry-ledger" data-composition-points="719,260;719,328" data-composition-crossover="halo" data-composition-independent="true" d="M 719 260 L 719 328" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:19">
+          <path data-graph-role="automatic-crossover-underlay" d="M 198 260 L 198 356 Q 198 364 206 364 L 584 364" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="pricer" data-edge-to="ledger" data-edge-label="mark checkpoints" data-edge-key="19" data-edge-id="pricer-ledger" data-composition-points="198,260;198,364;584,364" data-composition-crossover="halo" data-composition-independent="true" d="M 198 260 L 198 356 Q 198 364 206 364 L 584 364" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:20">
+          <path data-graph-role="automatic-crossover-underlay" d="M 537 104 L 560 104 Q 568 104 568 112 L 568 336 Q 568 344 576 344 L 584 344" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="risk" data-edge-to="ledger" data-edge-label="margin / risk decisions" data-edge-key="20" data-edge-id="risk-ledger" data-composition-points="537,104;568,104;568,344;584,344" data-composition-crossover="halo" data-composition-independent="true" d="M 537 104 L 560 104 Q 568 104 568 112 L 568 336 Q 568 344 576 344 L 584 344" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:21">
+          <path data-graph-role="automatic-crossover-underlay" d="M 617 54 L 617 46 Q 617 38 609 38 L 308 38 Q 300 38 300 46 L 300 188" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="control" data-edge-to="supervisor" data-edge-label="family spec / scale" data-edge-key="21" data-edge-id="control-supervisor" data-composition-points="617,54;617,38;300,38;300,188" data-composition-crossover="halo" data-composition-independent="true" d="M 617 54 L 617 46 Q 617 38 609 38 L 308 38 Q 300 38 300 46 L 300 188" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:22">
+          <path data-graph-role="automatic-crossover-underlay" d="M 300 260 L 300 616 Q 300 624 308 624 L 591 624" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="supervisor" data-edge-to="engine" data-edge-label="spawn / init / stop" data-edge-key="22" data-edge-id="supervisor-engine" data-composition-points="300,260;300,624;591,624" data-composition-crossover="halo" data-composition-independent="true" d="M 300 260 L 300 616 Q 300 624 308 624 L 591 624" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:23">
+          <path data-graph-role="automatic-crossover-underlay" d="M 284 224 L 268 224 Q 260 224 260 232 L 260 916 Q 260 924 268 924 L 284 924" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="supervisor" data-edge-to="discovery" data-edge-label="register / retire" data-edge-key="23" data-edge-id="supervisor-discovery" data-composition-points="284,224;260,224;260,924;284,924" data-composition-crossover="halo" data-composition-independent="true" d="M 284 224 L 268 224 Q 260 224 260 232 L 260 916 Q 260 924 268 924 L 284 924" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:24">
+          <path data-graph-role="automatic-crossover-underlay" d="M 494 917 L 604 917" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="discovery" data-edge-to="marketdata" data-edge-label="add / remove symbol" data-edge-key="24" data-edge-id="discovery-marketdata" data-composition-points="494,917;604,917" data-composition-crossover="halo" data-composition-independent="true" d="M 494 917 L 604 917" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:25">
+          <path data-graph-role="automatic-crossover-underlay" d="M 604 931 L 494 931" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="marketdata" data-edge-to="discovery" data-edge-label="ready / stale" data-edge-key="25" data-edge-id="marketdata-discovery" data-composition-points="604,931;494,931" data-composition-crossover="halo" data-composition-independent="true" d="M 604 931 L 494 931" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.5" marker-end="url(#arrowhead)"/>
         </g>
 
         <!-- Components -->
-        <g id="node-traders" data-node-id="traders" data-node-label="Traders &amp; API Clients" tabindex="0" role="button" aria-label="Focus Traders &amp; API Clients, HA: client retry · spot + perp, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="HA: client retry · spot + perp" data-node-tag="HA · client retries" data-node-context="Architecture component">
-          <title>Traders &amp; API Clients · HA: client retry · spot + perp · Architecture component · HA · client retries</title>
-          <rect x="20" y="240" width="150" height="60" rx="8" class="c-mask"/>
-          <rect x="20" y="240" width="150" height="60" rx="8" class="c-external" data-animate="node" style="--step:0" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="person" class="semantic-sigil s-external" transform="translate(26 246) scale(0.6875)">
+        <g id="node-clients" data-node-id="clients" data-node-label="Terminal / API clients" tabindex="0" role="button" aria-label="Focus Terminal / API clients, REST/WS · /eapi/v1, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="REST/WS · /eapi/v1" data-node-context="Architecture component">
+          <title>Terminal / API clients · REST/WS · /eapi/v1 · Architecture component</title>
+          <rect x="604" y="1028" width="207" height="60" rx="8" class="c-mask"/>
+          <rect x="604" y="1028" width="207" height="60" rx="8" class="c-external" data-animate="node" style="--step:0" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="person" class="semantic-sigil s-external" transform="translate(610 1034) scale(0.6875)">
             <circle cx="8" cy="4.5" r="2.5"/><path d="M3 14v-2a5 5 0 0 1 10 0v2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="95" y="268" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Traders &amp; API Clients</text>
-        <text data-detail="context" x="95" y="284" class="t-muted" font-size="7.8" text-anchor="middle">HA: client retry · spot + perp</text>
-        <text data-detail="fine" x="95" y="292" class="t-external" font-size="7" text-anchor="middle">HA · client retries</text>
+          <text data-node-label="" data-detail-anchor="" x="707.5" y="1056" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Terminal / API clients</text>
+        <text data-detail="context" x="707.5" y="1072" class="t-muted" font-size="10.5" text-anchor="middle">REST/WS · /eapi/v1</text>
         </g>
 
-        <g id="node-bff" data-node-id="bff" data-node-label="Order BFF / Gateway" tabindex="0" role="button" aria-label="Focus Order BFF / Gateway, HA: stateless · ticket/reads, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: stateless · ticket/reads" data-node-tag="HA · stateless replicas" data-node-context="Architecture component">
-          <title>Order BFF / Gateway · HA: stateless · ticket/reads · Architecture component · HA · stateless replicas</title>
-          <rect x="200" y="240" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="200" y="240" width="180" height="64" rx="8" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="frontend" class="semantic-sigil s-backend" transform="translate(206 246) scale(0.6875)">
-            <rect x="2" y="3" width="12" height="10" rx="2"/>
-            <path d="M2 6.5h12"/>
-            <circle cx="4.1" cy="4.8" r=".7" class="sigil-fill"/>
-            <circle cx="6.3" cy="4.8" r=".7" class="sigil-fill"/>
+        <g id="node-bff" data-node-id="bff" data-node-label="Options BFF" tabindex="0" role="button" aria-label="Focus Options BFF, private /eapi/v1 · margin, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="private /eapi/v1 · margin" data-node-tag="202 handoff" data-node-context="Architecture component">
+          <title>Options BFF · private /eapi/v1 · margin · Architecture component · 202 handoff</title>
+          <rect x="604" y="1156" width="166" height="72" rx="8" class="c-mask"/>
+          <rect x="604" y="1156" width="166" height="72" rx="8" class="c-backend" data-animate="node" style="--step:1" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(610 1162) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="290" y="270" class="t-primary" font-size="11.5" font-weight="600" text-anchor="middle">Order BFF / Gateway</text>
-        <text data-detail="context" x="290" y="286" class="t-muted" font-size="9" text-anchor="middle">HA: stateless · ticket/reads</text>
-        <text data-detail="fine" x="290" y="296" class="t-backend" font-size="7" text-anchor="middle">HA · stateless replicas</text>
+          <text data-node-label="" data-detail-anchor="" x="687" y="1190" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Options BFF</text>
+        <text data-detail="context" x="687" y="1206" class="t-muted" font-size="10.5" text-anchor="middle">private /eapi/v1 · margin</text>
+        <text data-detail="fine" x="687" y="1220" class="t-backend" font-size="7" text-anchor="middle">202 handoff</text>
         </g>
 
-        <g id="node-spot_ledger" data-node-id="spot_ledger" data-node-label="Spot Ledger" tabindex="0" role="button" aria-label="Focus Spot Ledger, HA: Raft 3/5 · custody, Spot Raft group (unchanged)" aria-pressed="false" data-node-kind="database" data-node-sublabel="HA: Raft 3/5 · custody" data-node-tag="HA · Raft 3/5" data-node-context="Spot Raft group (unchanged)" data-emphasis="">
-          <title>Spot Ledger · HA: Raft 3/5 · custody · Spot Raft group (unchanged) · HA · Raft 3/5</title>
-          <rect x="80" y="400" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="80" y="400" width="180" height="64" rx="8" class="c-database" data-animate="node" style="--step:2" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(86 406) scale(0.6875)">
+        <g id="node-ledger" data-node-id="ledger" data-node-label="Options ledger" tabindex="0" role="button" aria-label="Focus Options ledger, premium · collateral · positions · outbox, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="premium · collateral · positions · outbox" data-node-tag="Raft per underlying" data-node-context="Architecture component">
+          <title>Options ledger · premium · collateral · positions · outbox · Architecture component · Raft per underlying</title>
+          <rect x="584" y="328" width="256" height="72" rx="8" class="c-mask"/>
+          <rect x="584" y="328" width="256" height="72" rx="8" class="c-backend" data-animate="node" style="--step:2" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(590 334) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="712" y="362" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Options ledger</text>
+        <text data-detail="context" x="712" y="378" class="t-muted" font-size="10" text-anchor="middle">premium · collateral · positions · outbox</text>
+        <text data-detail="fine" x="712" y="392" class="t-backend" font-size="7" text-anchor="middle">Raft per underlying</text>
+        </g>
+
+        <g id="node-ledger_store" data-node-id="ledger_store" data-node-label="Options ledger store" tabindex="0" role="button" aria-label="Focus Options ledger store, WAL · snapshots · outbox, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="WAL · snapshots · outbox" data-node-context="Architecture component">
+          <title>Options ledger store · WAL · snapshots · outbox · Architecture component</title>
+          <rect x="351" y="474" width="192" height="60" rx="8" class="c-mask"/>
+          <rect x="351" y="474" width="192" height="60" rx="8" class="c-database" data-animate="node" style="--step:7" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(357 480) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="170" y="430" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Spot Ledger</text>
-        <text data-detail="context" x="170" y="446" class="t-muted" font-size="9" text-anchor="middle">HA: Raft 3/5 · custody</text>
-        <text data-detail="fine" x="170" y="456" class="t-database" font-size="7" text-anchor="middle">HA · Raft 3/5</text>
+          <text data-node-label="" data-detail-anchor="" x="447" y="502" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Options ledger store</text>
+        <text data-detail="context" x="447" y="518" class="t-muted" font-size="10.5" text-anchor="middle">WAL · snapshots · outbox</text>
         </g>
 
-        <g id="node-bridge" data-node-id="bridge" data-node-label="Collateral Bridge" tabindex="0" role="button" aria-label="Focus Collateral Bridge, HA: idempotent · reconciled, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: idempotent · reconciled" data-node-tag="HA · idempotent worker" data-node-context="Architecture component">
-          <title>Collateral Bridge · HA: idempotent · reconciled · Architecture component · HA · idempotent worker</title>
-          <rect x="420" y="400" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="420" y="400" width="180" height="64" rx="8" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-backend" transform="translate(426 406) scale(0.6875)">
-            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
-            <path d="m5.8 8 1.5 1.5 3-3"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="510" y="430" class="t-primary" font-size="12.9" font-weight="600" text-anchor="middle">Collateral Bridge</text>
-        <text data-detail="context" x="510" y="446" class="t-muted" font-size="9" text-anchor="middle">HA: idempotent · reconciled</text>
-        <text data-detail="fine" x="510" y="456" class="t-backend" font-size="7" text-anchor="middle">HA · idempotent worker</text>
-        </g>
-
-        <g id="node-perp_ledger" data-node-id="perp_ledger" data-node-label="Perp Ledger Cell" tabindex="0" role="button" aria-label="Focus Perp Ledger Cell, HA: Raft 3/5 · risk state, Perp Raft group (authoritative clearing)" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: Raft 3/5 · risk state" data-node-tag="HA · Raft 3/5" data-node-context="Perp Raft group (authoritative clearing)" data-emphasis="">
-          <title>Perp Ledger Cell · HA: Raft 3/5 · risk state · Perp Raft group (authoritative clearing) · HA · Raft 3/5</title>
-          <rect x="420" y="230" width="230" height="90" rx="8" class="c-mask"/>
-          <rect x="420" y="230" width="230" height="90" rx="8" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(426 236) scale(0.6875)">
+        <g id="node-dispatcher" data-node-id="dispatcher" data-node-label="Options dispatcher" tabindex="0" role="button" aria-label="Focus Options dispatcher, claim/lease · sole engine writer, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="claim/lease · sole engine writer" data-node-tag="idempotent" data-node-context="Architecture component">
+          <title>Options dispatcher · claim/lease · sole engine writer · Architecture component · idempotent</title>
+          <rect x="604" y="468" width="210" height="72" rx="8" class="c-mask"/>
+          <rect x="604" y="468" width="210" height="72" rx="8" class="c-backend" data-animate="node" style="--step:3" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(610 474) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="535" y="273" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Perp Ledger Cell</text>
-        <text data-detail="context" x="535" y="289" class="t-muted" font-size="10.5" text-anchor="middle">HA: Raft 3/5 · risk state</text>
-        <text data-detail="fine" x="535" y="312" class="t-backend" font-size="7" text-anchor="middle">HA · Raft 3/5</text>
+          <text data-node-label="" data-detail-anchor="" x="709" y="502" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Options dispatcher</text>
+        <text data-detail="context" x="709" y="518" class="t-muted" font-size="10.5" text-anchor="middle">claim/lease · sole engine writer</text>
+        <text data-detail="fine" x="709" y="532" class="t-backend" font-size="7" text-anchor="middle">idempotent</text>
         </g>
 
-        <g id="node-dispatcher" data-node-id="dispatcher" data-node-label="Perp Dispatcher" tabindex="0" role="button" aria-label="Focus Perp Dispatcher, HA: leases · per-target batch, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: leases · per-target batch" data-node-tag="HA · replicated leases" data-node-context="Architecture component" data-emphasis="">
-          <title>Perp Dispatcher · HA: leases · per-target batch · Architecture component · HA · replicated leases</title>
-          <rect x="700" y="240" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="700" y="240" width="180" height="64" rx="8" class="c-backend" data-animate="node" style="--step:7" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-backend" transform="translate(706 246) scale(0.6875)">
+        <g id="node-supervisor" data-node-id="supervisor" data-node-label="Contract-family supervisor" tabindex="0" role="button" aria-label="Focus Contract-family supervisor, start · init · register · stop, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="start · init · register · stop" data-node-tag="no engine change" data-node-context="Architecture component">
+          <title>Contract-family supervisor · start · init · register · stop · Architecture component · no engine change</title>
+          <rect x="284" y="188" width="236" height="72" rx="8" class="c-mask"/>
+          <rect x="284" y="188" width="236" height="72" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(290 194) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="402" y="222" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Contract-family supervisor</text>
+        <text data-detail="context" x="402" y="238" class="t-muted" font-size="10.5" text-anchor="middle">start · init · register · stop</text>
+        <text data-detail="fine" x="402" y="252" class="t-backend" font-size="7" text-anchor="middle">no engine change</text>
+        </g>
+
+        <g id="node-discovery" data-node-id="discovery" data-node-label="Market-data discovery" tabindex="0" role="button" aria-label="Focus Market-data discovery, register · heartbeat · ready ack, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="register · heartbeat · ready ack" data-node-tag="no restart" data-node-context="Architecture component">
+          <title>Market-data discovery · register · heartbeat · ready ack · Architecture component · no restart</title>
+          <rect x="284" y="888" width="210" height="72" rx="8" class="c-mask"/>
+          <rect x="284" y="888" width="210" height="72" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(290 894) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="389" y="922" class="t-primary" font-size="12.8" font-weight="600" text-anchor="middle">Market-data discovery</text>
+        <text data-detail="context" x="389" y="938" class="t-muted" font-size="10.5" text-anchor="middle">register · heartbeat · ready ack</text>
+        <text data-detail="fine" x="389" y="952" class="t-backend" font-size="7" text-anchor="middle">no restart</text>
+        </g>
+
+        <g id="node-engine" data-node-id="engine" data-node-label="Match engine (per contract)" tabindex="0" role="button" aria-label="Focus Match engine (per contract), existing binary · one Raft group, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="existing binary · one Raft group" data-node-tag="unchanged" data-node-context="Architecture component">
+          <title>Match engine (per contract) · existing binary · one Raft group · Architecture component · unchanged</title>
+          <rect x="591" y="608" width="243" height="72" rx="8" class="c-mask"/>
+          <rect x="591" y="608" width="243" height="72" rx="8" class="c-backend" data-animate="node" style="--step:4" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(597 614) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="712.5" y="642" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Match engine (per contract)</text>
+        <text data-detail="context" x="712.5" y="658" class="t-muted" font-size="10.5" text-anchor="middle">existing binary · one Raft group</text>
+        <text data-detail="fine" x="712.5" y="672" class="t-backend" font-size="7" text-anchor="middle">unchanged</text>
+        </g>
+
+        <g id="node-ingestor" data-node-id="ingestor" data-node-label="Options ingestor" tabindex="0" role="button" aria-label="Focus Options ingestor, ordered fills and lifecycle, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="ordered fills and lifecycle" data-node-tag="event-keyed" data-node-context="Architecture component">
+          <title>Options ingestor · ordered fills and lifecycle · Architecture component · event-keyed</title>
+          <rect x="377" y="748" width="179" height="72" rx="8" class="c-mask"/>
+          <rect x="377" y="748" width="179" height="72" rx="8" class="c-backend" data-animate="node" style="--step:5" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(383 754) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="466.5" y="782" class="t-primary" font-size="13.6" font-weight="600" text-anchor="middle">Options ingestor</text>
+        <text data-detail="context" x="466.5" y="798" class="t-muted" font-size="10.5" text-anchor="middle">ordered fills and lifecycle</text>
+        <text data-detail="fine" x="466.5" y="812" class="t-backend" font-size="7" text-anchor="middle">event-keyed</text>
+        </g>
+
+        <g id="node-pricer" data-node-id="pricer" data-node-label="Options pricer" tabindex="0" role="button" aria-label="Focus Options pricer, IV surface · mark · Greeks, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="IV surface · mark · Greeks" data-node-tag="off-ledger" data-node-context="Architecture component">
+          <title>Options pricer · IV surface · mark · Greeks · Architecture component · off-ledger</title>
+          <rect x="42" y="188" width="172" height="72" rx="8" class="c-mask"/>
+          <rect x="42" y="188" width="172" height="72" rx="8" class="c-backend" data-animate="node" style="--step:11" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(48 194) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="128" y="222" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Options pricer</text>
+        <text data-detail="context" x="128" y="238" class="t-muted" font-size="10.5" text-anchor="middle">IV surface · mark · Greeks</text>
+        <text data-detail="fine" x="128" y="252" class="t-backend" font-size="7" text-anchor="middle">off-ledger</text>
+        </g>
+
+        <g id="node-risk" data-node-id="risk" data-node-label="Options risk / margin" tabindex="0" role="button" aria-label="Focus Options risk / margin, IM/MM · leverage · health, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="IM/MM · leverage · health" data-node-tag="margin · leverage" data-node-context="Architecture component">
+          <title>Options risk / margin · IM/MM · leverage · health · Architecture component · margin · leverage</title>
+          <rect x="337" y="48" width="200" height="72" rx="8" class="c-mask"/>
+          <rect x="337" y="48" width="200" height="72" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(343 54) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="437" y="82" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Options risk / margin</text>
+        <text data-detail="context" x="437" y="98" class="t-muted" font-size="10.5" text-anchor="middle">IM/MM · leverage · health</text>
+        <text data-detail="fine" x="437" y="112" class="t-backend" font-size="7" text-anchor="middle">margin · leverage</text>
+        </g>
+
+        <g id="node-index" data-node-id="index" data-node-label="Underlying index sources" tabindex="0" role="button" aria-label="Focus Underlying index sources, quorum · staleness · deviation, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="quorum · staleness · deviation" data-node-context="Architecture component">
+          <title>Underlying index sources · quorum · staleness · deviation · Architecture component</title>
+          <rect x="50" y="54" width="221" height="60" rx="8" class="c-mask"/>
+          <rect x="50" y="54" width="221" height="60" rx="8" class="c-external" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(56 60) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="160.5" y="82" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Underlying index sources</text>
+        <text data-detail="context" x="160.5" y="98" class="t-muted" font-size="10.5" text-anchor="middle">quorum · staleness · deviation</text>
+        </g>
+
+        <g id="node-expiry" data-node-id="expiry" data-node-label="Expiry &amp; settlement" tabindex="0" role="button" aria-label="Focus Expiry &amp; settlement, cutoff · auto-exercise · cash settlement, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="cutoff · auto-exercise · cash settlement" data-node-tag="leader-elected" data-node-context="Architecture component">
+          <title>Expiry &amp; settlement · cutoff · auto-exercise · cash settlement · Architecture component · leader-elected</title>
+          <rect x="584" y="188" width="256" height="72" rx="8" class="c-mask"/>
+          <rect x="584" y="188" width="256" height="72" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(590 194) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="712" y="222" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Expiry &amp; settlement</text>
+        <text data-detail="context" x="712" y="238" class="t-muted" font-size="10.3" text-anchor="middle">cutoff · auto-exercise · cash settlement</text>
+        <text data-detail="fine" x="712" y="252" class="t-backend" font-size="7" text-anchor="middle">leader-elected</text>
+        </g>
+
+        <g id="node-nats" data-node-id="nats" data-node-label="NATS event bus" tabindex="0" role="button" aria-label="Focus NATS event bus, mark/IV/Greeks · feed · discovery, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="mark/IV/Greeks · feed · discovery" data-node-context="Architecture component">
+          <title>NATS event bus · mark/IV/Greeks · feed · discovery · Architecture component</title>
+          <rect x="604" y="754" width="216" height="60" rx="8" class="c-mask"/>
+          <rect x="604" y="754" width="216" height="60" rx="8" class="c-messagebus" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(610 760) scale(0.6875)">
             <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
             <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
             <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
             <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="790" y="270" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Perp Dispatcher</text>
-        <text data-detail="context" x="790" y="286" class="t-muted" font-size="9" text-anchor="middle">HA: leases · per-target batch</text>
-        <text data-detail="fine" x="790" y="296" class="t-backend" font-size="7" text-anchor="middle">HA · replicated leases</text>
+          <text data-node-label="" data-detail-anchor="" x="712" y="782" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">NATS event bus</text>
+        <text data-detail="context" x="712" y="798" class="t-muted" font-size="10.5" text-anchor="middle">mark/IV/Greeks · feed · discovery</text>
         </g>
 
-        <g id="node-engine" data-node-id="engine" data-node-label="Match Engine" tabindex="0" role="button" aria-label="Focus Match Engine, HA: per-symbol Raft, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: per-symbol Raft" data-node-tag="HA · per-symbol Raft" data-node-context="Architecture component" data-emphasis="">
-          <title>Match Engine · HA: per-symbol Raft · Architecture component · HA · per-symbol Raft</title>
-          <rect x="920" y="240" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="920" y="240" width="180" height="64" rx="8" class="c-backend" data-animate="node" style="--step:8" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(926 246) scale(0.6875)">
+        <g id="node-marketdata" data-node-id="marketdata" data-node-label="Market-data service" tabindex="0" role="button" aria-label="Focus Market-data service, public /eapi/v1 · WS, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="public /eapi/v1 · WS" data-node-tag="bounded reads" data-node-context="Architecture component">
+          <title>Market-data service · public /eapi/v1 · WS · Architecture component · bounded reads</title>
+          <rect x="604" y="888" width="185" height="72" rx="8" class="c-mask"/>
+          <rect x="604" y="888" width="185" height="72" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(610 894) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="1010" y="270" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Match Engine</text>
-        <text data-detail="context" x="1010" y="286" class="t-muted" font-size="9" text-anchor="middle">HA: per-symbol Raft</text>
-        <text data-detail="fine" x="1010" y="296" class="t-backend" font-size="7" text-anchor="middle">HA · per-symbol Raft</text>
+          <text data-node-label="" data-detail-anchor="" x="696.5" y="922" class="t-primary" font-size="12" font-weight="600" text-anchor="middle">Market-data service</text>
+        <text data-detail="context" x="696.5" y="938" class="t-muted" font-size="10.5" text-anchor="middle">public /eapi/v1 · WS</text>
+        <text data-detail="fine" x="696.5" y="952" class="t-backend" font-size="7" text-anchor="middle">bounded reads</text>
         </g>
 
-        <g id="node-ingestor" data-node-id="ingestor" data-node-label="Perp Ingestor" tabindex="0" role="button" aria-label="Focus Perp Ingestor, HA: cursors · coalesced, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: cursors · coalesced" data-node-tag="HA · persisted cursors" data-node-context="Architecture component">
-          <title>Perp Ingestor · HA: cursors · coalesced · Architecture component · HA · persisted cursors</title>
-          <rect x="700" y="400" width="190" height="64" rx="8" class="c-mask"/>
-          <rect x="700" y="400" width="190" height="64" rx="8" class="c-backend" data-animate="node" style="--step:9" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-backend" transform="translate(706 406) scale(0.6875)">
-            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
-            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
-            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
-            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+        <g id="node-tdengine" data-node-id="tdengine" data-node-label="TDengine" tabindex="0" role="button" aria-label="Focus TDengine, bars · ticks · mark/IV history, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="bars · ticks · mark/IV history" data-node-context="Architecture component">
+          <title>TDengine · bars · ticks · mark/IV history · Architecture component</title>
+          <rect x="879" y="1028" width="197" height="60" rx="8" class="c-mask"/>
+          <rect x="879" y="1028" width="197" height="60" rx="8" class="c-database" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(885 1034) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="795" y="430" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Perp Ingestor</text>
-        <text data-detail="context" x="795" y="446" class="t-muted" font-size="9" text-anchor="middle">HA: cursors · coalesced</text>
-        <text data-detail="fine" x="795" y="456" class="t-backend" font-size="7" text-anchor="middle">HA · persisted cursors</text>
+          <text data-node-label="" data-detail-anchor="" x="977.5" y="1056" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">TDengine</text>
+        <text data-detail="context" x="977.5" y="1072" class="t-muted" font-size="10.5" text-anchor="middle">bars · ticks · mark/IV history</text>
         </g>
 
-        <g id="node-mark_service" data-node-id="mark_service" data-node-label="Index / Mark Service" tabindex="0" role="button" aria-label="Focus Index / Mark Service, HA: leader/lease · 1–3 s, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: leader/lease · 1–3 s" data-node-tag="HA · leader/lease" data-node-context="Architecture component" data-emphasis="">
-          <title>Index / Mark Service · HA: leader/lease · 1–3 s · Architecture component · HA · leader/lease</title>
-          <rect x="20" y="10" width="180" height="60" rx="8" class="c-mask"/>
-          <rect x="20" y="10" width="180" height="60" rx="8" class="c-backend" data-animate="node" style="--step:11" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="clock" class="semantic-sigil s-backend" transform="translate(26 16) scale(0.6875)">
-            <circle cx="8" cy="8" r="6"/><path d="M8 4v4l3 2"/>
+        <g id="node-postgres" data-node-id="postgres" data-node-label="PostgreSQL" tabindex="0" role="button" aria-label="Focus PostgreSQL, projection · reconciliation, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="projection · reconciliation" data-node-context="Architecture component">
+          <title>PostgreSQL · projection · reconciliation · Architecture component</title>
+          <rect x="875" y="474" width="179" height="60" rx="8" class="c-mask"/>
+          <rect x="875" y="474" width="179" height="60" rx="8" class="c-database" data-animate="node" style="--step:8" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(881 480) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="110" y="38" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Index / Mark Service</text>
-        <text data-detail="context" x="110" y="54" class="t-muted" font-size="9" text-anchor="middle">HA: leader/lease · 1–3 s</text>
-        <text data-detail="fine" x="110" y="62" class="t-backend" font-size="7" text-anchor="middle">HA · leader/lease</text>
+          <text data-node-label="" data-detail-anchor="" x="964.5" y="502" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">PostgreSQL</text>
+        <text data-detail="context" x="964.5" y="518" class="t-muted" font-size="10.5" text-anchor="middle">projection · reconciliation</text>
         </g>
 
-        <g id="node-liquidation_worker" data-node-id="liquidation_worker" data-node-label="Liquidation Worker" tabindex="0" role="button" aria-label="Focus Liquidation Worker, HA: single-writer · partial, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: single-writer · partial" data-node-tag="HA · single-writer lease" data-node-context="Architecture component" data-emphasis="">
-          <title>Liquidation Worker · HA: single-writer · partial · Architecture component · HA · single-writer lease</title>
-          <rect x="420" y="10" width="200" height="60" rx="8" class="c-mask"/>
-          <rect x="420" y="10" width="200" height="60" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-backend" transform="translate(426 16) scale(0.6875)">
+        <g id="node-bridge" data-node-id="bridge" data-node-label="Collateral bridge" tabindex="0" role="button" aria-label="Focus Collateral bridge, USDT escrow ↔ options collateral, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="USDT escrow ↔ options collateral" data-node-tag="idempotent transfer" data-node-context="Architecture component">
+          <title>Collateral bridge · USDT escrow ↔ options collateral · Architecture component · idempotent transfer</title>
+          <rect x="1111" y="468" width="181" height="72" rx="8" class="c-mask"/>
+          <rect x="1111" y="468" width="181" height="72" rx="8" class="c-backend" data-animate="node" style="--step:9" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1117 474) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="1201.5" y="502" class="t-primary" font-size="13" font-weight="600" text-anchor="middle">Collateral bridge</text>
+        <text data-detail="context" x="1201.5" y="518" class="t-muted" font-size="9" text-anchor="middle">USDT escrow ↔ options collateral</text>
+        <text data-detail="fine" x="1201.5" y="532" class="t-backend" font-size="7" text-anchor="middle">idempotent transfer</text>
+        </g>
+
+        <g id="node-spot" data-node-id="spot" data-node-label="Spot ledger" tabindex="0" role="button" aria-label="Focus Spot ledger, USDT balances · escrow account, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="USDT balances · escrow account" data-node-context="Architecture component">
+          <title>Spot ledger · USDT balances · escrow account · Architecture component</title>
+          <rect x="1111" y="614" width="197" height="60" rx="8" class="c-mask"/>
+          <rect x="1111" y="614" width="197" height="60" rx="8" class="c-backend" data-animate="node" style="--step:10" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(1117 620) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="1209.5" y="642" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Spot ledger</text>
+        <text data-detail="context" x="1209.5" y="658" class="t-muted" font-size="10.5" text-anchor="middle">USDT balances · escrow account</text>
+        </g>
+
+        <g id="node-control" data-node-id="control" data-node-label="Control plane" tabindex="0" role="button" aria-label="Focus Control plane, OptionSeries · Expiry · RiskPolicy, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="OptionSeries · Expiry · RiskPolicy" data-node-context="Architecture component">
+          <title>Control plane · OptionSeries · Expiry · RiskPolicy · Architecture component</title>
+          <rect x="601" y="54" width="223" height="60" rx="8" class="c-mask"/>
+          <rect x="601" y="54" width="223" height="60" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-backend" transform="translate(607 60) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="520" y="38" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Liquidation Worker</text>
-        <text data-detail="context" x="520" y="54" class="t-muted" font-size="9" text-anchor="middle">HA: single-writer · partial</text>
-        <text data-detail="fine" x="520" y="62" class="t-backend" font-size="7" text-anchor="middle">HA · single-writer lease</text>
-        </g>
-
-        <g id="node-funding_timer" data-node-id="funding_timer" data-node-label="Funding Timer" tabindex="0" role="button" aria-label="Focus Funding Timer, HA: chunks · resumable, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="HA: chunks · resumable" data-node-tag="HA · resumable chunks" data-node-context="Architecture component" data-emphasis="">
-          <title>Funding Timer · HA: chunks · resumable · Architecture component · HA · resumable chunks</title>
-          <rect x="700" y="120" width="180" height="64" rx="8" class="c-mask"/>
-          <rect x="700" y="120" width="180" height="64" rx="8" class="c-backend" data-animate="node" style="--step:12" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="calendar" class="semantic-sigil s-backend" transform="translate(706 126) scale(0.6875)">
-            <rect x="2" y="3.5" width="12" height="10.5" rx="2"/><path d="M5 2v3M11 2v3M2 7h12M5 10h2M9 10h2"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="790" y="150" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Funding Timer</text>
-        <text data-detail="context" x="790" y="166" class="t-muted" font-size="9" text-anchor="middle">HA: chunks · resumable</text>
-        <text data-detail="fine" x="790" y="176" class="t-backend" font-size="7" text-anchor="middle">HA · resumable chunks</text>
-        </g>
-
-        <g id="node-oracle_sources" data-node-id="oracle_sources" data-node-label="External Index Sources" tabindex="0" role="button" aria-label="Focus External Index Sources, HA: source quorum, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="HA: source quorum" data-node-tag="HA · source quorum" data-node-context="Architecture component">
-          <title>External Index Sources · HA: source quorum · Architecture component · HA · source quorum</title>
-          <rect x="20" y="120" width="170" height="60" rx="8" class="c-mask"/>
-          <rect x="20" y="120" width="170" height="60" rx="8" class="c-external" data-animate="node" style="--step:10" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="cloud" class="semantic-sigil s-external" transform="translate(26 126) scale(0.6875)">
-            <path d="M4.3 12.5h7.3a2.4 2.4 0 0 0 .2-4.8 4 4 0 0 0-7.5-1.3A3.1 3.1 0 0 0 4.3 12.5Z"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="105" y="148" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">External Index Sources</text>
-        <text data-detail="context" x="105" y="164" class="t-muted" font-size="9" text-anchor="middle">HA: source quorum</text>
-        <text data-detail="fine" x="105" y="172" class="t-external" font-size="7" text-anchor="middle">HA · source quorum</text>
+          <text data-node-label="" data-detail-anchor="" x="712.5" y="82" class="t-primary" font-size="14" font-weight="600" text-anchor="middle">Control plane</text>
+        <text data-detail="context" x="712.5" y="98" class="t-muted" font-size="10.5" text-anchor="middle">OptionSeries · Expiry · RiskPolicy</text>
         </g>
 
         <!-- Connection labels -->
-        <g data-detail="context" data-edge-from="traders" data-edge-to="bff" data-edge-label="HTTPS / gRPC" data-edge-key="0">
-          <rect x="121.7" y="304" width="67.6" height="14" rx="3" class="c-mask"/>
-          <text x="155.5" y="314" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">HTTPS / gRPC</text>
+        <g data-detail="context" data-edge-from="clients" data-edge-to="bff" data-edge-label="chain + order ticket" data-edge-key="0" data-edge-id="clients-bff">
+          <rect x="566.95" y="1115" width="106" height="14" rx="3" class="c-mask"/>
+          <text x="619.95" y="1125" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="102" lengthAdjust="spacingAndGlyphs" text-anchor="middle">chain + order ticket</text>
         </g>
-        <g data-detail="context" data-edge-from="bff" data-edge-to="spot_ledger" data-edge-label="spot routes" data-edge-key="1">
-          <rect x="175.2" y="345" width="62.8" height="14" rx="3" class="c-mask"/>
-          <text x="206.6" y="355" class="t-edge-default" font-size="10" font-weight="500" textLength="58.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">spot routes</text>
+        <g data-detail="context" data-edge-from="bff" data-edge-to="ledger" data-edge-label="PlaceOptionIntent / 202" data-edge-key="1" data-edge-id="bff-ledger">
+          <rect x="718.8" y="1112" width="120.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="779" y="1122" class="t-edge-default" font-size="10" font-weight="500" textLength="116.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">PlaceOptionIntent / 202</text>
         </g>
-        <g data-detail="context" data-edge-from="bff" data-edge-to="perp_ledger" data-edge-label="PlacePerpIntent / reads" data-edge-key="2">
-          <rect x="279.8" y="196" width="120.39999999999999" height="14" rx="3" class="c-mask"/>
-          <text x="340" y="206" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="116.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">PlacePerpIntent / reads</text>
+        <g data-detail="context" data-edge-from="ledger" data-edge-to="dispatcher" data-edge-label="claim outbox" data-edge-key="2" data-edge-id="ledger-dispatcher">
+          <rect x="718" y="427" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="751.8" y="437" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">claim outbox</text>
         </g>
-        <g data-detail="context" data-edge-from="bff" data-edge-to="bridge" data-edge-label="collateral transfer" data-edge-key="3">
-          <rect x="307.71627906976744" y="343.67816091954" width="101.2" height="14" rx="3" class="c-mask"/>
-          <text x="358.31627906976746" y="353.67816091954" class="t-edge-dashed" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">collateral transfer</text>
+        <g data-detail="context" data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="place / cancel / amend" data-edge-key="3" data-edge-id="dispatcher-engine">
+          <rect x="597.9000000000001" y="567" width="115.6" height="14" rx="3" class="c-mask"/>
+          <text x="655.7" y="577" class="t-edge-default" font-size="10" font-weight="500" textLength="111.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">place / cancel / amend</text>
         </g>
-        <g data-detail="context" data-edge-from="bridge" data-edge-to="spot_ledger" data-edge-label="escrow debit/credit" data-edge-key="4">
-          <rect x="289.4" y="419" width="101.2" height="14" rx="3" class="c-mask"/>
-          <text x="340" y="429" class="t-edge-default" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">escrow debit/credit</text>
+        <g data-detail="context" data-edge-from="engine" data-edge-to="ingestor" data-edge-label="ordered fills" data-edge-key="4" data-edge-id="engine-ingestor">
+          <rect x="444.3" y="676" width="72.4" height="14" rx="3" class="c-mask"/>
+          <text x="480.5" y="686" class="t-edge-default" font-size="10" font-weight="500" textLength="68.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">ordered fills</text>
         </g>
-        <g data-detail="context" data-edge-from="bridge" data-edge-to="perp_ledger" data-edge-label="Credit/DebitPerpCollateral" data-edge-key="5">
-          <rect x="442.6" y="380" width="134.8" height="14" rx="3" class="c-mask"/>
-          <text x="510" y="390" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="130.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">Credit/DebitPerpCollateral</text>
+        <g data-detail="context" data-edge-from="ingestor" data-edge-to="ledger" data-edge-label="ApplyOptionEvents" data-edge-key="5" data-edge-id="ingestor-ledger">
+          <rect x="340" y="567" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="385.8" y="577" class="t-edge-default" font-size="10" font-weight="500" textLength="87.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">ApplyOptionEvents</text>
         </g>
-        <g data-detail="context" data-edge-from="perp_ledger" data-edge-to="dispatcher" data-edge-label="pending outbox" data-edge-key="6">
-          <rect x="669.9486486486487" y="200.11999999999995" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="708.5486486486487" y="210.11999999999995" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="73.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">pending outbox</text>
+        <g data-detail="context" data-edge-from="ledger" data-edge-to="ledger_store" data-edge-label="atomic batch" data-edge-key="6" data-edge-id="ledger-store">
+          <rect x="531.0717948717954" y="458" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="564.8717948717954" y="468" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">atomic batch</text>
         </g>
-        <g data-detail="context" data-edge-from="dispatcher" data-edge-to="engine" data-edge-label="Place / Cancel / Batch" data-edge-key="7">
-          <rect x="785.2" y="196" width="115.6" height="14" rx="3" class="c-mask"/>
-          <text x="843" y="206" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="111.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">Place / Cancel / Batch</text>
+        <g data-detail="context" data-edge-from="ledger" data-edge-to="postgres" data-edge-label="committed log" data-edge-key="7" data-edge-id="ledger-postgres">
+          <rect x="830" y="438" width="72.4" height="14" rx="3" class="c-mask"/>
+          <text x="866.2" y="448" class="t-edge-default" font-size="10" font-weight="500" textLength="68.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">committed log</text>
         </g>
-        <g data-detail="context" data-edge-from="engine" data-edge-to="ingestor" data-edge-label="MatchEvent pages" data-edge-key="8">
-          <rect x="843.2" y="353" width="86.8" height="14" rx="3" class="c-mask"/>
-          <text x="886.6" y="363" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="82.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">MatchEvent pages</text>
+        <g data-detail="context" data-edge-from="ledger" data-edge-to="bridge" data-edge-label="transfer / release" data-edge-key="8" data-edge-id="ledger-bridge">
+          <rect x="1027.55" y="343" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="1075.75" y="353" class="t-edge-default" font-size="10" font-weight="500" textLength="92.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">transfer / release</text>
         </g>
-        <g data-detail="context" data-edge-from="ingestor" data-edge-to="perp_ledger" data-edge-label="ApplyPerpEvents" data-edge-key="9">
-          <rect x="596.5348837209306" y="348.5" width="82" height="14" rx="3" class="c-mask"/>
-          <text x="637.5348837209306" y="358.5" class="t-edge-emphasis" font-size="10" font-weight="500" textLength="78" lengthAdjust="spacingAndGlyphs" text-anchor="middle">ApplyPerpEvents</text>
+        <g data-detail="context" data-edge-from="bridge" data-edge-to="spot" data-edge-label="escrow deposit / withdraw" data-edge-key="9" data-edge-id="bridge-spot">
+          <rect x="1207.5" y="570" width="130" height="14" rx="3" class="c-mask"/>
+          <text x="1272.5" y="580" class="t-edge-default" font-size="10" font-weight="500" textLength="126" lengthAdjust="spacingAndGlyphs" text-anchor="middle">escrow deposit / withdraw</text>
         </g>
-        <g data-detail="context" data-edge-from="oracle_sources" data-edge-to="mark_service" data-edge-label="index feeds" data-edge-key="10">
-          <rect x="73.6" y="100" width="62.8" height="14" rx="3" class="c-mask"/>
-          <text x="105" y="110" class="t-edge-dashed" font-size="10" font-weight="500" textLength="58.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">index feeds</text>
+        <g data-detail="context" data-edge-from="index" data-edge-to="pricer" data-edge-label="venue quotes" data-edge-key="10" data-edge-id="index-pricer">
+          <rect x="86.9" y="144" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="120.7" y="154" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">venue quotes</text>
         </g>
-        <g data-detail="context" data-edge-from="mark_service" data-edge-to="liquidation_worker" data-edge-label="live mark 1–3 s" data-edge-key="11">
-          <rect x="269" y="13" width="82" height="14" rx="3" class="c-mask"/>
-          <text x="310" y="23" class="t-edge-dashed" font-size="8" text-anchor="middle">live mark 1–3 s</text>
+        <g data-detail="context" data-edge-from="pricer" data-edge-to="nats" data-edge-label="mark / IV / Greeks" data-edge-key="11" data-edge-id="pricer-nats">
+          <rect x="364.8" y="818" width="96.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="413" y="828" class="t-edge-default" font-size="10" font-weight="500" textLength="92.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">mark / IV / Greeks</text>
         </g>
-        <g data-detail="context" data-edge-from="mark_service" data-edge-to="funding_timer" data-edge-label="funding premium" data-edge-key="12">
-          <rect x="409" y="75" width="82" height="14" rx="3" class="c-mask"/>
-          <text x="450" y="85" class="t-edge-dashed" font-size="10" font-weight="500" textLength="78" lengthAdjust="spacingAndGlyphs" text-anchor="middle">funding premium</text>
+        <g data-detail="context" data-edge-from="nats" data-edge-to="marketdata" data-edge-label="latest views" data-edge-key="12" data-edge-id="nats-marketdata">
+          <rect x="718" y="844" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="751.8" y="854" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">latest views</text>
         </g>
-        <g data-detail="context" data-edge-from="liquidation_worker" data-edge-to="perp_ledger" data-edge-label="StartLiquidation(mark, seq)" data-edge-key="13">
-          <rect x="374.4" y="143" width="139.6" height="14" rx="3" class="c-mask"/>
-          <text x="444.2" y="153" class="t-edge-security" font-size="10" font-weight="500" textLength="135.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">StartLiquidation(mark, seq)</text>
+        <g data-detail="context" data-edge-from="engine" data-edge-to="nats" data-edge-label="depth / trades" data-edge-key="13" data-edge-id="engine-nats">
+          <rect x="629.3" y="710" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="667.9" y="720" class="t-edge-default" font-size="10" font-weight="500" textLength="73.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">depth / trades</text>
         </g>
-        <g data-detail="context" data-edge-from="funding_timer" data-edge-to="perp_ledger" data-edge-label="SettleFundingChunk(index)" data-edge-key="14">
-          <rect x="569" y="179" width="130" height="14" rx="3" class="c-mask"/>
-          <text x="634" y="189" class="t-edge-dashed" font-size="10" font-weight="500" textLength="126" lengthAdjust="spacingAndGlyphs" text-anchor="middle">SettleFundingChunk(index)</text>
+        <g data-detail="context" data-edge-from="marketdata" data-edge-to="clients" data-edge-label="chain WS" data-edge-key="14" data-edge-id="marketdata-clients">
+          <rect x="635.0999999999999" y="987" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="659.3" y="997" class="t-edge-default" font-size="10" font-weight="500" textLength="44.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">chain WS</text>
+        </g>
+        <g data-detail="context" data-edge-from="marketdata" data-edge-to="tdengine" data-edge-label="bars / ticks" data-edge-key="15" data-edge-id="marketdata-tdengine">
+          <rect x="861.2" y="966" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="895" y="976" class="t-edge-default" font-size="10" font-weight="500" textLength="63.599999999999994" lengthAdjust="spacingAndGlyphs" text-anchor="middle">bars / ticks</text>
+        </g>
+        <g data-detail="context" data-edge-from="control" data-edge-to="ledger" data-edge-label="series / expiry config" data-edge-key="16" data-edge-id="control-ledger">
+          <rect x="858.5441860465097" y="206" width="115.6" height="14" rx="3" class="c-mask"/>
+          <text x="916.3441860465097" y="216" class="t-edge-default" font-size="10" font-weight="500" textLength="111.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">series / expiry config</text>
+        </g>
+        <g data-detail="context" data-edge-from="control" data-edge-to="expiry" data-edge-label="expiry calendar" data-edge-key="17" data-edge-id="control-expiry">
+          <rect x="624.5" y="144" width="82" height="14" rx="3" class="c-mask"/>
+          <text x="665.5" y="154" class="t-edge-default" font-size="10" font-weight="500" textLength="78" lengthAdjust="spacingAndGlyphs" text-anchor="middle">expiry calendar</text>
+        </g>
+        <g data-detail="context" data-edge-from="expiry" data-edge-to="ledger" data-edge-label="exercise / settlement" data-edge-key="18" data-edge-id="expiry-ledger">
+          <rect x="602.2" y="287" width="110.8" height="14" rx="3" class="c-mask"/>
+          <text x="657.6" y="297" class="t-edge-default" font-size="10" font-weight="500" textLength="106.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">exercise / settlement</text>
+        </g>
+        <g data-detail="context" data-edge-from="pricer" data-edge-to="ledger" data-edge-label="mark checkpoints" data-edge-key="19" data-edge-id="pricer-ledger">
+          <rect x="347.6" y="344" width="86.8" height="14" rx="3" class="c-mask"/>
+          <text x="391" y="354" class="t-edge-default" font-size="10" font-weight="500" textLength="82.8" lengthAdjust="spacingAndGlyphs" text-anchor="middle">mark checkpoints</text>
+        </g>
+        <g data-detail="context" data-edge-from="risk" data-edge-to="ledger" data-edge-label="margin / risk decisions" data-edge-key="20" data-edge-id="risk-ledger">
+          <rect x="441.6" y="277" width="120.39999999999999" height="14" rx="3" class="c-mask"/>
+          <text x="501.8" y="287" class="t-edge-default" font-size="10" font-weight="500" textLength="116.39999999999999" lengthAdjust="spacingAndGlyphs" text-anchor="middle">margin / risk decisions</text>
+        </g>
+        <g data-detail="context" data-edge-from="control" data-edge-to="supervisor" data-edge-label="family spec / scale" data-edge-key="21" data-edge-id="control-supervisor">
+          <rect x="407.9" y="18" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="458.5" y="28" class="t-edge-default" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">family spec / scale</text>
+        </g>
+        <g data-detail="context" data-edge-from="supervisor" data-edge-to="engine" data-edge-label="spawn / init / stop" data-edge-key="22" data-edge-id="supervisor-engine">
+          <rect x="394.9" y="604" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="445.5" y="614" class="t-edge-default" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">spawn / init / stop</text>
+        </g>
+        <g data-detail="context" data-edge-from="supervisor" data-edge-to="discovery" data-edge-label="register / retire" data-edge-key="23" data-edge-id="supervisor-discovery">
+          <rect x="162.39999999999998" y="567" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="208.2" y="577" class="t-edge-default" font-size="10" font-weight="500" textLength="87.6" lengthAdjust="spacingAndGlyphs" text-anchor="middle">register / retire</text>
+        </g>
+        <g data-detail="context" data-edge-from="discovery" data-edge-to="marketdata" data-edge-label="add / remove symbol" data-edge-key="24" data-edge-id="discovery-marketdata">
+          <rect x="498.4" y="897" width="101.2" height="14" rx="3" class="c-mask"/>
+          <text x="549" y="907" class="t-edge-default" font-size="10" font-weight="500" textLength="97.2" lengthAdjust="spacingAndGlyphs" text-anchor="middle">add / remove symbol</text>
+        </g>
+        <g data-detail="context" data-edge-from="marketdata" data-edge-to="discovery" data-edge-label="ready / stale" data-edge-key="25" data-edge-id="marketdata-discovery">
+          <rect x="512.8" y="941" width="72.4" height="14" rx="3" class="c-mask"/>
+          <text x="549" y="951" class="t-edge-default" font-size="10" font-weight="500" textLength="68.4" lengthAdjust="spacingAndGlyphs" text-anchor="middle">ready / stale</text>
         </g>
 
         <!-- Boundary labels (foreground masks keep routes out of titles) -->
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="Spot Raft group (unchanged)">
-          <rect data-graph-role="structural-frame-label-mask" x="66" y="380" width="155.79999999999998" height="16" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="70" y="393" class="t-cloud" font-size="9" font-weight="600">Spot Raft group (unchanged)</text>
-        </g>
 
-        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="Perp Raft group (authoritative clearing)">
-          <rect data-graph-role="structural-frame-label-mask" x="406" y="210" width="226" height="16" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="410" y="223" class="t-cloud" font-size="9" font-weight="600">Perp Raft group (authoritative clearing)</text>
-        </g>
 
         <!-- Legend -->
         <g data-legend="" data-legend-bridge="">
-          <text x="40" y="516" class="t-primary" font-size="12" font-weight="650">Legend</text>
-          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="40" data-legend-baseline="536" data-legend-width="87">
-            <rect x="40" y="527" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
-            <text x="62" y="536" class="t-muted" font-size="10" font-weight="500">Backend</text>
+          <text x="40" y="1260" class="t-primary" font-size="12" font-weight="650">Legend</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="40" data-legend-baseline="1280" data-legend-width="87">
+            <rect x="40" y="1271" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="62" y="1280" class="t-muted" font-size="10" font-weight="500">Backend</text>
           </g>
-          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="149" data-legend-baseline="536" data-legend-width="93">
-            <rect x="149" y="527" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
-            <text x="171" y="536" class="t-muted" font-size="10" font-weight="500">Database</text>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="149" data-legend-baseline="1280" data-legend-width="93">
+            <rect x="149" y="1271" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="171" y="1280" class="t-muted" font-size="10" font-weight="500">Database</text>
           </g>
-          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="External" data-legend-x="264" data-legend-baseline="536" data-legend-width="93">
-            <rect x="264" y="527" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
-            <text x="286" y="536" class="t-muted" font-size="10" font-weight="500">External</text>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="Message bus" data-legend-x="264" data-legend-baseline="1280" data-legend-width="112">
+            <rect x="264" y="1271" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="286" y="1280" class="t-muted" font-size="10" font-weight="500">Message bus</text>
+          </g>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="External" data-legend-x="398" data-legend-baseline="1280" data-legend-width="93">
+            <rect x="398" y="1271" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="420" y="1280" class="t-muted" font-size="10" font-weight="500">External</text>
           </g>
         </g>
       </svg>
@@ -6832,64 +6947,77 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     <div class="cards">
       <div class="card">
         <div class="card-header">
-          <div class="card-dot cyan"></div>
-          <h3>Ownership &amp; consistency</h3>
-        </div>
-        <ul>
-          <li>The perp ledger owns collateral, positions, margin, funding, insurance and risk in one Raft state machine.</li>
-          <li>The spot ledger keeps spot balances and the perp escrow; only the bridge moves USDT.</li>
-          <li>One perp cell is the v1 total order; positions never live in a separate service.</li>
-        </ul>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
           <div class="card-dot emerald"></div>
-          <h3>Order saga</h3>
+          <h3>Trading path</h3>
         </div>
         <ul>
-          <li>The BFF writes PlacePerpIntent and returns 202; the dispatcher is the sole engine writer.</li>
-          <li>Fills return through ApplyPerpEvents; one apply updates position, margin, PnL and risk index.</li>
-          <li>Liquidation intents share the same perp outbox with deterministic keys.</li>
+          <li>BFF returns 202; the durable intent/outbox owns the handoff</li>
+          <li>Dispatcher is the only engine writer; leases make retries safe</li>
+          <li>Ingestor applies ordered fills and lifecycle events exactly once</li>
+          <li>Public /eapi/v1 + /market|/public streams on market data</li>
+          <li>Private /eapi/v1 + /private stream on the BFF; /options/v1 extensions</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <div class="card-dot rose"></div>
-          <h3>Where realtime risk lives</h3>
+          <div class="card-dot cyan"></div>
+          <h3>Family supervisor</h3>
         </div>
         <ul>
-          <li>Off-ledger: Index/Mark Service computes the 1–3 s mark; Liquidation Worker pages the perp ledger risk index.</li>
-          <li>On-ledger: the perp ledger owns margin, liquidation price, risk index and funding state; StartLiquidation carries mark + position_seq.</li>
-          <li>Funding Timer submits bounded SettleFundingChunk(index); PlacePerpIntent reserves margin and the gateway enforces the live-mark price band.</li>
+          <li>One unchanged engine / Raft group per contract</li>
+          <li>Supervisor allocates IDs, ports, dirs and initializes membership</li>
+          <li>Matching changes stay rare; options logic stays in the options layer</li>
+          <li>Registers each contract with market data before trading is enabled</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div class="card-dot violet"></div>
-          <h3>Scale-out</h3>
+          <h3>Pricing, margin and risk</h3>
         </div>
         <ul>
-          <li>Day one: one perp cell plus the existing spot cell; the engine stays per-symbol.</li>
-          <li>v2: contiguous user-ID ranges; cross-cell fills become two idempotent postings.</li>
-          <li>A sequence→cell router maps each engine stream once after sharding (D21).</li>
+          <li>IV surface, mark and Greeks are computed off-ledger</li>
+          <li>Stale, outlier and surface-fit guards block risk actions</li>
+          <li>Only decisions and coarse checkpoints enter the ledger</li>
+          <li>Writers post stress IM/MM and can lever short options; premium is not the margin base</li>
         </ul>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div class="card-dot rose"></div>
-          <h3>HA by component</h3>
+          <h3>Expiry settlement</h3>
         </div>
         <ul>
-          <li>Raft groups: spot ledger, perp ledger and each per-symbol engine run 3/5 voters; leader writes, followers read; WAL/snapshot survive leader loss.</li>
-          <li>Stateless edge: BFF replicas; dispatcher replicated ClaimOutbox leases; ingestor one persisted cursor per target; duplicate work is retry-safe.</li>
-          <li>Bridge: idempotent transfer_id worker plus a durable transfer table; retry and reconcile escrow against perp liabilities.</li>
-          <li>Risk producers: mark publisher leader/lease + source quorum; liquidation single-writer lease per shard; funding deterministic epoch/chunk cursors.</li>
-          <li>Control and oracle: Lease-elected operator with PDB/anti-affinity and one-at-a-time rolls; independent index sources with quorum/health.</li>
-          <li>Clients: retry with deterministic keys; no HA state is kept in process.</li>
+          <li>Cutoff, halt, cancel, settlement-price record</li>
+          <li>ITM auto-exercise and cash postings against clearing</li>
+          <li>Every phase is idempotent and restart-safe</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot amber"></div>
+          <h3>Collateral and data</h3>
+        </div>
+        <ul>
+          <li>USDT enters through the spot escrow bridge; perp collateral later</li>
+          <li>PostgreSQL is an async projection, never the authority</li>
+          <li>Chain reads are bounded; no full-chain clone per poll</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot slate"></div>
+          <h3>Market-data discovery</h3>
+        </div>
+        <ul>
+          <li>New contract engines register by symbol/feed, not by a market-data rollout</li>
+          <li>Market data adds the feed, WS catalogue and TDengine history at runtime</li>
+          <li>Trading waits for the ready ack; retire stops live streams but keeps history</li>
         </ul>
       </div>
     </div>
@@ -6958,37 +7086,6 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     </details>
   </footer>
 
-  <dialog id="code-analysis-dialog" class="no-print" aria-labelledby="code-analysis-title">
-    <header class="analysis-info-header">
-      <span class="analysis-info-mark" aria-hidden="true"></span>
-      <div class="analysis-info-heading">
-        <h2 id="code-analysis-title">Architecture Diagnosis</h2>
-        <p class="analysis-info-badge">Built into Archify, runs locally</p>
-      </div>
-      <form method="dialog">
-        <button class="analysis-info-close" type="submit" aria-label="Close" autofocus><span class="analysis-info-glyph" aria-hidden="true"></span></button>
-      </form>
-    </header>
-    <ul class="analysis-info-features">
-      <li data-feature="star"><span class="analysis-info-icon" aria-hidden="true"></span><span class="analysis-info-copy"><strong>Radial star map</strong> <span>Explore dependencies across files and functions in a radial star map.</span></span></li>
-      <li data-feature="model"><span class="analysis-info-icon" aria-hidden="true"></span><span class="analysis-info-copy"><strong>Rotatable 3D model</strong> <span>Rotate a 3D model to see how modules connect.</span></span></li>
-      <li data-feature="counts"><span class="analysis-info-icon" aria-hidden="true"></span><span class="analysis-info-copy"><strong>Issues per component</strong> <span>See issue counts on each component in this diagram, including the most crowded areas, dependency cycles, and dependencies the diagram doesn’t show.</span></span></li>
-      <li data-feature="fix"><span class="analysis-info-icon" aria-hidden="true"></span><span class="analysis-info-copy"><strong>Source and AI fixes</strong> <span>Open the source behind each finding and hand it to an AI as a fix task.</span></span></li>
-    </ul>
-    <section class="analysis-info-start">
-      <p class="analysis-info-ask">Ask your AI assistant:</p>
-      <div class="analysis-info-bubble">
-        <div class="analysis-info-prompt">
-          <p><q id="code-analysis-prompt">Use Archify to create an architecture diagram for this project and start Architecture Diagnosis.</q></p>
-        </div>
-        <button id="code-analysis-copy" type="button">
-          <span class="analysis-info-glyph" aria-hidden="true"></span>
-          <span>Copy prompt</span>
-        </button>
-      </div>
-      <div id="code-analysis-copy-status" role="status"></div>
-    </section>
-  </dialog>
 
   <script>
     var Archify = {};

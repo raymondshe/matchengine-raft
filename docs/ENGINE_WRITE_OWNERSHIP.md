@@ -153,7 +153,7 @@ for holds, intents and settlement.
    - BFF writes an intent and the engine receives exactly one order from the dispatcher;
    - duplicate BFF retry returns the original intent/sequence;
    - dispatcher crash between engine write and bind recovers without a second order (existing
-     `dispatch_e2e` / `docs/LEDGER_RECOVERY_MATRIX.md`);
+     `dispatch_e2e` / `docs/spot/LEDGER_RECOVERY_MATRIX.md`);
    - a wait deadline returns `202` and the status poll succeeds (the pending state is exercised by
      the cancel test; placement uses the same view);
    - target close-only rejects place/amend but allows cancel;

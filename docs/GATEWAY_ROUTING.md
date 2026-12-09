@@ -181,7 +181,7 @@ never etcd.
 - **Atomicity**: the engine owns the book and `client_order_id` dedupe; the DB owns user state.
   A freeze plus an order placement cannot share a transaction — needs a saga/outbox and clear
   ownership of the idempotency key. The current demo sidesteps this because freeze is only an
-  estimate (`docs/FEE_DEDUCTION.md` §6.6).
+  estimate (`docs/spot/FEE_DEDUCTION.md` §6.6).
 - **Resharding**: a `hash(user_id) % N` layout must survive user growth; needs consistent hashing
   or slot ranges and a rollout procedure.
 - The demo has no DB today; proving this alternative live means adding one to the OrbStack lab

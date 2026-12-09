@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package matchengine.options.raft.v1;
+
+// Ledger peer-to-peer Raft transport. Envelopes are protobuf; payloads are
+// postcard-encoded openraft types.
+service LedgerRaftService {
+  rpc AppendEntries(AppendRequest) returns (AppendResponse);
+  rpc AppendStream(stream AppendRequest) returns (stream AppendResponse);
+  rpc Vote(VoteCallRequest) returns (VoteCallResponse);
+  rpc PreVote(VoteCallRequest) returns (VoteCallResponse);
+  rpc InstallSnapshot(stream SnapshotChunk) returns (SnapshotResponse);
+  rpc TransferLeader(TransferLeaderCall) returns (TransferLeaderResponse);
+}
+
+message AppendRequest {
+  bytes payload = 1;
+}
+
+message AppendResponse {
+  bytes payload = 1;
+}
+
+message VoteCallRequest {
+  bytes payload = 1;
+}
+
+message VoteCallResponse {
+  bytes payload = 1;
+}
+
+message SnapshotChunk {
+  bytes vote = 1;
+  bytes meta = 2;
+  bytes data = 3;
+  uint64 offset = 4;
+  bool done = 5;
+}
+
+message SnapshotResponse {
+  bytes payload = 1;
+}
+
+message TransferLeaderCall {
+  bytes payload = 1;
+}
+
+message TransferLeaderResponse {
+  bytes payload = 1;
+}

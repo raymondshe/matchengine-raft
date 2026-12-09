@@ -11,7 +11,7 @@ targets add the mark-price stream: the service subscribes to `perp-mark` over
 NATS (HTTP `/v1/mark/{id}` is the fallback) and serves `<symbol>@markPrice` with
 mark/index/funding and source health. The next product priority, options, will
 add a bounded chain/IV/Greeks read model and option metadata on the same
-service; see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md).
+service; see the [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md).
 
 One instance can serve **several instruments**. Each symbol has its own feed
 source and shadow state; the WebSocket hub is shared, and a connection owns one
@@ -201,6 +201,35 @@ For Kubernetes, use `k8s_control_plane/deploy/nats.yaml` and set the
 `MarketDataService` `spec.transport` to `mode: nats` with `natsUrl`. The
 renderer derives one canonical subject prefix per symbol so a fast shard
 service and the global terminal service receive the same feed.
+
+## 🔎 Dynamic discovery (design)
+
+The service currently builds its symbol set, feed sources and history writers
+from `--symbol` at startup, so a new engine needs a rollout. The
+[`MARKET_DATA_DISCOVERY.md`](../docs/MARKET_DATA_DISCOVERY.md) design adds a
+registration/heartbeat/retire protocol on `md.discovery.<cell>.*`: the
+contract-family supervisor or `match_supervisor` announces a new
+symbol/feed/stream range, every market-data instance adds the symbol runtime
+and WebSocket catalogue entry at runtime, and the history writer creates the
+TDengine child tables under the existing per-symbol Lease. Trading waits for a
+`ready` acknowledgement after the first reset snapshot; retirement stops the
+live feed but keeps history queryable.
+
+Status: **design only**. The planned flags are `--discovery-url`,
+`--discovery-prefix`, `--discovery-cell`, `--discovery-ttl-ms`,
+`--discovery-probe-ms`, `--discovery-state`, `--discovery-file` and
+`--history-dynamic-writer`; static `--symbol` remains the compatible path.
+
+## 🧩 Binance Options API compatibility (design)
+
+The [Binance Options API design](../docs/options/OPTIONS_BINANCE_API.md) exposes the public
+`/eapi/v1` market-data endpoints here: `ping`, `time`, `depth`, `trades`, `klines`, `mark`,
+`ticker` and `index`; `exchangeInfo`, `openInterest` and `exerciseHistory` come from the options
+read model. The WebSocket surface is `/market/stream` and `/public/stream` with the current
+Binance stream names (`optionTrade`, `depth`, `bookTicker`, `kline`, `optionMarkPrice`,
+`!index@arr`, `!optionSymbol`, `optionOpenInterest`, `optionTicker`), plus the existing `/ws` and
+`/stream` aliases. The service maps the engine `TRADE`/`BBO`/depth/bar feed and the pricer mark view
+to Binance payloads; the native hub protocol stays unchanged. Status: **design only**.
 
 ## 📼 Archive and replay
 
@@ -666,6 +695,12 @@ socket writes, while upstream ingestion is constant per instance. State is
 rebuilt from the periodic snapshot + deltas, so restart and replacement need no
 engine involvement. A slow instance is isolated by Aeron flow control; a slow
 client is isolated by its own queue.
+
+With dynamic discovery, a new contract engine is added to every instance without
+a pod restart; the history writer is still elected per symbol by the existing
+Lease. The chain/BFF remains the authority for which contracts are listed; the
+market-data service only serves the streams and history for the registrations it
+accepts.
 
 ## 🧪 Tests
 

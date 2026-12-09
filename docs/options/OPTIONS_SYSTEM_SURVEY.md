@@ -3,6 +3,10 @@
 **Status:** research and planning input, 2026-12-08. No behavior or wire/snapshot change is
 proposed by this document.
 
+> **Update 2026-12-09:** the component architecture and V1 design are in
+> [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md). This survey remains the market and
+> feature-inventory input; the design document owns the target topology and phased gates.
+
 **Scope:** a centralized, exchange-operated **options market** built on the existing
 matching-engine, spot-ledger, perpetual-ledger, market-data, BFF, terminal and Kubernetes control
 plane stack. This is not a retail brokerage, a portfolio tracker or an on-chain options AMM.
@@ -12,20 +16,20 @@ Venue parameters change; re-check them before using any number as a product rule
 
 **Related repository documents:**
 
-- [`SHARED_COMPONENTS.md`](./SHARED_COMPONENTS.md) — what is already shared and worth extracting.
-- [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md) — separate-ledger, outbox, mark, risk and
+- [`SHARED_COMPONENTS.md`](../SHARED_COMPONENTS.md) — what is already shared and worth extracting.
+- [`PERPETUAL_DESIGN.md`](../perp/PERPETUAL_DESIGN.md) — separate-ledger, outbox, mark, risk and
   liquidation decisions that transfer to options.
-- [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md) — competitive method and
+- [`PERPETUAL_INDUSTRY_NOTES.md`](../perp/PERPETUAL_INDUSTRY_NOTES.md) — competitive method and
   "what not to copy".
-- [`ORDER_TYPES_V11.md`](./ORDER_TYPES_V11.md) — the current order type and matching surface.
-- [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md), [`MARK_PRICE.md`](./MARK_PRICE.md),
-  [`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`PERFORMANCE.md`](./PERFORMANCE.md).
-- [`ledger/README.md`](../ledger/README.md), [`perp_ledger/README.md`](../perp_ledger/README.md),
-  [`match_engine/README.md`](../match_engine/README.md),
-  [`order_system/README.md`](../order_system/README.md),
-  [`market_data_system/README.md`](../market_data_system/README.md),
-  [`k8s_control_plane/README.md`](../k8s_control_plane/README.md),
-  [`trading_terminal/README.md`](../trading_terminal/README.md).
+- [`ORDER_TYPES_V11.md`](../ORDER_TYPES_V11.md) — the current order type and matching surface.
+- [`LIQUIDATION_AND_FUNDING.md`](../perp/LIQUIDATION_AND_FUNDING.md), [`MARK_PRICE.md`](../perp/MARK_PRICE.md),
+  [`MATCH_RESULTS.md`](../MATCH_RESULTS.md), [`PERFORMANCE.md`](../PERFORMANCE.md).
+- [`ledger/README.md`](../../ledger/README.md), [`perp_ledger/README.md`](../../perp_ledger/README.md),
+  [`match_engine/README.md`](../../match_engine/README.md),
+  [`order_system/README.md`](../../order_system/README.md),
+  [`market_data_system/README.md`](../../market_data_system/README.md),
+  [`k8s_control_plane/README.md`](../../k8s_control_plane/README.md),
+  [`trading_terminal/README.md`](../../trading_terminal/README.md).
 
 ---
 
@@ -54,22 +58,27 @@ The existing platform already has most of the infrastructure needed to build thi
 - ledger-only order entry with an outbox dispatcher as the sole engine writer;
 - the control plane, terminal, backup/restore, HA and bounded read paths (#43b).
 
-**Recommended first product shape:** European, cash-settled, single-leg options on one underlying,
-quoted and settled in a stablecoin, with a contract-family engine, a separate options ledger,
-auto-exercise of in-the-money contracts, simple short-option margin and single-leg CLOB trading.
+**Recommended first product shape:** European, cash-settled, single-leg options on one liquid
+ETF/fiat underlying, using **QQQ/USD** as the reference example, quoted and settled in the quote
+asset (USD), with a contract-family supervisor that manages one existing engine per contract, a
+separate options ledger, auto-exercise of in-the-money contracts, stress-based short-option margin
+with a policy leverage cap, and single-leg CLOB trading. Crypto underlyings and USDT use the same
+model with different asset fields.
 Do **not** start with American exercise, physical delivery, complex order books, portfolio margin
 across spot/perp/options, or on-chain consensus.
 
 The main new build items are:
 
 1. an option contract/reference-data model;
-2. a contract-family engine layer (many books per Raft group);
+2. a contract-family supervisor/control layer that starts and stops one existing engine per contract;
 3. a separate options ledger with positions, collateral, exercise and expiry settlement;
 4. an off-ledger pricing/volatility service that produces marks, IVs and Greeks;
 5. an expiry/settlement worker and deterministic settlement record;
 6. an options risk/margin engine and, later, a portfolio-margin aggregator;
 7. a chain-aware market-data schema, BFF/terminal experience and control-plane CRDs;
-8. a combo/RFQ/auction service only after the single-leg product is proven.
+8. a dynamic market-data discovery path so a new contract engine is served without a market-data
+   restart;
+9. a combo/RFQ/auction service only after the single-leg product is proven.
 
 ---
 
@@ -87,6 +96,10 @@ uses the same rules. "Crypto" and "TradFi" differ most on exercise style, settle
 | **Cboe** (US listed) | Equity/index options; American-style equity options and European-style cash-settled index products | Exercise/assignment through OCC; physical for many equity products, cash for index products | Reg T and portfolio margin; strategy/spread margining | **Complex order book up to 16 legs**, complex auctions, AIM/COA price improvement, stop-complex auctions | The mature end-state: complex books and auctions are separate, heavily tested services |
 | **CME** (options on futures) | American-style options on futures; exercise into the underlying future | Exercise/assignment, pro-rata pairing, clearing-member process | **SPAN** scenario margin and spread offsets; block trades | Central limit book plus blocks; futures-options clearing workflow | SPAN/portfolio stress is the long-term margin target; assignment is a real clearing operation |
 | **IBKR** (broker) | US and international options; American and European depending on product | Customer exercise/assignment instructions; broker/clearing handling | Reg T and portfolio margin; combo/spread recognition | 100+ order types, combination orders across options/stock/futures, strategy builders | The BFF/terminal must represent multi-leg orders without pretending they are one engine order |
+
+Our V1 reference example is **QQQ/USD**, an ETF/fiat pair. The crypto venues are the closest
+API/liquidity precedent; Cboe/CME/IBKR are the equity-option reference. The European, cash-settled,
+single-leg shape applies to the QQQ/USD example with a 100-share contract unit and USD quote asset.
 
 **What the leaders converge on:**
 
@@ -184,7 +197,7 @@ day one; it means the product is incomplete without it.
 | Greeks | yes | Delta/gamma/vega/theta/rho; higher-order Greeks for risk later |
 | Settlement price | yes | Deterministic expiry reference, recorded |
 | Chain snapshot | yes | Paginated by expiry/strike; bounded, conflated |
-| Per-contract BBO/trades | yes | Reuse market-data feed; add option metadata |
+| Per-contract BBO/trades | yes | Reuse market-data feed; add option metadata and dynamic contract discovery (no restart) |
 | Open interest / volume | yes | Per contract and expiry |
 | Historical bars/trades | yes | Reuse TDengine; per-contract series and retention policy |
 | IV/Greeks stream | yes | Read model; not a replicated ledger tick |
@@ -213,15 +226,17 @@ day one; it means the product is incomplete without it.
 | Feature | V1 | Notes |
 |---|---|---|
 | Long option paid in full | yes | Premium is the maximum loss |
-| Short option initial/maintenance margin | yes | Simple stress model or percentage floor; no naked unlimited risk |
+| Short option initial/maintenance margin | yes | Stress model + percentage floor; see [`OPTIONS_MARGIN_AND_LEVERAGE.md`](./OPTIONS_MARGIN_AND_LEVERAGE.md) |
+| Writer leverage / margin mode | yes | Cash-secured puts or margin; policy cap 5× standard / 8× market maker; **premium is not the margin base** |
+| Short-call risk | yes (margin) | Quote-asset-only cash-secured/covered calls are not offered; margin + limits + liquidation |
 | Spread/covered recognition | later | Requires portfolio/strategy awareness |
 | Scenario stress | yes (simple) | Spot move, vol move, time decay; deterministic |
 | Greeks aggregation | yes | Account/underlying/expiry views; limits |
 | Portfolio margin / SPAN | later | The long-term target; reuse perp risk patterns only after options risk is proven |
 | Cross-product margin (spot/perp/options) | later | Aggregator reads all ledgers; not on the fill path |
 | Margin calls / close-only | yes | Deterministic state and notifications |
-| Liquidation of short options | yes | Risk limits, close-out/auction; options liquidation is not linear |
-| Clearing fund / insurance | later | Start with exchange clearing capital; reuse perp pool concepts carefully |
+| Liquidation of short options | yes | Reduce-only IOC/auction, backstop at bankruptcy price; not a linear perp close |
+| Clearing fund / insurance | V1 pool | Fund from fees/liquidation penalties; socialized loss/ADL later |
 | Concentration / large-trader / exercise limits | later | Regulatory and market-integrity controls |
 | Risk decision log | yes | Record mark/IV/Greeks/epoch/position version used |
 
@@ -246,14 +261,17 @@ day one; it means the product is incomplete without it.
 | Feature | V1 | Notes |
 |---|---|---|
 | Contract/chain metadata API | yes | Expiries, strikes, rights, status, fees |
-| Chain snapshot API | yes | Bounded/paginated; IV/Greeks/BBO |
-| Single-leg order/cancel/amend | yes | Ledger-only BFF path |
+| Binance Options-compatible API | yes | Public `/eapi/v1` + `/market`/`/public` streams; private `/eapi/v1` + `/private/stream`; LIMIT core, MARKET/margin extensions; see [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) |
+| Native chain snapshot API | yes | `/options/v1/chain`; bounded/paginated IV/Greeks/BBO |
+| Single-leg order/cancel/amend | yes | Ledger-only BFF path; `/eapi/v1/order` compatible |
 | Positions/orders/exercise history | yes | Per-user, paginated |
 | Expiry calendar/status | yes | Cutoff/settlement |
+| Options trading UI | yes | Binance-referenced chain-first layout, expiry/strike filters, margin ticket, payoff, positions/orders/history; see [`OPTIONS_TRADING_UI.md`](./OPTIONS_TRADING_UI.md) |
 | Terminal chain and ticket | yes | Chain, Greeks, payoff, positions |
 | Strategy builder | later | Multi-leg preview and atomicity contract |
 | RFQ/block UI | later | Separate workflow |
 | Portfolio risk view | later | Cross-product aggregation |
+| Binance native extensions | yes | Margin quote, effective leverage, health, chain and expiry reads under `/options/v1` |
 
 ### 3.8 Explicitly later / not V1
 
@@ -283,9 +301,10 @@ day one; it means the product is incomplete without it.
    nonlinear risk, expiry and exercise state. Extending the spot or perp ledger would couple
    unrelated release and rollback schedules and mix product schemas.
 
-4. **One contract, one book; many books per Raft group.** Contract identity is immutable and
-   explicit. For scale, group books into an underlying/expiry **family** engine rather than one
-   process per strike. A per-contract engine is acceptable only for an early prototype.
+4. **One contract, one existing engine; a family is a management grouping.** Contract identity is
+   immutable and explicit. V1 runs one unchanged engine/Raft group per contract and a supervisor
+   brings the family up, initializes it and shuts it down. Do not change the matching state machine
+   for V1; packing multiple contracts into one engine is a later measured option.
 
 5. **The contract lifecycle is a deterministic replicated state machine.** Listing, cutoff, halt,
    settlement-price record, auto-exercise, cash settlement and delisting are commands/decisions
@@ -363,14 +382,16 @@ later.
 
 | Option | Pros | Cons | Verdict |
 |---|---|---|---|
-| One engine process/Raft group per contract | Zero engine model change; simplest engine reuse | Hundreds of processes per underlying; expensive at every expiry; control-plane churn | Prototype only |
-| **One family per underlying + expiry** | A few Raft groups per underlying; all strikes/rights share one family; expiry group retires naturally | Engine needs a contract dimension and multiple books per state machine | **Recommended** |
+| **One engine per contract + family supervisor** | Zero matching-state change; contract isolation; independent restart/upgrade/expiry retirement; the supervisor can group/label processes | Many processes per chain; ID/port/data-dir allocation; control-plane churn | **Recommended V1** |
+| One family engine (many books per Raft group) | Fewer processes/groups | Requires contract-aware engine state, sequences and snapshot/wire changes; larger failure domain | Later measured option |
 | One family per underlying | Fewest groups; cross-expiry state in one place | Large state; one hot expiry can dominate; expiry reset in one group | Later scale option |
 
-A family engine keeps the existing `OrderBook` core and deterministic apply, but the state machine
-holds `contract_id -> OrderBook` and a contract registry. Every order carries `contract_id`.
-Sequences should be scoped per contract (or a family sequence with a contract namespace) and
-documented; the current one-symbol assumption must not leak into options.
+The V1 family is a **management grouping**, not one state machine. Each contract keeps the existing
+one-symbol engine semantics; the options ledger maps `contract_id` to the engine target/`symbol_id`.
+The supervisor allocates IDs/ports/data directories, initializes the Raft group, applies
+`ConfigureSymbol`, registers the contract with the market-data service, waits for readiness and
+drains/stops it. A contract-aware multi-book engine is a later option only if process count and
+control-plane cost justify the matching-state change.
 
 ### 5.3 Pricing and mark service
 
@@ -416,12 +437,15 @@ terminal / API client
         ▼
 shared order BFF ──► options ledger (PlaceOptionIntent / Cancel / Amend + outbox)
         │                         │
-        │                         ├── options-dispatcher (sole engine writer)
-        │                         │        └── contract-family engine (Raft; one book per contract)
-        │                         │                 └── option fills / lifecycle events
-        │                         └── options-ingestor (ordered ApplyOptionEvents)
+        │                         ├── options-dispatcher (sole engine writer) ──► engine group
+        │                         │        (one unchanged engine / Raft group per contract)
+        │                         └── options-ingestor ◄── ordered fills / lifecycle
+        │
+        ├── contract-family supervisor ──► engine group (start / init / stop)
+        │                              └──► market-data registration (ready ack)
         │
         └── options-pricer / vol surface ──► NATS mark/IV/Greeks ──► market data ──► terminal
+                                                                    (dynamic symbol add)
                                       │
                                       └── risk workers / expiry worker ──► options ledger decisions
 
@@ -438,17 +462,17 @@ backup/restore, HA, observability and bounded reads are reused.
 | Existing component | Reuse | Options enhancement |
 |---|---|---|
 | `Fixed`, `AssetId`, `VolumeUnit`, fee/asset enums | Exact money, premium, strike, multiplier, fees | Add option premium/contract units and scaling rules; no `f64` in state |
-| `match_engine/src/order_book` | Price-time matching, limit/market, IOC/FOK/GTD/Day, post-only, stop, iceberg, pegged, STP, amend/cancel | Add contract metadata and per-contract books; keep the matching core |
-| Engine WAL/snapshot/replay | Deterministic durable state and snapshots | New snapshot/wire version for contract-family state; no mixed-version voters |
-| Engine gRPC/client/read policy | Writes, reads, linearizable/follower reads | Add option read keys; reuse bounded reads (#43b) |
+| `match_engine/src/order_book` | Price-time matching, limit/market, IOC/FOK/GTD/Day, post-only, stop, iceberg, pegged, STP, amend/cancel | Reuse unchanged; map each contract to its own engine target/symbol; no matching-state change |
+| Engine WAL/snapshot/replay | Deterministic durable state and snapshots | Reuse unchanged per contract; no options fields in the engine |
+| Engine gRPC/client/read policy | Writes, reads, linearizable/follower reads | Reuse unchanged; the options ledger/BFF owns the contract→target mapping |
 | `ledger` accounts/holds/outbox/dispatch/ingest/fees | Premium and collateral accounting patterns; idempotent transfer/settlement | New options commands/events and clearing accounts; do not mutate spot schema |
 | `perp_ledger` outbox/leases/batches/ingest/router | Order saga, sole writer, leased claims, ordered fills, cross-cell discipline | New option event/page types and contract positions |
 | `perp_ledger` mark/decision/checkpoint pattern | Store decisions, not tick streams | Option mark/IV/Greeks checkpoint and exercise/settlement decisions |
 | `perp_ledger` insurance/ADL/liquidation patterns | Shortfall and risk-decision machinery | Options-specific stress/close-out; do not copy linear liquidation math |
 | `perp_ledger` funding sweep chunking | Bounded chunked processing pattern | Reuse for expiry settlement/exercise batches (not funding) |
 | `perp_ledger` conditional/TP-SL worker | Mark-triggered decisions | Add option premium/underlying/IV triggers later |
-| `perp-bridge` | Idempotent collateral transfer and reconciliation | Move stablecoin collateral to the options ledger; keep escrow semantics |
-| `market_data_system` NATS/Aeron/TDengine/WS | Transport, fan-out, conflation, history | Add option metadata, chain, IV/Greeks, expiry and settlement fields |
+| `perp-bridge` | Idempotent collateral transfer and reconciliation | Move quote-asset collateral (USD/USDT) to the options ledger; keep escrow semantics |
+| `market_data_system` NATS/Aeron/TDengine/WS | Transport, fan-out, conflation, history | Add option metadata, chain, IV/Greeks, expiry and settlement fields, plus runtime symbol discovery for new contract engines |
 | `order_system` BFF | Multi-target, ledger-only entry, 202 handoff, freeze/position views | Add chain/ticket, option risk preview, exercise/positions |
 | `trading_terminal` | Chart, book, ticket, wallet, positions | Add option chain, strategy/payoff, Greeks, exercise history |
 | `k8s_control_plane` | CRDs, operator, renderer, rollouts, backups | Add `OptionUnderlying`/`OptionSeries`/`OptionExpiry`/`OptionsRiskPolicy` |
@@ -459,7 +483,7 @@ backup/restore, HA, observability and bounded reads are reused.
 
 | Existing component | Why not direct | Adaptation |
 |---|---|---|
-| One-symbol engine process | Options need hundreds of contract books | Contract-family state machine with a contract registry and per-contract books; new wire/snapshot version |
+| One-symbol engine process | A chain has many contracts | Keep one unchanged engine per contract; the family supervisor manages process lifecycle. Packing contracts into one engine is a later measured option. |
 | Perp position/PnL engine | Options payoff and Greeks are nonlinear; perp funding is irrelevant | New options position/cost basis/PnL and risk model; reuse storage/outbox/decision patterns |
 | Perp mark/liquidation | A linear mark is insufficient for short options | Vol surface + scenario/Greeks risk; option-specific liquidation/RFQ |
 | Perp/mark market-data schema | No expiry/strike/right/IV/Greeks | Add a versioned option stream/chain schema |
@@ -474,8 +498,9 @@ backup/restore, HA, observability and bounded reads are reused.
 | Options pricing/volatility service | Underlying/forward, IV solver, surface, mark, Greeks | Off-ledger analytical model; not in the matching state machine |
 | Options ledger | Premium/collateral, positions, exercise/settlement, risk decisions | Separate wire/snapshot and nonlinear risk release |
 | Expiry/exercise/settlement worker | Cutoff, halt, settlement record, auto-exercise, cash settlement | New deterministic lifecycle; not matching |
-| Options margin/risk engine | Short-option stress, Greeks, limits, liquidation decisions | Nonlinear risk; perp engine only covers linear positions |
+| Options margin/risk engine | Stress IM/MM, writing leverage, Greeks, limits, liquidation decisions | Nonlinear risk; perp engine only covers linear positions |
 | Combo/RFQ/auction service | Multi-leg strategy, RFQ, blocks, auctions | Separate workflow and atomicity contract; never fake single-leg orders |
+| Market-data discovery registry | Register/heartbeat/retire contracts; add feed, WS and history at runtime | The current service is built from a static `--symbol` list; options adds contracts continuously |
 | Options chain read model | Chain snapshots, IV/Greeks, filters, pagination | Chain-scale read path; bounded, conflated, cached |
 | Option chain terminal UI | Strikes/expiries, Greeks, payoff, positions/exercise | New product UX on the existing terminal |
 
@@ -483,7 +508,7 @@ backup/restore, HA, observability and bounded reads are reused.
 
 - **Perp funding.** Options have no funding; do not add a funding index to option contracts.
 - **Linear perp PnL/liquidation math.** A mark move does not map linearly to option risk.
-- **One-process-per-contract at chain scale.** Use a family engine.
+- **A multi-book engine for V1.** Keep one unchanged engine per contract and let the family supervisor manage lifecycle; measure a packed engine later.
 - **Full-book/full-chain reads.** Reuse #43b and paginate.
 - **`f64` in replicated state.** Use exact money; keep analytics off-ledger.
 - **A spot/perp ledger schema extension for options.** Use a separate options ledger, then
@@ -590,19 +615,28 @@ idempotent.
 
 ## 9. Margin and risk
 
-### 9.1 V1 short-option margin
+### 9.1 V1 short-option margin and writing leverage
 
-Start conservative and deterministic:
+Start conservative and deterministic; the full model, formulas and worked examples are in
+[`OPTIONS_MARGIN_AND_LEVERAGE.md`](./OPTIONS_MARGIN_AND_LEVERAGE.md).
 
 - long options: premium paid in full; no margin beyond the premium;
-- short options: a scenario/stress requirement using spot move, volatility move and time decay,
-  plus a minimum floor and fees;
-- spreads/covered positions: initially not recognized (or explicitly only where the strategy is
-  provably collateralized);
-- account limits: max contracts, max notional, max short gamma/vega per underlying, exercise
-  limits;
-- margin calls and close-only state; a liquidation/close-out policy that can actually execute
-  options (RFQ/auction/CLOB), not a linear perp close.
+- short puts: cash-secured (`K × multiplier × contracts`) or margin;
+- short calls: margin only; a quote-asset-only naked call is not cash-secured, and covered calls need
+  the underlying asset (later);
+- margin base: `N = max(S,K) × multiplier × contracts`, **not** premium;
+- short options: a scenario/stress requirement using spot ±30%, volatility +25 points and an
+  expiry-day/pin case, plus a percentage floor and fees;
+- initial margin `IM = max(1.10 × worst loss, 10% × N, N / leverage_cap)`; maintenance
+  `MM = max(0.80 × worst loss, 8% × N)`;
+- leverage cap: 5× standard, 8× approved market maker (proposed); effective leverage is usually
+  lower because the stress requirement binds;
+- one quote-asset margin account per underlying (USD for QQQ/USD), summing per-position requirements;
+  no spread offsets and no long-option collateral in V1;
+- account limits: max contracts, max short notional, max short gamma/vega, open interest and
+  exercise limits;
+- close-only at health 1.25 and liquidation at 1.00; a reduce-only IOC/auction/backstop/insurance
+  waterfall, not a linear perp close.
 
 ### 9.2 Later portfolio margin
 
@@ -629,12 +663,12 @@ Start conservative and deterministic:
 |---|---|---|---|
 | O1 | Ledger authority | Extend spot / extend perp / separate options ledger | Separate `options_ledger`; bridge collateral; later portfolio aggregator |
 | O2 | V1 exercise/settlement | European cash / American cash / physical | European cash-settled |
-| O3 | Engine grouping | Contract / underlying+expiry family / underlying | Underlying+expiry family; contract-per-engine only for prototype |
-| O4 | V1 underlying universe | One crypto underlying / several / equities | One liquid underlying (e.g. BTC index) first |
-| O5 | Premium/collateral assets | USDT / USDC / coin-margined / multi | Stablecoin premium first; asset fields must be explicit |
+| O3 | Engine grouping | Contract / underlying+expiry family / underlying | One existing engine per contract + family supervisor; multi-book engine later only if measured |
+| O4 | V1 underlying universe | One ETF/fiat / crypto / several / equities | One liquid ETF/fiat underlying first (**QQQ/USD reference example**); crypto uses the same model |
+| O5 | Premium/collateral assets | Quote asset (USD/USDT) / multi | Quote asset explicit: **USD for QQQ/USD**, USDT for crypto; no hardcoded stablecoin |
 | O6 | Pricing model | Black-Scholes/Black-76 / stochastic/local vol / vendor | European Black-Scholes/Black-76 with a configurable surface |
 | O7 | Settlement price | Single index / quorum median / TWAP | Quorum median + published window/fallback |
-| O8 | Margin | Simple stress / SPAN-like / portfolio | Simple stress + limits first; portfolio later |
+| O8 | Margin | Simple stress / SPAN-like / portfolio | Stress IM/MM + leverage caps (5×/8× proposed) + cash-secured puts; portfolio later |
 | O9 | Complex orders | CLOB only / RFQ / combos+auctions | CLOB first; RFQ/combos as a separate phase |
 | O10 | Options ledger sharding | One per underlying / user-range later | One per underlying; user-range cells later |
 | O11 | Market-maker program | None / quoting obligations / rebates | Design limits/protections first; obligations later |
@@ -654,12 +688,14 @@ equity/index/futures options are in scope later.
 - Deterministic contract ids; snapshot/wire version plan.
 - Acceptance: create/load/settle a contract; invalid terms rejected; replay identical.
 
-### Phase 1 — contract-family engine
+### Phase 1 — contract-family supervisor
 
-- Multiple `OrderBook`s per Raft group, contract registry, per-contract sequences and event ids.
-- Reuse order types; add option validation/price bands.
-- Acceptance: place/cancel/amend/fill across multiple contracts; snapshot/replay; no cross-contract
-  book leakage.
+- One existing engine per contract; supervisor allocates IDs/ports/data dirs, initializes Raft,
+  applies the symbol envelope, registers with market data, waits for readiness and drains/stops
+  the group.
+- Reuse order types; option validation/price bands stay in the BFF/options ledger.
+- Acceptance: start/stop/restart a family with unique IDs/ports; init + `ConfigureSymbol`;
+  registration + ready ack; graceful SIGTERM; matching smoke tests pass with no engine code change.
 
 ### Phase 2 — options ledger and premium/positions
 
@@ -670,18 +706,23 @@ equity/index/futures options are in scope later.
 ### Phase 3 — pricing, mark, chain and market data
 
 - `options-pricer`, surface, marks/Greeks, chain snapshots, NATS/WS/TDengine schema.
+- Dynamic contract discovery: the family supervisor registers a contract; market data adds the
+  feed, WS catalogue and history writer without a restart; the target is enabled after `ready`.
 - Bounded chain reads; stale/outlier guards.
-- Acceptance: IV round-trip, mark/Greek consistency, chain paging/allocation cap, stale halt.
+- Acceptance: IV round-trip, mark/Greek consistency, chain paging/allocation cap, stale halt,
+  add/retire a contract without a market-data rollout.
 
 ### Phase 4 — expiry and cash settlement
 
 - Cutoff/halt/cancel, settlement record, auto-exercise, cash postings, delisting.
 - Acceptance: ITM/OTM, exact payoff, zero-sum, restart at every step, no double settlement.
 
-### Phase 5 — margin, limits and risk
+### Phase 5 — margin, leverage, limits and risk
 
-- Short-option stress, Greeks/limits, margin calls, close-only/liquidation policy.
-- Acceptance: short stress scenarios, limit rejection, risk decision replay, expiry pin risk.
+- Short-option stress IM/MM, 5×/8× leverage caps, cash-secured/margin modes, account health,
+  Greeks/limits, margin calls, close-only/liquidation/backstop/insurance.
+- Acceptance: stress tables, leverage caps, quote/apply parity, health thresholds, liquidation
+  waterfall, expiry pin/shortfall, risk decision replay and zero-sum.
 
 ### Phase 6 — BFF, terminal, control plane
 
@@ -721,18 +762,18 @@ equity/index/futures options are in scope later.
 
 ### Repository
 
-- [`SHARED_COMPONENTS.md`](./SHARED_COMPONENTS.md)
-- [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md)
-- [`PERPETUAL_INDUSTRY_NOTES.md`](./PERPETUAL_INDUSTRY_NOTES.md)
-- [`PERPETUAL_SCALE_AUDIT.md`](./PERPETUAL_SCALE_AUDIT.md)
-- [`ORDER_TYPES_V11.md`](./ORDER_TYPES_V11.md)
-- [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md)
-- [`MARK_PRICE.md`](./MARK_PRICE.md)
-- [`MATCH_RESULTS.md`](./MATCH_RESULTS.md)
-- [`PERFORMANCE.md`](./PERFORMANCE.md)
-- [`API.md`](./API.md)
-- [`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md)
-- [`KUBERNETES_CONTROL_PLANE.md`](./KUBERNETES_CONTROL_PLANE.md)
+- [`SHARED_COMPONENTS.md`](../SHARED_COMPONENTS.md)
+- [`PERPETUAL_DESIGN.md`](../perp/PERPETUAL_DESIGN.md)
+- [`PERPETUAL_INDUSTRY_NOTES.md`](../perp/PERPETUAL_INDUSTRY_NOTES.md)
+- [`PERPETUAL_SCALE_AUDIT.md`](../perp/PERPETUAL_SCALE_AUDIT.md)
+- [`ORDER_TYPES_V11.md`](../ORDER_TYPES_V11.md)
+- [`LIQUIDATION_AND_FUNDING.md`](../perp/LIQUIDATION_AND_FUNDING.md)
+- [`MARK_PRICE.md`](../perp/MARK_PRICE.md)
+- [`MATCH_RESULTS.md`](../MATCH_RESULTS.md)
+- [`PERFORMANCE.md`](../PERFORMANCE.md)
+- [`API.md`](../API.md)
+- [`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md)
+- [`KUBERNETES_CONTROL_PLANE.md`](../KUBERNETES_CONTROL_PLANE.md)
 
 ### Public venue references (indicative)
 

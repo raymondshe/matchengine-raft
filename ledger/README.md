@@ -10,7 +10,7 @@ core Raft ledger: it owns balances, holds, order intents and settlement, and it 
 spot order path writes before the matching engine sees an order. The perpetual service has its own
 [`perp_ledger`](../perp_ledger/README.md); the two ledgers are separate Raft groups and roll
 independently. Options are the next product build priority and will use a separate options ledger,
-not this spot schema (see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)).
+not this spot schema (see the [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)).
 
 **Status:** implemented and lab-exercised end to end — order intents/outbox, coalesced `Submit`
 batching, the claim/lease dispatcher as the sole engine writer, ordered engine-event ingestion and
@@ -72,7 +72,7 @@ per-cell clearing account and a projector reconciliation. Do not shard the tradi
 or symbol. The design is shared with the perp ledger (same store/cell/migration contract, separate
 Raft group and release train); implementation is deferred. See
 [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md) and
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
 
 ## 🧩 Where it fits
 
@@ -386,7 +386,7 @@ partial seed converges instead of double-crediting. The external reference is de
 
 The crash/eviction acceptance matrix (submission/event eviction, ledger restart during
 close-only/quarantine, dispatcher crash between engine write and bind, and archive resync) is in
-[`docs/LEDGER_RECOVERY_MATRIX.md`](../docs/LEDGER_RECOVERY_MATRIX.md).
+[`docs/spot/LEDGER_RECOVERY_MATRIX.md`](../docs/spot/LEDGER_RECOVERY_MATRIX.md).
 
 ## 💾 Scaling and durable storage
 

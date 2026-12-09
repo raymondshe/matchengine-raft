@@ -68,7 +68,7 @@ exposes `GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpo
 `GET /api/v1/images?ledgerService={name}`, with a **ledger** GUI view. `spec.consoleHost` adds an
 Ingress to the embedded ledger console; the operator rolls stale voters followers-first and waits for
 each replacement to become Ready. See [`ledger/README.md`](../ledger/README.md) and
-[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md).
+[`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md).
 
 ## ♾️ Perpetual ledger service
 
@@ -450,7 +450,7 @@ The operator also drives the engine lifecycle once the workload exists:
   products. `requireLedger` validates the matching pair per product. The perpetual V1 slice is
   landed: ledger foundation, BFF dual-ledger path, dispatcher/ingestor, position/margin core,
   bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP. **Options are the
-  next build priority** ([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening
+  next build priority** ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening
   and the perp risk UI continue alongside.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in

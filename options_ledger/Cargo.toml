@@ -1,0 +1,45 @@
+[package]
+name = "matchengine-options-ledger"
+version = "0.0.16"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+async-stream = "0.3.6"
+async-trait = "0.1.92"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+blake3 = "1.8.9"
+crc32fast = "1.5.6"
+futures = "0.3.34"
+matchengine-raft = { path = "../match_engine" }
+matchengine-ledger = { path = "../ledger" }
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
+# Keep the runtime crates and the serde append response on the same release;
+# the 0.10.x sub-crates are not mix-and-match.
+openraft-rt = "=0.10.2"
+openraft-rt-tokio = "=0.10.2"
+openraft-legacy = { version = "=0.10.2", features = ["serde"] }
+postcard = { version = "1.2.0", features = ["use-std"] }
+rustc-hash = "2.1.4"
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+axum = "0.8.9"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "signal"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+prost = "0.14.6"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3.3.0"
+tonic-prost-build = "0.14.9"
+
+[dev-dependencies]
+serde_json = "1.0.157"
+

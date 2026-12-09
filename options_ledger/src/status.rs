@@ -1,0 +1,264 @@
+//! Optional HTTP status listener for the options ledger.
+//!
+//! `/health`, `/ready` and `/metrics` live on `--status-addr`, separate from the
+//! gRPC API and Raft ports. The listener is internal-only and inherits the
+//! ledger's private-network trust model: it never exposes commands or writes,
+//! only Raft/state/submit counters that the Kubernetes probes and Prometheus
+//! scrape.
+
+use std::fmt::Write as _;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
+use openraft::Instant;
+use openraft::async_runtime::WatchReceiver;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::OptionRaft;
+use crate::OptionStateMachine;
+
+/// Handle returned by [`spawn`]; dropping it leaves the server running.
+pub struct StatusHandle {
+    pub addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    join: JoinHandle<io::Result<()>>,
+}
+
+impl StatusHandle {
+    /// Stops accepting connections and waits for the listener to finish.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.join.await;
+    }
+}
+
+struct StatusState {
+    raft: OptionRaft,
+    state_machine: OptionStateMachine,
+    started_at_ms: u64,
+}
+
+/// Binds the status listener and serves health, readiness and metrics.
+pub async fn spawn(
+    raft: OptionRaft,
+    state_machine: OptionStateMachine,
+    addr: SocketAddr,
+) -> io::Result<StatusHandle> {
+    let listener = TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let state = Arc::new(StatusState {
+        raft,
+        state_machine,
+        started_at_ms: now_ms(),
+    });
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics))
+        .with_state(state);
+
+    let join = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    Ok(StatusHandle {
+        addr,
+        shutdown: shutdown_tx,
+        join,
+    })
+}
+
+async fn health(State(state): State<Arc<StatusState>>) -> Response {
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    if metrics.running_state.is_ok() {
+        (StatusCode::OK, "ok\n").into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "raft stopped\n").into_response()
+    }
+}
+
+async fn ready(State(state): State<Arc<StatusState>>) -> Response {
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    let applied = metrics.last_applied.map_or(0, |id| id.index);
+    let last = metrics.last_log_index.unwrap_or(0);
+    // Readiness is a liveness signal, not an apply barrier: requiring
+    // `applied == last` flaps under sustained writes. A running Raft core, a
+    // known leader and an applied state machine are the right checks; reads
+    // carry a `min_seq` barrier for read-your-writes.
+    let ready = metrics.running_state.is_ok()
+        && metrics.current_leader.is_some()
+        && metrics.last_applied.is_some();
+    if ready {
+        (
+            StatusCode::OK,
+            format!("ready applied={applied} last={last}\n"),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "not ready leader={:?} applied={applied} last={last} running={}\n",
+                metrics.current_leader,
+                metrics.running_state.is_ok()
+            ),
+        )
+            .into_response()
+    }
+}
+
+async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
+    let raft = state.raft.metrics().borrow_watched().clone();
+    let stats = state.state_machine.stats().await;
+    let mut text = String::with_capacity(2048);
+    let _ = writeln!(
+        text,
+        "options_uptime_seconds {}",
+        now_ms().saturating_sub(state.started_at_ms) / 1000
+    );
+    let _ = writeln!(text, "options_raft_term {}", raft.current_term);
+    let _ = writeln!(
+        text,
+        "options_raft_last_log_index {}",
+        raft.last_log_index.unwrap_or(0)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_local_committed {}",
+        raft.local_committed.map_or(0, |id| id.index)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_cluster_committed {}",
+        raft.cluster_committed.map_or(0, |id| id.index)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_last_applied {}",
+        raft.last_applied.map_or(0, |id| id.index)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_snapshot_index {}",
+        raft.snapshot.map_or(0, |id| id.index)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_purged_index {}",
+        raft.purged.map_or(0, |id| id.index)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_leader_id {}",
+        raft.current_leader.unwrap_or(0)
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_has_leader {}",
+        u8::from(raft.current_leader.is_some())
+    );
+    let _ = writeln!(
+        text,
+        "options_raft_voters {}",
+        raft.membership_config.membership().voter_ids().count()
+    );
+    let _ = writeln!(text, "options_raft_state{{state=\"{:?}\"}} 1", raft.state);
+    if let Some(acked) = &raft.last_quorum_acked {
+        let _ = writeln!(
+            text,
+            "options_raft_quorum_ack_ms {}",
+            acked.elapsed().as_millis()
+        );
+    }
+    if let Some(contact) = &raft.last_leader_contact {
+        let _ = writeln!(
+            text,
+            "options_raft_leader_contact_ms {}",
+            contact.elapsed().as_millis()
+        );
+    }
+    let _ = writeln!(text, "options_state_seq {}", stats.seq);
+    let _ = writeln!(text, "options_accounts {}", stats.accounts);
+    let _ = writeln!(text, "options_holds {}", stats.holds);
+    let _ = writeln!(text, "options_contracts {}", stats.contracts);
+    let _ = writeln!(text, "options_positions {}", stats.positions);
+    let _ = writeln!(text, "options_orders {}", stats.orders);
+    let _ = writeln!(text, "options_settlements {}", stats.settlements);
+    let _ = writeln!(text, "options_margin_decisions {}", stats.margin_decisions);
+    let _ = writeln!(text, "options_pending_outbox {}", stats.pending_outbox);
+    let _ = writeln!(text, "options_outbox_leases {}", stats.outbox_leases);
+    let _ = writeln!(text, "options_insurance_pools {}", stats.insurance_pools);
+    let _ = writeln!(text, "options_bridge_pending {}", stats.bridge_pending);
+    let _ = writeln!(text, "options_bridge_complete {}", stats.bridge_complete);
+    let _ = writeln!(text, "options_bridge_failed {}", stats.bridge_failed);
+    let _ = writeln!(
+        text,
+        "options_submit_batches {}",
+        crate::submit::SUBMIT_BATCHES.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_submit_commands {}",
+        crate::submit::SUBMIT_COMMANDS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_submit_writes {}",
+        crate::submit::SUBMIT_WRITES.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_submit_max_entries {}",
+        crate::submit::SUBMIT_MAX_ENTRIES.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_submit_max_write_commands {}",
+        crate::submit::SUBMIT_MAX_WRITE_COMMANDS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_await_pending_waits {}",
+        crate::api::AWAIT_PENDING_WAITS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_await_pending_ready {}",
+        crate::api::AWAIT_PENDING_READY.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_await_pending_timeouts {}",
+        crate::api::AWAIT_PENDING_TIMEOUTS.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "options_await_pending_wakeups {}",
+        crate::api::AWAIT_PENDING_WAKEUPS.load(Ordering::Relaxed)
+    );
+    (StatusCode::OK, text).into_response()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}

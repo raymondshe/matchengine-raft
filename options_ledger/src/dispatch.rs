@@ -1,0 +1,807 @@
+//! Option outbox dispatcher: the sole engine writer for option intents.
+//!
+//! It claims a bounded pending `Submit`/`Cancel`/`Amend` page through the ledger's
+//! replicated `ClaimOutbox` lease, rebuilds each engine request from the stored
+//! `OrderIntent::engine_order`, coalesces records by target into an engine
+//! `Batch`, and commits the resulting bind/reject/cancel commands in one ledger
+//! `Batch`. The deterministic client keys make duplicate dispatch safe even
+//! when a lease expires mid-write.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use futures::Future;
+use matchengine_raft::match_result::MatchEventKind;
+use matchengine_raft::network::grpc::MAX_MESSAGE_SIZE;
+use matchengine_raft::network::grpc::app::EngineWriteResult;
+use matchengine_raft::network::grpc::app::decode_engine_write_result;
+use matchengine_raft::network::grpc::pb::WriteCommand;
+use matchengine_raft::network::grpc::pb::match_engine_api_client::MatchEngineApiClient;
+use matchengine_raft::network::raft_addr_from_http;
+use matchengine_raft::order_book::RejectReason;
+use matchengine_raft::store::MatchEngineRequest;
+use matchengine_raft::store::MatchEngineResponse;
+use tokio::time::sleep;
+use tonic::transport::Channel;
+use tonic::transport::Endpoint;
+use tracing::warn;
+
+use crate::client::ClientError;
+use crate::client::OptionLedgerClient;
+use crate::types::OrderIntent;
+use crate::types::OrderState;
+use crate::types::OutboxKind;
+use crate::types::OutboxRecord;
+use crate::types::TargetId;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct EngineTarget {
+    pub http_addr: String,
+    pub engine_id: u64,
+}
+
+#[derive(Debug)]
+pub enum DispatchError {
+    Config(String),
+    Unknown(String),
+    Definite(String),
+    Ledger(ClientError),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(message) => write!(f, "config: {message}"),
+            Self::Unknown(message) => write!(f, "unknown: {message}"),
+            Self::Definite(message) => write!(f, "definite: {message}"),
+            Self::Ledger(error) => write!(f, "ledger: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+impl From<ClientError> for DispatchError {
+    fn from(error: ClientError) -> Self {
+        Self::Ledger(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DispatchStats {
+    pub scanned: u64,
+    pub submitted: u64,
+    pub cancelled: u64,
+    pub rejected: u64,
+    pub amended: u64,
+    pub failures: u64,
+    pub batches: u64,
+    /// Idle `AwaitPending` calls (local reads).
+    pub await_waits: u64,
+    /// Waits that returned a claimable preview page.
+    pub await_ready: u64,
+    /// Waits that reached their deadline with no work.
+    pub await_timeouts: u64,
+    /// Waits that failed; an `Unimplemented` also disables the watch.
+    pub await_errors: u64,
+}
+
+pub struct TargetClient {
+    target: EngineTarget,
+    grpc_addr: String,
+    client: MatchEngineApiClient<Channel>,
+}
+
+impl TargetClient {
+    pub fn new(target: EngineTarget) -> Result<Self, DispatchError> {
+        let grpc_addr = raft_addr_from_http(&target.http_addr)
+            .map_err(|error| DispatchError::Config(error.to_string()))?;
+        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .map_err(|error| DispatchError::Config(error.to_string()))?
+            .timeout(RPC_TIMEOUT)
+            .connect_timeout(RPC_TIMEOUT)
+            .tcp_nodelay(true);
+        Ok(Self {
+            target,
+            grpc_addr,
+            client: MatchEngineApiClient::new(endpoint.connect_lazy())
+                .max_decoding_message_size(MAX_MESSAGE_SIZE)
+                .max_encoding_message_size(MAX_MESSAGE_SIZE),
+        })
+    }
+
+    pub async fn write(
+        &mut self,
+        request: &MatchEngineRequest,
+    ) -> Result<EngineWriteResult, DispatchError> {
+        let payload = postcard::to_allocvec(request)
+            .map_err(|error| DispatchError::Config(error.to_string()))?;
+        for _ in 0..3 {
+            let mut client = self.client.clone();
+            match tokio::time::timeout(
+                RPC_TIMEOUT,
+                client.write(WriteCommand {
+                    request: payload.clone(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    return decode_engine_write_result(&response.into_inner().response)
+                        .map_err(|error| DispatchError::Unknown(error.to_string()));
+                }
+                Ok(Err(status)) => {
+                    if let Some(addr) = leader_addr(&status) {
+                        self.set_http_addr(addr)?;
+                        continue;
+                    }
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::DeadlineExceeded
+                    ) {
+                        continue;
+                    }
+                    return Err(if status.code() == tonic::Code::InvalidArgument {
+                        DispatchError::Definite(status.message().to_string())
+                    } else {
+                        DispatchError::Unknown(status.message().to_string())
+                    });
+                }
+                Err(_) => return Err(DispatchError::Unknown("engine write timed out".to_string())),
+            }
+        }
+        Err(DispatchError::Unknown(format!(
+            "engine target {} did not accept the write",
+            self.grpc_addr
+        )))
+    }
+
+    fn set_http_addr(&mut self, http_addr: String) -> Result<(), DispatchError> {
+        let grpc_addr = raft_addr_from_http(&http_addr)
+            .map_err(|error| DispatchError::Config(error.to_string()))?;
+        let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .map_err(|error| DispatchError::Config(error.to_string()))?
+            .timeout(RPC_TIMEOUT)
+            .connect_timeout(RPC_TIMEOUT);
+        self.target.http_addr = http_addr;
+        self.grpc_addr = grpc_addr;
+        self.client = MatchEngineApiClient::new(endpoint.connect_lazy())
+            .max_decoding_message_size(MAX_MESSAGE_SIZE)
+            .max_encoding_message_size(MAX_MESSAGE_SIZE);
+        Ok(())
+    }
+
+    pub fn engine_id(&self) -> u64 {
+        self.target.engine_id
+    }
+}
+
+fn leader_addr(status: &tonic::Status) -> Option<String> {
+    status
+        .metadata()
+        .get("leader-addr")
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+}
+
+/// Matches the engine's `MatchEngineRequest::Batch` edge cap.
+const MAX_ENGINE_BATCH: usize = 128;
+const DEFAULT_LEASE_MS: u64 = 30_000;
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Stable-ish default worker id for a dispatcher process. The hostname makes
+/// replicas distinct; the pid keeps two local processes apart across restarts.
+pub fn default_worker_id() -> u64 {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_default();
+    let seed = format!("{hostname}:{}", std::process::id());
+    let hash = blake3::hash(seed.as_bytes());
+    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("8-byte hash")).max(1)
+}
+
+struct Prepared {
+    record: OutboxRecord,
+    intent: OrderIntent,
+    target: TargetId,
+    request: MatchEngineRequest,
+}
+
+pub struct OptionDispatcher {
+    ledger: OptionLedgerClient,
+    targets: HashMap<TargetId, TargetClient>,
+    page_limit: usize,
+    idle: Duration,
+    /// Idle watch for a claimable page. Zero keeps the fixed `idle` poll and
+    /// commits a replicated claim every tick.
+    await_pending: Duration,
+    worker: u64,
+    lease_ms: u64,
+    stats: DispatchStats,
+}
+
+impl OptionDispatcher {
+    pub fn new(
+        ledger: OptionLedgerClient,
+        targets: HashMap<TargetId, EngineTarget>,
+        page_limit: usize,
+        idle: Duration,
+    ) -> Result<Self, DispatchError> {
+        let mut clients = HashMap::with_capacity(targets.len());
+        for (target, config) in targets {
+            clients.insert(target, TargetClient::new(config)?);
+        }
+        Ok(Self {
+            ledger,
+            targets: clients,
+            page_limit: page_limit.clamp(1, 4096),
+            idle,
+            await_pending: Duration::from_millis(1_000),
+            worker: default_worker_id(),
+            lease_ms: DEFAULT_LEASE_MS,
+            stats: DispatchStats::default(),
+        })
+    }
+
+    /// Sets the replicated lease owner and length. A claimant renews its own
+    /// lease on every tick.
+    pub fn with_lease(mut self, worker: u64, lease_ms: u64) -> Self {
+        self.worker = worker.max(1);
+        self.lease_ms = lease_ms.clamp(1_000, 300_000);
+        self
+    }
+
+    /// Enables the idle `AwaitPending` watch. Zero restores the fixed poll;
+    /// the server caps a single wait at 5 s.
+    pub fn with_await_pending(mut self, wait: Duration) -> Self {
+        self.await_pending = wait.min(Duration::from_millis(5_000));
+        self
+    }
+
+    pub fn await_pending(&self) -> Duration {
+        self.await_pending
+    }
+
+    pub fn worker(&self) -> u64 {
+        self.worker
+    }
+
+    pub fn stats(&self) -> DispatchStats {
+        self.stats
+    }
+
+    pub async fn run_until(&mut self, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = self.tick() => {}
+            }
+        }
+    }
+
+    pub async fn tick(&mut self) {
+        let target_filter: Vec<TargetId> = self.targets.keys().copied().collect();
+        let records = match self.claimable_page(&target_filter).await {
+            Ok(records) => records,
+            Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                // Older option ledgers expose only the pending page. Keep the
+                // single dispatcher usable during a mixed-version rollout.
+                match self.ledger.pending_outbox(self.page_limit).await {
+                    Ok(records) => records,
+                    Err(error) => {
+                        warn!(%error, "option dispatcher could not read pending outbox");
+                        self.stats.failures += 1;
+                        sleep(self.idle).await;
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%error, "option dispatcher could not claim outbox");
+                self.stats.failures += 1;
+                sleep(self.idle).await;
+                return;
+            }
+        };
+        if records.is_empty() {
+            sleep(self.idle).await;
+            return;
+        }
+        self.stats.scanned += records.len() as u64;
+
+        // Prepare each record once, then group by engine target. One engine
+        // batch can only address one target, so the page is coalesced per
+        // target and each chunk is capped at the engine's 128-request limit.
+        let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
+        for record in records {
+            match self.prepare(record).await {
+                Ok(Some(prepared)) => {
+                    if self.targets.contains_key(&prepared.target) {
+                        groups.entry(prepared.target).or_default().push(prepared);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.stats.failures += 1;
+                    warn!(%error, "option dispatcher could not prepare a record");
+                }
+            }
+        }
+        for (target, prepared) in groups {
+            for chunk in prepared.chunks(MAX_ENGINE_BATCH) {
+                self.dispatch_group(target, chunk).await;
+            }
+        }
+    }
+
+    /// Waits for a claimable page before committing the replicated lease.
+    /// An idle dispatcher therefore performs local `AwaitPending` reads only;
+    /// it writes `ClaimOutbox` only when the preview page is non-empty.
+    async fn claimable_page(
+        &mut self,
+        targets: &[TargetId],
+    ) -> Result<Vec<OutboxRecord>, ClientError> {
+        if !self.await_pending.is_zero() {
+            let wait_ms = self.await_pending.as_millis().min(5_000) as u64;
+            self.stats.await_waits += 1;
+            match self
+                .ledger
+                .await_pending(
+                    self.worker,
+                    unix_ms(),
+                    wait_ms,
+                    self.page_limit as u32,
+                    targets,
+                )
+                .await
+            {
+                Ok(records) if records.is_empty() => {
+                    self.stats.await_timeouts += 1;
+                    return Ok(Vec::new());
+                }
+                Ok(_) => self.stats.await_ready += 1,
+                Err(ClientError::Status(status)) if status.code() == tonic::Code::Unimplemented => {
+                    self.stats.await_errors += 1;
+                    self.await_pending = Duration::ZERO;
+                    warn!("option ledger has no AwaitPending RPC; falling back to idle polling");
+                }
+                Err(error) => {
+                    self.stats.await_errors += 1;
+                    return Err(error);
+                }
+            }
+        }
+        self.ledger
+            .claim_outbox(
+                self.worker,
+                unix_ms(),
+                self.lease_ms,
+                self.page_limit as u32,
+                targets,
+            )
+            .await
+    }
+
+    async fn prepare(&self, record: OutboxRecord) -> Result<Option<Prepared>, DispatchError> {
+        let Some(view) = self.ledger.order(record.order_id).await? else {
+            return Ok(None);
+        };
+        let intent = view.order;
+        match record.kind {
+            OutboxKind::Submit => {
+                if intent.state != OrderState::PendingSubmit {
+                    return Ok(None);
+                }
+            }
+            OutboxKind::Cancel => {
+                if intent.state.is_terminal() || !intent.cancel_pending {
+                    return Ok(None);
+                }
+            }
+            OutboxKind::Amend => {
+                if intent.state.is_terminal()
+                    || intent.cancel_pending
+                    || intent.pending_amend.is_none()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(spec) = self.ledger.contract(intent.contract).await? else {
+            return Err(DispatchError::Config(format!(
+                "contract {} is not configured",
+                intent.contract
+            )));
+        };
+        let request = batch_request(&intent, record.kind).ok_or_else(|| {
+            DispatchError::Config(format!(
+                "record {} {:?} has no engine request",
+                record.order_id, record.kind
+            ))
+        })?;
+        Ok(Some(Prepared {
+            record,
+            intent,
+            target: spec.target,
+            request,
+        }))
+    }
+
+    async fn dispatch_group(&mut self, target: TargetId, prepared: &[Prepared]) {
+        if prepared.is_empty() {
+            return;
+        }
+        let Some(client) = self.targets.get_mut(&target) else {
+            self.stats.failures += 1;
+            warn!(target, "no engine configured for a prepared option record");
+            return;
+        };
+        let engine_id = client.engine_id();
+        let requests: Vec<MatchEngineRequest> =
+            prepared.iter().map(|item| item.request.clone()).collect();
+        let response = if requests.len() == 1 {
+            client.write(&requests[0]).await
+        } else {
+            self.stats.batches += 1;
+            client.write(&MatchEngineRequest::Batch { requests }).await
+        };
+        let result = match response {
+            Ok(result) => result,
+            Err(error) => {
+                // The lease expires and another tick retries; deterministic
+                // engine keys make a duplicate write safe.
+                self.stats.failures += 1;
+                warn!(target, ?error, "batched option engine dispatch failed");
+                return;
+            }
+        };
+
+        let responses = if prepared.len() == 1 {
+            vec![result.response]
+        } else {
+            result.response.batch
+        };
+        if responses.len() != prepared.len() {
+            // A batch-level rejection or malformed page. Retry each record
+            // individually so one bad row cannot hold the whole group.
+            warn!(
+                target,
+                expected = prepared.len(),
+                got = responses.len(),
+                "option engine batch returned an unexpected response count"
+            );
+            let mut commands = Vec::new();
+            for item in prepared {
+                let response = match client.write(&item.request).await {
+                    Ok(result) => result.response,
+                    Err(error) => {
+                        self.stats.failures += 1;
+                        warn!(target, ?error, "per-record option engine dispatch failed");
+                        continue;
+                    }
+                };
+                let applied = apply_response(item, &response, engine_id, &mut commands);
+                self.stats.submitted += applied.submitted;
+                self.stats.rejected += applied.rejected;
+                self.stats.cancelled += applied.cancelled;
+                self.stats.amended += applied.amended;
+            }
+            self.submit_commands(commands).await;
+            return;
+        }
+
+        let mut commands = Vec::new();
+        for (item, response) in prepared.iter().zip(responses) {
+            let applied = apply_response(item, &response, engine_id, &mut commands);
+            self.stats.submitted += applied.submitted;
+            self.stats.rejected += applied.rejected;
+            self.stats.cancelled += applied.cancelled;
+            self.stats.amended += applied.amended;
+        }
+        self.submit_commands(commands).await;
+    }
+
+    async fn submit_commands(&mut self, commands: Vec<crate::types::OptionCommand>) {
+        match commands.len() {
+            0 => {}
+            1 => {
+                if let Some(command) = commands.into_iter().next()
+                    && let Err(error) = self.ledger.submit(&command).await
+                {
+                    self.stats.failures += 1;
+                    warn!(%error, "option ledger dispatch command failed");
+                }
+            }
+            _ => {
+                let count = commands.len();
+                let fallback = commands.clone();
+                // `SubmitBatch` lets the server's writer coalesce these
+                // commands into one Raft entry. Do not submit an
+                // `OptionCommand::Batch` here: the writer already wraps each
+                // queued command in its own batch entry, so a client batch
+                // would be nested and rejected as `InvalidBatch`.
+                match self.ledger.submit_batch(&commands).await {
+                    Ok(responses) if responses.len() == count => {
+                        for (command, item) in fallback.into_iter().zip(responses) {
+                            if !item.is_ok() {
+                                self.stats.failures += 1;
+                                // A sub-command can be rejected because a
+                                // concurrent retry already applied it; a
+                                // per-command retry resolves the idempotent
+                                // cases without losing the rest of the page.
+                                let _ = self.ledger.submit(&command).await;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        self.stats.failures += 1;
+                        warn!("option ledger dispatch batch returned an unexpected response count");
+                    }
+                    Err(error) => {
+                        self.stats.failures += 1;
+                        warn!(%error, "option ledger dispatch batch failed; retrying individually");
+                        for command in fallback {
+                            let _ = self.ledger.submit(&command).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Applied {
+    submitted: u64,
+    rejected: u64,
+    cancelled: u64,
+    amended: u64,
+}
+
+fn apply_response(
+    item: &Prepared,
+    response: &MatchEngineResponse,
+    engine_id: u64,
+    commands: &mut Vec<crate::types::OptionCommand>,
+) -> Applied {
+    let mut applied = Applied::default();
+    match item.record.kind {
+        OutboxKind::Submit => {
+            if response.error.is_some() || place_rejected(response) {
+                commands.push(crate::types::OptionCommand::RejectOptionOrder {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
+            } else if let Some(sequence) = response.sequence {
+                commands.push(crate::types::OptionCommand::BindOptionOrder {
+                    order_id: item.intent.id,
+                    engine_id,
+                    engine_sequence: sequence,
+                });
+                if let Some(terminal) = terminal_without_fill(response, sequence) {
+                    match terminal {
+                        OrderState::Cancelled => {
+                            commands.push(crate::types::OptionCommand::CancelOptionOrder {
+                                order_id: item.intent.id,
+                            });
+                        }
+                        OrderState::Expired => {
+                            commands.push(crate::types::OptionCommand::ExpireOptionOrder {
+                                order_id: item.intent.id,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                applied.submitted = 1;
+            } else {
+                commands.push(crate::types::OptionCommand::RejectOptionOrder {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
+            }
+        }
+        OutboxKind::Cancel => {
+            if (response.error.is_none() && !has_rejected(response))
+                || cancel_order_missing(response)
+            {
+                // A cancel that the engine no longer knows (typically
+                // `order_not_found` after a fill/cancel/expiry) is terminal:
+                // settle the ledger order and release its hold instead of
+                // re-claiming the outbox record forever.
+                commands.push(crate::types::OptionCommand::CancelOptionOrder {
+                    order_id: item.intent.id,
+                });
+                applied.cancelled = 1;
+            }
+        }
+        OutboxKind::Amend => {
+            if response.error.is_some() || has_rejected(response) {
+                commands.push(crate::types::OptionCommand::RejectAmend {
+                    order_id: item.intent.id,
+                });
+                applied.rejected = 1;
+            } else {
+                // Do not confirm from the dispatcher: the ingestor confirms
+                // the pending terms when the replicated Amended event arrives,
+                // so a fill that precedes that event still applies old terms.
+                // Close the engine-write outbox record now; otherwise the next
+                // tick re-sends the amend with the newly bound sequence and a
+                // different dedupe key, which the engine rejects as stale.
+                commands.push(crate::types::OptionCommand::AckAmendDispatch {
+                    order_id: item.intent.id,
+                });
+                if let Some(sequence) =
+                    amended_sequence(response, item.intent.engine_sequence.unwrap_or(0))
+                    && item.intent.engine_sequence != Some(sequence)
+                {
+                    commands.push(crate::types::OptionCommand::BindOptionOrder {
+                        order_id: item.intent.id,
+                        engine_id,
+                        engine_sequence: sequence,
+                    });
+                }
+                applied.amended = 1;
+            }
+        }
+    }
+    applied
+}
+
+fn batch_request(intent: &OrderIntent, kind: OutboxKind) -> Option<MatchEngineRequest> {
+    match kind {
+        OutboxKind::Submit => {
+            let mut order = intent.engine_order;
+            // The engine uses owner identity for self-trade prevention. The
+            // ledger user is authoritative; never trust an omitted/foreign
+            // owner id from the submitted engine order.
+            order.owner_id = Some(intent.user);
+            Some(MatchEngineRequest::Place {
+                order,
+                client_order_id: Some(format!("options-intent:{}", intent.id)),
+            })
+        }
+        OutboxKind::Cancel => {
+            let mut order = intent.engine_order;
+            order.owner_id = Some(intent.user);
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Cancel {
+                order,
+                client_request_id: Some(format!(
+                    "options-cancel:{}:{}",
+                    intent.id,
+                    intent.engine_sequence.unwrap_or(0)
+                )),
+            })
+        }
+        OutboxKind::Amend => {
+            let pending = intent.pending_amend?;
+            let mut order = intent.engine_order;
+            order.owner_id = Some(intent.user);
+            order.sequence = intent.engine_sequence.unwrap_or(0);
+            order.price = intent.price;
+            Some(MatchEngineRequest::Amend {
+                order,
+                price: Some(pending.new_price),
+                volume: Some(pending.new_volume),
+                client_request_id: Some(format!(
+                    "options-amend:{}:{}:{}:{}",
+                    intent.id,
+                    intent.engine_sequence.unwrap_or(0),
+                    pending.new_price,
+                    pending.new_volume
+                )),
+            })
+        }
+    }
+}
+
+/// The identity the engine gave the order after an amendment. The amend
+/// request consumes its own sequence; a same-price reduction keeps the resting
+/// order's sequence, while a reprice re-inserts it under a new one.
+fn amended_sequence(response: &MatchEngineResponse, old_sequence: u64) -> Option<u64> {
+    let mut current = old_sequence;
+    let mut found = false;
+    for event in &response.events {
+        if event.kind != MatchEventKind::Amended {
+            continue;
+        }
+        if event.previous_sequence == Some(current) || event.order_sequence == current {
+            current = event.order_sequence;
+            found = true;
+        }
+    }
+    found.then_some(current)
+}
+
+fn has_rejected(response: &MatchEngineResponse) -> bool {
+    response
+        .events
+        .iter()
+        .any(|event| event.kind == MatchEventKind::Rejected)
+}
+
+/// A cancel whose engine order no longer exists is already effectively
+/// cancelled. The engine publishes `Rejected(OrderNotFound)` instead of a
+/// `Cancelled` event, so the dispatcher must settle the ledger intent rather
+/// than retrying the same cancel forever.
+fn cancel_order_missing(response: &MatchEngineResponse) -> bool {
+    response.events.iter().any(|event| {
+        event.kind == MatchEventKind::Rejected && event.reason == Some(RejectReason::OrderNotFound)
+    })
+}
+
+fn place_rejected(response: &MatchEngineResponse) -> bool {
+    response.sequence.is_some_and(|sequence| {
+        response
+            .events
+            .iter()
+            .any(|event| event.kind == MatchEventKind::Rejected && event.order_sequence == sequence)
+    })
+}
+
+fn terminal_without_fill(response: &MatchEngineResponse, sequence: u64) -> Option<OrderState> {
+    let mut terminal = None;
+    let mut filled = false;
+    for event in &response.events {
+        if event.order_sequence != sequence {
+            continue;
+        }
+        match event.kind {
+            MatchEventKind::Fill => filled = true,
+            MatchEventKind::Cancelled => terminal = Some(OrderState::Cancelled),
+            MatchEventKind::Expired => terminal = Some(OrderState::Expired),
+            _ => {}
+        }
+    }
+    if filled { None } else { terminal }
+}
+
+/// One-line helper used by the binary for a target mapping.
+pub fn target_map(entries: &[(TargetId, EngineTarget)]) -> HashMap<TargetId, EngineTarget> {
+    entries.iter().cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use matchengine_raft::match_result::MatchEvent;
+    use matchengine_raft::order_book::Fixed;
+    use matchengine_raft::order_book::Order;
+    use matchengine_raft::order_book::OrderSide;
+
+    fn rejected(reason: RejectReason) -> MatchEngineResponse {
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.sequence = 7;
+        let event = MatchEvent::for_rejected(1, 0, &order, reason);
+        MatchEngineResponse::applied(7, &[event])
+    }
+
+    #[test]
+    fn cancel_order_not_found_settles_the_intent() {
+        assert!(cancel_order_missing(&rejected(RejectReason::OrderNotFound)));
+    }
+
+    #[test]
+    fn other_rejections_are_not_order_not_found() {
+        assert!(!cancel_order_missing(&rejected(RejectReason::InvalidOrder)));
+    }
+}

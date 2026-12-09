@@ -1,0 +1,1018 @@
+//! Internal gRPC ledger API.
+//!
+//! The protobuf envelope carries a `bytes` field; the command/response body is
+//! the versioned postcard payload from [`crate::wire`]. There is no JSON on
+//! this path.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use openraft::BasicNode;
+use openraft::async_runtime::WatchReceiver;
+use openraft::error::ClientWriteError;
+use openraft::error::ForwardToLeader;
+use openraft::error::RaftError;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::Request;
+use tonic::Response;
+use tonic::Status;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Server;
+
+use crate::LedgerRaft;
+use crate::LedgerStateMachine;
+use crate::submit::SubmitBatcher;
+use crate::types::AccountView;
+use crate::types::BridgeTransferView;
+use crate::types::LedgerCommand;
+use crate::types::OrderId;
+use crate::types::OrderView;
+use crate::types::OutboxRecord;
+use crate::types::TargetId;
+use crate::wire;
+use crate::wire::decode_command;
+use crate::wire::decode_value;
+use crate::wire::encode_response;
+use crate::wire::encode_value;
+
+pub mod pb {
+    tonic::include_proto!("matchengine.options.v1");
+}
+
+use pb::AccountRequest;
+use pb::AccountResponse;
+use pb::AddLearnerRequest;
+use pb::AdminReply;
+use pb::AwaitPendingRequest;
+use pb::ChangeMembershipRequest;
+use pb::CursorRequest;
+use pb::CursorResponse;
+use pb::InitRequest;
+use pb::Member;
+use pb::OrderRequest;
+use pb::OrderResponse;
+use pb::OutboxClaimRequest;
+use pb::OutboxRequest;
+use pb::OutboxResponse;
+use pb::ReadRequest;
+use pb::ReadResponse;
+use pb::SequenceRequest;
+use pb::SubmitBatchRequest;
+use pb::SubmitBatchResponse;
+use pb::SubmitRequest;
+use pb::SubmitResponse;
+use pb::TransferLeaderRequest;
+use pb::UserStateRequest;
+use pb::UserStateResponse;
+use pb::ledger_api_server::LedgerApi;
+use pb::ledger_api_server::LedgerApiServer;
+
+/// Hard cap on one `AwaitPending` wait. A dispatcher that waits longer simply
+/// loops; a bounded server task is easier to reason about than one long-lived
+/// waiter per replica.
+pub(crate) const MAX_AWAIT_PENDING_MS: u64 = 5_000;
+
+/// `AwaitPending` calls served.
+pub(crate) static AWAIT_PENDING_WAITS: AtomicU64 = AtomicU64::new(0);
+/// Calls that returned a claimable page.
+pub(crate) static AWAIT_PENDING_READY: AtomicU64 = AtomicU64::new(0);
+/// Calls that returned an empty page at the wait deadline.
+pub(crate) static AWAIT_PENDING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Applied-sequence wakeups observed while waiting.
+pub(crate) static AWAIT_PENDING_WAKEUPS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+pub struct LedgerApiService {
+    raft: LedgerRaft,
+    state_machine: LedgerStateMachine,
+    /// The uniform API port this cell serves. A follower's redirect carries the
+    /// leader's Raft host with this API port, so clients can re-dial the leader.
+    api_port: u16,
+    /// Raft-port-minus-offset rule for the leader API port. `1` matches the
+    /// Kubernetes layout (Raft 7201, API 7200); a same-host multi-port layout
+    /// sets the cell's offset. `0` keeps the uniform API-port fallback.
+    api_port_offset: u16,
+    /// Coalesces concurrent writes into one Raft entry. It only runs on this
+    /// node; a follower's batch fails with a leader redirect like any other
+    /// `client_write`.
+    batcher: SubmitBatcher,
+}
+
+impl LedgerApiService {
+    pub fn new(
+        raft: LedgerRaft,
+        state_machine: LedgerStateMachine,
+        api_port: u16,
+        api_port_offset: u16,
+        batcher: SubmitBatcher,
+    ) -> Self {
+        Self {
+            raft,
+            state_machine,
+            api_port,
+            api_port_offset,
+            batcher,
+        }
+    }
+
+    async fn account(&self, user: u64, asset: u32) -> AccountView {
+        self.state_machine.account_view(user, asset).await
+    }
+
+    /// Rejects a follower for a control-plane query that must observe the
+    /// leader's current state (for example cancel/amend intent resolution).
+    fn ensure_leader(&self) -> Result<(), Status> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader == Some(metrics.id) {
+            Ok(())
+        } else {
+            Err(self.leader_redirect("not leader".to_string()))
+        }
+    }
+
+    /// Waits briefly for a read member to apply through `min_seq`. A member
+    /// that cannot catch up redirects to the leader (or reports unavailability
+    /// when there is no leader), so the client can choose a fresher node.
+    async fn ensure_read_seq(&self, min_seq: u64) -> Result<(), Status> {
+        if min_seq == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let seq = self.state_machine.seq().await;
+            if seq >= min_seq {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    self.leader_redirect(format!("ledger seq {seq} is below min_seq {min_seq}"))
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Builds a redirect for an admin call made on a follower. The leader is
+    /// taken from the local Raft metrics; its Raft host is mapped to the cell's
+    /// uniform API port.
+    fn leader_redirect(&self, message: String) -> Status {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if let Some(leader_id) = metrics.current_leader
+            && leader_id != metrics.id
+        {
+            let mut status = Status::failed_precondition(message);
+            if let Ok(value) = MetadataValue::try_from(leader_id.to_string()) {
+                status.metadata_mut().insert("leader-id", value);
+            }
+            if let Some(node) = metrics.membership_config.membership().get_node(&leader_id) {
+                let api_addr = api_addr_from_raft(&node.addr, self.api_port, self.api_port_offset);
+                if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
+                    status.metadata_mut().insert("leader-addr", value);
+                }
+            }
+            return status;
+        }
+        Status::unavailable(message)
+    }
+}
+
+#[tonic::async_trait]
+impl LedgerApi for LedgerApiService {
+    async fn submit(
+        &self,
+        request: Request<SubmitRequest>,
+    ) -> Result<Response<SubmitResponse>, Status> {
+        let command = decode_command(request.get_ref().command.as_ref())
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+
+        let response = self.batcher.submit(command).await?;
+        let mut buffer = Vec::with_capacity(64);
+        encode_response(&response, &mut buffer)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(SubmitResponse { response: buffer }))
+    }
+
+    async fn submit_batch(
+        &self,
+        request: Request<SubmitBatchRequest>,
+    ) -> Result<Response<SubmitBatchResponse>, Status> {
+        let raw = &request.get_ref().commands;
+        if raw.is_empty() {
+            return Err(Status::invalid_argument(
+                "batch must contain at least one command",
+            ));
+        }
+        if raw.len() > crate::submit::MAX_BATCH_COMMANDS {
+            return Err(Status::invalid_argument(format!(
+                "batch must contain at most {} commands",
+                crate::submit::MAX_BATCH_COMMANDS
+            )));
+        }
+
+        let expected = raw.len();
+        let mut commands = Vec::with_capacity(expected);
+        let mut weight = 0usize;
+        for bytes in raw {
+            let command = decode_command(bytes)
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            if matches!(command, LedgerCommand::Batch { .. }) {
+                return Err(Status::invalid_argument(
+                    "nested Batch commands are not accepted; send their commands directly",
+                ));
+            }
+            weight = weight.saturating_add(crate::submit::command_weight(&command));
+            commands.push(command);
+        }
+        // One heavy command (a large event page) is still a valid batch of
+        // one and is isolated by the writer's weight budget. Reject only a
+        // multi-command batch that would pack several bulk pages together.
+        if expected > 1 && weight > crate::submit::MAX_BATCH_WEIGHT {
+            return Err(Status::invalid_argument(format!(
+                "batch weight {weight} exceeds {}",
+                crate::submit::MAX_BATCH_WEIGHT
+            )));
+        }
+
+        // One command, so the writer cannot split the caller's batch across
+        // entries; it may still share the entry with other queued work.
+        let response = self
+            .batcher
+            .submit(LedgerCommand::Batch { commands })
+            .await?;
+        let mut batch = response.batch;
+        if batch.len() != expected {
+            return Err(Status::internal(format!(
+                "ledger batch returned {} responses for {expected} commands",
+                batch.len()
+            )));
+        }
+        let mut responses = Vec::with_capacity(expected);
+        for item in batch.drain(..) {
+            let mut buffer = Vec::with_capacity(64);
+            encode_response(&item, &mut buffer)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            responses.push(buffer);
+        }
+        Ok(Response::new(SubmitBatchResponse {
+            responses,
+            seq: response.seq,
+        }))
+    }
+
+    async fn get_account(
+        &self,
+        request: Request<AccountRequest>,
+    ) -> Result<Response<AccountResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let view = self.account(request.user, request.asset).await;
+        let mut buffer = Vec::with_capacity(32);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(AccountResponse { payload: buffer }))
+    }
+
+    async fn get_user_state(
+        &self,
+        request: Request<UserStateRequest>,
+    ) -> Result<Response<UserStateResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let transfer_limit = usize::try_from(request.transfer_limit)
+            .unwrap_or(0)
+            .clamp(1, 4096);
+        let view = self
+            .state_machine
+            .user_state_view(
+                request.user,
+                request.asset,
+                request.contract,
+                transfer_limit,
+            )
+            .await;
+        let seq = view.seq;
+        let mut buffer = Vec::with_capacity(512);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(UserStateResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn get_order(
+        &self,
+        request: Request<OrderRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        if request.get_ref().leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.get_ref().min_seq).await?;
+        let order_id: OrderId = decode_value(&request.get_ref().order_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let view = self.state_machine.order_view(order_id).await;
+        let mut buffer = Vec::with_capacity(128);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_order_by_sequence(
+        &self,
+        request: Request<SequenceRequest>,
+    ) -> Result<Response<OrderResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let order = self
+            .state_machine
+            .order_by_sequence(request.target, request.sequence)
+            .await;
+        let mut buffer = Vec::with_capacity(128);
+        encode_value(&order, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OrderResponse { payload: buffer }))
+    }
+
+    async fn get_cursor(
+        &self,
+        request: Request<CursorRequest>,
+    ) -> Result<Response<CursorResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let cursor = self
+            .state_machine
+            .engine_cursor(request.target, request.engine)
+            .await;
+        let mut buffer = Vec::with_capacity(32);
+        encode_value(&cursor, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(CursorResponse { payload: buffer }))
+    }
+
+    async fn read(&self, request: Request<ReadRequest>) -> Result<Response<ReadResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let parts: Vec<&str> = request.key.split(':').collect();
+        let value = match parts.as_slice() {
+            ["cluster"] => {
+                let metrics = self.raft.metrics().borrow_watched().clone();
+                let membership = metrics.membership_config.membership();
+                let voters: BTreeSet<_> = membership.voter_ids().collect();
+                let nodes: Vec<_> = membership
+                    .nodes()
+                    .map(|(id, node)| {
+                        serde_json::json!({
+                            "id": id,
+                            "addr": node.addr,
+                            "voter": voters.contains(id),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "node": metrics.id,
+                    "leader": metrics.current_leader,
+                    "voters": voters,
+                    "nodes": nodes,
+                })
+            }
+            ["stats"] => serde_json::json!(self.state_machine.stats().await),
+            ["state_hash"] | ["state_digest"] => {
+                serde_json::json!(self.state_machine.state_digest().await)
+            }
+            ["contract", id] => {
+                let id = id
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.contract_view(id).await)
+            }
+            ["position", user, contract] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.position_view(user, contract).await)
+            }
+            ["positions", user] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                serde_json::json!(self.state_machine.positions_view(user).await)
+            }
+            ["account", user, asset] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let asset = asset
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!(self.state_machine.account_view(user, asset).await)
+            }
+            ["mark", contract] => {
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.mark_view(contract).await)
+            }
+            ["insurance", pool] => {
+                let pool = pool
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid pool"))?;
+                serde_json::json!(self.state_machine.insurance_view(pool).await)
+            }
+            ["contract_risk", contract] => {
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.contract_risk(contract).await)
+            }
+            ["risk", user, contract] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.account_risk(user, contract).await)
+            }
+            [
+                "margin_quote",
+                user,
+                contract,
+                side,
+                price,
+                volume,
+                reduce_only,
+                margin_mode,
+                leverage,
+                now_ms,
+            ] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                let side = match *side {
+                    "buy" => crate::types::OrderSide::Buy,
+                    "sell" => crate::types::OrderSide::Sell,
+                    _ => return Err(Status::invalid_argument("invalid side")),
+                };
+                let price = price
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid price"))?;
+                let volume = volume
+                    .parse::<matchengine_raft::order_book::Fixed>()
+                    .map_err(|_| Status::invalid_argument("invalid volume"))?;
+                let reduce_only = match *reduce_only {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(Status::invalid_argument("invalid reduce_only")),
+                };
+                let margin_mode = match *margin_mode {
+                    "standard" => crate::types::MarginMode::Standard,
+                    "market_maker" => crate::types::MarginMode::MarketMaker,
+                    _ => return Err(Status::invalid_argument("invalid margin_mode")),
+                };
+                let leverage = leverage
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid leverage"))?;
+                let now_ms = now_ms
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid now_ms"))?;
+                let quote = self.state_machine.state().await.margin_quote(
+                    user,
+                    contract,
+                    side,
+                    price,
+                    volume,
+                    reduce_only,
+                    margin_mode,
+                    leverage,
+                    now_ms,
+                );
+                match quote {
+                    Ok(quote) => serde_json::json!(quote),
+                    Err(code) => serde_json::json!({ "error": code }),
+                }
+            }
+            ["settlement", contract] => {
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                serde_json::json!(self.state_machine.settlement_view(contract).await)
+            }
+            ["settlement", contract, user] => {
+                let contract = contract
+                    .parse::<u32>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                serde_json::json!(self.state_machine.settlement_record(contract, user).await)
+            }
+            ["settlements", user] => {
+                let user = user
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                serde_json::json!(self.state_machine.settlements_for_user(user).await)
+            }
+            ["target", target] => {
+                let target = target
+                    .parse::<TargetId>()
+                    .map_err(|_| Status::invalid_argument("invalid target"))?;
+                serde_json::json!(self.state_machine.target_status(target).await)
+            }
+            ["bridge", transfer_id] => {
+                let transfer_id = transfer_id
+                    .parse::<crate::types::TransferId>()
+                    .map_err(|_| Status::invalid_argument("invalid bridge transfer id"))?;
+                serde_json::json!(
+                    self.state_machine
+                        .bridge_transfer(transfer_id)
+                        .await
+                        .map(|transfer| BridgeTransferView::from(&transfer))
+                )
+            }
+            ["bridges", "user", user, limit] => {
+                let user = user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let rows: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .bridge_transfers_for_user(user, limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(rows)
+            }
+            ["bridges", "pending", limit] => {
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let transfers: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .pending_bridge_transfers(limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(transfers)
+            }
+            ["bridges", state, limit] => {
+                let state = match *state {
+                    "complete" => Some(crate::types::BridgeState::Complete),
+                    "failed" => Some(crate::types::BridgeState::Failed),
+                    "all" => None,
+                    _ => return Err(Status::invalid_argument("invalid bridge state")),
+                };
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                let transfers: Vec<BridgeTransferView> = self
+                    .state_machine
+                    .bridge_transfers_by_state(state, limit)
+                    .await
+                    .iter()
+                    .map(BridgeTransferView::from)
+                    .collect();
+                serde_json::json!(transfers)
+            }
+            ["bridge_stats"] => serde_json::json!(self.state_machine.bridge_stats().await),
+            ["bridge_liability", asset] => {
+                let asset = asset
+                    .parse::<crate::types::AssetId>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!(self.state_machine.bridge_liability(asset).await)
+            }
+            ["bridge_backing", asset] => {
+                let asset = asset
+                    .parse::<crate::types::AssetId>()
+                    .map_err(|_| Status::invalid_argument("invalid asset"))?;
+                serde_json::json!(self.state_machine.bridge_backing(asset).await)
+            }
+            ["outbox", limit] => {
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 4096);
+                serde_json::json!(self.state_machine.pending_outbox(limit).await)
+            }
+            ["order", order_id] => {
+                let order_id = order_id
+                    .parse::<crate::types::OrderId>()
+                    .map_err(|_| Status::invalid_argument("invalid order id"))?;
+                serde_json::json!(self.state_machine.order_view(order_id).await)
+            }
+            ["order_by_sequence", target, sequence] => {
+                let target = target
+                    .parse::<crate::types::TargetId>()
+                    .map_err(|_| Status::invalid_argument("invalid target"))?;
+                let sequence = sequence
+                    .parse::<u64>()
+                    .map_err(|_| Status::invalid_argument("invalid sequence"))?;
+                serde_json::json!(self.state_machine.order_by_sequence(target, sequence).await)
+            }
+            _ => {
+                return Err(Status::invalid_argument(format!(
+                    "unknown read key {:?}",
+                    request.key
+                )));
+            }
+        };
+        let payload =
+            serde_json::to_vec(&value).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(ReadResponse {
+            payload,
+            seq: self.state_machine.seq().await,
+        }))
+    }
+
+    async fn pending_outbox(
+        &self,
+        request: Request<OutboxRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let records = self.state_machine.pending_outbox(limit).await;
+        let seq = self.state_machine.seq().await;
+        let mut buffer = Vec::with_capacity(records.len() * 32);
+        encode_value(&records, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OutboxResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn await_pending(
+        &self,
+        request: Request<AwaitPendingRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let request = request.get_ref();
+        self.ensure_read_seq(request.min_seq).await?;
+        let worker = request.worker;
+        let now_ms = request.now_ms;
+        let limit = request.limit.clamp(1, 4096) as usize;
+        let wait_ms = request.wait_ms.min(MAX_AWAIT_PENDING_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+
+        // Subscribe before reading. `borrow_and_update` marks the current
+        // sequence seen, so an apply between the read and the wait cannot be
+        // lost. The linearizable barrier (when requested) was taken above;
+        // wakeups only read locally applied state.
+        let mut changed = self.state_machine.subscribe_state();
+        AWAIT_PENDING_WAITS.fetch_add(1, Ordering::Relaxed);
+        loop {
+            let _ = changed.borrow_and_update();
+            let (records, seq) = self
+                .state_machine
+                .claimable_outbox_page(worker, now_ms, limit, &request.targets)
+                .await;
+            if !records.is_empty() || wait_ms == 0 || Instant::now() >= deadline {
+                if records.is_empty() {
+                    AWAIT_PENDING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    AWAIT_PENDING_READY.fetch_add(1, Ordering::Relaxed);
+                }
+                let mut buffer = Vec::with_capacity(records.len() * 32);
+                encode_value(&records, &mut buffer)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                return Ok(Response::new(OutboxResponse {
+                    payload: buffer,
+                    seq,
+                }));
+            }
+            if changed.has_changed().unwrap_or(false) {
+                continue;
+            }
+            tokio::select! {
+                _ = changed.changed() => {
+                    AWAIT_PENDING_WAKEUPS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    async fn claim_outbox(
+        &self,
+        request: Request<OutboxClaimRequest>,
+    ) -> Result<Response<OutboxResponse>, Status> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(metrics.id) {
+            return Err(self.leader_redirect("not leader".to_string()));
+        }
+        let request = request.get_ref();
+        let limit = request.limit.clamp(1, 4096);
+        let lease_ms = request.lease_ms.clamp(1, 300_000);
+        let response = self
+            .raft
+            .client_write(LedgerCommand::ClaimOutbox {
+                worker: request.worker,
+                now_ms: request.now_ms,
+                lease_ms,
+                limit,
+                targets: request.targets.clone(),
+            })
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?
+            .data;
+        if !matches!(
+            response.outcome,
+            crate::types::OptionOutcome::OutboxClaimed { .. }
+        ) {
+            return Err(Status::internal(format!(
+                "unexpected claim response: {:?}",
+                response.outcome
+            )));
+        }
+        let mut buffer = Vec::with_capacity(response.records.len() * 32);
+        encode_value(&response.records, &mut buffer)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(OutboxResponse {
+            payload: buffer,
+            seq: response.seq,
+        }))
+    }
+
+    async fn init(&self, request: Request<InitRequest>) -> Result<Response<AdminReply>, Status> {
+        if self
+            .raft
+            .is_initialized()
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?
+        {
+            return Err(Status::already_exists(
+                "ledger cluster is already initialized",
+            ));
+        }
+        let members: BTreeMap<u64, BasicNode> = request
+            .into_inner()
+            .members
+            .into_iter()
+            .map(|Member { id, addr }| (id, BasicNode::new(addr)))
+            .collect();
+        if members.is_empty() {
+            return Err(Status::invalid_argument(
+                "init requires at least one member",
+            ));
+        }
+        self.raft
+            .initialize(members)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn add_learner(
+        &self,
+        request: Request<AddLearnerRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let request = request.into_inner();
+        self.raft
+            .add_learner(request.id, BasicNode::new(request.addr), request.blocking)
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn change_membership(
+        &self,
+        request: Request<ChangeMembershipRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let request = request.into_inner();
+        let voters: BTreeSet<u64> = request.voters.into_iter().collect();
+        if voters.is_empty() {
+            return Err(Status::invalid_argument(
+                "change_membership requires at least one voter",
+            ));
+        }
+        self.raft
+            .change_membership(voters, request.retain)
+            .await
+            .map_err(|error| map_client_write_error(error, self.api_port, self.api_port_offset))?;
+        Ok(Response::new(AdminReply {}))
+    }
+
+    async fn transfer_leader(
+        &self,
+        request: Request<TransferLeaderRequest>,
+    ) -> Result<Response<AdminReply>, Status> {
+        let target = request.into_inner().id;
+        match self.raft.trigger().transfer_leader(target).await {
+            Ok(()) => Ok(Response::new(AdminReply {})),
+            Err(error) => Err(self.leader_redirect(error.to_string())),
+        }
+    }
+}
+
+pub(crate) fn map_client_write_error(
+    error: RaftError<crate::LedgerTypeConfig, ClientWriteError<crate::LedgerTypeConfig>>,
+    api_port: u16,
+    api_port_offset: u16,
+) -> Status {
+    match error {
+        RaftError::APIError(
+            ClientWriteError::ForwardToLeader(forward)
+            | ClientWriteError::LogEntryDiscarded(forward),
+        ) => forward_status(forward, api_port, api_port_offset),
+        RaftError::APIError(other) => Status::internal(other.to_string()),
+        RaftError::Fatal(fatal) => Status::unavailable(fatal.to_string()),
+    }
+}
+
+pub(crate) fn forward_status(
+    forward: ForwardToLeader<crate::LedgerTypeConfig>,
+    api_port: u16,
+    api_port_offset: u16,
+) -> Status {
+    let mut status = Status::failed_precondition("not leader");
+    if let Some(leader_id) = forward.leader_id
+        && let Ok(value) = MetadataValue::try_from(leader_id.to_string())
+    {
+        status.metadata_mut().insert("leader-id", value);
+    }
+    if let Some(node) = forward.leader_node {
+        let api_addr = api_addr_from_raft(&node.addr, api_port, api_port_offset);
+        if let Ok(value) = MetadataValue::try_from(api_addr.as_str()) {
+            status.metadata_mut().insert("leader-addr", value);
+        }
+    }
+    status
+}
+
+/// Derives the leader's API address from its Raft address. The leader's API
+/// port is `raft_port - api_port_offset`; `offset == 0` keeps the uniform
+/// `api_port` fallback. The Kubernetes layout is offset 1 (Raft 7201, API
+/// 7200); a same-host multi-port layout declares its own offset.
+fn api_addr_from_raft(raft_addr: &str, api_port: u16, api_port_offset: u16) -> String {
+    match raft_addr.rsplit_once(':') {
+        Some((host, port)) => {
+            let port = if api_port_offset == 0 {
+                api_port
+            } else {
+                port.parse::<u16>()
+                    .ok()
+                    .and_then(|port| port.checked_sub(api_port_offset))
+                    .filter(|port| *port > 0)
+                    .unwrap_or(api_port)
+            };
+            format!("{host}:{port}")
+        }
+        None => raft_addr.to_string(),
+    }
+}
+
+/// A running API server and its shutdown handle.
+pub struct ApiHandle {
+    pub addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    join: JoinHandle<io::Result<()>>,
+}
+
+impl ApiHandle {
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.join.await;
+    }
+}
+
+/// Binds an ephemeral API port and serves `LedgerApi`.
+pub async fn spawn(raft: LedgerRaft, state_machine: LedgerStateMachine) -> io::Result<ApiHandle> {
+    spawn_at(
+        raft,
+        state_machine,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        1,
+    )
+    .await
+}
+
+/// Serves `LedgerApi` on a specific address.
+pub async fn spawn_at(
+    raft: LedgerRaft,
+    state_machine: LedgerStateMachine,
+    addr: SocketAddr,
+    api_port_offset: u16,
+) -> io::Result<ApiHandle> {
+    let listener = TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let batcher = SubmitBatcher::spawn(raft.clone(), addr.port(), api_port_offset);
+    let service = LedgerApiService::new(raft, state_machine, addr.port(), api_port_offset, batcher);
+
+    let join = tokio::spawn(async move {
+        Server::builder()
+            .add_service(LedgerApiServer::new(service))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))
+    });
+
+    Ok(ApiHandle {
+        addr,
+        shutdown: shutdown_tx,
+        join,
+    })
+}
+
+/// Decodes an `AccountResponse` payload (used by the test/client helpers).
+pub fn decode_account(bytes: &[u8]) -> Result<AccountView, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `GetOrder` payload.
+pub fn decode_order(bytes: &[u8]) -> Result<Option<OrderView>, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `PendingOutbox` payload.
+pub fn decode_outbox(bytes: &[u8]) -> Result<Vec<OutboxRecord>, wire::WireError> {
+    decode_value(bytes)
+}
+
+/// Decodes a `GetCursor` payload.
+pub fn decode_cursor(
+    bytes: &[u8],
+) -> Result<Option<matchengine_raft::match_result::EventId>, wire::WireError> {
+    decode_value(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::BasicNode;
+    use openraft::error::ForwardReason;
+    use openraft::error::ForwardToLeader;
+
+    use super::api_addr_from_raft;
+    use super::forward_status;
+    use crate::OptionTypeConfig;
+
+    #[test]
+    fn follower_redirect_names_the_leaders_per_node_api_port() {
+        let status = forward_status(
+            ForwardToLeader::<OptionTypeConfig> {
+                leader_id: Some(1),
+                leader_node: Some(BasicNode::new("127.0.0.1:7201")),
+                reason: ForwardReason::NotLeader,
+            },
+            7201,
+            100,
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get("leader-addr")
+                .expect("leader-addr metadata")
+                .to_str()
+                .unwrap(),
+            "127.0.0.1:7101"
+        );
+    }
+
+    #[test]
+    fn redirect_uses_the_raft_port_offset() {
+        assert_eq!(
+            "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7100",
+            api_addr_from_raft(
+                "ledger-ha-1.ledger-ha-headless.match-eu-1.svc.cluster.local:7101",
+                7100,
+                1
+            )
+        );
+        assert_eq!(
+            "127.0.0.1:7100",
+            api_addr_from_raft("127.0.0.1:7200", 7100, 100)
+        );
+        assert_eq!(
+            "127.0.0.1:7101",
+            api_addr_from_raft("127.0.0.1:7201", 7101, 100)
+        );
+        assert_eq!(
+            "127.0.0.1:7100",
+            api_addr_from_raft("127.0.0.1:7201", 7100, 0)
+        );
+        assert_eq!("no-port", api_addr_from_raft("no-port", 7100, 1));
+    }
+}

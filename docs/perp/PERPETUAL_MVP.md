@@ -58,7 +58,7 @@ Data and logs default to `/tmp/matchengine-perp-mvp`. Override with
 For the single-node **spot + perpetual** stack (one symbol each, no OrbStack or
 Kubernetes), use `./scripts/demo-local-mvp.sh`; `--smoke` runs
 `scripts/local-stack-smoke.py`. Ports, the spot flow and the resource profile are in
-[`RUNBOOK.md`](./RUNBOOK.md#bare-metal-single-node-demo-no-orbstack).
+[`RUNBOOK.md`](../RUNBOOK.md#bare-metal-single-node-demo-no-orbstack).
 
 ### Self-test
 
@@ -83,7 +83,7 @@ and exits. A failed run leaves the component logs in the data directory.
 ## Kubernetes / OrbStack
 
 The control plane now owns the perp market through the `PerpLedgerService`
-CRD. Apply [`k8s_control_plane/deploy/perp-btcusdt.yaml`](../k8s_control_plane/deploy/perp-btcusdt.yaml)
+CRD. Apply [`k8s_control_plane/deploy/perp-btcusdt.yaml`](../../k8s_control_plane/deploy/perp-btcusdt.yaml)
 to create a dedicated BTC/USDT perp engine shard (`me-perp-btcusdt`), the
 perp-ledger StatefulSet, the instrument bootstrap ConfigMap, the
 dispatcher/ingestor/bridge workers, the `perp-btcusdt-mark` service, a NATS-fed market-data service, a dedicated
@@ -295,4 +295,4 @@ Without the browser:
 See also [`MARK_PRICE.md`](./MARK_PRICE.md),
 [`LIQUIDATION_AND_FUNDING.md`](./LIQUIDATION_AND_FUNDING.md),
 [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md) and
-[`perp_ledger/README.md`](../perp_ledger/README.md).
+[`perp_ledger/README.md`](../../perp_ledger/README.md).

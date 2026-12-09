@@ -234,7 +234,7 @@ Notes:
   maker uses its maker rate; positive = charge, negative = rebate. `error` is an ordered set of codes for a fill whose notional or a fee fell outside the
   scale-18 range. Only the affected dependent fields are zero: a base-denominated fee can remain
   exact when the quote notional overflowed. A zero whose code is present must not be used as a real
-  value; see `docs/FEE_DEDUCTION.md` §7.1. The zero-plus-`error` sentinel is part of the v11/v7
+  value; see `docs/spot/FEE_DEDUCTION.md` §7.1. The zero-plus-`error` sentinel is part of the v11/v7
   contract: `MatchEvent::exact_quote_volume`/`exact_taker_fee`/`exact_maker_fee`, the
   `MatchResult` equivalents and the market-data `TradeRecord`/`LifecycleRecord` accessors return
   `None` when the field is unavailable, while nullable JSON fields were rejected because they would

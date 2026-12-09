@@ -13,7 +13,7 @@
 两套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
 
 **期权（Options）是下一个重点建设方向。** 引擎将增加 contract-family 层（一个 Raft group 承载多个
-合约订单簿）和期权校验；推荐形态和复用映射见 [期权调研](../docs/OPTIONS_SYSTEM_SURVEY.md)。
+合约订单簿）和期权校验；推荐形态和复用映射见 [期权调研](../docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 ## 🏗️ 架构
 
@@ -86,24 +86,24 @@ Cargo features：`async-wal`、`market-data-aeron`（Aeron 出口）和 `profili
 
 ## 🧱 引擎内部
 
-1. **Raft 存储** ([`src/store/`](./src/store/))
+1. **Raft 存储** ([`src/store/`](./src/store))
    - `log/*.wal` 分段校验 WAL，支持撕裂尾部恢复。
    - `log/state` 原子重写 vote/purge 状态。
    - 内存状态机由原子 `snapshot/current.snap` 持久化。
 
-2. **网络层** ([`src/network/`](./src/network/))
+2. **网络层** ([`src/network/`](./src/network))
    - gRPC Raft RPC：append、vote、pre-vote、快照安装和 stream append。
    - 每个对端独立的复制、心跳和快照通道。
    - 可信服务 gRPC `MatchEngineApi`（`Write`、`Read`、`Events`、`EventsStatus`、`NodeStatus`）。
    - 应用/管理 HTTP API、内置控制台、健康与就绪探针。
 
-3. **撮合引擎** ([`src/order_book/`](./src/order_book/))
+3. **撮合引擎** ([`src/order_book/`](./src/order_book))
    - 价格-时间优先订单簿，支持 GTC/IOC/FOK/GTD/Day、市价、市价转限价、Post-Only、冰山单、
      止损市价/限价、移动止损、Peg 和 STP。
    - 确定性 `apply`；撮合路径不读墙上时钟。
    - `OrderBook::execute_order` 是完整生命周期；`place_order` 只返回成交。
 
-4. **行情出口** ([`src/market_data/`](./src/market_data/))
+4. **行情出口** ([`src/market_data/`](./src/market_data))
    - `apply` 把撮合事件和深度日志交给有界 `try_send` tap。
    - leader-gated tokio 任务维护影子订单簿、BBO/OHLC 和 wire v7 编码。
    - JSONL 调试 sink 和 feature 门控的 Aeron publisher（2001–2007 流）。

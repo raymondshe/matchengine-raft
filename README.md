@@ -20,10 +20,11 @@
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
 [![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v6-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
+[![Options wire/snapshot v1](https://img.shields.io/badge/options%20wire%2Fsnapshot-v1-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
-**Two exchange services — Spot and Perpetual — on one Raft-replicated matching platform.
-Options are the next build priority.**
+**Three exchange services — Spot, Perpetual and Options — on one Raft-replicated matching
+platform. The options V1 ledger slice is landed.**
 
 <sub>[中文 README](./README_CN.md)</sub>
 
@@ -53,22 +54,49 @@ watch the book live in the operational console.
 
 The **Perpetual service is the primary product path**, and **options are the next build priority**:
 the recommended first shape is European, cash-settled, single-leg contracts on the same engine,
-market-data and control-plane foundation, with a separate options ledger. The spot service is the
+market-data and control-plane foundation, with a separate options ledger. The V1 options ledger is
+landed in [`options_ledger/`](./options_ledger/README.md). The spot service is the
 balance-owning foundation and the reference implementation of ledger-only order entry. See the
-[options survey](./docs/OPTIONS_SYSTEM_SURVEY.md) for the feature inventory, reuse map and open
-decisions.
+[options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) and
+[survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the component architecture, feature inventory,
+reuse map and open decisions.
 
 <a name="options-next-priority"></a>
-### 📈 Options — the next build priority
+### 📈 Options — the V1 ledger slice
 
-Options are the next product after the landed perpetual V1 slice. The survey recommends starting
-with European, cash-settled, single-leg contracts on one underlying, quoted and settled in a
-stablecoin, a separate options ledger, and a contract-family engine that keeps many contract books
-in one Raft group. Pricing, IV/Greeks and marks stay off-ledger; expiry, auto-exercise and cash
-settlement are deterministic ledger operations. Combos/RFQ, American exercise, physical delivery
-and portfolio margin are deliberately later phases.
+Options are the next product after the landed perpetual V1 slice. The V1 ledger is implemented in
+[`options_ledger/`](./options_ledger/README.md) as a separate OpenRaft group with its own wire and
+snapshot version, and supports the [design's](./docs/options/OPTIONS_SYSTEM_DESIGN.md) first shape:
+European, cash-settled, single-leg contracts on one liquid ETF/fiat underlying, using QQQ/USD as
+the reference example and settling in its quote asset (USD), with one unchanged engine/Raft group
+per contract. Each new
+contract engine registers with the market-data service, which adds its feed, WebSocket streams and
+TDengine history without a restart. Option writers can post stress-based margin and lever short
+positions up to a policy cap (proposed 5× standard / 8× market maker); long options are paid in
+full and premium is never the margin base. The BFF and market-data service expose a Binance
+Options-compatible `/eapi/v1` REST and `/market`/`/public`/`/private` WebSocket surface, with
+native chain and margin extensions. The terminal becomes chain-first: expiry/strike filters, a
+two-sided call/put chain, a margin/leverage ticket and positions/orders/exercise history. Pricing,
+IV/Greeks and marks stay off-ledger; expiry, auto-exercise and cash settlement are deterministic
+ledger operations. Combos/RFQ, American exercise, physical delivery and portfolio
+margin are deliberately later phases.
 
-[Feature inventory, design principles, reuse map and open decisions O1–O12 →](./docs/OPTIONS_SYSTEM_SURVEY.md)
+[Options ledger →](./options_ledger/README.md) ·
+[Architecture and V1 design →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
+[Trading UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
+[Binance-compatible API →](./docs/options/OPTIONS_BINANCE_API.md) ·
+[Margin and writing leverage →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
+[Survey, feature inventory and open decisions O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
+
+#### Options components
+
+| Binary / crate | Role |
+|---|---|
+| [`options_ledger/`](./options_ledger/README.md) | Raft ledger: contracts, USD collateral/holds, signed positions, risk policy/checkpoint/mark, premium/IM reservation, intents/outbox and expiry settlement |
+| `options-dispatcher` | Sole engine writer: claims outbox records under a replicated lease, groups by target and coalesces one engine `Batch` per page |
+| `options-ingestor` | Ordered fill/lifecycle ingestor (`ApplyOptionEvents`), one loop per target in `--ingest` mode |
+| `options-bridge` | Spot escrow ↔ options collateral worker: deposit/withdraw, reconciliation, stuck-transfer reporting and the `bridge_not_backed` gate |
+| `options-cli` | Contract/account/position/risk/settlement admin, membership, stats, state digest and pending-outbox reads |
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
@@ -79,10 +107,10 @@ wire upgrades and failures do not touch spot balances. USDT moves between the tw
 through an idempotent, crash-resumable collateral bridge.
 
 <p align="center">
-  <a href="./docs/perp-ha.html"><img src="./docs/perp-ha.png" alt="Perpetual service architecture with HA modes per component" width="1000"></a>
+  <a href="./docs/perp/perp-ha.html"><img src="./docs/perp/perp-ha.png" alt="Perpetual service architecture with HA modes per component" width="1000"></a>
 </p>
 
-<p align="center"><em>Perpetual service with HA modes on each component. <a href="./docs/perp-ha.html">Open the interactive diagram</a>.</em></p>
+<p align="center"><em>Perpetual service with HA modes on each component. <a href="./docs/perp/perp-ha.html">Open the interactive diagram</a>.</em></p>
 
 ### End-to-end lifecycle
 
@@ -206,7 +234,7 @@ MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # full self-test, then exit
 ```
 
 The Mark price worker listens on `127.0.0.1:27700`; the funding and liquidator workers run beside
-it and the BFF target carries `perpMarkAddr`. See [`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md)
+it and the BFF target carries `perpMarkAddr`. See [`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md)
 for the walkthrough and [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack)
 for ports and the resource profile.
 
@@ -220,7 +248,7 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 It keeps a two-sided maker ladder around the live mark and sends market orders from a taker user,
 topping up perp collateral from spot through the BFF when free USDT is low.
 
-![Perpetual trading terminal with mark/index strip, positions and collateral wallet](./docs/trading-terminal-perp.png)
+![Perpetual trading terminal with mark/index strip, positions and collateral wallet](./docs/perp/trading-terminal-perp.png)
 
 *The shared terminal in Perpetual mode: mark/index strip, funding countdown, margin/risk cards,
 positions with ROE and a reduce-only close, TP/SL editor and conditional-orders tab.*
@@ -250,11 +278,11 @@ list and command reference.
 - Next: **#46p** router/ingestor scale, user-range routing (D11), per-cell read budgets,
   portfolio-margin exploration (D19) and compliance.
 
-Design: [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) ·
-[scale audit](./docs/PERPETUAL_SCALE_AUDIT.md) ·
-[industry notes](./docs/PERPETUAL_INDUSTRY_NOTES.md) ·
-[mark price](./docs/MARK_PRICE.md) ·
-[liquidation and funding](./docs/LIQUIDATION_AND_FUNDING.md).
+Design: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
+[scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) ·
+[industry notes](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) ·
+[mark price](./docs/perp/MARK_PRICE.md) ·
+[liquidation and funding](./docs/perp/LIQUIDATION_AND_FUNDING.md).
 
 <a name="spot-service"></a>
 ## 💱 Spot service
@@ -324,9 +352,9 @@ authority. [Open the interactive diagram](./docs/order-clearing-engine.html).*
 ```
 
 See [`ledger/README.md`](./ledger/README.md) for the node, dispatcher and ingestor commands, and
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) for the design.
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) for the design.
 
-![Spot trading terminal with order book, trade tape and live candles](./docs/trading-terminal-spot.png)
+![Spot trading terminal with order book, trade tape and live candles](./docs/spot/trading-terminal-spot.png)
 
 *The shared terminal in Spot mode: market-data-fed ladder, trade tape, history-seeded chart and the
 ledger-backed wallet.*
@@ -466,7 +494,7 @@ BFF, market data and terminal, and the simulators keep both books moving.
 
 | Goal | Start here |
 |---|---|
-| **⭐ Try perpetual trading** | [`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md) or `./scripts/demo-perp-mvp.sh` |
+| **⭐ Try perpetual trading** | [`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md) or `./scripts/demo-perp-mvp.sh` |
 | **⭐ Try spot + perpetual with the terminal** | [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack) or `./scripts/demo-local-mvp.sh --terminal` |
 | Inspect a single engine and its HTTP API | [Run the engine](#run-the-engine) below |
 | Exercise replication, membership and recovery | [Start a local cluster](#start-a-local-cluster) below |
@@ -643,7 +671,7 @@ reconcile/rollout counters and perp worker health. A `ledger-probe` Deployment a
 BFF's 202 handoff and asserts the ledger's `Σ user + clearing = 0` invariant every 60 s;
 `LedgerProbeDown`, `LedgerHandoffProbeFailed`, `LedgerClearingImbalance` and `LedgerProbeStale` alert on failures. The
 lab stack is
-[`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus/) plus the
+[`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus) plus the
 JSON→text bridge for engine/market-data `/metrics`. Installation, verification and the other views
 are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 
@@ -653,18 +681,23 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 ## 📚 Documentation and testing
 
 **Service overviews**
+- [Spot documentation](./docs/spot/README.md) — fee deduction, ledger design, Raft implementation, recovery and pipeline latency.
+- [Perpetual documentation](./docs/perp/README.md) — design, MVP, scale audit, industry notes, mark price and liquidation/funding.
+- [Options documentation](./docs/options/README.md) — survey, feature inventory, design principles and open decisions.
 - [Perpetual service](./perp_ledger/README.md) — ledger, margin/risk, mark, funding, liquidation/ADL, router, bridge, API and commands.
+- [Options service](./options_ledger/README.md) — ledger, contracts/risk, premium and stress margin, dispatcher/ingestor/bridge, expiry settlement, API and commands.
 - [Spot service](./ledger/README.md) — accounts/holds, order intent/outbox, dispatcher, ingestor, HA, reconcile and scaling.
-- [Perpetual V1 MVP](./docs/PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position walkthrough.
-- [Perpetual design](./docs/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and open decisions.
-- [Perpetual scale audit](./docs/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
-- [Perpetual industry notes](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
-- [Options survey](./docs/OPTIONS_SYSTEM_SURVEY.md) — next product priority: feature inventory, design principles, reuse map and open decisions O1–O12.
-- [Mark price](./docs/MARK_PRICE.md) — formula, source policy, error codes and worked example.
-- [Liquidation and funding](./docs/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.
-- [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
-- [Spot ledger design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
-- [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
+- [Perpetual V1 MVP](./docs/perp/PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position walkthrough.
+- [Perpetual design](./docs/perp/PERPETUAL_DESIGN.md) — position/margin, mark/funding, liquidation/insurance/ADL, bridge and open decisions.
+- [Perpetual scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) — thousands of symbols, ~1M positions, WAL/snapshot and sharding math.
+- [Perpetual industry notes](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit mechanics and sources.
+- [Options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — next product priority: component architecture, contract-family supervisor, separate ledger, pricing/risk, expiry settlement and phased gates.
+- [Options survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — market survey, feature inventory, design principles, reuse map and open decisions O1–O12.
+- [Mark price](./docs/perp/MARK_PRICE.md) — formula, source policy, error codes and worked example.
+- [Liquidation and funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.
+- [Ledger recovery matrix](./docs/spot/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
+- [Spot ledger design](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
+- [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
 - [Ledger scale design](./docs/LEDGER_SCALE_DESIGN.md) — shared spot/perp #43 storage and partitioning design, sizing, cross-cell settlement and the Archify diagram; implementation deferred.
 - [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared engine/spot/perp drill and state digests.
 
@@ -692,6 +725,7 @@ cargo test --manifest-path market_data_system/Cargo.toml --locked
 cargo test --manifest-path order_system/Cargo.toml --locked
 cargo test --manifest-path ledger/Cargo.toml
 cargo test --manifest-path perp_ledger/Cargo.toml --locked
+cargo test --manifest-path options_ledger/Cargo.toml --locked
 ```
 
 ## 🤝 Contact and credits

@@ -77,7 +77,7 @@ it measured 14.4k intents/s at C=1/batch=128, **155k/s** at C=32/batch=128
 (p99 45.9 ms) and 159-161k/s at C=64-128, within 2.2x of the engine's 357k
 orders/s. The #41g applied-sequence watch then cut in-process placement p50/p99
 from ~41-43/47 to ~17-22/23-27 ms, and the fill p99 from ~62-72 to
-~42-46 ms (`docs/LEDGER_PIPELINE_LATENCY.md`). Execution batches a claimed page into one engine `Batch` and one ledger
+~42-46 ms (`docs/spot/LEDGER_PIPELINE_LATENCY.md`). Execution batches a claimed page into one engine `Batch` and one ledger
 `Batch`; the lab drain measured ~142 orders/s at `--batch-max 1` and ~3,300-3,700/s at 128 (#41b).
 Batch apply journals only the touched entries and rolls them back on failure (#41a). The
 current state machine is still in-memory with full-state snapshots; #43 has an accepted design
@@ -87,18 +87,37 @@ clearing policy service, PostgreSQL
 projection/reconciliation, asset registry, scoped service authorization (#40a; user-facing
 authorization is postponed), generic batched/streaming RPC and the database-failover drill;
 per-target ingestor leases and the HPA are implemented.
-Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
+Design: `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`.
 Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 Bare-metal 3-node ledger-vs-engine Raft comparison: `docs/RAFT_3NODE_COMPARISON.md`.
-Perpetual/position-management design: `docs/PERPETUAL_DESIGN.md` (#46); D1 is decided
+Perpetual/position-management design: `docs/perp/PERPETUAL_DESIGN.md` (#46); D1 is decided
 (separate perp ledger + bridge), D2 is isolated margin v1, D11 is user-range sharding and D18 is
 the durable bridge worker; D3–D10, D12–D17 and D19–D20 are the policy gate. D4/D6/D8 are
 recorded at MVP scope and #46f is complete.
-Options survey for the later planning round (feature inventory, design principles, reuse map and
-open decisions O1–O12): `docs/OPTIONS_SYSTEM_SURVEY.md`.
+Options architecture and V1 design: `docs/options/OPTIONS_SYSTEM_DESIGN.md`; the V1 reference
+example is **QQQ/USD** (100 shares per contract, USD quote), with crypto/USDT using the same model.
+Market survey, feature inventory, design principles, reuse map and open decisions O1–O12:
+`docs/options/OPTIONS_SYSTEM_SURVEY.md`. Option writing margin/leverage:
+`docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md` (stress IM/MM, cash-secured/margin modes, proposed
+5×/8× caps, liquidation/backstop and insurance pool). API compatibility:
+`docs/options/OPTIONS_BINANCE_API.md` (Binance Options `/eapi/v1`, `/market`/`/public`/`/private`
+WebSocket streams, auth/error/rate-limit conventions and native chain/margin extensions). Trading
+UI: `docs/options/OPTIONS_TRADING_UI.md` (Binance-referenced chain-first layout, expiry/strike
+filters, margin/leverage ticket, payoff and positions/orders/exercise history).
+
+**Options V1 ledger slice (2026-12-09).** The options-native ledger is landed in
+`options_ledger/` (separate OpenRaft group, wire/snapshot **v1**): contracts and declarative
+bootstrap, USD collateral/holds and the spot bridge, risk policy/checkpoint/mark, premium and
+stress-IM reservation, the submit/cancel/amend outbox with replicated leases, the `options-dispatcher`
+(sole engine writer), `options-ingestor` ordered fills, `options-bridge` reconciliation with the
+`bridge_not_backed` gate, signed positions and margin accounting, margin quotes/account risk, and
+paged deterministic expiry settlement with insurance/shortfall accounting. The `options_e2e`,
+`options_pipeline` (real engine), `options_ha`, `options_bridge` and `status` tests pass. Remaining
+options slices: the off-ledger pricer/risk service, order-entry BFF integration, the chain-first
+terminal, the `OptionLedgerService` CRD and #47 dynamic market-data discovery.
 
 **Perpetual baseline (2026-12-06).** The perpetual V1 layer is landed, and **options are the next
-product build priority** ([survey](./docs/OPTIONS_SYSTEM_SURVEY.md)). The
+product build priority** ([design](./docs/options/OPTIONS_SYSTEM_DESIGN.md)). The
 foundation is implemented in `perp_ledger/` (`matchengine-perp-ledger`, own Raft/wire/snapshot v7):
 instruments, USDT collateral accounts/holds, idempotent bridge credit/debit, perp intents/outbox,
 ordered `ApplyPerpEvents`, mark checkpoints, snapshots and gRPC. The #46d position/margin core is
@@ -119,9 +138,10 @@ Funding, liquidation, insurance and ADL now have a full workflow (#46f), includi
 ADL, the bankruptcy-price backstop auction, the 100k drill and a published latency SLO. D4/D6/D8
 are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D21 is implemented.
 
-**Working order.** The platform is the base. The perpetual V1 slice is landed, and **options are the
-next product build priority** ([survey](./docs/OPTIONS_SYSTEM_SURVEY.md)); the O1–O12 decisions are
-the planning gate. In parallel this round finishes the near-done platform security/rollout work
+**Working order.** The platform is the base. The perpetual V1 slice and the options V1 ledger slice
+are landed, and **options are the next product build priority**
+([design](./docs/options/OPTIONS_SYSTEM_DESIGN.md)); the O1–O12
+decisions in the [survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) are the planning gate. In parallel this round finishes the near-done platform security/rollout work
 (#14a, #20a, #7a-#7c), then feed correctness (#13a), market-data parity/lifecycle (#23/#33), the
 PostgreSQL projection (#38a) and ledger service auth (#40a). The ledger scale implementation
 (#43c/#43e) is deferred; its design and sizing stay in `docs/LEDGER_SCALE_DESIGN.md`.
@@ -234,7 +254,9 @@ lab-ranked because they are only partly reproducible on one host. User-facing au
 | 10 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
 
 Behind the top 10: **#20b/#20c** once #20a lands; then the **#38b-e/#40c** projection and audit
-gates. The #43c/#43e implementation is deferred until the cell envelope trigger. #39b's HPA
+gates. **#47 (market-data dynamic discovery, design landed)** is the options prerequisite and is
+rank 11 once the current security/rollout round clears. The #43c/#43e implementation is deferred
+until the cell envelope trigger. #39b's HPA
 is rendered; only a live CPU-scale drill remains. #18a's soak harness shipped (History); re-scope
 its local source/read-deadline residual before promoting it.
 #46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1, and #46g HA is
@@ -257,6 +279,7 @@ Lab flag.
 | #2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
 | #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; service identity/mTLS is #1a. A 3-pod lab is feasible; the current cell is single-node. |
 | #15 | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. Metric emission/Prometheus exposure are in History. |
+| #47 | P1 | Functional | Market-data dynamic symbol discovery (U16, options prerequisite) | design | yes | The service must add a new engine/contract at runtime: registration/heartbeat/retire, symbol runtime + feed + WS catalogue, TDengine child tables and history Lease, and a supervisor `ready` gate before trading. Design [`docs/MARKET_DATA_DISCOVERY.md`](./docs/MARKET_DATA_DISCOVERY.md); static `--symbol` remains the compatible path. |
 | #42 | P2 | Perf/Func | Engine and ledger leader read offload and follower reads | open | yes | Remaining: measure `/metrics`, `/read-policy/status` and per-pod CPU under the 1 Hz state-poll load; add a dedicated follower-read benchmark row. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader; stop tuning if apply/WAL dominates. Design/History: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). |
 | #23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
 | #33 | P2 | Functional | Aeron leadership-scoped publication lifecycle (U10) | open | yes | Publications are created lazily on the first message and never closed on leadership loss, so a deposed leader keeps idle publications. Add a lifecycle hook (or idle close) and an embedded-driver test; real multi-host fabric remains blocked under #10. Source: `MARKET_DATA_PLAN` U10; 2026-12-01 plan review. |
@@ -304,7 +327,7 @@ Build order: **#46g product depth (next perp slice)**. #46b–#46f, #46g HA, #46
 landed (History); #46c's external-oracle evidence remains lab-limited, and the #46g
 product-depth/scale residuals (user-range routing, per-cell read budgets, D19) remain. Compliance
 and KYC residuals are postponed with user management.
-- **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
+- **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/perp/PERPETUAL_SCALE_AUDIT.md`](./docs/perp/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
 - **Later margin phases (TODO)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
   are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
@@ -314,7 +337,7 @@ and KYC residuals are postponed with user management.
   (History). Cross-margin/portfolio shortfall, socialized-loss governance and
   dynamic premium/interest curves remain later policy slices; do not add them to
   the v1 wire/snapshot. See
-  [`docs/LIQUIDATION_AND_FUNDING.md`](./docs/LIQUIDATION_AND_FUNDING.md).
+  [`docs/perp/LIQUIDATION_AND_FUNDING.md`](./docs/perp/LIQUIDATION_AND_FUNDING.md).
 - **#46g (done — HA; live three-voter v20)** — The leader-aware `PerpLedgerClient`, the
   three-voter `perp_ha` test, the cross-cell router leader-kill test, per-cell liquidation budgets
   and the live OrbStack three-voter cell with `AddLearner`/`ChangeMembership` and a graceful leader
@@ -324,6 +347,15 @@ and KYC residuals are postponed with user management.
 
 **Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the audit-time one-voter `walSync: false` profile (the lab now runs three voters with `walSync: true`); re-measure after each slice. The first seven audit rows (#46h–#46n) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
 
+
+**#47 — market-data dynamic symbol discovery (P1; options prerequisite, design landed)**
+Design: [`docs/MARKET_DATA_DISCOVERY.md`](./docs/MARKET_DATA_DISCOVERY.md). The current service
+builds `--symbol`, sources, the WS catalogue and history builders once at startup; options starts
+one unchanged engine per contract, so a new contract must appear without a market-data rollout.
+- **#47a (design)** — Registration document/validation, NATS `announce`/`probe`/`status` subjects, optional file adapter and `/discovery/status`. Done when a registration is accepted/quarantined with reasons and static symbols are unchanged.
+- **#47b (design)** — Mutable symbol map and runtime creation; dynamic feed source (NATS/Aeron), snapshot requester, WS catalogue and `/info`/`/ready` metrics. Done when a discovered symbol serves `@depth`/`@trade`/`@bookTicker`/`@kline` without a restart.
+- **#47c (design)** — `HistoryRuntime::AddSymbol/RemoveSymbol`, TDengine child tables, per-symbol Lease and retired-symbol reads. Done when a new symbol writes bars and a retired one stays queryable.
+- **#47d (design)** — Supervisor register → `ready` → enable-target gate; retire/drain; options/spot integration and the acceptance matrix. Done when the first trade/bar is captured and duplicate/conflict/restart cases pass.
 
 **#43 — ledger scale and storage (P1; design complete, implementation deferred)**
 Shared spot/perp design, sizing and target architecture:
@@ -833,7 +865,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   exposes `ledger_submit_writes`/`_max_entries`/`_max_write_commands`. The applied-sequence
   watch cut in-process placement p50/p99 from ~41–43/47 ms to ~17–22/23–27 ms and fill p99
   from ~62–72 to ~42–46 ms; the first ingestor retry is 10 ms and the persistent event stream
-  stays opt-in. See `docs/LEDGER_PIPELINE_LATENCY.md`.
+  stays opt-in. See `docs/spot/LEDGER_PIPELINE_LATENCY.md`.
 
 - **2026-12-07 — engine/ledger reconciliation (#45c).** Added the read-only `ListOrders` RPC
   (a compact `ReconcileOrder` projection with hold remaining), `ledger-cli reconcile --target
@@ -940,7 +972,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   unhealthy/stale mark or an out-of-band limit price before the ledger or engine write; reduce-only
   orders skip the gate. The mark stays off-ledger and normal placements/fills write no mark. The
   control-plane `OrderSystemTarget` carries the new field, the OrbStack perp manifest adds the
-  `perp-btcusdt-mark` Deployment/Service, and `docs/MARK_PRICE.md` records the formula, worked
+  `perp-btcusdt-mark` Deployment/Service, and `docs/perp/MARK_PRICE.md` records the formula, worked
   example and evidence.
 
 - **2026-12-06 — #46f funding + liquidation/insurance/ADL MVP.** Added `perp-funding` (venue-rate
@@ -1000,7 +1032,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   rejected before the dispatcher. The MVP smoke now covers limit buy/sell,
   market fill and a reduce-only flat close end to end.
 - **2026-12-06 — perpetual V1 MVP.** Added `scripts/demo-perp-mvp.sh` and
-  `docs/PERPETUAL_MVP.md`: one command starts the spot ledger, perp ledger, BTC/USDT
+  `docs/perp/PERPETUAL_MVP.md`: one command starts the spot ledger, perp ledger, BTC/USDT
   engine, perp dispatcher, ingestor, bridge worker and demo BFF. `MVP_SMOKE=1` drives
   the real APIs through spot funding → bridge deposit → resting/crossing perp orders →
   positions → bridge withdrawal. The BFF now exposes `/demo/api/wallet/transfer`,
@@ -1082,7 +1114,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   checkpoints, gRPC write/read, snapshots/restart and CI coverage. Funding, liquidation/ADL and the control-plane CRD
   remain; the dispatcher/ingestor and bridge landed in later entries.
 - **2026-12-05 — perpetual competitive review.** Binance, OKX, Bybit, Hyperliquid, dYdX and
-  Deribit practices are recorded in [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md):
+  Deribit practices are recorded in [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md):
   three-reference mark with price bands, `8/N` funding intervals, incremental liquidation with a
   bankruptcy/insurance/ADL waterfall, grouped insurance pools, notional risk tiers, and the
   portfolio-margin gap (D19). The transferable parts are folded into `PERPETUAL_DESIGN.md`.
@@ -1091,7 +1123,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   funding and insurance; the spot ledger is untouched and a reconciled bridge moves USDT. The
   unified ledger is the fallback only if D19 requires a unified spot+perp margin account. D11 is
   also decided: the perp ledger scales by user-ID range, aligned with the spot/order-system shards;
-  the engine stays per symbol. Design: [`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md).
+  the engine stays per symbol. Design: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md).
 - **2026-12-05 — component version bump to `0.0.16`.** The engine, fuzz crate, market-data
   system, ledger, order system, control plane and trading terminal (Rust and npm) are all
   `0.0.16`; every `Cargo.lock` and `package-lock.json` was refreshed to match.
@@ -1191,7 +1223,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   behavior changed in this decision step.
 
 - **2026-12-04 — crash/eviction recovery matrix (#45e).**
-  Added `docs/LEDGER_RECOVERY_MATRIX.md` mapping each required case to its test and invariants.
+  Added `docs/spot/LEDGER_RECOVERY_MATRIX.md` mapping each required case to its test and invariants.
   Extended `single_node` with a close-only/quarantine/lease restart test: after a snapshot and
   reopen, the gate, quarantined outbox, `Unknown` intent, hold, pending intent and replicated lease
   survive; another worker cannot claim the live lease and the owner can renew it. Strengthened
@@ -1744,8 +1776,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   resets. No commit or push.
 
 - **2026-12-02 — Ledger scale-out investigation: user-range cells, not asset/symbol shards.**
-  Clarified `docs/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1/§6.2/§11.5 and
-  `docs/LEDGER_RAFT_IMPLEMENTATION.md`: the v1 ledger stays one Raft cell; the scale-out key is a
+  Clarified `docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md` §5.4.1/§6.2/§11.5 and
+  `docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`: the v1 ledger stays one Raft cell; the scale-out key is a
   contiguous user range (D7), with pre-trade holds, per-cell clearing accounts and projector
   reconciliation. Per-asset sharding is for custody/treasury, per-symbol for derivative
   positions/margin, not for spot balances. Open: a `SettleBatch` throughput benchmark, a stored

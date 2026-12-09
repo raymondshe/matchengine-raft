@@ -20,9 +20,10 @@
 [![行情线格式 v7](https://img.shields.io/badge/%E8%A1%8C%E6%83%85%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
 [![现货账本 wire v6](https://img.shields.io/badge/%E7%8E%B0%E8%B4%A7%E8%B4%A6%E6%9C%AC%20wire-v6-blue.svg)](./ledger/README.md)
 [![永续 wire/snapshot v8](https://img.shields.io/badge/%E6%B0%B8%E7%BB%AD%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
+[![期权 wire/snapshot v1](https://img.shields.io/badge/%E6%9C%9F%E6%9D%83%20wire%2Fsnapshot-v1-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: 可配置](https://img.shields.io/badge/WAL%20fsync-%E5%8F%AF%E9%85%8D%E7%BD%AE-blue.svg)](./docs/zh-CN/STORAGE.md)
 
-**两套交易所服务——现货（Spot）与永续（Perpetual）——共用一套 Raft 复制撮合平台。期权（Options）是下一个重点建设方向。**
+**三套交易所服务——现货（Spot）、永续（Perpetual）与期权（Options）——共用一套 Raft 复制撮合平台。期权 V1 账本链路已完成。**
 
 <sub>[English README](./README.md)</sub>
 
@@ -49,19 +50,44 @@ Matchengine Raft 在同一套确定性核心上运行现货交易所和 USDT 本
 | **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 |
 
 **永续服务是主产品路径**，**期权（Options）是下一个重点建设方向**：建议先做欧式、现金交割的
-单腿合约，复用同一套引擎、行情和控制平面，并使用独立的 options ledger。现货服务是资产基础，
-也是 ledger-only 下单的参考实现。功能清单、复用映射和开放决策见
-[`docs/OPTIONS_SYSTEM_SURVEY.md`](./docs/OPTIONS_SYSTEM_SURVEY.md)。
+单腿合约，复用同一套引擎、行情和控制平面，并使用独立的 options ledger。V1 期权账本已在
+[`options_ledger/`](./options_ledger/README.md) 落地。现货服务是资产基础，
+也是 ledger-only 下单的参考实现。组件架构、功能清单、复用映射和开放决策见
+[`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) 和
+[`docs/options/OPTIONS_SYSTEM_SURVEY.md`](./docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 <a name="期权下一个重点"></a>
-### 📈 期权——下一个重点建设方向
+### 📈 期权——V1 账本链路
 
-期权是永续 V1 之后的下一个产品。调研建议先做一个标的、稳定币计价和结算的欧式现金交割单腿
-合约，采用独立的 options ledger，以及在一个 Raft group 中承载多个合约订单簿的 family engine。
+期权是永续 V1 之后的下一个产品。V1 账本已在 [`options_ledger/`](./options_ledger/README.md)
+实现，作为独立 OpenRaft group 运行，拥有自己的 wire/snapshot 版本，并支持
+[设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md)中的第一形态：
+一个标的（参考示例为 QQQ/USD）、以报价资产（USD）计价和结算的欧式现金交割单腿合约，
+每个合约复用一个不变的 engine/Raft group。每个新合约引擎会向行情服务注册，行情服务
+无需重启即可增加对应的 feed、WebSocket 流和 TDengine 历史。期权卖方可以缴纳基于压力测试的保证金，
+并在策略上限内使用杠杆（建议标准 5×、做市商 8×）；买方权利金全额支付，且权利金永远不是保证金基数。
+BFF 和行情服务提供兼容 Binance Options 的 `/eapi/v1` REST 与
+`/market`/`/public`/`/private` WebSocket 接口，并增加链快照和保证金扩展。终端采用 chain-first
+布局：到期/行权价过滤、双边 call/put 链、保证金/杠杆票据，以及持仓/订单/行权历史。
 定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性执行。组合单/RFQ、
 美式行权、实物交割和组合保证金明确放在后续阶段。
 
-[功能清单、设计原则、复用映射与开放决策 O1–O12 →](./docs/OPTIONS_SYSTEM_SURVEY.md)
+[期权账本 →](./options_ledger/README.md) ·
+[架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
+[交易 UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
+[Binance 兼容 API →](./docs/options/OPTIONS_BINANCE_API.md) ·
+[保证金与卖方杠杆 →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
+[功能清单、设计原则、复用映射与开放决策 O1–O12 →](./docs/options/OPTIONS_SYSTEM_SURVEY.md)
+
+#### 期权组件
+
+| 二进制 / crate | 职责 |
+|---|---|
+| [`options_ledger/`](./options_ledger/README.md) | Raft 账本：合约、USD 抵押/冻结、带符号持仓、风险策略/检查点/mark、权利金/IM 预留、intent/outbox 和到期结算 |
+| `options-dispatcher` | 唯一 engine 写入者：在复制 lease 下领取 outbox 记录，按 target 分组并合并为一个 engine `Batch` |
+| `options-ingestor` | 有序成交/生命周期摄取（`ApplyOptionEvents`），`--ingest` 模式下每个 target 一个循环 |
+| `options-bridge` | 现货托管 ↔ 期权抵押桥：deposit/withdraw、对账、卡住转账报告和 `bridge_not_backed` 门禁 |
+| `options-cli` | 合约/账户/持仓/风险/结算管理、成员管理、统计、state digest 和 pending-outbox 读取 |
 
 <a name="永续服务"></a>
 ## ♾️ 永续服务
@@ -71,10 +97,10 @@ group** 中，因此永续流量、快照、wire 升级和故障不会影响现�
 抵押桥在两套账本之间移动。
 
 <p align="center">
-  <a href="./docs/perp-ha.html"><img src="./docs/perp-ha.png" alt="永续服务架构与各组件 HA 模式" width="1000"></a>
+  <a href="./docs/perp/perp-ha.html"><img src="./docs/perp/perp-ha.png" alt="永续服务架构与各组件 HA 模式" width="1000"></a>
 </p>
 
-<p align="center"><em>永续服务及各组件 HA 模式。<a href="./docs/perp-ha.html">打开交互式架构图</a>。</em></p>
+<p align="center"><em>永续服务及各组件 HA 模式。<a href="./docs/perp/perp-ha.html">打开交互式架构图</a>。</em></p>
 
 ### 端到端生命周期
 
@@ -186,7 +212,7 @@ MVP_SMOKE=1 ./scripts/demo-perp-mvp.sh   # 完整自测后退出
 mark worker 监听 `127.0.0.1:27700`；funding 和 liquidator worker 与其并行，BFF target 携带
 `perpMarkAddr`。端口与资源占用见
 [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack)，完整流程见
-[`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md)。
+[`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md)。
 
 要不用鼠标也能让订单簿动起来，保持栈运行并启动永续模拟器：
 
@@ -198,7 +224,7 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 它围绕实时 mark 维护双边 maker ladder，用 taker 用户发市价单，并在自由 USDT 不足时通过 BFF 从现货
 补足永续抵押。
 
-![永续交易终端：mark/index、仓位和抵押钱包](./docs/trading-terminal-perp.png)
+![永续交易终端：mark/index、仓位和抵押钱包](./docs/perp/trading-terminal-perp.png)
 
 *共享终端在永续模式：mark/index、funding 倒计时、保证金/风险卡片、带 ROE 和 reduce-only 平仓的
 仓位、TP/SL 编辑器和条件单页。*
@@ -223,11 +249,11 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
 - 下一步：**#46p** router/ingestor 规模、user-range 路由（D11）、按 cell 读预算、portfolio-margin
   探索（D19）和合规。
 
-设计：[`docs/PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) ·
-[规模审计](./docs/PERPETUAL_SCALE_AUDIT.md) ·
-[行业笔记](./docs/PERPETUAL_INDUSTRY_NOTES.md) ·
-[mark price](./docs/MARK_PRICE.md) ·
-[liquidation 与 funding](./docs/LIQUIDATION_AND_FUNDING.md)。
+设计：[`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
+[规模审计](./docs/perp/PERPETUAL_SCALE_AUDIT.md) ·
+[行业笔记](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) ·
+[mark price](./docs/perp/MARK_PRICE.md) ·
+[liquidation 与 funding](./docs/perp/LIQUIDATION_AND_FUNDING.md)。
 
 <a name="现货服务"></a>
 ## 💱 现货服务
@@ -293,9 +319,9 @@ maker/taker 手续费。
 ```
 
 节点、dispatcher 和 ingestor 命令见 [`ledger/README.md`](./ledger/README.md)，设计见
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/IN_MEMORY_ASSET_MANAGEMENT.md)。
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md)。
 
-![现货交易终端：订单簿、成交和实时 K 线](./docs/trading-terminal-spot.png)
+![现货交易终端：订单簿、成交和实时 K 线](./docs/spot/trading-terminal-spot.png)
 
 *共享终端在现货模式：行情驱动的订单簿、成交、历史 K 线和账本钱包。*
 
@@ -417,7 +443,7 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 
 | 目标 | 入口 |
 |---|---|
-| **⭐ 体验永续交易** | [`docs/PERPETUAL_MVP.md`](./docs/PERPETUAL_MVP.md) 或 `./scripts/demo-perp-mvp.sh` |
+| **⭐ 体验永续交易** | [`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md) 或 `./scripts/demo-perp-mvp.sh` |
 | **⭐ 现货 + 永续 + 终端** | [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack) 或 `./scripts/demo-local-mvp.sh --terminal` |
 | 查看单引擎和 HTTP API | [运行引擎](#运行引擎) |
 | 演练复制、成员变更和恢复 | [启动本地集群](#启动本地集群) |
@@ -572,7 +598,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 永续 worker 健康。`ledger-probe` Deployment 每 60 秒验证 BFF 202 handoff 和账本
 `Σ user + clearing = 0` 不变量；`LedgerProbeDown`、`LedgerHandoffProbeFailed`、`LedgerClearingImbalance` 和
 `LedgerProbeStale` 在失败时告警。实验室栈是
-[`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus/) 加上引擎/行情
+[`k8s_control_plane/deploy/prometheus/`](./k8s_control_plane/deploy/prometheus) 加上引擎/行情
 `/metrics` 的 JSON→text bridge。安装、验证和其他视图见
 [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md)。
 
@@ -582,18 +608,23 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 ## 📚 文档与测试
 
 **服务概览**
+- [现货文档](./docs/spot/README.md) — 手续费扣减、账本设计、Raft 实现、恢复和流水线延迟。
+- [永续文档](./docs/perp/README.md) — 设计、MVP、规模审计、行业笔记、mark price 和 liquidation/funding。
+- [期权文档](./docs/options/README.md) — 调研、功能清单、设计原则和开放决策。
 - [永续服务](./perp_ledger/README.md) — 账本、保证金/风险、mark、funding、liquidation/ADL、router、bridge、API 和命令。
+- [期权服务](./options_ledger/README.md) — 账本、合约/风险、权利金与压力保证金、dispatcher/ingestor/bridge、到期结算、API 和命令。
 - [现货服务](./ledger/README.md) — 账户/冻结、order intent/outbox、dispatcher、ingestor、HA、对账和扩展。
-- [永续 V1 MVP](./docs/PERPETUAL_MVP.md) — 一键栈、钱包桥、交易和仓位 walkthrough。
-- [永续设计](./docs/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、bridge 和开放决策。
-- [永续规模审计](./docs/PERPETUAL_SCALE_AUDIT.md) — 数千 symbol、约 1M 仓位、WAL/快照和分片计算。
-- [永续行业笔记](./docs/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit 机制和来源。
-- [期权调研](./docs/OPTIONS_SYSTEM_SURVEY.md) — 下一个产品优先级：功能清单、设计原则、复用映射和开放决策 O1–O12。
-- [Mark price](./docs/MARK_PRICE.md) — 公式、来源策略、错误码和示例。
-- [Liquidation 与 funding](./docs/LIQUIDATION_AND_FUNDING.md) — auction、ADL、insurance、socialized loss 和 funding sweep。
-- [账本恢复矩阵](./docs/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离和 resync 场景。
-- [现货账本设计](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
-- [账本 Raft 实现](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、切片和性能。
+- [永续 V1 MVP](./docs/perp/PERPETUAL_MVP.md) — 一键栈、钱包桥、交易和仓位 walkthrough。
+- [永续设计](./docs/perp/PERPETUAL_DESIGN.md) — 仓位/保证金、mark/funding、liquidation/insurance/ADL、bridge 和开放决策。
+- [永续规模审计](./docs/perp/PERPETUAL_SCALE_AUDIT.md) — 数千 symbol、约 1M 仓位、WAL/快照和分片计算。
+- [永续行业笔记](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md) — Binance/OKX/Bybit/Hyperliquid/dYdX/Deribit 机制和来源。
+- [期权系统设计](./docs/options/OPTIONS_SYSTEM_DESIGN.md) — 下一个产品优先级：组件架构、contract-family supervisor、独立账本、定价/风险、到期结算和阶段门禁。
+- [期权调研](./docs/options/OPTIONS_SYSTEM_SURVEY.md) — 市场调研、功能清单、设计原则、复用映射和开放决策 O1–O12。
+- [Mark price](./docs/perp/MARK_PRICE.md) — 公式、来源策略、错误码和示例。
+- [Liquidation 与 funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction、ADL、insurance、socialized loss 和 funding sweep。
+- [账本恢复矩阵](./docs/spot/LEDGER_RECOVERY_MATRIX.md) — 崩溃、驱逐、隔离和 resync 场景。
+- [现货账本设计](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — 冻结、复式记账、方案调研和数据库投影契约。
+- [账本 Raft 实现](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft 复用、gRPC 传输、快照、切片和性能。
 - [备份与恢复](./docs/RAFT_BACKUP_RESTORE.md) — 共享的引擎/现货/永续演练和状态 digest。
 
 **共享平台**
@@ -620,6 +651,7 @@ cargo test --manifest-path market_data_system/Cargo.toml --locked
 cargo test --manifest-path order_system/Cargo.toml --locked
 cargo test --manifest-path ledger/Cargo.toml
 cargo test --manifest-path perp_ledger/Cargo.toml --locked
+cargo test --manifest-path options_ledger/Cargo.toml --locked
 ```
 
 ## 🤝 联系方式与致谢

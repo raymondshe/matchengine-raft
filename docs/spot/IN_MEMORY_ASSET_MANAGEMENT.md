@@ -6,7 +6,7 @@
 
 **Scope:** order-system balances, freezes, settlement and database synchronization
 
-**Related:** [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6, [`DEMO_ORDER_SYSTEM.md`](./DEMO_ORDER_SYSTEM.md), [`GATEWAY_ROUTING.md`](./GATEWAY_ROUTING.md), [`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`STORAGE.md`](./STORAGE.md), [`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md), [`order_system/src/freeze.rs`](../order_system/src/freeze.rs)
+**Related:** [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6, [`DEMO_ORDER_SYSTEM.md`](../DEMO_ORDER_SYSTEM.md), [`GATEWAY_ROUTING.md`](../GATEWAY_ROUTING.md), [`MATCH_RESULTS.md`](../MATCH_RESULTS.md), [`STORAGE.md`](../STORAGE.md), [`LEDGER_RAFT_IMPLEMENTATION.md`](./LEDGER_RAFT_IMPLEMENTATION.md), [`order_system/src/freeze.rs`](../../order_system/src/freeze.rs)
 
 ---
 
@@ -285,7 +285,7 @@ is the query/reporting/audit projection. This distinction is the core of the des
 **Sizing anchor (2026-12-09):** the shared spot/perp #43 design recommends **~0.4 KiB live heap per
 spot account row**, **0.8–1.0 KiB per spot user with one active asset and one hold**, and **~58 B
 per user in the snapshot**. The measured 1M-user fixture was 786 MiB/55.2 MiB. See
-[`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units) for the formulas
+[`LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units) for the formulas
 and the perp position/account values. The design is accepted; its implementation is deferred until
 the cell-envelope trigger.
 
@@ -2324,7 +2324,7 @@ All sources were reviewed on 2026-12-01.
 20. Valensas, *Matching Engine Design for High Throughput, Consistency and Availability* (Kafka-based event processor for balances). <https://blog.valensas.com/matching-engine-design-for-high-throughput-consistency-and-availability-3b1134613d35>
 21. Basis Points, *Matching engine architecture* (single-writer symbol actor, WAL, snapshots, state hash). <https://basispoints.net/blog/matching-engine-architecture-explained>
 22. TRAGenX, *Designing a Double-Entry Ledger Core for High-Volume Payments* (append-only entries, projection, outbox). <https://tragenx.com/engineering/designing-a-double-entry-ledger-core-for-high-volume-payments>
-23. This repository: [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6 (freeze policy), [`MATCH_RESULTS.md`](./MATCH_RESULTS.md) (event cursor/retention), [`STORAGE.md`](./STORAGE.md) (WAL/snapshot contract), [`GATEWAY_ROUTING.md`](./GATEWAY_ROUTING.md) (stateless order tier, sharded state).
+23. This repository: [`FEE_DEDUCTION.md`](./FEE_DEDUCTION.md) §6.6 (freeze policy), [`MATCH_RESULTS.md`](../MATCH_RESULTS.md) (event cursor/retention), [`STORAGE.md`](../STORAGE.md) (WAL/snapshot contract), [`GATEWAY_ROUTING.md`](../GATEWAY_ROUTING.md) (stateless order tier, sharded state).
 24. Chris Richardson, *Pattern: Saga*. <https://microservices.io/patterns/data/saga.html>
 25. OpenRaft, *Rust Raft implementation* (the engine uses 0.10). <https://openraft.io/>
 

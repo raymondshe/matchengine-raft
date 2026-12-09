@@ -17,7 +17,7 @@ security boundary and benchmark headline table.
 
 **Options are the next build priority.** The engine will need a contract-family layer (many contract
 books in one Raft group) and option-specific validation; the
-[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md) covers the recommended shape and reuse map.
+[options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) covers the recommended shape and reuse map.
 
 ## 🏗️ Architecture
 
@@ -103,24 +103,24 @@ or Linux x86_64 to use the published binaries, or omit it for a native arm64 sou
 
 ## 🧱 Engine internals
 
-1. **Raft storage** ([`src/store/`](./src/store/))
+1. **Raft storage** ([`src/store/`](./src/store))
    - Segmented, checksummed WAL in `log/*.wal` with torn-tail recovery.
    - Vote and purge state in an atomically rewritten `log/state`.
    - In-memory state machine made durable by atomic `snapshot/current.snap` files.
 
-2. **Network layer** ([`src/network/`](./src/network/))
+2. **Network layer** ([`src/network/`](./src/network))
    - gRPC Raft RPCs for append, vote, pre-vote, snapshot install and stream append.
    - Separate replication, heartbeat and snapshot channels per peer.
    - Trusted-service gRPC `MatchEngineApi` (`Write`, `Read`, `Events`, `EventsStatus`, `NodeStatus`).
    - Application/management HTTP APIs, embedded console, health and readiness probes.
 
-3. **Matching engine** ([`src/order_book/`](./src/order_book/))
+3. **Matching engine** ([`src/order_book/`](./src/order_book))
    - Price-time priority book with GTC/IOC/FOK/GTD/Day, market, market-to-limit, post-only,
      iceberg, stop-market, stop-limit, trailing-stop and pegged orders, plus STP modes.
    - Deterministic `apply`; no wall clock in the matching path.
    - `OrderBook::execute_order` is the full lifecycle; `place_order` returns only fills.
 
-4. **Market-data egress** ([`src/market_data/`](./src/market_data/))
+4. **Market-data egress** ([`src/market_data/`](./src/market_data))
    - `apply` hands match events and a depth journal to a bounded `try_send` tap.
    - A leader-gated tokio task keeps a shadow book, derives BBO/OHLC bars and encodes wire v7.
    - JSONL debugging sink and feature-gated Aeron publisher (streams 2001–2007).

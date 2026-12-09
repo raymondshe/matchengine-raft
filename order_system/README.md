@@ -38,10 +38,10 @@ panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfer
 `GET /demo/api/state` now carries the same positions, conditionals and transfers from one cached
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
-[`docs/PERPETUAL_MVP.md`](../docs/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
+[`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
 conditional TP/SL, the perp control-plane flow, the #46o operations slice and #46p router scale are
 landed; #46g product depth continues. The next product build priority is **options**
-([survey](../docs/OPTIONS_SYSTEM_SURVEY.md)), which will add a chain-aware ticket and
+([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)), which will add a chain-aware ticket and
 positions/exercise views to this BFF.
 
 The Spot and Perpetual products each use **their own engine process and order book**. One engine
@@ -173,7 +173,7 @@ Fee fields take decimal rate fractions, not basis points: `0.001` = 10 bps = 0.1
 
 The engine is balance-agnostic: it reports fills and fees but holds no accounts, freezes or
 balances. The desk therefore estimates what an order system following
-[`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6 would reserve and settle:
+[`docs/spot/FEE_DEDUCTION.md`](../docs/spot/FEE_DEDUCTION.md) §6.6 would reserve and settle:
 
 - the frozen asset and amount for every open order, parked stop and ticket preview,
 - the assets each side of a fill delivers and receives, plus the fee amount, fee asset, signed rate
@@ -220,7 +220,7 @@ perp ledger; `perp-ingestor` applies engine fills, so positions update in the ru
 slice. The funding-index sweep and position/risk views are landed; the live funding schedule,
 liquidation/ADL execution and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
 keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
-[`docs/FEE_DEDUCTION.md`](../docs/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
+[`docs/spot/FEE_DEDUCTION.md`](../docs/spot/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
 [`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.
 
 ## 🧾 Ledger service
@@ -283,8 +283,8 @@ The demo derives ledger asset ids by hashing the symbol's base/quote codes; a pr
 should use the shared asset registry (a later slice).
 
 The design and current implementation are in
-[`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md),
-[`docs/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/LEDGER_RAFT_IMPLEMENTATION.md) and
+[`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md),
+[`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) and
 [`ledger/README.md`](../ledger/README.md).
 
 ### Borrowed exchange-style REST API
@@ -319,6 +319,18 @@ curl -s -X POST http://127.0.0.1:24300/api/v3/order \
 curl -s 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
 curl -s -X DELETE 'http://127.0.0.1:24300/api/v3/order?symbol=BTCUSDT&origClientOrderId=demo-1&userId=7'
 ```
+
+### Binance Options `/eapi/v1` surface (design)
+
+The options BFF design adds a Binance Options-compatible private surface alongside the spot
+`/api/v3` adapter: `marginAccount`, `bill`, `position`, `order` (POST/DELETE/GET), `openOrders`,
+`historyOrders`, `userTrades`, `batchOrders`, `allOpenOrders`, `allOpenOrdersByUnderlying`,
+`commission`, `exerciseRecord` and `listenKey`, plus the `/private/stream` user-data WebSocket. It
+uses HMAC-SHA256 API keys (no raw `userId`), optional `leverage`/`marginMode` order extensions and
+the existing ledger-only intent/outbox path. Public `/eapi/v1` market data and `/market`/`/public`
+streams are served by `market_data_system`, not the BFF. The full contract, schemas, errors, rate
+limits and deviations are in [`docs/options/OPTIONS_BINANCE_API.md`](../docs/options/OPTIONS_BINANCE_API.md).
+This surface is design-only; the current demo still exposes only the spot `/api/v3` subset.
 
 ## 🛡️ Safety
 

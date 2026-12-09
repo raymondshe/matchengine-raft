@@ -3,7 +3,7 @@
 **Status:** audit of [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md), 2026-12-05.
 
 > **Shared ledger design (2026-12-09):** the storage, cell-routing and migration contract shared by
-> the spot and perpetual ledgers is [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md); it is
+> the spot and perpetual ledgers is [`LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); it is
 > accepted and its implementation is deferred. This audit remains the perp-specific scale/risk
 > evidence (positions, margin, mark, funding and liquidation).
 
@@ -146,7 +146,7 @@ factor/allocator overhead and the risk-index/account rows add materially:
 The 1M-position benchmark measured a **1.04 GiB whole-process peak** (figure includes the
 canonical fixture, restored state and bench harness); its snapshot body is **49.6 MiB**. The
 recommended planning values are **1.0–1.25 KiB per open position** and **0.2–0.3 KiB per perp
-account row** (see [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units)),
+account row** (see [`LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units)),
 so 1M positions + 1M accounts is ~1.3 GiB before orders/conditionals.
 
 The ledger's gRPC snapshot receive cap is **256 MiB** (`ledger/src/network/grpc.rs`). A
