@@ -12,6 +12,8 @@
 //! sequence is unbound, then the page advances only after the ledger accepts it.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::Future;
@@ -81,25 +83,96 @@ pub struct IngestStats {
     pub halted: bool,
 }
 
+struct EngineConnection {
+    http_addr: String,
+    client: MatchEngineApiClient<Channel>,
+}
+
 #[derive(Clone)]
 pub struct EngineEvents {
-    client: MatchEngineApiClient<Channel>,
+    seed_http_addr: String,
+    connection: Arc<Mutex<EngineConnection>>,
 }
 
 impl EngineEvents {
     pub fn connect(http_addr: &str) -> Result<Self, IngestError> {
+        Ok(Self {
+            seed_http_addr: http_addr.to_string(),
+            connection: Arc::new(Mutex::new(Self::connection(http_addr)?)),
+        })
+    }
+
+    fn connection(http_addr: &str) -> Result<EngineConnection, IngestError> {
         let grpc_addr = raft_addr_from_http(http_addr)
-            .map_err(|error| IngestError::Config(error.to_string()))?;
+            .map_err(|error| IngestError::Config(format!("engine address {http_addr}: {error}")))?;
         let endpoint = Endpoint::from_shared(format!("http://{grpc_addr}"))
             .map_err(|error| IngestError::Config(error.to_string()))?
             .timeout(RPC_TIMEOUT)
             .connect_timeout(RPC_TIMEOUT)
             .tcp_nodelay(true);
-        Ok(Self {
+        Ok(EngineConnection {
+            http_addr: http_addr.to_string(),
             client: MatchEngineApiClient::new(endpoint.connect_lazy())
                 .max_decoding_message_size(MAX_MESSAGE_SIZE)
                 .max_encoding_message_size(MAX_MESSAGE_SIZE),
         })
+    }
+
+    fn current(&self) -> (String, MatchEngineApiClient<Channel>) {
+        let connection = self
+            .connection
+            .lock()
+            .expect("engine events connection lock");
+        (connection.http_addr.clone(), connection.client.clone())
+    }
+
+    fn set_leader(&self, http_addr: String) -> Result<(), IngestError> {
+        let connection = Self::connection(&http_addr)?;
+        *self
+            .connection
+            .lock()
+            .expect("engine events connection lock") = connection;
+        Ok(())
+    }
+
+    fn leader_from_message(status: &tonic::Status) -> Option<String> {
+        // The engine's Events RPC currently carries the forward target only in
+        // the status message (`... addr: "pod:port" ...`). Keep this fallback
+        // next to the metadata path until that RPC attaches the same metadata
+        // as writes and linearizable reads.
+        status
+            .message()
+            .split("addr: \"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Asks any reachable member for the current leader. `NodeStatus` is
+    /// served by followers too, so this repairs the connection after a
+    /// leader change even when the failed RPC had no leader metadata.
+    async fn discover_leader(&self) -> Result<(), IngestError> {
+        let seed = Self::connection(&self.seed_http_addr)?;
+        let mut client = seed.client;
+        let reply = tokio::time::timeout(RPC_TIMEOUT, client.node_status(Empty {}))
+            .await
+            .map_err(|_| IngestError::Engine("engine status timed out".to_string()))?
+            .map_err(|status| IngestError::Engine(status.to_string()))?
+            .into_inner();
+        if reply.leader_addr.is_empty() {
+            return Err(IngestError::Engine(
+                "engine has no known leader".to_string(),
+            ));
+        }
+        self.set_leader(reply.leader_addr)
+    }
+
+    fn leader_addr(status: &tonic::Status) -> Option<String> {
+        status
+            .metadata()
+            .get("leader-addr")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned)
     }
 
     pub async fn events(
@@ -108,33 +181,77 @@ impl EngineEvents {
         limit: usize,
         wait_ms: u64,
     ) -> Result<EventsResponse, IngestError> {
-        let mut client = self.client.clone();
-        let response = tokio::time::timeout(
-            RPC_TIMEOUT,
-            client.events(EventsQuery {
-                after_log_index: after.map(|event| event.log_index),
-                after_ordinal: after.map(|event| event.ordinal),
-                limit: Some(limit.clamp(1, 1000) as u32),
-                wait_ms: Some(wait_ms.min(1000) as u32),
-            }),
-        )
-        .await
-        .map_err(|_| IngestError::Engine("engine events timed out".to_string()))?
-        .map_err(|status| IngestError::Engine(status.to_string()))?
-        .into_inner();
-        postcard::from_bytes(&response.payload)
-            .map_err(|error| IngestError::Engine(format!("decode event page: {error}")))
+        let mut last = None;
+        for _ in 0..3 {
+            let (_, client) = self.current();
+            let mut client = client;
+            match tokio::time::timeout(
+                RPC_TIMEOUT,
+                client.events(EventsQuery {
+                    after_log_index: after.map(|event| event.log_index),
+                    after_ordinal: after.map(|event| event.ordinal),
+                    limit: Some(limit.clamp(1, 1000) as u32),
+                    wait_ms: Some(wait_ms.min(1000) as u32),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    let response = response.into_inner();
+                    return postcard::from_bytes(&response.payload).map_err(|error| {
+                        IngestError::Engine(format!("decode event page: {error}"))
+                    });
+                }
+                Ok(Err(status)) => {
+                    if let Some(addr) =
+                        Self::leader_addr(&status).or_else(|| Self::leader_from_message(&status))
+                    {
+                        self.set_leader(addr)?;
+                    } else {
+                        let _ = self.discover_leader().await;
+                    }
+                    last = Some(IngestError::Engine(status.to_string()));
+                }
+                Err(_) => {
+                    let _ = self.discover_leader().await;
+                    last = Some(IngestError::Engine("engine events timed out".to_string()));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| IngestError::Engine("engine events unavailable".to_string())))
     }
 
     pub async fn status(&self) -> Result<EventsStatus, IngestError> {
-        let mut client = self.client.clone();
-        let response = tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {}))
-            .await
-            .map_err(|_| IngestError::Engine("engine event status timed out".to_string()))?
-            .map_err(|status| IngestError::Engine(status.to_string()))?
-            .into_inner();
-        postcard::from_bytes(&response.payload)
-            .map_err(|error| IngestError::Engine(format!("decode event status: {error}")))
+        let mut last = None;
+        for _ in 0..3 {
+            let (_, client) = self.current();
+            let mut client = client;
+            match tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {})).await {
+                Ok(Ok(response)) => {
+                    let response = response.into_inner();
+                    return postcard::from_bytes(&response.payload).map_err(|error| {
+                        IngestError::Engine(format!("decode event status: {error}"))
+                    });
+                }
+                Ok(Err(status)) => {
+                    if let Some(addr) =
+                        Self::leader_addr(&status).or_else(|| Self::leader_from_message(&status))
+                    {
+                        self.set_leader(addr)?;
+                    } else {
+                        let _ = self.discover_leader().await;
+                    }
+                    last = Some(IngestError::Engine(status.to_string()));
+                }
+                Err(_) => {
+                    let _ = self.discover_leader().await;
+                    last = Some(IngestError::Engine(
+                        "engine event status timed out".to_string(),
+                    ));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| IngestError::Engine("engine status unavailable".to_string())))
     }
 }
 

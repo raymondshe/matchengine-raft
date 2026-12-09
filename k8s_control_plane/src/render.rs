@@ -15,9 +15,10 @@ use crate::error::ApiError;
 use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, MarketDataTransportMode,
     OptionContractBinding, OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying,
-    OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PackingMode, PerpLedgerService,
-    RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment, SymbolShard, TradingSymbol,
-    TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint, is_multicast_ipv4, port_name,
+    OptionWorkerMode, OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PackingMode,
+    PerpLedgerService, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment, SymbolShard,
+    TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
+    is_multicast_ipv4, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -215,6 +216,54 @@ fn metadata(ctx: &Ctx<'_>, name: &str, labels: &BTreeMap<String, String>) -> Val
         "namespace": ctx.namespace,
         "labels": labels_value(labels),
     })
+}
+
+/// Stable ClusterIP Service for one contract child in a supervisor shard.
+///
+/// A dedicated shard has a single leader Service. A supervisor shard can host
+/// many contracts, each on its own child port, so every contract gets a stable
+/// Service that selects all shard pods and exposes that child's HTTP and Raft
+/// ports. Clients can start at any pod; the engine's `leader-addr` metadata
+/// moves writes to the contract leader.
+fn slot_service_name(shard_name: &str, slot: u16) -> String {
+    format!("{shard_name}-slot-{slot}")
+}
+
+fn slot_service_addr(shard_name: &str, slot: u16, namespace: &str, http_port: u16) -> String {
+    format!(
+        "{}.{}.svc.cluster.local:{http_port}",
+        slot_service_name(shard_name, slot),
+        namespace
+    )
+}
+
+/// Per-slot NATS feed coordinates for a supervisor shard.
+///
+/// A supervisor shard hosts several single-symbol children; sharing one
+/// prefix and stream base would make their depth/trade frames collide. The
+/// shard prefix and stream base are treated as a base, and the contract slot
+/// extends both. Dedicated shards keep the historic value.
+fn supervisor_feed_prefix(shard: &SymbolShard, slot: u16) -> Option<String> {
+    let prefix = shard
+        .spec
+        .market_data_nats_subject_prefix
+        .as_deref()?
+        .trim()
+        .trim_end_matches('.');
+    if shard.spec.packing.mode == PackingMode::Supervisor {
+        Some(format!("{prefix}.{slot}"))
+    } else {
+        Some(prefix.to_string())
+    }
+}
+
+fn supervisor_stream_base(shard: &SymbolShard, slot: u16) -> u16 {
+    let base = shard.spec.market_data_stream_base.unwrap_or(2001);
+    if shard.spec.packing.mode == PackingMode::Supervisor {
+        base.saturating_add(slot.saturating_mul(10))
+    } else {
+        base
+    }
 }
 
 /// Canonical NATS subject prefix (`md.<cell>.<feed-group>`) for one symbol.
@@ -427,8 +476,12 @@ pub fn render_shard(
                     mode: MarketDataTransportMode::Nats,
                     channel: None,
                     nats_url: Some(url.to_string()),
-                    nats_subject_prefix: Some(prefix.to_string()),
-                    stream_base: shard.spec.market_data_stream_base.unwrap_or(2001),
+                    nats_subject_prefix: supervisor_feed_prefix(
+                        shard,
+                        deployment.spec.placement.slot,
+                    )
+                    .or_else(|| Some(prefix.to_string())),
+                    stream_base: supervisor_stream_base(shard, deployment.spec.placement.slot),
                 },
             );
         }
@@ -496,6 +549,11 @@ pub fn render_shard(
         objects.push(metrics_service(&ctx));
         if shard.spec.class == ShardClass::Dedicated && ctx.deployments.len() == 1 {
             objects.push(leader_service(&ctx));
+        }
+        if supervisor {
+            for (deployment, _) in &ctx.deployments {
+                objects.push(slot_service(&ctx, deployment));
+            }
         }
     }
     objects.push(pod_disruption_budget(&ctx));
@@ -661,6 +719,42 @@ fn metrics_service(ctx: &Ctx<'_>) -> Value {
             "type": "ClusterIP",
             "selector": labels_value(&ctx.selector_labels()),
             "ports": ports,
+        },
+    })
+}
+
+fn slot_service(ctx: &Ctx<'_>, deployment: &SymbolDeployment) -> Value {
+    let slot = deployment.spec.placement.slot;
+    let http_port = deployment.spec.placement.http_port;
+    let raft_port = http_port.saturating_add(RAFT_PORT_OFFSET);
+    let mut labels = ctx.labels();
+    labels.insert("matching.io/slot".to_string(), slot.to_string());
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": metadata(
+            ctx,
+            &slot_service_name(&ctx.shard.name, slot),
+            &labels,
+        ),
+        "spec": {
+            "type": "ClusterIP",
+            "selector": labels_value(&ctx.selector_labels()),
+            "ports": [
+                {
+                    "name": port_name("http", slot),
+                    "port": http_port,
+                    "targetPort": port_name("http", slot),
+                    "protocol": "TCP",
+                    "appProtocol": "http",
+                },
+                {
+                    "name": port_name("raft", slot),
+                    "port": raft_port,
+                    "targetPort": port_name("raft", slot),
+                    "protocol": "TCP",
+                },
+            ],
         },
     })
 }
@@ -5073,7 +5167,8 @@ fn option_registration_feed(
     catalog: &Catalog,
     cell: &Cell,
     symbol: &str,
-    _shard: &SymbolShard,
+    shard: &SymbolShard,
+    slot: u16,
 ) -> Option<OptionRegistrationFeed> {
     let service = catalog
         .market_data_services
@@ -5096,8 +5191,9 @@ fn option_registration_feed(
     match service.spec.transport.mode {
         MarketDataTransportMode::Nats => {
             let feed = nats_feed(catalog, &cell.name, symbol).unwrap_or_else(|| NatsFeed {
-                prefix: format!("md.{}.{}", cell.name, dns_label(&service.name)),
-                stream_base: service.spec.stream_base_for(symbol),
+                prefix: supervisor_feed_prefix(shard, slot)
+                    .unwrap_or_else(|| format!("md.{}.{}", cell.name, dns_label(&service.name))),
+                stream_base: supervisor_stream_base(shard, slot),
             });
             Some(OptionRegistrationFeed {
                 transport: "nats",
@@ -5671,6 +5767,197 @@ fn option_ledger_worker_deployment(
     })
 }
 
+fn option_risk_worker_args(
+    ledger_addr: &str,
+    contract: &ResolvedOptionContract,
+    workers: &crate::model::OptionLedgerWorkers,
+) -> Vec<Value> {
+    vec![
+        json!("--ledger-addr"),
+        json!(ledger_addr),
+        json!("--contract"),
+        json!(contract.binding.contract.to_string()),
+        json!("--interval-ms"),
+        json!(workers.risk_interval_ms.to_string()),
+        json!("--max-decisions"),
+        json!(workers.risk_max_decisions.to_string()),
+        json!("--execution-bps"),
+        json!(workers.risk_execution_bps.to_string()),
+    ]
+}
+
+fn option_expiry_worker_args(
+    ledger_addr: &str,
+    contract: &ResolvedOptionContract,
+    workers: &crate::model::OptionLedgerWorkers,
+) -> Vec<Value> {
+    let mut args = vec![
+        json!("--ledger-addr"),
+        json!(ledger_addr),
+        json!("--contract"),
+        json!(contract.binding.contract.to_string()),
+        json!("--cutoff-ms"),
+        json!(contract.expiry.spec.cutoff_ms.to_string()),
+        json!("--settlement-delay-ms"),
+        json!(contract.expiry.spec.settlement_delay_ms.to_string()),
+        json!("--delist-after-ms"),
+        json!(contract.expiry.spec.delist_after_ms.to_string()),
+        json!("--max-positions"),
+        json!(workers.expiry_max_positions.to_string()),
+        json!("--min-sources"),
+        json!(contract.expiry.spec.min_sources.to_string()),
+        json!("--quorum-bps"),
+        json!(contract.expiry.spec.quorum_bps.to_string()),
+        json!("--max-source-age-ms"),
+        json!(contract.expiry.spec.max_source_age_ms.to_string()),
+        json!("--interval-ms"),
+        json!(workers.poll_ms.to_string()),
+    ];
+    if !contract.expiry.spec.settlement_price.trim().is_empty() {
+        args.push(json!("--settlement-price"));
+        args.push(json!(contract.expiry.spec.settlement_price));
+    }
+    for source in &contract.expiry.spec.settlement_sources {
+        args.push(json!("--settlement-url"));
+        args.push(json!(source));
+    }
+    args
+}
+
+fn option_worker_supervisor_config(
+    ctx: &OptionLedgerCtx<'_>,
+    role: &str,
+    specs: &[(String, Vec<Value>)],
+) -> Value {
+    let body = serde_json::to_string_pretty(&json!({
+        "workers": specs
+            .iter()
+            .map(|(name, args)| json!({ "name": name, "args": args }))
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap_or_default();
+    let mut labels = option_ledger_meta_labels(ctx);
+    labels.insert("matching.io/option-role".to_string(), role.to_string());
+    labels.insert(
+        "matching.io/option-worker-mode".to_string(),
+        "supervisor".to_string(),
+    );
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-{}-workers", ctx.name(), role),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&labels),
+        },
+        "data": { "workers.json": body },
+    })
+}
+
+fn option_worker_supervisor_deployment(
+    ctx: &OptionLedgerCtx<'_>,
+    role: &str,
+    binary: &str,
+    workers: &crate::model::OptionLedgerWorkers,
+    process_count: usize,
+) -> Value {
+    let mut labels = option_ledger_labels(ctx);
+    labels.insert("matching.io/option-role".to_string(), role.to_string());
+    labels.insert(
+        "matching.io/option-worker-mode".to_string(),
+        "supervisor".to_string(),
+    );
+    let mut meta = labels.clone();
+    meta.insert(
+        "app.kubernetes.io/managed-by".to_string(),
+        MANAGED_BY.to_string(),
+    );
+    let resources = workers
+        .supervisor_resources
+        .clone()
+        .unwrap_or_else(|| Resources::new("100m", "128Mi", "1", "1Gi"));
+    // Keep the ceiling above the current contract count so a new strike only
+    // changes the ConfigMap; the validator caps a family shard at 128.
+    let max_processes = process_count.clamp(128, 1024);
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": format!("{}-{}-supervisor", ctx.name(), role),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&meta),
+        },
+        "spec": {
+            "replicas": 1,
+            "selector": { "matchLabels": labels_value(&labels) },
+            "template": {
+                "metadata": { "labels": labels_value(&labels) },
+                "spec": {
+                    "automountServiceAccountToken": false,
+                    "securityContext": {
+                        "runAsNonRoot": true,
+                        "runAsUser": 10001,
+                        "runAsGroup": 10001,
+                        "seccompProfile": { "type": "RuntimeDefault" },
+                    },
+                    "containers": [{
+                        "name": role,
+                        "image": ctx.service.spec.image,
+                        "imagePullPolicy": "IfNotPresent",
+                        "command": ["/usr/local/bin/options-worker-supervisor"],
+                        "args": [
+                            "--config",
+                            "/etc/options/workers.json",
+                            "--binary",
+                            format!("/usr/local/bin/{binary}"),
+                            "--supervisor-addr",
+                            "0.0.0.0:9090",
+                            "--max-processes",
+                            max_processes.to_string(),
+                            "--ready-grace-ms",
+                            "2000",
+                        ],
+                        "env": [
+                            // Keep supervisor start/restart logs, suppress the
+                            // per-tick "no replicated mark" risk warning while
+                            // no pricer is publishing, and keep expiry warnings.
+                            { "name": "RUST_LOG", "value": "warn,options_worker_supervisor=info,options_risk=error" },
+                            { "name": "TOKIO_WORKER_THREADS", "value": "1" }
+                        ],
+                        "ports": [{ "name": "supervisor", "containerPort": 9090, "protocol": "TCP" }],
+                        "resources": resources_json(&resources),
+                        "securityContext": {
+                            "allowPrivilegeEscalation": false,
+                            "readOnlyRootFilesystem": true,
+                            "capabilities": { "drop": ["ALL"] },
+                        },
+                        "volumeMounts": [
+                            { "name": "config", "mountPath": "/etc/options", "readOnly": true },
+                            { "name": "tmp", "mountPath": "/tmp" }
+                        ],
+                        "livenessProbe": {
+                            "httpGet": { "path": "/health", "port": "supervisor" },
+                            "initialDelaySeconds": 3,
+                            "periodSeconds": 10,
+                            "failureThreshold": 6,
+                        },
+                        "readinessProbe": {
+                            "httpGet": { "path": "/ready", "port": "supervisor" },
+                            "initialDelaySeconds": 2,
+                            "periodSeconds": 3,
+                            "failureThreshold": 5,
+                        },
+                    }],
+                    "volumes": [
+                        { "name": "config", "configMap": { "name": format!("{}-{}-workers", ctx.name(), role) } },
+                        { "name": "tmp", "emptyDir": {} }
+                    ],
+                },
+            },
+        },
+    })
+}
+
 fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
     let spec = &ctx.service.spec;
     if spec.paused || ctx.contracts.is_empty() {
@@ -5760,68 +6047,69 @@ fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
             None,
         ));
     }
-    for contract in &ctx.contracts {
+    if workers.mode == OptionWorkerMode::Supervisor {
         if workers.expiry {
-            let mut args = vec![
-                json!("--ledger-addr"),
-                json!(ledger_addr),
-                json!("--contract"),
-                json!(contract.binding.contract.to_string()),
-                json!("--cutoff-ms"),
-                json!(contract.expiry.spec.cutoff_ms.to_string()),
-                json!("--settlement-delay-ms"),
-                json!(contract.expiry.spec.settlement_delay_ms.to_string()),
-                json!("--delist-after-ms"),
-                json!(contract.expiry.spec.delist_after_ms.to_string()),
-                json!("--max-positions"),
-                json!(workers.expiry_max_positions.to_string()),
-                json!("--min-sources"),
-                json!(contract.expiry.spec.min_sources.to_string()),
-                json!("--quorum-bps"),
-                json!(contract.expiry.spec.quorum_bps.to_string()),
-                json!("--max-source-age-ms"),
-                json!(contract.expiry.spec.max_source_age_ms.to_string()),
-                json!("--interval-ms"),
-                json!(workers.poll_ms.to_string()),
-            ];
-            if !contract.expiry.spec.settlement_price.trim().is_empty() {
-                args.push(json!("--settlement-price"));
-                args.push(json!(contract.expiry.spec.settlement_price));
-            }
-            for source in &contract.expiry.spec.settlement_sources {
-                args.push(json!("--settlement-url"));
-                args.push(json!(source));
-            }
-            objects.push(option_ledger_worker_deployment(
+            let specs: Vec<(String, Vec<Value>)> = ctx
+                .contracts
+                .iter()
+                .map(|contract| {
+                    (
+                        format!("expiry-{}", contract.binding.contract),
+                        option_expiry_worker_args(&ledger_addr, contract, workers),
+                    )
+                })
+                .collect();
+            objects.push(option_worker_supervisor_config(ctx, "expiry", &specs));
+            objects.push(option_worker_supervisor_deployment(
                 ctx,
-                &format!("{}-expiry-{}", ctx.name(), contract.binding.contract),
                 "expiry",
                 "options-expiry",
-                args,
-                Some(contract.binding.contract),
+                workers,
+                specs.len(),
             ));
         }
         if workers.risk {
-            let args = vec![
-                json!("--ledger-addr"),
-                json!(ledger_addr),
-                json!("--contract"),
-                json!(contract.binding.contract.to_string()),
-                json!("--interval-ms"),
-                json!(workers.risk_interval_ms.to_string()),
-                json!("--max-decisions"),
-                json!(workers.risk_max_decisions.to_string()),
-                json!("--execution-bps"),
-                json!(workers.risk_execution_bps.to_string()),
-            ];
-            objects.push(option_ledger_worker_deployment(
+            let specs: Vec<(String, Vec<Value>)> = ctx
+                .contracts
+                .iter()
+                .map(|contract| {
+                    (
+                        format!("risk-{}", contract.binding.contract),
+                        option_risk_worker_args(&ledger_addr, contract, workers),
+                    )
+                })
+                .collect();
+            objects.push(option_worker_supervisor_config(ctx, "risk", &specs));
+            objects.push(option_worker_supervisor_deployment(
                 ctx,
-                &format!("{}-risk-{}", ctx.name(), contract.binding.contract),
                 "risk",
                 "options-risk",
-                args,
-                Some(contract.binding.contract),
+                workers,
+                specs.len(),
             ));
+        }
+    } else {
+        for contract in &ctx.contracts {
+            if workers.expiry {
+                objects.push(option_ledger_worker_deployment(
+                    ctx,
+                    &format!("{}-expiry-{}", ctx.name(), contract.binding.contract),
+                    "expiry",
+                    "options-expiry",
+                    option_expiry_worker_args(&ledger_addr, contract, workers),
+                    Some(contract.binding.contract),
+                ));
+            }
+            if workers.risk {
+                objects.push(option_ledger_worker_deployment(
+                    ctx,
+                    &format!("{}-risk-{}", ctx.name(), contract.binding.contract),
+                    "risk",
+                    "options-risk",
+                    option_risk_worker_args(&ledger_addr, contract, workers),
+                    Some(contract.binding.contract),
+                ));
+            }
         }
     }
     objects
@@ -6023,6 +6311,7 @@ pub fn render_option_ledger_service(
     let mut targets = BTreeSet::new();
     let mut series_names = BTreeSet::new();
     let mut underlying_code: Option<String> = None;
+    let mut supervisor_expiries: BTreeMap<String, String> = BTreeMap::new();
     for binding in &service.spec.contracts {
         if binding.contract == 0 || binding.target == 0 {
             return Err(market_data_error(
@@ -6160,24 +6449,60 @@ pub fn render_option_ledger_service(
                 ),
             ));
         }
-        if shard.spec.class != ShardClass::Dedicated
-            || catalog.shard_deployments(&shard.name).len() != 1
-        {
+        let supervisor = shard.spec.class == ShardClass::Packed
+            && shard.spec.packing.mode == PackingMode::Supervisor;
+        if supervisor {
+            if let Some(existing) = supervisor_expiries.get(&shard.name) {
+                if existing != &series.spec.expiry {
+                    return Err(market_data_error(
+                        "option_ledger_service_shard",
+                        name,
+                        format!(
+                            "supervisor shard {} mixes expiries {} and {}; use one OptionExpiry per supervisor packing",
+                            shard.name, existing, series.spec.expiry
+                        ),
+                    ));
+                }
+            } else {
+                supervisor_expiries.insert(shard.name.clone(), series.spec.expiry.clone());
+            }
+        }
+        if shard.spec.class == ShardClass::Dedicated {
+            if catalog.shard_deployments(&shard.name).len() != 1 {
+                return Err(market_data_error(
+                    "option_ledger_service_shard",
+                    name,
+                    format!(
+                        "symbol {} must be the only symbol in dedicated shard {}",
+                        series.spec.symbol, shard.name
+                    ),
+                ));
+            }
+        } else if !supervisor {
             return Err(market_data_error(
                 "option_ledger_service_shard",
                 name,
                 format!(
-                    "symbol {} must run in a dedicated single-symbol shard",
+                    "symbol {} must run in a dedicated shard or a packed supervisor shard",
                     series.spec.symbol
                 ),
             ));
         }
-        let engine_addr = format!(
-            "{}-leader.{}.svc.cluster.local:{}",
-            dns_label(&shard.name),
-            shard_namespace,
-            deployment.spec.placement.http_port
-        );
+        let engine_addr = if supervisor {
+            slot_service_addr(
+                &shard.name,
+                deployment.spec.placement.slot,
+                &shard_namespace,
+                deployment.spec.placement.http_port,
+            )
+        } else {
+            format!(
+                "{}-leader.{}.svc.cluster.local:{}",
+                dns_label(&shard.name),
+                shard_namespace,
+                deployment.spec.placement.http_port
+            )
+        };
         let mut resolved = ResolvedOptionContract {
             binding: binding.clone(),
             series: series.clone(),
@@ -6189,7 +6514,13 @@ pub fn render_option_ledger_service(
             engine_wire_version: shard.spec.release.wire_version,
             engine_id: binding.engine_id,
             symbol_id: symbol.spec.symbol_id,
-            feed: option_registration_feed(catalog, cell, &series.spec.symbol, shard),
+            feed: option_registration_feed(
+                catalog,
+                cell,
+                &series.spec.symbol,
+                shard,
+                deployment.spec.placement.slot,
+            ),
             bootstrap: Value::Null,
         };
         resolved.bootstrap = option_bootstrap_contract(&resolved);
@@ -7082,6 +7413,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(processes["processes"][0]["raftIdOffset"], 4);
+    }
+
+    #[test]
+    fn supervisor_shard_renders_a_stable_service_per_contract() {
+        let mut catalog = demo_catalog();
+        {
+            let shard = catalog.shards.get_mut("fx-eu-01").expect("fx-eu-01");
+            shard.spec.packing.mode = PackingMode::Supervisor;
+        }
+        let objects = render_shard(&catalog, "fx-eu-01", &RenderOptions::default()).unwrap();
+        assert!(
+            !objects.iter().any(|object| object["metadata"]["name"]
+                .as_str()
+                .is_some_and(|name| name.ends_with("-leader"))),
+            "supervisor shards do not expose a single leader Service"
+        );
+        for (slot, http_port) in [(0u16, 21001u16), (1, 21002)] {
+            let name = format!("fx-eu-01-slot-{slot}");
+            let service = objects
+                .iter()
+                .find(|object| object["kind"] == "Service" && object["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(
+                service["spec"]["selector"]["matching.io/cluster"],
+                "fx-eu-01"
+            );
+            let ports = service["spec"]["ports"].as_array().unwrap();
+            assert!(ports.iter().any(|port| {
+                port["port"] == http_port && port["targetPort"] == format!("http-{slot}")
+            }));
+            assert!(ports.iter().any(|port| {
+                port["port"] == http_port + 1000 && port["targetPort"] == format!("raft-{slot}")
+            }));
+        }
     }
 
     #[test]
@@ -9625,18 +9990,141 @@ mod tests {
                 .iter()
                 .filter(|object| object["kind"] == "Deployment")
                 .count(),
-            5
+            5,
+            "dispatcher, ingestor, bridge and the risk/expiry supervisors"
         );
+        for name in [
+            "options-qqq-risk-supervisor",
+            "options-qqq-expiry-supervisor",
+        ] {
+            assert!(
+                objects
+                    .iter()
+                    .any(|object| object["kind"] == "Deployment"
+                        && object["metadata"]["name"] == name),
+                "missing {name}"
+            );
+        }
+        for name in ["options-qqq-risk-workers", "options-qqq-expiry-workers"] {
+            assert!(
+                objects
+                    .iter()
+                    .any(|object| object["kind"] == "ConfigMap"
+                        && object["metadata"]["name"] == name),
+                "missing {name}"
+            );
+        }
+        for (role, binary) in [("risk", "options-risk"), ("expiry", "options-expiry")] {
+            let name = format!("options-qqq-{role}-workers");
+            let config = objects
+                .iter()
+                .find(|object| object["kind"] == "ConfigMap" && object["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let workers: Value =
+                serde_json::from_str(config["data"]["workers.json"].as_str().unwrap()).unwrap();
+            let rows = workers["workers"].as_array().unwrap();
+            assert_eq!(82, rows.len());
+            let mut names = BTreeSet::new();
+            for worker in rows {
+                assert!(names.insert(worker["name"].as_str().unwrap().to_string()));
+                assert!(
+                    worker["args"]
+                        .as_array()
+                        .unwrap()
+                        .windows(2)
+                        .any(|pair| pair[0] == "--contract"),
+                    "{worker}"
+                );
+            }
+            assert_eq!(82, names.len());
+            let deployment = objects
+                .iter()
+                .find(|object| {
+                    object["kind"] == "Deployment"
+                        && object["metadata"]["name"] == format!("options-qqq-{role}-supervisor")
+                })
+                .unwrap_or_else(|| panic!("missing {role} supervisor"));
+            let container = &deployment["spec"]["template"]["spec"]["containers"][0];
+            let args = container["args"].as_array().unwrap();
+            assert!(
+                args.iter()
+                    .any(|arg| arg.as_str().is_some_and(|arg| arg.ends_with(binary))),
+                "{args:?}"
+            );
+            assert!(
+                args.windows(2)
+                    .any(|pair| pair[0] == "--max-processes" && pair[1] == "128"),
+                "{args:?}"
+            );
+            let env = container["env"].as_array().unwrap();
+            assert!(
+                env.iter().any(|row| row["name"] == "RUST_LOG"
+                    && row["value"]
+                        .as_str()
+                        .unwrap()
+                        .contains("options_risk=error")),
+                "{env:?}"
+            );
+        }
         let registrations: Vec<&Value> = objects
             .iter()
             .filter(|object| object["kind"] == "MarketDataRegistration")
             .collect();
-        assert_eq!(1, registrations.len());
-        assert_eq!("qqq-options", registrations[0]["spec"]["symbol"]);
-        assert_eq!("option", registrations[0]["spec"]["product"]);
-        assert_eq!(
-            "option-options-qqq-1",
-            registrations[0]["spec"]["registration_id"]
+        assert_eq!(82, registrations.len());
+        let symbols: BTreeSet<&str> = registrations
+            .iter()
+            .map(|registration| registration["spec"]["symbol"].as_str().unwrap())
+            .collect();
+        assert_eq!(82, symbols.len());
+        assert!(symbols.contains("qqq-400c"));
+        assert!(symbols.contains("qqq-400p"));
+        assert!(symbols.contains("qqq-800c"));
+        assert!(symbols.contains("qqq-800p"));
+        assert!(symbols.contains("qqq-options"));
+        assert!(symbols.contains("qqq-options-450c"));
+        for registration in &registrations {
+            assert_eq!("option", registration["spec"]["product"]);
+            assert!(
+                registration["spec"]["engine"]["http_addr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("me-qqq-options-slot-"),
+                "{registration}"
+            );
+            assert!(
+                registration["spec"]["feed"]["subject_prefix"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("md.eu-1.qqq-options-marketdata."),
+                "{registration}"
+            );
+        }
+        let bootstrap = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == "options-qqq-bootstrap"
+            })
+            .and_then(|object| object["data"]["contracts.json"].as_str())
+            .expect("contracts bootstrap");
+        for contract in 1..=82 {
+            assert!(bootstrap.contains(&format!("\"contract\": {contract}")));
+        }
+        let dispatcher = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment"
+                    && object["metadata"]["name"] == "options-qqq-dispatcher"
+            })
+            .expect("dispatcher");
+        let args = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        assert!(
+            args.iter().any(|arg| arg
+                .as_str()
+                .is_some_and(|value| value.contains("me-qqq-options-slot-0"))),
+            "{args:?}"
         );
         let market_data =
             render_market_data_service(&catalog, "qqq-options-marketdata", None).unwrap();
@@ -9732,13 +10220,29 @@ mod tests {
             }
         }
         let objects = render_shard(&catalog, "me-qqq-options", &RenderOptions::default()).unwrap();
-        let deployment = objects
-            .iter()
-            .find(|object| object["kind"] == "Deployment" || object["kind"] == "StatefulSet")
-            .expect("engine workload");
-        let text = serde_json::to_string(deployment).unwrap();
-        assert!(text.contains("md.eu-1.qqq-options-marketdata"), "{text}");
-        assert!(text.contains("nats://nats.match-eu-1.svc.cluster.local:4222"));
+        let processes: Value = serde_json::from_str(
+            object(&objects, "ConfigMap")["data"]["processes.json"]
+                .as_str()
+                .expect("supervisor process list"),
+        )
+        .unwrap();
+        let rows = processes["processes"].as_array().unwrap();
+        assert_eq!(rows.len(), 82);
+        for (slot, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row["marketData"]["natsSubjectPrefix"],
+                format!("md.eu-1.qqq-options-marketdata.{slot}")
+            );
+            assert_eq!(
+                row["marketData"]["natsUrl"],
+                "nats://nats.match-eu-1.svc.cluster.local:4222"
+            );
+            assert_eq!(
+                row["marketData"]["streamBase"],
+                2001 + slot as u64 * 10,
+                "{row}"
+            );
+        }
     }
 
     #[test]

@@ -312,7 +312,7 @@ the options ledger has no index history.
 
 *The `?optionsStress=500` Vite dev fixture: 500 synthetic QQQ strikes, 31 mounted rows, ATM auto-scroll and a preserved 14.5k px scroll body. The production bundle strips the fixture and uses the live chain.*
 
-The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
+The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above remains the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
 
 ---
 

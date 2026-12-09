@@ -25,7 +25,7 @@ COPY options_ledger ./options_ledger
 
 RUN cargo build --release --locked \
     --manifest-path options_ledger/Cargo.toml \
-    --bin options-ledger --bin options-dispatcher --bin options-ingestor --bin options-bridge --bin options-cli --bin options-pricer --bin options-expiry --bin options-risk
+    --bin options-ledger --bin options-dispatcher --bin options-ingestor --bin options-bridge --bin options-cli --bin options-pricer --bin options-expiry --bin options-risk --bin options-worker-supervisor
 
 RUN cargo build --release --locked \
     --manifest-path match_engine/Cargo.toml \
@@ -38,6 +38,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         libssl3 \
+        procps \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 option \
     && useradd --uid 10001 --gid 10001 --no-create-home \
@@ -51,6 +52,7 @@ COPY --from=builder /src/options_ledger/target/release/options-cli /usr/local/bi
 COPY --from=builder /src/options_ledger/target/release/options-pricer /usr/local/bin/options-pricer
 COPY --from=builder /src/options_ledger/target/release/options-expiry /usr/local/bin/options-expiry
 COPY --from=builder /src/options_ledger/target/release/options-risk /usr/local/bin/options-risk
+COPY --from=builder /src/options_ledger/target/release/options-worker-supervisor /usr/local/bin/options-worker-supervisor
 COPY --from=builder /src/match_engine/target/release/raft-backup /usr/local/bin/raft-backup
 
 ENV HOME=/tmp

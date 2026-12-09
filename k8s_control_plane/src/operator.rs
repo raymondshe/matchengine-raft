@@ -3130,7 +3130,11 @@ async fn rollout_shards(
                     terminating: pod.metadata.deletion_timestamp.is_some(),
                     ready: pod_ready(pod),
                     running,
-                    new_containers_starting: new_containers_are_starting(pod, &unformed),
+                    new_containers_starting: new_containers_are_starting(
+                        pod,
+                        &unformed,
+                        shard.spec.packing.mode == PackingMode::Supervisor,
+                    ),
                     leader,
                     removal_safe: !running
                         || processes_tolerate_removal(shard, &active, observations, pod),
@@ -3356,7 +3360,7 @@ fn pod_has_container(pod: &Pod, name: &str) -> bool {
 /// container, so waiting for this pod to become Ready before releasing the next
 /// outdated pod deadlocks the add. The rollout may continue while the new
 /// container is running; a crash loop still blocks it.
-fn new_containers_are_starting(pod: &Pod, unformed: &BTreeSet<&str>) -> bool {
+fn new_containers_are_starting(pod: &Pod, unformed: &BTreeSet<&str>, supervisor: bool) -> bool {
     let Some(spec) = pod.spec.as_ref() else {
         return false;
     };
@@ -3373,6 +3377,25 @@ fn new_containers_are_starting(pod: &Pod, unformed: &BTreeSet<&str>) -> bool {
             return false;
         };
         if status.ready {
+            continue;
+        }
+        if supervisor && container.name == "supervisor" {
+            // One supervisor container hosts every child. If at least one
+            // newly added child is still forming, the aggregate Ready probe
+            // cannot turn green until the other pods carry the new process
+            // list. Let the rollout proceed while the supervisor is running.
+            if unformed.is_empty() {
+                return false;
+            }
+            let running = status
+                .state
+                .as_ref()
+                .and_then(|state| state.running.as_ref())
+                .is_some();
+            if !running {
+                return false;
+            }
+            saw_unformed = true;
             continue;
         }
         if !unformed.contains(container.name.as_str()) {
@@ -6551,16 +6574,20 @@ mod tests {
             "fx-eu-01-3",
             &[("eurusd", false, true), ("gbpusd", true, true)],
         );
-        assert!(new_containers_are_starting(&starting, &unformed));
+        assert!(new_containers_are_starting(&starting, &unformed, false));
 
         let waiting = rollout_pod_status(
             "fx-eu-01-3",
             &[("eurusd", false, false), ("gbpusd", true, true)],
         );
-        assert!(!new_containers_are_starting(&waiting, &unformed));
+        assert!(!new_containers_are_starting(&waiting, &unformed, false));
 
         let formed_not_ready = rollout_pod_status("fx-eu-01-3", &[("gbpusd", false, true)]);
-        assert!(!new_containers_are_starting(&formed_not_ready, &unformed));
+        assert!(!new_containers_are_starting(
+            &formed_not_ready,
+            &unformed,
+            false
+        ));
     }
 
     fn rollout_observations(deployment: &SymbolDeployment, ready: [bool; 4]) -> Observations {

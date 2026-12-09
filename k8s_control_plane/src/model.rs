@@ -2955,6 +2955,14 @@ impl OptionLedgerRelease {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionWorkerMode {
+    #[default]
+    PerContract,
+    Supervisor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionLedgerWorkers {
@@ -2980,6 +2988,12 @@ pub struct OptionLedgerWorkers {
     pub expiry_max_positions: u32,
     #[serde(default)]
     pub risk_execution_bps: u32,
+    /// Risk/expiry placement: one Deployment per contract (legacy) or one
+    /// supervisor pod with one child per contract.
+    #[serde(default)]
+    pub mode: OptionWorkerMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_resources: Option<Resources>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
 }
@@ -2998,6 +3012,8 @@ impl Default for OptionLedgerWorkers {
             risk_max_decisions: 32,
             expiry_max_positions: 1_000,
             risk_execution_bps: 0,
+            mode: OptionWorkerMode::PerContract,
+            supervisor_resources: None,
             resources: None,
         }
     }

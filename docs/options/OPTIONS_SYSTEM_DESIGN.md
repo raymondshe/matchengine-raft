@@ -19,7 +19,14 @@ supervisor's discovery registration/ready gate, dynamic NATS feed and drain/rest
 terminal is implemented through #52c: windowed 500-strike chain, contract/underlying chart,
 WebSocket book/tape with BFF fallback, add-margin/collateral flow, mobile bottom sheet and the
 live QQQ/USD walkthrough. The strategy builder/IV surface and the private user-data stream remain
-future work.
+future work. **Design revision (2026-12-09):** the options engine placement reuses the existing
+**supervisor mode** already used by packed spot/perp shards. One 3-pod **family supervisor shard**
+per underlying/capacity bucket runs one single-symbol engine child per contract per pod; each
+contract group has one voter per pod. Adding/removing a daily-expiry contract updates
+`processes.json` and starts/stops one child per pod, with no pod restart and no multi-book engine
+change. Dedicated shards remain for hot/single contracts. Current code is still dedicated-only; the
+S1–S5 slices are in §2.2 and `TODO.md`, and the full comparison is in
+[`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
 The product survey and
 feature inventory are in [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md); this document
 turns the recommended shape into components, data contracts, lifecycle flows and acceptance gates.
@@ -42,7 +49,7 @@ spot-ledger, market-data, BFF, terminal and Kubernetes control-plane stack.
 | Underlying | one liquid ETF/fiat underlying first (**QQQ/USD reference example**; crypto underlyings use the same model) |
 | Premium / settlement / collateral | the target quote asset: **USD for QQQ/USD**, USDT for crypto (asset fields explicit, not hardcoded) |
 | Matching | single-leg central limit order book; price-time priority |
-| Contract grouping | **one existing match engine / Raft group per contract**, managed as a family by a supervisor; no multi-book engine state-machine change |
+| Contract grouping | **one single-symbol match engine process/Raft group per contract**, managed by a contract-family supervisor that **reuses the existing supervisor mode**: one 3-pod `SymbolShard` per underlying/capacity bucket, one engine child per contract per pod, each contract group 3 voters. Adding/removing a contract updates `processes.json`; no pod restart and no multi-book engine state change. Dedicated shards remain for hot/single contracts; multi-book is a deferred alternative ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). |
 | Market-data discovery | the family supervisor **registers each new contract** with the market-data service; the service adds the feed, WebSocket streams and TDengine history without a restart; trading waits for the feed-ready ack ([design](../MARKET_DATA_DISCOVERY.md)) |
 | API surface | **Binance Options-compatible `/eapi/v1`** public/private subset, `/market`/`/public`/`/private` WebSocket streams and native `/options/v1` chain/margin/risk extensions ([design](./OPTIONS_BINANCE_API.md)) |
 | Ledger authority | a **separate `options_ledger` Raft group per underlying**; collateral enters through the existing spot bridge pattern |
@@ -69,11 +76,11 @@ terminal / API
      ▼
 options BFF ──► options ledger (premium/collateral/positions/outbox)
                      │
-                     ├─ contract-family supervisor ──► engine group
-                     │                              (start/init/stop; one unchanged
-                     │                               match engine per contract)
+                     ├─ contract-family supervisor ──► family supervisor shard
+                     │                              (3 pods; one single-symbol engine
+                     │                               process per contract per pod)
                      │        └─ register/ready ──► market-data discovery
-                     ├─ options dispatcher ──► engine group
+                     ├─ options dispatcher ──► family supervisor shard
                      │                              │
                      │                              ▼
                      └──── options ingestor ◄── ordered fills/lifecycle
@@ -100,68 +107,111 @@ The control plane owns immutable reference data and the listing/expiry calendar.
 
 The control plane writes listing/activation commands to the options ledger (the ledger stores the
 contract snapshot used for validation). The engine receives contract specs through the dispatcher;
-the ledger remains the reference authority for contract state.
+the ledger remains the reference authority for contract state. The options cell
+(`OptionLedgerService`) also carries the engine-placement block (`mode: dedicated|supervisor`,
+`shard`, `voters`, `maxContractsPerPod`, image/release and placement policy); in supervisor mode
+the control plane derives the per-contract `TradingSymbol`/`SymbolDeployment` resources. The
+shape is sketched in [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md) §3.1.
 
-### 2.2 Contract-family supervisor and unchanged engines
+### 2.2 Contract-family supervisor and engine placement
 
-The match engine stays **one existing engine process / Raft group per contract**. We do not add a
-multi-book state machine, option fields or option-specific matching behavior to the engine in V1.
-This keeps changes to `match_engine` rare and independently testable: the options product evolves
-in the options ledger, BFF, pricing and settlement layers.
+The match engine remains **one single-symbol engine process / Raft group per contract**. For the
+options product we reuse the existing **supervisor mode** (already used by packed spot/perp shards)
+instead of adding a multi-book matching state machine:
 
-A **contract-family supervisor** is the management process that brings up, initializes, configures,
-monitors, restarts and shuts down the group of engines for one `(underlying, expiry)` family:
+- one `SymbolShard` with `class: packed` and `packing.mode: supervisor` per underlying or capacity
+  bucket;
+- 3 pods in the lab (4 is a production option);
+- every pod runs **one engine child process per contract**;
+- each contract's Raft group has one voter on each pod (3 voters in the lab);
+- adding/removing a contract changes `processes.json` and starts/stops one child per pod; the pod
+  template and the other contracts are untouched.
 
-- `contract_id` maps to an internal engine target/`symbol_id`; strike, expiry, right, multiplier and
-  settlement terms remain in the options ledger/control plane, not in the engine schema.
-- The supervisor allocates a non-overlapping engine ID, HTTP API port, derived Raft gRPC port
-  (`http + 1000` by convention), data directory, instance prefix and `--id-offset`; it rejects
-  duplicate IDs/ports/directories before starting anything.
-- Lifecycle: create data directories → start the engine process/StatefulSet → initialize the Raft
-  group (or add a learner) → apply `ConfigureSymbol` with the tick/lot and asset envelope → wait for
-  `/ready` and `/pretrade/status` → publish the contract's market-data registration and wait for
-  the feed-ready ack → register the target in the BFF/ledger → serve. Shutdown is a graceful
-  SIGTERM/drain followed by a bounded wait; data is retained for restart.
-- The supervisor registers the contract before the target is enabled by creating a Kubernetes
-  `MarketDataRegistration` CR (stored in etcd, listed read-only by every market-data instance) or,
-  on bare metal, by publishing on the NATS discovery bus. The first trade, depth change and bar are
-  captured without a market-data rollout. Registration/retirement and the ready gate are in
-  [`../MARKET_DATA_DISCOVERY.md`](../MARKET_DATA_DISCOVERY.md).
-- Scaling and maintenance reuse the existing membership operations (`AddLearner`,
-  `ChangeMembership`, `TransferLeader`) and never mix incompatible engine releases.
-- On Kubernetes the existing `SymbolShard`/operator pattern is reused with one engine shard per
-  contract and a family label/selector; on bare metal the supervisor is a standalone binary with
-  explicit command options. The supervisor is **not on the fill path**; the dispatcher writes
-  directly to the engine.
+This removes the per-contract pod set (the original cost) while preserving per-contract isolation,
+independent child restart and the existing single-symbol engine semantics. The full comparison,
+capacity table, allocation rules and multi-book alternative are in
+[`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
 
-Intended supervisor command surface (design-level):
+```text
+OptionUnderlying QQQ
+  family supervisor shard: me-qqq-options (3 pods)
+  pod-0: child(C450) child(P450) child(C500) child(P500) ...
+  pod-1: child(C450) child(P450) child(C500) child(P500) ...
+  pod-2: child(C450) child(P450) child(C500) child(P500) ...
 
-| Option | Purpose |
-|---|---|
-| `--contract-id`, `--family` | Contract identity and family grouping |
-| `--engine-id`, `--id-offset` | Stable engine/Raft ID allocation |
-| `--http-addr`, `--data-dir`, `--instance-prefix` | Engine endpoint and durable paths |
-| `--voters`, `--init`, `--configure-symbol` | Bootstrap/membership and symbol envelope |
-| `--ready-timeout`, `--shutdown-timeout` | Start/drain bounds |
-| `--binary`, `--log-dir`, `--metrics-port` | Process control and observability |
+Each contract group = {pod-0, pod-1, pod-2} = 3 voters
+```
 
-Design-level lifecycle commands:
+#### Capacity
 
-| Command | Behaviour |
-|---|---|
-| `up --family <id> --contract <id>` | Validate ID/port/directory uniqueness, create paths and start the engine process/StatefulSet |
-| `init --voters <n>` | Initialize a new Raft group (or add a learner to an existing group) |
-| `configure --symbol <json>` | Apply the tick/lot/asset envelope and wait for the pretrade readiness check |
-| `status` | Report process, `/ready`, `/pretrade/status`, membership and target registration |
-| `drain` | Stop accepting new orders, let the outbox/ingestor drain, then stop the engine on SIGTERM |
-| `down` | Graceful drain/stop; keep the data directory for restart or backup |
-| `restart` | Reuse the same ID/dirs, reopen WAL/snapshot and wait for readiness |
-| `membership add-learner/change/transfer` | Reuse the existing Raft membership operations without mixing releases |
+`maxProcessesPerPod` is the shard's contract cap: one child per contract per pod. The conservative
+default is 20 (a curated 20-contract chain uses one 3-pod shard; 40 use two shards / 6 pods; 100 use
+five shards / 15 pods). The lab full-chain profile raises the validator ceiling to 128 and runs the
+live QQQ chain's 82 contracts in one 3-pod shard with 82 child processes per pod. Keep the
+20-process default for production until the larger profile is measured. A 500-strike chain is
+currently a terminal stress fixture; if it is also a live listing target, that is the multi-book
+trigger. Above the cap, split by expiry window or strike bucket into another family shard; the
+chain catalog hides the physical placement. A dedicated single-symbol shard remains available for a
+hot contract or expiry.
 
-The trade-off is process count: a chain can create many contracts. V1 accepts one engine per
-contract for correctness and isolation; packing multiple contracts into one engine state machine is
-a later measured option, not the starting design. The family supervisor can group, label and
-operate the processes without changing matching semantics.
+#### Allocation and daily rotation
+
+- One `TradingSymbol`/`SymbolDeployment` per contract, with a unique slot in the family shard.
+- `httpPort = shard.httpBasePort + slot`; `raftPort = httpPort + 1000`.
+- `raftIdOffset = shardBase + contractIndex × voters`; child ID = offset + pod ordinal.
+- Immutable contract slug as `--instance-prefix`; data directory `<data-dir>/<slug>-<id>`; never
+  reuse a slug for a new contract. A slot/port is reused only after the old child has stopped and
+  its data directory has been archived or deleted.
+- Unique per-contract feed registration/stream and ledger target. The BFF/dispatcher/ingestor
+  resolve the contract's member set from the shard headless Service plus its child port and follow
+  the per-contract leader; no per-contract leader Service is required.
+- Daily expiry: create the new contracts and `SymbolDeployment`s, update `processes.json` and let
+  the supervisor start the new children; initialize each new Raft group, apply `ConfigureSymbol`,
+  register the feed and wait for `ready`; then enable the BFF target. At expiry, close-only, cancel,
+  settle and delist, disable the deployment, let the supervisor SIGTERM the child, retire the feed
+  and retain its data directory. The 3 pods stay in place.
+
+#### Worker supervisors
+
+`options-risk` and `options-expiry` are stateless per-contract loops. The control plane can
+render one `options-worker-supervisor` pod per component per cell instead of one Deployment per
+contract: the pod mounts a ConfigMap listing one child per contract, starts/stops children as the
+list changes, and restarts failed children with bounded backoff. The supervisor exposes
+`/health`, `/ready` and `/processes`; adding a new strike updates only the ConfigMap. The live QQQ
+chain runs 82 risk and 82 expiry children under two supervisor pods (not 164 pods). The
+per-contract Deployment mode remains the compatibility fallback.
+
+#### Failure and upgrade
+
+A pod loss removes one voter from every hosted contract group but leaves quorum 2/3 (or 3/4 with
+four voters). A child crash restarts only that child. An upgrade rolls one pod at a time; every
+hosted contract group loses one voter, recovers, then the next pod. The shard release must be
+compatible across all hosted contracts.
+
+#### Deferred alternative: multi-book engine group
+
+If the live chain must fit hundreds of contracts in a 3-pod set, supervisor packing is not enough.
+A multi-book group (one Raft group, one process per pod, one `OrderBook` per contract) is the only
+shape that meets that; it requires a multi-book state machine, symbol-scoped reads/events and a
+per-book market-data tap. It is a separate engine project (E1–E6 in the grouping note) and is
+deferred until the live contract count or shard/stream count justifies it. The current single-book
+spot/perp path stays unchanged.
+
+#### Current implementation and slices
+
+The control plane now accepts a packed supervisor family shard, renders one slot Service per
+contract and the supervisor `processes.json`, and the options BFF/dispatcher/ingestor use the
+per-contract member set and follow the leader. The live QQQ `qqq-261225` chain runs all 82
+contracts (400..800, 10-point strikes, calls and puts) in one 3-pod shard with 82 child processes
+per pod. The remaining slices are:
+
+- **S3** `LiveContract`-driven dynamic target catalog so a new strike does not require a BFF
+  target-file reload; group/chain revision and family-shard status.
+- **S4** family-shard readiness, add/remove/drain and upgrade drills (the operator's supervisor
+  rollout gate must continue while a new child group is still unformed).
+- **S5** live multi-expiry QQQ rotation and failure/rollback evidence.
+
+`deploy/options-qqq.yaml` is the supervisor full-chain reference.
 
 ### 2.3 Options ledger
 
@@ -181,10 +231,14 @@ and settlement, never the engine or PostgreSQL.
 - The BFF creates a durable `PlaceOptionIntent`/cancel/amend; the ledger reserves premium/collateral
   and writes the outbox record in the same entry.
 - `options-dispatcher` claims outbox records under a replicated lease, groups a page by engine
-  target, and is the **sole engine writer**. It coalesces orders into one engine `Batch` and
-  binds/rejects the result in one ledger `Batch`.
-- `options-ingestor` consumes ordered engine fills/lifecycle events once per engine stream, resolves
-  sequence→contract→ledger order, and applies one idempotent `ApplyOptionEvents` page per cell.
+  target (contract), and is the **sole engine writer**. It coalesces orders into one engine `Batch`
+  and binds/rejects the result in one ledger `Batch`. With supervisor packing, a contract is a
+  separate engine process, so one batch never mixes contracts; options volume is low enough that
+  this is acceptable, and a family gateway can reduce connections later.
+- `options-ingestor` consumes ordered engine fills/lifecycle events once per engine stream (one
+  stream per contract in supervisor mode), resolves sequence→contract→ledger order, and applies one
+  idempotent `ApplyOptionEvents` page per cell. Target concurrency and `--max-inflight` bound the
+  stream set.
 - A sequence→cell router is added only when the options ledger is user-range sharded.
 
 ### 2.5 Pricing, volatility and risk
@@ -405,9 +459,11 @@ Perp collateral is a later aggregator input, not a second options authority.
 
 1. The control plane creates the immutable series and expiry record and allocates the contract,
    `symbol_id`, engine target and feed coordinates.
-2. The family supervisor starts or reuses the engine group, applies `ConfigureSymbol`, and
-   publishes the contract's registration document (symbol, feed prefix/base, wire version, contract
-   metadata) on the discovery bus. It keeps heartbeating.
+2. The family supervisor starts or reuses the family engine shard, applies `ConfigureSymbol` to
+   each contract's engine process, and publishes the contract's registration document (symbol, feed
+   prefix/base, wire version, contract metadata) on the discovery bus. It keeps heartbeating. In
+   family-supervisor mode the new contract is a child process on every pod in the 3-pod shard; only
+   that child is initialized, while the other contracts keep serving.
 3. Every market-data instance validates the document, adds the symbol runtime, subscribes to the
    feed and publishes `ready` once the reset snapshot is accepted and a history writer owns the
    per-symbol Lease. A read-only instance reports `history_ready: false`.
@@ -431,8 +487,12 @@ and records a history-start boundary; it does not fabricate earlier data.
   `GetOptionPositions`, `GetOptionOrder`, `GetExpiryStatus`, `ClaimOutbox`,
   `SetOptionRiskPolicy`, `SetOptionRiskCheckpoint`, `QuoteOptionMargin`, `AdjustOptionMargin`,
   `LiquidateOptionPosition`, `FundOptionInsurance`.
-- Match engine: unchanged for V1; one engine per contract. The family supervisor/control plane
-  owns lifecycle, IDs, ports and membership; the BFF maps `contract_id` to the engine target.
+- Match engine: unchanged for V1; one single-symbol engine process/Raft group per contract,
+  placed either in a dedicated shard or in a 3-pod supervisor family shard that reuses the existing
+  `match_supervisor`/`processes.json` path. The family supervisor/control plane owns lifecycle, IDs,
+  ports, Raft-ID ranges and membership; the BFF maps `contract_id` to the engine member set and
+  follows the contract leader. A multi-book group is deferred
+  ([grouping note](./OPTIONS_ENGINE_GROUPING.md)).
 - BFF HTTP: Binance-compatible private `/eapi/v1` (marginAccount, position, order, open/history,
   userTrades, commission, exerciseRecord, listenKey) plus native `/options/v1` chain, margin quote
   and risk reads; a ledger-only placement returns HTTP `200` with the Binance-shaped order and adds
@@ -480,7 +540,7 @@ pod at a time only within a compatible release.
 ## 7. Phased plan and acceptance gates
 
 The ledger slice (phase 4) is already implemented; the remaining phases are tracked as ranked
-vertical slices `#47`–`#52` in [`TODO.md`](../../TODO.md). Numbers below are the logical dependency
+vertical slices `#47`–`#54` in [`TODO.md`](../../TODO.md). Numbers below are the logical dependency
 order, not the current working ranks.
 
 1. **Contract model/reference data (implemented, 2026-12-09)** — `OptionUnderlying`,
@@ -489,17 +549,22 @@ order, not the current working ranks.
    (`Trading → CloseOnly → Expired → Settling → Settled → Delisted`) and the cell status mirrors
    each contract phase. Gate: create/load/settle a contract; invalid terms rejected; replay
    identical.
-2. **Contract-family supervisor (implemented, 2026-12-09)** — the control plane resolves each
-   `OptionSeries` to one dedicated `TradingSymbol`/`SymbolShard`, rejects duplicate
-   contract/target/series and non-dedicated shards, renders the options cell/workers and
-   bootstraps the contract/risk policy. The operator uses the existing shard lifecycle for engine
-   init/`ConfigureSymbol`/readiness/drain, derives one `MarketDataRegistration` per contract,
-   keeps discovery-only services running, observes their live `/ready` symbol map (so a service
-   with no static symbol list reports `Ready` once the discovered contract is live), gates cell
-   `Ready` on the market-data `/ready` symbol acknowledgement and supports an explicit shard NATS
-   prefix for dynamically registered symbols.
-   Gate: start/stop/restart a family with unique IDs/ports; registration + ready ack; graceful
-   SIGTERM; matching smoke tests pass with no engine code change.
+2. **Contract-family supervisor (dedicated mode implemented; family supervisor revised 2026-12-09)**
+   — the current control plane resolves each `OptionSeries` to one dedicated
+   `TradingSymbol`/`SymbolShard`, rejects duplicate contract/target/series and non-dedicated
+   shards, renders the options cell/workers and bootstraps the contract/risk policy. The revised
+   design keeps each contract as its own single-symbol engine/Raft group but **reuses the existing
+   supervisor mode** to pack all contracts of one family shard into **3 supervisor pods**: each pod
+   runs one engine process per contract, each contract group has one voter per pod, and
+   `processes.json` adds/removes a child without a pod-template change. `maxProcessesPerPod` is 20
+   today; split above it into another family shard. The supervisor must allocate unique slots/ports/Raft-ID ranges, render
+   per-contract `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, expose per-contract member sets
+   to the BFF/dispatcher/ingestor, derive one `MarketDataRegistration` per contract, gate on the
+   market-data `/ready` symbol acknowledgement and retain history per contract.
+   Gate: add/remove a strike without restarting other children; all contracts survive one pod
+   loss with 2/3 quorum; registration + ready ack; graceful child SIGTERM; matching smoke tests
+   pass with no engine state-machine change. **Current code still implements dedicated mode only**;
+   the supervisor family-shard slices S1–S5 are tracked in §2.2 and `TODO.md`.
 3. **Market-data discovery** — register/retire protocol, dynamic symbol runtime, feed/WS catalogue,
    history child tables and writer Lease, ready ack and quarantine. Gate: add a contract without a
    restart; first trade/depth/bar captured; service restart rediscovers; retire keeps history.
@@ -544,9 +609,14 @@ order, not the current working ranks.
 8. **Cross-product collateral** — aggregator inputs and priority between spot, perp and options.
 9. **Regulatory/product eligibility** — jurisdiction and KYC remain with the user-management work.
 10. **Pricing model details** — forward/rate/dividend inputs, surface fit and arbitrage checks.
-11. **Engine packing** — V1 starts one unchanged engine per contract; measure whether a future
-    family-packed engine is worth the matching-state change. The default is not to change
-    `match_engine` for V1.
+11. **Engine packing** — the revised target reuses the existing supervisor mode in a **family supervisor shard**: 3 pods, one
+    single-symbol engine process per contract per pod, every contract group replicated 3×. This is
+    process packing, not a multi-book engine; it requires no matching-state change. Current code
+    is dedicated-only. Open parameters: `maxProcessesPerPod` (production 20 conservative; lab full-chain profile 100, validator ceiling 128), voter count
+    (3 lab / 4 production), chain split threshold, member-set routing vs an optional family
+    gateway, and target-cardinality limits in the BFF. The deferred multi-book alternative and its
+    E1–E6 trigger are in [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md); it is a
+    separate, larger matching-state project and not part of this design.
 12. **Discovery transport and ready quorum** — NATS announcements with a probe (recommended) or a
     Kubernetes CR watch; whether a contract needs one `ready` ack or all market-data replicas.
 13. **Dynamic history writer** — the global terminal service or a per-symbol fast service owns the

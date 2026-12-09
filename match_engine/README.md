@@ -15,9 +15,14 @@ margin, and settlement.
 See the [root README](../README.md) for the multi-service overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
-**Options V1 is implemented.** It keeps one unchanged engine process/Raft group per contract,
-managed by a contract-family supervisor, so the engine itself has no option fields or multi-book
-state; the [options design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
+**Options V1 is implemented.** It keeps one unchanged single-symbol engine process/Raft group per
+contract, managed by a contract-family supervisor. The live QQQ chain uses the existing
+**supervisor mode** to pack 82 contracts into one **3-pod family shard** (one engine process per
+contract per pod; each contract group has one voter per pod), so the engine itself needs no option
+fields or multi-book state; dedicated shards remain for hot/single contracts. A multi-book engine
+group is a deferred alternative for a much denser live chain. The
+[options design](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2,
+[grouping note](../docs/options/OPTIONS_ENGINE_GROUPING.md),
 [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
 [live-contract billboard](../docs/CONTRACT_BILLBOARD.md) cover the shape and reuse map.
 

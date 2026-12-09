@@ -226,7 +226,7 @@ rows.
 
 *The Vite dev-only `?optionsStress=500` fixture: 500 synthetic QQQ strikes, 31 mounted rows, ATM auto-scroll and a preserved 14.5k px scroll body. It is used for the long-task/performance proof and is not served live; the production page uses the live QQQ chain.*
 
-The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod packed supervisor shard, with one engine child per contract per pod and one BFF target per contract. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
 
 The QQQ/USD reference cell is
 [`k8s_control_plane/deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml);

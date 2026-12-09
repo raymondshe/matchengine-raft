@@ -24,7 +24,8 @@ risk policy/checkpoint/mark, collateral and the spot bridge, premium/IM reservat
 submit/cancel/amend outbox with leases, the dispatcher (sole engine writer) and ordered ingestor,
 fills into signed positions with premium/margin accounting, margin quotes and account risk,
 paged deterministic expiry settlement with insurance/shortfall accounting, and the
-`options-expiry`/`options-risk` phase and risk-close workers. The **off-ledger
+`options-expiry`/`options-risk` phase and risk-close workers, deployed per contract or under one
+`options-worker-supervisor` pod per component with one child per contract. The **off-ledger
 `options-pricer`/risk service** is also implemented: Black-Scholes marks, IV/Greeks, the stress
 checkpoint, source quorum/staleness/deviation guards, NATS mark publication and the HTTP chain
 read model. The order-entry BFF is implemented in
@@ -41,7 +42,12 @@ ledger, grouping, phase, settlement) is in
 
 *The terminal's Vite dev stress fixture (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. It exercises the terminal's windowed chain; production uses the live options chain.*
 
-The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`, a 500 call), so its production chain is one strike; the 500-strike image above is the dev-only `?optionsStress=500` fixture. A live multi-strike chain needs one listed `OptionSeries` plus its dedicated engine shard and BFF target per contract; the terminal only shows tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in
+10-point steps, calls and puts) in one 3-pod packed supervisor shard (`me-qqq-options`), with one
+engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500`
+fixture; the live chain is 41 strikes. Risk and expiry run as two supervisor pods (82 children each)
+with one ConfigMap per component; adding a strike updates the ConfigMap and the supervisor starts the
+child without a pod restart.
 
 ## 🗺️ Service map
 
@@ -55,6 +61,7 @@ The live QQQ reference cell currently lists **one** contract (`qqq-261225-500-c`
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
 | **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
+| **`options-worker-supervisor`** | Runs the stateless risk/expiry workers: one pod per component, one child per contract from a rendered `workers.json`, start/stop on config change, bounded restart backoff and `/health`/`/ready`/`/processes` | this README |
 | **Matching engine** | Executes the option order as a normal limit/market engine order; one unchanged engine/Raft group per contract | [`match_engine/`](../match_engine/README.md) |
 | **Spot ledger** | Source of collateral; `Deposit`/`Withdraw` move USDT through the bridge escrow user | [`ledger/`](../ledger/README.md) |
 | **Order entry BFF** | Reserves premium/IM with `PlaceOptionIntent`, returns a durable intent, then the dispatcher submits it | [`order_system/`](../order_system/README.md) |
@@ -234,6 +241,27 @@ options-expiry --ledger-addr 127.0.0.1:7200 --contract 1 \
 options-risk --ledger-addr 127.0.0.1:7200 --contract 1 \
   --interval-ms 1000 --max-decisions 32
 ```
+
+For a chain, run one supervisor per component instead of one process per contract. The supervisor
+re-reads the list, starts/stops children as entries appear or disappear, and restarts a failed child
+with 1 s → 30 s backoff:
+
+```bash
+cat >/tmp/risk-workers.json <<'JSON'
+{"workers":[
+  {"name":"risk-1","args":["--ledger-addr","127.0.0.1:7200","--contract","1"]},
+  {"name":"risk-2","args":["--ledger-addr","127.0.0.1:7200","--contract","2"]}
+]}
+JSON
+
+options-worker-supervisor --config /tmp/risk-workers.json \
+  --binary /usr/local/bin/options-risk --supervisor-addr 0.0.0.0:9090
+```
+
+`GET /health`, `GET /ready` and `GET /processes` expose liveness, all-children-running readiness and
+the desired/running/rejected child list. The control plane renders the pair for the live QQQ chain
+(`options-qqq-risk-supervisor`, `options-qqq-expiry-supervisor`), 82 children each; a new strike only
+updates the ConfigMap.
 
 Run the write/apply workers against one engine target:
 

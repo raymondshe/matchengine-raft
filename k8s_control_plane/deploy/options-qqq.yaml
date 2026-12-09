@@ -1,11 +1,15 @@
 # Options V1 reference cell (QQQ/USD) for the OrbStack lab.
 #
-# Apply after the CRDs, the control-plane/operator image that understands the
-# options CRDs, and a spot `LedgerService` named `ledger-ha` in this namespace.
-# The manifest creates one dedicated engine shard for the one reference call
-# contract, its market-data service, the option reference data and the options
-# ledger cell. A multi-strike live chain needs one OptionSeries + dedicated
-# engine shard + BFF target per contract.
+# One OptionExpiry (qqq-261225) uses one supervisor packing: the
+# `me-qqq-options` SymbolShard runs a supervisor pod set (3 voters) with one
+# single-symbol engine child per contract per pod. This manifest lists the full
+# 400..800 / 10-point QQQ chain (41 strikes x calls/puts = 82 contracts) and
+# contains no dedicated option shard. The six pre-existing contract ids,
+# targets and symbol ids are preserved for the live ledger state.
+#
+# Risk and expiry workers are supervisor-managed: one pod per component loads a
+# ConfigMap with one child per contract, so the full chain uses two worker pods
+# instead of 164 per-contract Deployments.
 #
 #   kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml
 #
@@ -19,8 +23,8 @@ spec:
   quote: USD
   settlement: USD
   indexSources:
-    - https://index-a.example/qqq
-    - https://index-b.example/qqq
+  - https://index-a.example/qqq
+  - https://index-b.example/qqq
   description: QQQ/USD ETF options reference underlying
 ---
 apiVersion: matching.io/v1
@@ -37,7 +41,7 @@ spec:
   delistAfterMs: 0
   # The lab uses a static close; production lists the published index sources
   # and a settlement quorum instead.
-  settlementPrice: "600"
+  settlementPrice: '600'
   minSources: 1
   quorumBps: 50
   maxSourceAgeMs: 5000
@@ -52,17 +56,597 @@ spec:
   underlying: QQQ
   maxLeverageStandard: 5
   maxLeverageMarketMaker: 8
-  imFloorRate: "0.05"
-  mmFloorRate: "0.03"
-  imBuffer: "1"
-  mmBuffer: "1"
-  maxShortNotionalPerAccount: "0"
-  maxShortContractsPerContract: "0"
-  maxOpenInterestPerContract: "0"
-  closeOnlyHealth: "1.25"
-  liquidationHealth: "1.00"
-  liquidationPenalty: "0"
+  imFloorRate: '0.05'
+  mmFloorRate: '0.03'
+  imBuffer: '1'
+  mmBuffer: '1'
+  maxShortNotionalPerAccount: '0'
+  maxShortContractsPerContract: '0'
+  maxOpenInterestPerContract: '0'
+  closeOnlyHealth: '1.25'
+  liquidationHealth: '1.00'
+  liquidationPenalty: '0'
   maxRiskAgeMs: 5000
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-400-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-400c
+  strike: '400'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-400-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-400p
+  strike: '400'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-410-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-410c
+  strike: '410'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-410-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-410p
+  strike: '410'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-420-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-420c
+  strike: '420'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-420-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-420p
+  strike: '420'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-430-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-430c
+  strike: '430'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-430-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-430p
+  strike: '430'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-440-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-440c
+  strike: '440'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-440-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-440p
+  strike: '440'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-450-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options-450c
+  strike: '450'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-450-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options-450p
+  strike: '450'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-460-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-460c
+  strike: '460'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-460-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-460p
+  strike: '460'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-470-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-470c
+  strike: '470'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-470-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-470p
+  strike: '470'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-480-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-480c
+  strike: '480'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-480-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-480p
+  strike: '480'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-490-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-490c
+  strike: '490'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-490-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-490p
+  strike: '490'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
 ---
 apiVersion: matching.io/v1
 kind: OptionSeries
@@ -73,24 +657,2253 @@ spec:
   underlying: qqq
   expiry: qqq-261225
   symbol: qqq-options
-  strike: "500"
+  strike: '500'
   right: call
-  multiplier: "100"
-  priceTick: "0.01"
-  qtyStep: "1"
-  minOrder: "1"
-  maxOrder: "1000"
-  maxPosition: "10000"
-  maxExercise: "1000"
-  makerFee: "0"
-  takerFee: "0"
-  exerciseFee: "0"
-  settlementFee: "0"
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
   priceBandBps: 500
   maxLeverage: 5
   insurancePool: 1
   exerciseStyle: european
   settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-500-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options-500p
+  strike: '500'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-510-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-510c
+  strike: '510'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-510-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-510p
+  strike: '510'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-520-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-520c
+  strike: '520'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-520-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-520p
+  strike: '520'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-530-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-530c
+  strike: '530'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-530-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-530p
+  strike: '530'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-540-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-540c
+  strike: '540'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-540-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-540p
+  strike: '540'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-550-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options-550c
+  strike: '550'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-550-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-options-550p
+  strike: '550'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-560-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-560c
+  strike: '560'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-560-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-560p
+  strike: '560'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-570-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-570c
+  strike: '570'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-570-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-570p
+  strike: '570'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-580-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-580c
+  strike: '580'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-580-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-580p
+  strike: '580'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-590-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-590c
+  strike: '590'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-590-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-590p
+  strike: '590'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-600-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-600c
+  strike: '600'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-600-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-600p
+  strike: '600'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-610-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-610c
+  strike: '610'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-610-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-610p
+  strike: '610'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-620-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-620c
+  strike: '620'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-620-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-620p
+  strike: '620'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-630-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-630c
+  strike: '630'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-630-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-630p
+  strike: '630'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-640-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-640c
+  strike: '640'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-640-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-640p
+  strike: '640'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-650-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-650c
+  strike: '650'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-650-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-650p
+  strike: '650'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-660-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-660c
+  strike: '660'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-660-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-660p
+  strike: '660'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-670-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-670c
+  strike: '670'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-670-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-670p
+  strike: '670'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-680-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-680c
+  strike: '680'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-680-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-680p
+  strike: '680'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-690-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-690c
+  strike: '690'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-690-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-690p
+  strike: '690'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-700-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-700c
+  strike: '700'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-700-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-700p
+  strike: '700'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-710-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-710c
+  strike: '710'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-710-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-710p
+  strike: '710'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-720-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-720c
+  strike: '720'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-720-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-720p
+  strike: '720'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-730-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-730c
+  strike: '730'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-730-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-730p
+  strike: '730'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-740-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-740c
+  strike: '740'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-740-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-740p
+  strike: '740'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-750-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-750c
+  strike: '750'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-750-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-750p
+  strike: '750'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-760-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-760c
+  strike: '760'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-760-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-760p
+  strike: '760'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-770-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-770c
+  strike: '770'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-770-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-770p
+  strike: '770'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-780-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-780c
+  strike: '780'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-780-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-780p
+  strike: '780'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-790-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-790c
+  strike: '790'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-790-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-790p
+  strike: '790'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-800-c
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-800c
+  strike: '800'
+  right: call
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-800-p
+  namespace: match-eu-1
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-800p
+  strike: '800'
+  right: put
+  multiplier: '100'
+  priceTick: '0.01'
+  qtyStep: '1'
+  minOrder: '1'
+  maxOrder: '1000'
+  maxPosition: '10000'
+  maxExercise: '1000'
+  makerFee: '0'
+  takerFee: '0'
+  exerciseFee: '0'
+  settlementFee: '0'
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 2
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-400c
+  namespace: match-eu-1
+spec:
+  symbolId: 17
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-400p
+  namespace: match-eu-1
+spec:
+  symbolId: 18
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-410c
+  namespace: match-eu-1
+spec:
+  symbolId: 19
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-410p
+  namespace: match-eu-1
+spec:
+  symbolId: 20
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-420c
+  namespace: match-eu-1
+spec:
+  symbolId: 21
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-420p
+  namespace: match-eu-1
+spec:
+  symbolId: 22
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-430c
+  namespace: match-eu-1
+spec:
+  symbolId: 23
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-430p
+  namespace: match-eu-1
+spec:
+  symbolId: 24
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-440c
+  namespace: match-eu-1
+spec:
+  symbolId: 25
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-440p
+  namespace: match-eu-1
+spec:
+  symbolId: 26
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options-450c
+  namespace: match-eu-1
+spec:
+  symbolId: 12
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options-450p
+  namespace: match-eu-1
+spec:
+  symbolId: 14
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-460c
+  namespace: match-eu-1
+spec:
+  symbolId: 27
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-460p
+  namespace: match-eu-1
+spec:
+  symbolId: 28
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-470c
+  namespace: match-eu-1
+spec:
+  symbolId: 29
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-470p
+  namespace: match-eu-1
+spec:
+  symbolId: 30
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-480c
+  namespace: match-eu-1
+spec:
+  symbolId: 31
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-480p
+  namespace: match-eu-1
+spec:
+  symbolId: 32
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-490c
+  namespace: match-eu-1
+spec:
+  symbolId: 33
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-490p
+  namespace: match-eu-1
+spec:
+  symbolId: 34
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
   generation: 1
 ---
 apiVersion: matching.io/v1
@@ -109,8 +2922,1411 @@ spec:
     class: fiat
     decimals: 2
   priceDecimals: 2
-  priceTick: "0.01"
-  baseLot: "1"
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options-500p
+  namespace: match-eu-1
+spec:
+  symbolId: 15
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-510c
+  namespace: match-eu-1
+spec:
+  symbolId: 35
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-510p
+  namespace: match-eu-1
+spec:
+  symbolId: 36
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-520c
+  namespace: match-eu-1
+spec:
+  symbolId: 37
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-520p
+  namespace: match-eu-1
+spec:
+  symbolId: 38
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-530c
+  namespace: match-eu-1
+spec:
+  symbolId: 39
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-530p
+  namespace: match-eu-1
+spec:
+  symbolId: 40
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-540c
+  namespace: match-eu-1
+spec:
+  symbolId: 41
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-540p
+  namespace: match-eu-1
+spec:
+  symbolId: 42
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options-550c
+  namespace: match-eu-1
+spec:
+  symbolId: 13
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-options-550p
+  namespace: match-eu-1
+spec:
+  symbolId: 16
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-560c
+  namespace: match-eu-1
+spec:
+  symbolId: 43
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-560p
+  namespace: match-eu-1
+spec:
+  symbolId: 44
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-570c
+  namespace: match-eu-1
+spec:
+  symbolId: 45
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-570p
+  namespace: match-eu-1
+spec:
+  symbolId: 46
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-580c
+  namespace: match-eu-1
+spec:
+  symbolId: 47
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-580p
+  namespace: match-eu-1
+spec:
+  symbolId: 48
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-590c
+  namespace: match-eu-1
+spec:
+  symbolId: 49
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-590p
+  namespace: match-eu-1
+spec:
+  symbolId: 50
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-600c
+  namespace: match-eu-1
+spec:
+  symbolId: 51
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-600p
+  namespace: match-eu-1
+spec:
+  symbolId: 52
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-610c
+  namespace: match-eu-1
+spec:
+  symbolId: 53
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-610p
+  namespace: match-eu-1
+spec:
+  symbolId: 54
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-620c
+  namespace: match-eu-1
+spec:
+  symbolId: 55
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-620p
+  namespace: match-eu-1
+spec:
+  symbolId: 56
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-630c
+  namespace: match-eu-1
+spec:
+  symbolId: 57
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-630p
+  namespace: match-eu-1
+spec:
+  symbolId: 58
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-640c
+  namespace: match-eu-1
+spec:
+  symbolId: 59
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-640p
+  namespace: match-eu-1
+spec:
+  symbolId: 60
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-650c
+  namespace: match-eu-1
+spec:
+  symbolId: 61
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-650p
+  namespace: match-eu-1
+spec:
+  symbolId: 62
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-660c
+  namespace: match-eu-1
+spec:
+  symbolId: 63
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-660p
+  namespace: match-eu-1
+spec:
+  symbolId: 64
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-670c
+  namespace: match-eu-1
+spec:
+  symbolId: 65
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-670p
+  namespace: match-eu-1
+spec:
+  symbolId: 66
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-680c
+  namespace: match-eu-1
+spec:
+  symbolId: 67
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-680p
+  namespace: match-eu-1
+spec:
+  symbolId: 68
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-690c
+  namespace: match-eu-1
+spec:
+  symbolId: 69
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-690p
+  namespace: match-eu-1
+spec:
+  symbolId: 70
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-700c
+  namespace: match-eu-1
+spec:
+  symbolId: 71
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-700p
+  namespace: match-eu-1
+spec:
+  symbolId: 72
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-710c
+  namespace: match-eu-1
+spec:
+  symbolId: 73
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-710p
+  namespace: match-eu-1
+spec:
+  symbolId: 74
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-720c
+  namespace: match-eu-1
+spec:
+  symbolId: 75
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-720p
+  namespace: match-eu-1
+spec:
+  symbolId: 76
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-730c
+  namespace: match-eu-1
+spec:
+  symbolId: 77
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-730p
+  namespace: match-eu-1
+spec:
+  symbolId: 78
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-740c
+  namespace: match-eu-1
+spec:
+  symbolId: 79
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-740p
+  namespace: match-eu-1
+spec:
+  symbolId: 80
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-750c
+  namespace: match-eu-1
+spec:
+  symbolId: 81
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-750p
+  namespace: match-eu-1
+spec:
+  symbolId: 82
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-760c
+  namespace: match-eu-1
+spec:
+  symbolId: 83
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-760p
+  namespace: match-eu-1
+spec:
+  symbolId: 84
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-770c
+  namespace: match-eu-1
+spec:
+  symbolId: 85
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-770p
+  namespace: match-eu-1
+spec:
+  symbolId: 86
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-780c
+  namespace: match-eu-1
+spec:
+  symbolId: 87
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-780p
+  namespace: match-eu-1
+spec:
+  symbolId: 88
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-790c
+  namespace: match-eu-1
+spec:
+  symbolId: 89
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-790p
+  namespace: match-eu-1
+spec:
+  symbolId: 90
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-800c
+  namespace: match-eu-1
+spec:
+  symbolId: 91
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: options-team
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-800p
+  namespace: match-eu-1
+spec:
+  symbolId: 92
+  base:
+    code: QQQ
+    class: equity
+    decimals: 4
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: '0.01'
+  baseLot: '1'
   feeAssetPolicy: quote
   stp: cancel_resting
   owner: options-team
@@ -124,7 +4340,7 @@ metadata:
 spec:
   cell: eu-1
   environment: lab
-  class: Dedicated
+  class: Packed
   image: matchengine-raft:k8s-nats-arm64-v12
   replicas: 3
   httpWrites: false
@@ -135,18 +4351,19 @@ spec:
   marketDataStreamBase: 2001
   defaultProcessResources:
     requests:
-      cpu: 50m
-      memory: 64Mi
+      cpu: 150m
+      memory: 128Mi
     limits:
-      cpu: 500m
-      memory: 256Mi
+      cpu: '2'
+      memory: 4Gi
   network:
     httpBasePort: 21501
   packing:
-    mode: containers
-    maxProcessesPerPod: 1
+    mode: supervisor
+    maxProcessesPerPod: 100
     logMaxBytes: 67108864
     logMaxFiles: 4
+    resourcesSizedForAggregate: true
   raft:
     readPolicy: local_lease
     walFsync:
@@ -155,16 +4372,316 @@ spec:
       everyMinutes: 30
   quotas:
     perProcess:
-      maxEvents: 262144
-      maxInflightWrites: 1024
+      maxEvents: 32768
+      maxInflightWrites: 128
   storage:
     className: local-path
-    size: 2Gi
+    size: 5Gi
   release:
     wireVersion: 7
     snapshotVersion: 11
     mixedVersionSafe: false
   paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-400c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-400c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 6
+    httpPort: 21507
+  raftIdOffset: 18
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-400p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-400p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 7
+    httpPort: 21508
+  raftIdOffset: 21
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-410c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-410c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 8
+    httpPort: 21509
+  raftIdOffset: 24
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-410p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-410p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 9
+    httpPort: 21510
+  raftIdOffset: 27
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-420c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-420c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 10
+    httpPort: 21511
+  raftIdOffset: 30
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-420p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-420p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 11
+    httpPort: 21512
+  raftIdOffset: 33
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-430c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-430c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 12
+    httpPort: 21513
+  raftIdOffset: 36
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-430p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-430p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 13
+    httpPort: 21514
+  raftIdOffset: 39
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-440c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-440c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 14
+    httpPort: 21515
+  raftIdOffset: 42
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-440p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-440p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 15
+    httpPort: 21516
+  raftIdOffset: 45
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-450c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-450c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 1
+    httpPort: 21502
+  raftIdOffset: 3
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-450p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-450p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 3
+    httpPort: 21504
+  raftIdOffset: 9
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-460c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-460c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 16
+    httpPort: 21517
+  raftIdOffset: 48
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-460p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-460p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 17
+    httpPort: 21518
+  raftIdOffset: 51
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-470c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-470c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 18
+    httpPort: 21519
+  raftIdOffset: 54
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-470p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-470p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 19
+    httpPort: 21520
+  raftIdOffset: 57
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-480c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-480c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 20
+    httpPort: 21521
+  raftIdOffset: 60
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-480p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-480p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 21
+    httpPort: 21522
+  raftIdOffset: 63
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-490c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-490c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 22
+    httpPort: 21523
+  raftIdOffset: 66
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-490p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-490p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 23
+    httpPort: 21524
+  raftIdOffset: 69
+  desiredState: Active
 ---
 apiVersion: matching.io/v1
 kind: SymbolDeployment
@@ -178,7 +4695,1143 @@ spec:
   placement:
     slot: 0
     httpPort: 21501
+  raftIdOffset: 0
   desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-500p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-500p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 4
+    httpPort: 21505
+  raftIdOffset: 12
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-510c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-510c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 24
+    httpPort: 21525
+  raftIdOffset: 72
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-510p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-510p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 25
+    httpPort: 21526
+  raftIdOffset: 75
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-520c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-520c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 26
+    httpPort: 21527
+  raftIdOffset: 78
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-520p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-520p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 27
+    httpPort: 21528
+  raftIdOffset: 81
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-530c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-530c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 28
+    httpPort: 21529
+  raftIdOffset: 84
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-530p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-530p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 29
+    httpPort: 21530
+  raftIdOffset: 87
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-540c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-540c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 30
+    httpPort: 21531
+  raftIdOffset: 90
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-540p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-540p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 31
+    httpPort: 21532
+  raftIdOffset: 93
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-550c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-550c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 2
+    httpPort: 21503
+  raftIdOffset: 6
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-options-550p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-550p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 5
+    httpPort: 21506
+  raftIdOffset: 15
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-560c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-560c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 32
+    httpPort: 21533
+  raftIdOffset: 96
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-560p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-560p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 33
+    httpPort: 21534
+  raftIdOffset: 99
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-570c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-570c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 34
+    httpPort: 21535
+  raftIdOffset: 102
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-570p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-570p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 35
+    httpPort: 21536
+  raftIdOffset: 105
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-580c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-580c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 36
+    httpPort: 21537
+  raftIdOffset: 108
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-580p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-580p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 37
+    httpPort: 21538
+  raftIdOffset: 111
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-590c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-590c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 38
+    httpPort: 21539
+  raftIdOffset: 114
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-590p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-590p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 39
+    httpPort: 21540
+  raftIdOffset: 117
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-600c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-600c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 40
+    httpPort: 21541
+  raftIdOffset: 120
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-600p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-600p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 41
+    httpPort: 21542
+  raftIdOffset: 123
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-610c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-610c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 42
+    httpPort: 21543
+  raftIdOffset: 126
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-610p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-610p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 43
+    httpPort: 21544
+  raftIdOffset: 129
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-620c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-620c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 44
+    httpPort: 21545
+  raftIdOffset: 132
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-620p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-620p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 45
+    httpPort: 21546
+  raftIdOffset: 135
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-630c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-630c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 46
+    httpPort: 21547
+  raftIdOffset: 138
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-630p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-630p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 47
+    httpPort: 21548
+  raftIdOffset: 141
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-640c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-640c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 48
+    httpPort: 21549
+  raftIdOffset: 144
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-640p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-640p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 49
+    httpPort: 21550
+  raftIdOffset: 147
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-650c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-650c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 50
+    httpPort: 21551
+  raftIdOffset: 150
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-650p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-650p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 51
+    httpPort: 21552
+  raftIdOffset: 153
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-660c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-660c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 52
+    httpPort: 21553
+  raftIdOffset: 156
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-660p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-660p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 53
+    httpPort: 21554
+  raftIdOffset: 159
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-670c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-670c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 54
+    httpPort: 21555
+  raftIdOffset: 162
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-670p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-670p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 55
+    httpPort: 21556
+  raftIdOffset: 165
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-680c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-680c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 56
+    httpPort: 21557
+  raftIdOffset: 168
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-680p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-680p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 57
+    httpPort: 21558
+  raftIdOffset: 171
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-690c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-690c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 58
+    httpPort: 21559
+  raftIdOffset: 174
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-690p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-690p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 59
+    httpPort: 21560
+  raftIdOffset: 177
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-700c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-700c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 60
+    httpPort: 21561
+  raftIdOffset: 180
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-700p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-700p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 61
+    httpPort: 21562
+  raftIdOffset: 183
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-710c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-710c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 62
+    httpPort: 21563
+  raftIdOffset: 186
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-710p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-710p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 63
+    httpPort: 21564
+  raftIdOffset: 189
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-720c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-720c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 64
+    httpPort: 21565
+  raftIdOffset: 192
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-720p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-720p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 65
+    httpPort: 21566
+  raftIdOffset: 195
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-730c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-730c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 66
+    httpPort: 21567
+  raftIdOffset: 198
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-730p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-730p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 67
+    httpPort: 21568
+  raftIdOffset: 201
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-740c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-740c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 68
+    httpPort: 21569
+  raftIdOffset: 204
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-740p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-740p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 69
+    httpPort: 21570
+  raftIdOffset: 207
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-750c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-750c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 70
+    httpPort: 21571
+  raftIdOffset: 210
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-750p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-750p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 71
+    httpPort: 21572
+  raftIdOffset: 213
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-760c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-760c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 72
+    httpPort: 21573
+  raftIdOffset: 216
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-760p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-760p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 73
+    httpPort: 21574
+  raftIdOffset: 219
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-770c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-770c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 74
+    httpPort: 21575
+  raftIdOffset: 222
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-770p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-770p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 75
+    httpPort: 21576
+  raftIdOffset: 225
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-780c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-780c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 76
+    httpPort: 21577
+  raftIdOffset: 228
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-780p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-780p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 77
+    httpPort: 21578
+  raftIdOffset: 231
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-790c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-790c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 78
+    httpPort: 21579
+  raftIdOffset: 234
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-790p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-790p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 79
+    httpPort: 21580
+  raftIdOffset: 237
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-800c-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-800c
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 80
+    httpPort: 21581
+  raftIdOffset: 240
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-800p-g1
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-800p
+  generation: 1
+  shardRef: me-qqq-options
+  placement:
+    slot: 81
+    httpPort: 21582
+  raftIdOffset: 243
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-400c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-400c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-400c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-400p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-400p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-400p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-410c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-410c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-410c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-410p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-410p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-410p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-420c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-420c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-420c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-420p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-420p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-420p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-430c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-430c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-430c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-430p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-430p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-430p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-440c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-440c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-440c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-440p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-440p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-440p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options-450c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-450c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-450c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options-450p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-450p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-450p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-460c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-460c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-460c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-460p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-460p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-460p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-470c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-470c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-470c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-470p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-470p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-470p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-480c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-480c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-480c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-480p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-480p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-480p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-490c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-490c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-490c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-490p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-490p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-490p-g1
+  state: Active
 ---
 apiVersion: matching.io/v1
 kind: SymbolRoute
@@ -189,6 +5842,677 @@ spec:
   symbolRef: qqq-options
   cellRef: eu-1
   activeDeploymentRef: qqq-options-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options-500p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-500p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-500p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-510c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-510c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-510c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-510p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-510p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-510p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-520c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-520c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-520c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-520p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-520p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-520p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-530c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-530c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-530c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-530p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-530p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-530p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-540c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-540c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-540c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-540p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-540p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-540p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options-550c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-550c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-550c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-options-550p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-options-550p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-options-550p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-560c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-560c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-560c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-560p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-560p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-560p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-570c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-570c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-570c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-570p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-570p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-570p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-580c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-580c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-580c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-580p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-580p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-580p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-590c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-590c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-590c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-590p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-590p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-590p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-600c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-600c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-600c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-600p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-600p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-600p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-610c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-610c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-610c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-610p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-610p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-610p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-620c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-620c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-620c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-620p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-620p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-620p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-630c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-630c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-630c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-630p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-630p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-630p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-640c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-640c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-640c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-640p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-640p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-640p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-650c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-650c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-650c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-650p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-650p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-650p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-660c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-660c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-660c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-660p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-660p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-660p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-670c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-670c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-670c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-670p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-670p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-670p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-680c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-680c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-680c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-680p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-680p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-680p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-690c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-690c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-690c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-690p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-690p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-690p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-700c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-700c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-700c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-700p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-700p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-700p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-710c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-710c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-710c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-710p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-710p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-710p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-720c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-720c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-720c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-720p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-720p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-720p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-730c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-730c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-730c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-730p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-730p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-730p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-740c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-740c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-740c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-740p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-740p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-740p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-750c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-750c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-750c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-750p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-750p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-750p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-760c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-760c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-760c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-760p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-760p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-760p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-770c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-770c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-770c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-770p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-770p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-770p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-780c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-780c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-780c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-780p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-780p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-780p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-790c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-790c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-790c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-790p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-790p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-790p-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-800c
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-800c
+  cellRef: eu-1
+  activeDeploymentRef: qqq-800c-g1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-800p
+  namespace: match-eu-1
+spec:
+  symbolRef: qqq-800p
+  cellRef: eu-1
+  activeDeploymentRef: qqq-800p-g1
   state: Active
 ---
 apiVersion: matching.io/v1
@@ -219,7 +6543,7 @@ metadata:
   namespace: match-eu-1
 spec:
   cell: eu-1
-  image: matchengine-options-ledger:arm64-v3
+  image: matchengine-options-ledger:arm64-v6
   replicas: 3
   storage:
     className: local-path
@@ -227,14 +6551,14 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 64Mi
     limits:
-      cpu: "1"
-      memory: 1Gi
+      cpu: '1'
+      memory: 256Mi
   apiPort: 7400
   instancePrefix: options
   spotLedger: ledger-ha
-  escrowUser: "18446744073709551615"
+  escrowUser: '18446744073709551615'
   asset: USD
   walSync: true
   snapshotLogs: 100000
@@ -242,10 +6566,334 @@ spec:
   maxSnapshotBytes: 268435456
   riskPolicy: qqq-policy
   contracts:
-    - contract: 1
-      target: 31
-      series: qqq-261225-500-c
-      engineId: 1
+  - contract: 1
+    target: 31
+    series: qqq-261225-500-c
+    engineId: 1
+  - contract: 2
+    target: 32
+    series: qqq-261225-450-c
+    engineId: 2
+  - contract: 3
+    target: 33
+    series: qqq-261225-550-c
+    engineId: 3
+  - contract: 4
+    target: 34
+    series: qqq-261225-450-p
+    engineId: 4
+  - contract: 5
+    target: 35
+    series: qqq-261225-500-p
+    engineId: 5
+  - contract: 6
+    target: 36
+    series: qqq-261225-550-p
+    engineId: 6
+  - contract: 7
+    target: 37
+    series: qqq-261225-400-c
+    engineId: 7
+  - contract: 8
+    target: 38
+    series: qqq-261225-400-p
+    engineId: 8
+  - contract: 9
+    target: 39
+    series: qqq-261225-410-c
+    engineId: 9
+  - contract: 10
+    target: 40
+    series: qqq-261225-410-p
+    engineId: 10
+  - contract: 11
+    target: 41
+    series: qqq-261225-420-c
+    engineId: 11
+  - contract: 12
+    target: 42
+    series: qqq-261225-420-p
+    engineId: 12
+  - contract: 13
+    target: 43
+    series: qqq-261225-430-c
+    engineId: 13
+  - contract: 14
+    target: 44
+    series: qqq-261225-430-p
+    engineId: 14
+  - contract: 15
+    target: 45
+    series: qqq-261225-440-c
+    engineId: 15
+  - contract: 16
+    target: 46
+    series: qqq-261225-440-p
+    engineId: 16
+  - contract: 17
+    target: 47
+    series: qqq-261225-460-c
+    engineId: 17
+  - contract: 18
+    target: 48
+    series: qqq-261225-460-p
+    engineId: 18
+  - contract: 19
+    target: 49
+    series: qqq-261225-470-c
+    engineId: 19
+  - contract: 20
+    target: 50
+    series: qqq-261225-470-p
+    engineId: 20
+  - contract: 21
+    target: 51
+    series: qqq-261225-480-c
+    engineId: 21
+  - contract: 22
+    target: 52
+    series: qqq-261225-480-p
+    engineId: 22
+  - contract: 23
+    target: 53
+    series: qqq-261225-490-c
+    engineId: 23
+  - contract: 24
+    target: 54
+    series: qqq-261225-490-p
+    engineId: 24
+  - contract: 25
+    target: 55
+    series: qqq-261225-510-c
+    engineId: 25
+  - contract: 26
+    target: 56
+    series: qqq-261225-510-p
+    engineId: 26
+  - contract: 27
+    target: 57
+    series: qqq-261225-520-c
+    engineId: 27
+  - contract: 28
+    target: 58
+    series: qqq-261225-520-p
+    engineId: 28
+  - contract: 29
+    target: 59
+    series: qqq-261225-530-c
+    engineId: 29
+  - contract: 30
+    target: 60
+    series: qqq-261225-530-p
+    engineId: 30
+  - contract: 31
+    target: 61
+    series: qqq-261225-540-c
+    engineId: 31
+  - contract: 32
+    target: 62
+    series: qqq-261225-540-p
+    engineId: 32
+  - contract: 33
+    target: 63
+    series: qqq-261225-560-c
+    engineId: 33
+  - contract: 34
+    target: 64
+    series: qqq-261225-560-p
+    engineId: 34
+  - contract: 35
+    target: 65
+    series: qqq-261225-570-c
+    engineId: 35
+  - contract: 36
+    target: 66
+    series: qqq-261225-570-p
+    engineId: 36
+  - contract: 37
+    target: 67
+    series: qqq-261225-580-c
+    engineId: 37
+  - contract: 38
+    target: 68
+    series: qqq-261225-580-p
+    engineId: 38
+  - contract: 39
+    target: 69
+    series: qqq-261225-590-c
+    engineId: 39
+  - contract: 40
+    target: 70
+    series: qqq-261225-590-p
+    engineId: 40
+  - contract: 41
+    target: 71
+    series: qqq-261225-600-c
+    engineId: 41
+  - contract: 42
+    target: 72
+    series: qqq-261225-600-p
+    engineId: 42
+  - contract: 43
+    target: 73
+    series: qqq-261225-610-c
+    engineId: 43
+  - contract: 44
+    target: 74
+    series: qqq-261225-610-p
+    engineId: 44
+  - contract: 45
+    target: 75
+    series: qqq-261225-620-c
+    engineId: 45
+  - contract: 46
+    target: 76
+    series: qqq-261225-620-p
+    engineId: 46
+  - contract: 47
+    target: 77
+    series: qqq-261225-630-c
+    engineId: 47
+  - contract: 48
+    target: 78
+    series: qqq-261225-630-p
+    engineId: 48
+  - contract: 49
+    target: 79
+    series: qqq-261225-640-c
+    engineId: 49
+  - contract: 50
+    target: 80
+    series: qqq-261225-640-p
+    engineId: 50
+  - contract: 51
+    target: 81
+    series: qqq-261225-650-c
+    engineId: 51
+  - contract: 52
+    target: 82
+    series: qqq-261225-650-p
+    engineId: 52
+  - contract: 53
+    target: 83
+    series: qqq-261225-660-c
+    engineId: 53
+  - contract: 54
+    target: 84
+    series: qqq-261225-660-p
+    engineId: 54
+  - contract: 55
+    target: 85
+    series: qqq-261225-670-c
+    engineId: 55
+  - contract: 56
+    target: 86
+    series: qqq-261225-670-p
+    engineId: 56
+  - contract: 57
+    target: 87
+    series: qqq-261225-680-c
+    engineId: 57
+  - contract: 58
+    target: 88
+    series: qqq-261225-680-p
+    engineId: 58
+  - contract: 59
+    target: 89
+    series: qqq-261225-690-c
+    engineId: 59
+  - contract: 60
+    target: 90
+    series: qqq-261225-690-p
+    engineId: 60
+  - contract: 61
+    target: 91
+    series: qqq-261225-700-c
+    engineId: 61
+  - contract: 62
+    target: 92
+    series: qqq-261225-700-p
+    engineId: 62
+  - contract: 63
+    target: 93
+    series: qqq-261225-710-c
+    engineId: 63
+  - contract: 64
+    target: 94
+    series: qqq-261225-710-p
+    engineId: 64
+  - contract: 65
+    target: 95
+    series: qqq-261225-720-c
+    engineId: 65
+  - contract: 66
+    target: 96
+    series: qqq-261225-720-p
+    engineId: 66
+  - contract: 67
+    target: 97
+    series: qqq-261225-730-c
+    engineId: 67
+  - contract: 68
+    target: 98
+    series: qqq-261225-730-p
+    engineId: 68
+  - contract: 69
+    target: 99
+    series: qqq-261225-740-c
+    engineId: 69
+  - contract: 70
+    target: 100
+    series: qqq-261225-740-p
+    engineId: 70
+  - contract: 71
+    target: 101
+    series: qqq-261225-750-c
+    engineId: 71
+  - contract: 72
+    target: 102
+    series: qqq-261225-750-p
+    engineId: 72
+  - contract: 73
+    target: 103
+    series: qqq-261225-760-c
+    engineId: 73
+  - contract: 74
+    target: 104
+    series: qqq-261225-760-p
+    engineId: 74
+  - contract: 75
+    target: 105
+    series: qqq-261225-770-c
+    engineId: 75
+  - contract: 76
+    target: 106
+    series: qqq-261225-770-p
+    engineId: 76
+  - contract: 77
+    target: 107
+    series: qqq-261225-780-c
+    engineId: 77
+  - contract: 78
+    target: 108
+    series: qqq-261225-780-p
+    engineId: 78
+  - contract: 79
+    target: 109
+    series: qqq-261225-790-c
+    engineId: 79
+  - contract: 80
+    target: 110
+    series: qqq-261225-790-p
+    engineId: 80
+  - contract: 81
+    target: 111
+    series: qqq-261225-800-c
+    engineId: 81
+  - contract: 82
+    target: 112
+    series: qqq-261225-800-p
+    engineId: 82
   workers:
     dispatcher: true
     ingestor: true
@@ -257,6 +6905,14 @@ spec:
     riskIntervalMs: 1000
     riskMaxDecisions: 32
     expiryMaxPositions: 1000
+    mode: supervisor
+    supervisorResources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: '1'
+        memory: 3Gi
   paused: false
 ---
 # The BFF reads public option klines from the dedicated discovery market-data
@@ -276,12 +6932,13 @@ spec:
     matchLabels:
       app.kubernetes.io/name: match-marketdata
       matching.io/market-data: qqq-options-marketdata
-  policyTypes: ["Ingress"]
+  policyTypes:
+  - Ingress
   ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: match-order-system
-      ports:
-        - protocol: TCP
-          port: 24820
+  - from:
+    - podSelector:
+        matchLabels:
+          app.kubernetes.io/name: match-order-system
+    ports:
+    - protocol: TCP
+      port: 24820

@@ -6,6 +6,11 @@ proposed by this document.
 > **Update 2026-12-09:** the component architecture and V1 design are in
 > [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md). This survey remains the market and
 > feature-inventory input; the design document owns the target topology and phased gates.
+>
+> **Engine grouping update 2026-12-09:** the design reuses the existing spot supervisor mode to
+> pack one single-symbol engine per contract into 3-pod family shards. Multi-book is a deferred
+> alternative; the comparison and trigger are in
+> [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
 
 **Scope:** a centralized, exchange-operated **options market** built on the existing
 matching-engine, spot-ledger, perpetual-ledger, market-data, BFF, terminal and Kubernetes control
@@ -60,17 +65,20 @@ The existing platform already has most of the infrastructure needed to build thi
 
 **Recommended first product shape:** European, cash-settled, single-leg options on one liquid
 ETF/fiat underlying, using **QQQ/USD** as the reference example, quoted and settled in the quote
-asset (USD), with a contract-family supervisor that manages one existing engine per contract, a
-separate options ledger, auto-exercise of in-the-money contracts, stress-based short-option margin
-with a policy leverage cap, and single-leg CLOB trading. Crypto underlyings and USDT use the same
-model with different asset fields.
+asset (USD), with a contract-family supervisor that **reuses the existing supervisor mode** to pack
+one existing engine per contract into 3-pod family shards, a separate options ledger, auto-exercise
+of in-the-money contracts, stress-based short-option margin with a policy leverage cap, and
+single-leg CLOB trading. Crypto underlyings and USDT use the same model with different asset fields.
+A multi-book engine group is a deferred alternative
+([grouping note](./OPTIONS_ENGINE_GROUPING.md)).
 Do **not** start with American exercise, physical delivery, complex order books, portfolio margin
 across spot/perp/options, or on-chain consensus.
 
 The main new build items are:
 
 1. an option contract/reference-data model;
-2. a contract-family supervisor/control layer that starts and stops one existing engine per contract;
+2. a contract-family supervisor/control layer that reuses the existing supervisor mode to start,
+   stop and pack one existing engine per contract into 3-pod family shards;
 3. a separate options ledger with positions, collateral, exercise and expiry settlement;
 4. an off-ledger pricing/volatility service that produces marks, IVs and Greeks;
 5. an expiry/settlement worker and deterministic settlement record;
@@ -302,9 +310,10 @@ day one; it means the product is incomplete without it.
    unrelated release and rollback schedules and mix product schemas.
 
 4. **One contract, one existing engine; a family is a management grouping.** Contract identity is
-   immutable and explicit. V1 runs one unchanged engine/Raft group per contract and a supervisor
-   brings the family up, initializes it and shuts it down. Do not change the matching state machine
-   for V1; packing multiple contracts into one engine is a later measured option.
+   immutable and explicit. V1 runs one unchanged engine/Raft group per contract and reuses the
+   existing supervisor mode to pack a family into 3-pod shards. Do not change the matching state
+   machine for V1; packing multiple contracts into one multi-book engine is a later measured
+   option.
 
 5. **The contract lifecycle is a deterministic replicated state machine.** Listing, cutoff, halt,
    settlement-price record, auto-exercise, cash settlement and delisting are commands/decisions
@@ -382,16 +391,18 @@ later.
 
 | Option | Pros | Cons | Verdict |
 |---|---|---|---|
-| **One engine per contract + family supervisor** | Zero matching-state change; contract isolation; independent restart/upgrade/expiry retirement; the supervisor can group/label processes | Many processes per chain; ID/port/data-dir allocation; control-plane churn | **Recommended V1** |
-| One family engine (many books per Raft group) | Fewer processes/groups | Requires contract-aware engine state, sequences and snapshot/wire changes; larger failure domain | Later measured option |
+| **One engine per contract + supervisor packing** | Zero matching-state change; contract isolation; independent restart/upgrade/expiry retirement; reuses the existing spot supervisor and `processes.json` add/remove | Many processes per chain; 20-contract shard cap; ID/port/data-dir allocation; control-plane churn | **Recommended now (2026-12-09)** |
+| One family engine (many books per Raft group) | Fewer processes/groups; 3 pods for hundreds of contracts | Requires contract-aware engine state, per-book sequences, snapshot/wire changes; larger failure domain | Deferred until the live chain outgrows packing |
 | One family per underlying | Fewest groups; cross-expiry state in one place | Large state; one hot expiry can dominate; expiry reset in one group | Later scale option |
 
 The V1 family is a **management grouping**, not one state machine. Each contract keeps the existing
 one-symbol engine semantics; the options ledger maps `contract_id` to the engine target/`symbol_id`.
 The supervisor allocates IDs/ports/data directories, initializes the Raft group, applies
 `ConfigureSymbol`, registers the contract with the market-data service, waits for readiness and
-drains/stops it. A contract-aware multi-book engine is a later option only if process count and
-control-plane cost justify the matching-state change.
+drains/stops it. It reuses the spot supervisor mode, so an add/remove starts or stops one child per
+pod without a pod-template change. A contract-aware multi-book engine is a later option only if the
+live contract count or shard/stream count outgrows packing
+([grouping note](./OPTIONS_ENGINE_GROUPING.md)).
 
 ### 5.3 Pricing and mark service
 
@@ -437,11 +448,11 @@ terminal / API client
         ▼
 shared order BFF ──► options ledger (PlaceOptionIntent / Cancel / Amend + outbox)
         │                         │
-        │                         ├── options-dispatcher (sole engine writer) ──► engine group
+        │                         ├── options-dispatcher (sole engine writer) ──► family supervisor shard
         │                         │        (one unchanged engine / Raft group per contract)
         │                         └── options-ingestor ◄── ordered fills / lifecycle
         │
-        ├── contract-family supervisor ──► engine group (start / init / stop)
+        ├── contract-family supervisor ──► family supervisor shard (start / init / stop)
         │                              └──► market-data registration (ready ack)
         │
         └── options-pricer / vol surface ──► NATS mark/IV/Greeks ──► market data ──► terminal
@@ -483,7 +494,7 @@ backup/restore, HA, observability and bounded reads are reused.
 
 | Existing component | Why not direct | Adaptation |
 |---|---|---|
-| One-symbol engine process | A chain has many contracts | Keep one unchanged engine per contract; the family supervisor manages process lifecycle. Packing contracts into one engine is a later measured option. |
+| One-symbol engine process | A chain has many contracts | Keep one unchanged single-symbol engine process per contract. Reuse the existing supervisor mode to pack those processes into 3-pod family shards (one process per contract per pod; #54); multi-book is a deferred alternative if the live chain outgrows packing. |
 | Perp position/PnL engine | Options payoff and Greeks are nonlinear; perp funding is irrelevant | New options position/cost basis/PnL and risk model; reuse storage/outbox/decision patterns |
 | Perp mark/liquidation | A linear mark is insufficient for short options | Vol surface + scenario/Greeks risk; option-specific liquidation/RFQ |
 | Perp/mark market-data schema | No expiry/strike/right/IV/Greeks | Add a versioned option stream/chain schema |
@@ -508,7 +519,11 @@ backup/restore, HA, observability and bounded reads are reused.
 
 - **Perp funding.** Options have no funding; do not add a funding index to option contracts.
 - **Linear perp PnL/liquidation math.** A mark move does not map linearly to option risk.
-- **A multi-book engine for V1.** Keep one unchanged engine per contract and let the family supervisor manage lifecycle; measure a packed engine later.
+- **A multi-book engine for V1.** Keep one unchanged single-symbol engine process per contract;
+  reuse the existing supervisor mode to pack those processes into 3-pod family shards (#54), and
+  keep the matching state machine one symbol per group. A multi-book engine is deferred until the
+  live contract count or shard/stream count outgrows packing
+  ([grouping note](./OPTIONS_ENGINE_GROUPING.md)).
 - **Full-book/full-chain reads.** Reuse #43b and paginate.
 - **`f64` in replicated state.** Use exact money; keep analytics off-ledger.
 - **A spot/perp ledger schema extension for options.** Use a separate options ledger, then
@@ -663,7 +678,7 @@ Start conservative and deterministic; the full model, formulas and worked exampl
 |---|---|---|---|
 | O1 | Ledger authority | Extend spot / extend perp / separate options ledger | Separate `options_ledger`; bridge collateral; later portfolio aggregator |
 | O2 | V1 exercise/settlement | European cash / American cash / physical | European cash-settled |
-| O3 | Engine grouping | Contract / underlying+expiry family / underlying | One existing engine per contract + family supervisor; multi-book engine later only if measured |
+| O3 | Engine grouping | Contract / underlying+expiry family / underlying | Reuse the existing supervisor mode: one existing engine per contract packed into 3-pod family shards; multi-book deferred until the live chain outgrows packing |
 | O4 | V1 underlying universe | One ETF/fiat / crypto / several / equities | One liquid ETF/fiat underlying first (**QQQ/USD reference example**); crypto uses the same model |
 | O5 | Premium/collateral assets | Quote asset (USD/USDT) / multi | Quote asset explicit: **USD for QQQ/USD**, USDT for crypto; no hardcoded stablecoin |
 | O6 | Pricing model | Black-Scholes/Black-76 / stochastic/local vol / vendor | European Black-Scholes/Black-76 with a configurable surface |
@@ -690,9 +705,10 @@ equity/index/futures options are in scope later.
 
 ### Phase 1 — contract-family supervisor
 
-- One existing engine per contract; supervisor allocates IDs/ports/data dirs, initializes Raft,
-  applies the symbol envelope, registers with market data, waits for readiness and drains/stops
-  the group.
+- Reuse the existing supervisor mode: one existing engine per contract inside a 3-pod family
+  shard, one child per contract per pod; the supervisor allocates IDs/ports/data dirs, initializes
+  Raft, applies the symbol envelope, registers with market data, waits for readiness and
+  drains/stops the child.
 - Reuse order types; option validation/price bands stay in the BFF/options ledger.
 - Acceptance: start/stop/restart a family with unique IDs/ports; init + `ConfigureSymbol`;
   registration + ready ack; graceful SIGTERM; matching smoke tests pass with no engine code change.

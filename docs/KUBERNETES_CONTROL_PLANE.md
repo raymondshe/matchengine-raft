@@ -978,6 +978,16 @@ For dynamic add/remove and denser packing, the reference supervisor
   processes if you need coarse isolation.
 - The StatefulSet pod template is stable across add/remove. Only the ConfigMap cache changes;
   `SymbolDeployment` remains the source of truth and the operator writes the cache.
+- **Options supervisor family shard (landed, 2026-12-09):** reuses the existing spot supervisor
+  mode. One 3-pod shard per underlying/capacity bucket hosts one single-symbol engine process per
+  option contract per pod; every contract's Raft group has one voter on each pod. Slots/ports and
+  `raftIdOffset` ranges are unique per contract; large chains split into multiple family shards
+  above `maxProcessesPerPod` (the lab validator ceiling is 128). The BFF/options-dispatcher/
+  options-ingestor consume per-contract member sets, because different contracts in the same pod can
+  have different leaders. The live QQQ cell runs the 82-contract `qqq-261225` chain in one shard;
+  risk/expiry workers run under one `options-worker-supervisor` pod per component. This is process
+  packing, not a multi-book engine; a multi-book group is deferred
+  ([`options/OPTIONS_ENGINE_GROUPING.md`](./options/OPTIONS_ENGINE_GROUPING.md)).
 - The supervisor has tests for config parsing and PID stability across add/remove; production
   hardening should add crash, readiness-aggregation and log-rotation tests.
 
@@ -998,10 +1008,13 @@ management cluster. The reference implementation currently installs fifteen kind
 
 `OptionLedgerService` is the options-cell contract. It resolves each
 `OptionSeries` through its `OptionExpiry`/`OptionUnderlying` and a dedicated
-single-symbol engine shard, writes `contracts.json`/`risk-policy.json` into a
-bootstrap ConfigMap, and renders the options-ledger StatefulSet/Services/PDB/
-NetworkPolicy, optional dispatcher/ingestor/bridge workers and one expiry/risk
-worker per contract. Each contract also gets a `MarketDataRegistration`; the
+single-symbol engine shard today; #54 reuses the existing supervisor mode in a
+3-pod family shard (multi-book deferred) through an optional
+`spec.engine` block (`mode`, `shard`, `voters`, `maxContractsPerPod`, image/release and placement).
+It writes `contracts.json`/
+`risk-policy.json` into a bootstrap ConfigMap, and renders the options-ledger
+StatefulSet/Services/PDB/NetworkPolicy, optional dispatcher/ingestor/bridge
+workers and one expiry/risk worker per contract. Each contract also gets a `MarketDataRegistration`; the
 operator waits for the cell's discovery-enabled market-data service `/ready`
 before reporting the cell `Ready`. Discovery-only services keep one replica,
 and a dynamic symbol can pin its NATS publisher prefix on the `SymbolShard`.
@@ -1012,8 +1025,10 @@ it in `OptionLedgerService.status.listings`. The manager exposes
 rollback/manifests and `GET /api/v1/images?optionLedgerService={name}`; the
 **options** GUI view lists contracts, workers and phase. The QQQ/USD reference
 is [`deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml).
-Options are exposed to the terminal through the order BFF target and the
-`/options/v1` chain/ticket reads; the terminal's Options page implements the
+Risk and expiry workers use `options-worker-supervisor`: one pod per component loads a
+ConfigMap with one child per contract, so adding a strike does not add a worker pod. The live
+QQQ chain runs two worker pods instead of 164. Options are exposed to the terminal through the
+order BFF target and the `/options/v1` chain/ticket reads; the terminal's Options page implements the
 underlying/expiry chain, windowed 500-strike body, contract/underlying chart,
 WebSocket book/tape with BFF fallback, margin ticket, add-margin/collateral
 panel, payoff, positions/history panels and a phone bottom sheet.

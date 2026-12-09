@@ -207,8 +207,15 @@ omitted; options fill the derivation/expiry blocks.
   },
   "engine": {
     "engine_id": "me-qqq-options-0",
+    "shard": "me-qqq-options",
+    "packing": "supervisor",
     "http_addr": "me-qqq-options-leader.match-eu-1.svc.cluster.local:21501",
     "grpc_addr": "me-qqq-options-leader.match-eu-1.svc.cluster.local:22501",
+    "members": [
+      { "pod": "me-qqq-options-0", "http_addr": "me-qqq-options-0.me-qqq-options-headless.match-eu-1.svc.cluster.local:21501", "raft_addr": "me-qqq-options-0.me-qqq-options-headless.match-eu-1.svc.cluster.local:22501" },
+      { "pod": "me-qqq-options-1", "http_addr": "me-qqq-options-1.me-qqq-options-headless.match-eu-1.svc.cluster.local:21501", "raft_addr": "me-qqq-options-1.me-qqq-options-headless.match-eu-1.svc.cluster.local:22501" },
+      { "pod": "me-qqq-options-2", "http_addr": "me-qqq-options-2.me-qqq-options-headless.match-eu-1.svc.cluster.local:21501", "raft_addr": "me-qqq-options-2.me-qqq-options-headless.match-eu-1.svc.cluster.local:22501" }
+    ],
     "symbol_id": 11,
     "release": "k8s-nats-arm64-v12",
     "ready": true,
@@ -279,7 +286,7 @@ omitted; options fill the derivation/expiry blocks.
 | `generation` | Increments when the engine data directory or sequence space is reset |
 | `contract_hash` | Hash of canonicalized `terms`; consumers reject a mismatch with the ledger contract |
 | `terms` | Immutable for the life of the contract; validated against the ledger spec and the engine `ConfigureSymbol` |
-| `engine` | Placement/leader/release view; not an order-book source |
+| `engine` | Placement/leader/release view; not an order-book source. `packing` is `dedicated` or `supervisor`; `members` is the per-contract three-voter member set (pod + child HTTP/Raft ports) so the BFF/dispatcher/ingestor can follow the contract leader without a per-contract leader Service. |
 | `feed` | Feed registration identity and readiness; the full registration document remains in `MarketDataRegistration` |
 | `ledger` | Product ledger cell, target/instrument/contract id and last applied sequence |
 | `risk` | Only for products with a replicated risk checkpoint; stale means no new risk |
@@ -375,7 +382,7 @@ bootstrap remain the inputs. The billboard is the normalized projection.
 | Billboard field | Source |
 |---|---|
 | `terms` | `TradingSymbol` + `OptionSeries`/`OptionExpiry` + options-ledger contract spec / perp instrument |
-| `engine` | `SymbolDeployment`/`SymbolRoute` leader and readiness; engine `/health`/`/pretrade/status` |
+| `engine` | `SymbolDeployment`/`SymbolRoute` leader and readiness; family-shard membership/member ports; engine `/health`/`/pretrade/status` |
 | `feed` | `MarketDataRegistration` + market-data `/discovery/status`/`/ready` |
 | `ledger` | `LedgerService`/`PerpLedgerService`/`OptionLedgerService` + ledger `GetStateDigest`/applied seq |
 | `risk` | options/perp risk checkpoint/mark reads |
@@ -388,13 +395,42 @@ bootstrap remain the inputs. The billboard is the normalized projection.
 | Component | What it watches | Gate |
 |---|---|---|
 | Market data | `LiveContract` feed block / `MarketDataRegistration` | feed `ready` + registration revision |
-| Order BFF | `LiveContract` target/ledger block | target enabled, contract hash, risk epoch |
-| Options dispatcher/ingestor | `LiveContract` + ledger status | contract applied, target not close-only |
+| Order BFF | `LiveContract` target/ledger + `engine.members` | target enabled, contract hash, risk epoch, leader-known |
+| Options dispatcher/ingestor | `LiveContract` + ledger status + `engine.members` | contract applied, target not close-only, member quorum |
 | Expiry/risk workers | `LiveContract` phase/group/settlement | phase and settlement epoch |
 | Terminal | group/chain revision + phases | chain/contract revision |
 | Engine bootstrap | `LiveContract` spec | `ConfigureSymbol`/contract spec before trading |
 
-### 7.4 Write ownership
+### 7.4 Family supervisor shard
+
+A chain/expiry may use one **supervisor family shard** (the existing spot supervisor mode) instead of one shard per contract:
+
+- one `SymbolShard` with `packing.mode: supervisor` and **3 pods** (voters);
+- every pod runs one single-symbol engine process per contract; each contract's Raft group has one
+  voter on each pod, so a contract still has 3 voters;
+- each contract has its own `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, slot/http port,
+  `raftIdOffset` range, data directory, feed registration and `LiveContract` record;
+- `processes.json` adds/removes a contract child without changing the pod template; other
+  contracts keep running; this reuses `match_supervisor`, so the matching engine is unchanged;
+- `LiveContract.engine.members[]` is the three-member set. The BFF, options-dispatcher and
+  options-ingestor follow the per-contract leader address rather than a per-contract leader
+  Service; a `LiveContract`-driven target catalog hot-adds the target and member set so a new
+  strike does not restart those processes;
+- `maxProcessesPerPod` (current cap 20; raising it needs a measured headroom test) bounds the shard; a chain with
+  `C = 2 × strikes × expiries` contracts is split across `ceil(C / maxProcessesPerPod)` family shards by
+  expiry/strike bucket;
+- one pod loss removes one voter from every hosted contract but leaves quorum 2/3 (3 voters) or 3/4 (4 voters); a child crash
+  restarts only that child;
+- upgrades roll one pod at a time and wait for every hosted contract group to recover quorum.
+
+This is process packing, not a multi-book engine. The engine stays one symbol per process/Raft
+group. The current options control plane is dedicated-mode only and rejects non-dedicated shards;
+S1–S5 in [`options/OPTIONS_SYSTEM_DESIGN.md`](./options/OPTIONS_SYSTEM_DESIGN.md) §2.2 implement the
+supervisor family mode, member-set routing, group revisions and live drills. A multi-book engine
+group is a deferred alternative for a much denser chain
+([`options/OPTIONS_ENGINE_GROUPING.md`](./options/OPTIONS_ENGINE_GROUPING.md)).
+
+### 7.5 Write ownership
 
 Only the operator (or a dedicated `billboard` projector running under the operator's identity)
 writes `LiveContract`. Product services never write it; they expose facts:
@@ -406,7 +442,7 @@ writes `LiveContract`. Product services never write it; they expose facts:
 
 This preserves one audit trail and avoids two writers racing on phase.
 
-### 7.5 Grouping and chain revision
+### 7.6 Grouping and chain revision
 
 `OptionExpiry` already groups a family's series. Add a group projection:
 
@@ -423,7 +459,7 @@ changes. A new strike/expiry increments `chain_revision`; a phase change (`close
 is also a group revision so all consumers see it in one place. Do not put hundreds of full contract
 documents in one group object; store IDs or a strike window.
 
-### 7.6 Settlement and expiry
+### 7.7 Settlement and expiry
 
 The expiry worker remains the decision maker. The billboard records:
 
@@ -436,7 +472,7 @@ The expiry worker remains the decision maker. The billboard records:
 The operator must never invent a settlement price. If the source quorum is missing, the billboard
 stays `expired`/`settling` with a failure reason and an alert; the ledger has no settlement.
 
-### 7.7 Consistency gates
+### 7.8 Consistency gates
 
 - **Contract hash:** the BFF/dispatcher compare `contract_hash` with the ledger contract before
   enabling a target.

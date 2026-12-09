@@ -12,9 +12,14 @@
 
 两套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
 
-**期权（Options）是当前最高优先级的产品建设方向。** V1 保持每个合约一个不变的 engine 进程/Raft
-group，由 contract-family supervisor 管理，引擎本身不需要期权字段或多合约订单簿；推荐形态和复用映射见
-[期权设计](../docs/options/OPTIONS_SYSTEM_DESIGN.md) 与 [期权调研](../docs/options/OPTIONS_SYSTEM_SURVEY.md)。
+**期权（Options）V1 已实现。** 每个合约一个不变的单 symbol engine 进程/Raft group，由
+contract-family supervisor 管理。实盘 QQQ 链复用现有 supervisor 模式，将 82 个合约打包进一个
+**3-pod 合约族 shard**（每个 pod 每个合约一个引擎进程；每个合约 group 在每个 pod 一个 voter），
+引擎本身不需要期权字段或多合约订单簿；热/单合约仍可用 dedicated shard。更密集的 multi-book
+engine group 是延后的备选方案。设计见
+[期权设计](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2、
+[分组说明](../docs/options/OPTIONS_ENGINE_GROUPING.md) 与
+[期权调研](../docs/options/OPTIONS_SYSTEM_SURVEY.md)。
 
 ## 🏗️ 架构
 

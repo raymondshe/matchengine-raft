@@ -119,11 +119,29 @@ market fills, a reduce-only close and a withdrawal. The namespace hosts are
 
 `OptionLedgerService` is the options-cell contract. The reference family is
 `OptionUnderlying` → `OptionExpiry` → `OptionSeries`; each series names a
-dedicated `TradingSymbol` engine shard and a strike/right/multiplier/tick
-envelope. `OptionLedgerService.spec.contracts` binds one contract id and
-target to a series, and `spec.riskPolicy` names an `OptionsRiskPolicy`. The
-renderer resolves the engine leader Service, rejects duplicate
-contract/target/series values or non-dedicated shards, and emits:
+strike/right/multiplier/tick envelope and an engine target.
+`OptionLedgerService.spec.contracts` binds one contract id and target to a
+series, and `spec.riskPolicy` names an `OptionsRiskPolicy`.
+
+Both placements are implemented. A dedicated cell keeps one
+`TradingSymbol`/`SymbolShard` per series and a per-contract leader Service. A
+packed **supervisor family shard** uses one `SymbolShard` with
+`packing.mode: supervisor` and 3 pods to host every contract of an
+underlying/capacity bucket (all expiries share the pods); each pod runs one
+single-symbol engine process per contract, each contract's Raft group has one
+voter on each pod (3 voters), and `processes.json` adds/removes a child without
+a pod-template change. The family supervisor allocates unique
+slots/ports/`raftIdOffset` ranges and per-contract
+`TradingSymbol`/`SymbolDeployment`/`SymbolRoute`; the BFF, options-dispatcher and
+options-ingestor use a three-member engine set and follow the contract leader.
+The renderer rejects duplicate contract/target/series values and enforces one
+expiry per supervisor shard. Large chains split above `maxProcessesPerPod`
+(production 20 conservative; lab full-chain profile 100, validator ceiling 128).
+The live QQQ cell runs the 82-contract chain in one packed supervisor shard;
+multi-book is deferred. Design:
+[`OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2 and
+[`OPTIONS_ENGINE_GROUPING.md`](../docs/options/OPTIONS_ENGINE_GROUPING.md). The
+renderer emits:
 
 - an options-ledger StatefulSet with API/headless Services (API, Raft and
   status ports), PDB, NetworkPolicy and one PVC per voter;
@@ -131,15 +149,21 @@ contract/target/series values or non-dedicated shards, and emits:
   elected leader applies both idempotently (`--bootstrap-contracts` and
   `--bootstrap-risk-policy`);
 - optional `options-dispatcher`, `options-ingestor` and `options-bridge`
-  Deployments, plus one `options-expiry` and one `options-risk` Deployment per
-  contract (settlement sources from the `OptionExpiry`, risk-close limits from
-  `OptionLedgerService.spec.workers`);
+  Deployments, plus optional risk/expiry workers. `workers.mode: supervisor`
+  renders one ConfigMap and one `options-worker-supervisor` Deployment per
+  component; the supervisor runs one child per contract, starts/stops children
+  when the ConfigMap changes, and restarts failures with bounded backoff.
+  `per_contract` remains the fallback (one `options-expiry`/`options-risk`
+  Deployment per contract). Settlement sources come from the `OptionExpiry`;
+  risk-close limits come from `OptionLedgerService.spec.workers`;
 - one `MarketDataRegistration` per contract. The operator derives the feed
   from the cell's `discovery.k8s` market-data service, watches `/ready` on that
   service and only reports the cell `Ready` once every contract is registered
   and every symbol is ready. A discovery-only service stays at one replica,
   and a `SymbolShard` may pin `marketDataNatsUrl`/`marketDataNatsSubjectPrefix`/
-  `marketDataStreamBase` for its dynamically registered symbol.
+  `marketDataStreamBase` for its dynamically registered symbol. In family mode
+  each child process gets its own stream base and registration; the
+  supervisor's `processes.json` carries the per-child market-data config.
 
 The operator also writes the listing calendar: `OptionExpiry` and
 `OptionSeries` move through `Trading → CloseOnly → Expired → Settling →
@@ -151,8 +175,8 @@ The manager exposes `GET/POST /api/v1/option-ledger-services`, detail/edit/
 delete/scale/upgrade/rollback/manifests endpoints and
 `GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
 contracts, workers and phases. [`deploy/options-qqq.yaml`](./deploy/options-qqq.yaml)
-is the QQQ/USD reference cell (dedicated `me-qqq-options` shard, QQQ reference
-data, risk policy and options ledger). `backup --kind option-ledger` selects
+is the QQQ/USD reference cell (82-contract packed `me-qqq-options` supervisor
+shard, QQQ reference data, risk policy and options ledger). `backup --kind option-ledger` selects
 the cell's PVCs and catalog objects. The shared order BFF carries the options
 target (the `order_system/README.md` shape); the terminal's **Options** page
 renders the windowed chain, contract/underlying chart, WebSocket book/tape,
@@ -656,6 +680,16 @@ change, so no pod is recreated. New packed shards created through the GUI defaul
 mode. An empty containers shard is zero-impact only for its *first* symbol; later additions to it
 are treated like any other non-empty containers shard.
 
+**Options supervisor family shards.** The live QQQ cell exercises the same supervisor mode for an
+option chain: one 3-pod packed shard hosts one single-symbol engine process per contract per pod,
+one voter per contract group per pod, and `processes.json` for dynamic strike add/remove. The shard
+has per-contract slot/port/`raftIdOffset` allocation and a member-set target for the
+BFF/dispatcher/ingestor. The 82-contract `qqq-261225` chain runs in one shard; the dynamic target
+catalog (S3) and rotation/rollout drills (S4/S5) remain. Dedicated shards stay available for
+hot/single contracts and multi-book is deferred. Design:
+[`OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2 and
+[`OPTIONS_ENGINE_GROUPING.md`](../docs/options/OPTIONS_ENGINE_GROUPING.md).
+
 ```bash
 # Reserve a supervisor shard (the GUI's + shard form does this by default).
 curl -s -X POST http://console.match-eu-1.example/api/v1/shards \
@@ -953,7 +987,8 @@ blocked and returns the backup step first.
 - DNS-1123 names, one symbol per process, unique slot and HTTP port per shard;
 - `httpPort == httpBasePort + slot` and `raftPort == httpPort + 1000`;
 - at least 3 voters; unset WAL fsync requires 4 voters;
-- dedicated shards use exactly one process per pod; packed shards cap at 20;
+- dedicated shards use exactly one process per pod; packed shards default to 20 (lab full-chain
+  profile 100, validator ceiling 128);
 - `priceTick` precision ≤ `priceDecimals`, `baseLot` precision ≤ base decimals;
 - ETF/equity bases force `feeAssetPolicy: quote`;
 - CPU/memory requests are non-zero and do not exceed limits;

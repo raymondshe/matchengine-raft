@@ -1443,11 +1443,11 @@ fn validate_shard(
             "maxProcessesPerPod must be greater than zero",
         );
     }
-    if max_processes > 20 {
+    if max_processes > 128 {
         report.error(
             "packing",
             object,
-            "more than 20 processes per pod needs measured headroom (see the local test plan)",
+            "more than 128 processes per pod exceeds the lab full-chain profile; split the shard",
         );
     }
     if shard.spec.class == ShardClass::Dedicated && max_processes != 1 {
