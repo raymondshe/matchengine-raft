@@ -282,6 +282,13 @@ durable copy". If the database were the only durable copy and writes were asynch
 would lose an acknowledged asset change. The journal is the financial system of record; the database
 is the query/reporting/audit projection. This distinction is the core of the design.
 
+**Sizing anchor (2026-12-09):** the shared spot/perp #43 design recommends **~0.4 KiB live heap per
+spot account row**, **0.8–1.0 KiB per spot user with one active asset and one hold**, and **~58 B
+per user in the snapshot**. The measured 1M-user fixture was 786 MiB/55.2 MiB. See
+[`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units) for the formulas
+and the perp position/account values. The design is accepted; its implementation is deferred until
+the cell-envelope trigger.
+
 ### 4.5 Cross-implementation findings
 
 The survey in §5 is not just a list; several patterns recur across independent implementations:

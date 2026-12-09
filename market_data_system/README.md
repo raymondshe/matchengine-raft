@@ -373,7 +373,12 @@ Measured on the reference macOS host (loopback, channel source, `bookTicker`):
 64 clients delivered 110,649 frames (1,728.9/client) at 110,571 frames/s at a
 5k/s offer rate; at 20k/s the effective fan-out was 186,217 frames/s with more
 latest-value coalescing. A 16-client, 20k offers/s run delivered 158,052
-frames/s. `bookTicker` is a latest-value stream, so slow clients intentionally
+frames/s. The #18b aggregate tier and 200-level/combined frame-byte evidence is in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#websocket-aggregate-tier-and-frame-byte-budget-18b-2026-12-09);
+`ws_soak` now accepts connection/subscription/queue limits, connect retry/stagger and chunked
+subscriptions for those runs.
+
+`bookTicker` is a latest-value stream, so slow clients intentionally
 coalesce older updates. The full table and caveats are in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#websocket-fan-out-2026-11-10).
 

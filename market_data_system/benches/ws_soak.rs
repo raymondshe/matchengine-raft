@@ -36,7 +36,11 @@ use matchengine_raft::market_data::STREAM_BBO;
 use matchengine_raft::order_book::Fixed;
 use serde_json::Value;
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 use tokio_tungstenite::tungstenite::Result as WsResult;
 
 // `status` requires `--extensions` and is not enabled on the deployed global
@@ -76,6 +80,18 @@ impl Phase {
     }
 }
 
+async fn send_subscriptions(ws: &mut Ws, names: &[String], chunk: usize, base_id: u64) -> bool {
+    for (index, part) in names.chunks(chunk.max(1)).enumerate() {
+        let message = Message::text(
+            json!({"method":"SUBSCRIBE","params":part,"id":base_id + index as u64}).to_string(),
+        );
+        if ws.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 struct Options {
     mode: String,
     phase: Phase,
@@ -90,6 +106,13 @@ struct Options {
     extra_urls: Vec<String>,
     label: String,
     out: String,
+    connect_delay_ms: u64,
+    connect_retries: usize,
+    max_connections: usize,
+    max_subscriptions: usize,
+    max_queue_bytes: usize,
+    max_total_queue_bytes: usize,
+    subscribe_chunk: usize,
 }
 
 fn value_of<I: Iterator<Item = String>>(args: &mut I, arg: &str) -> String {
@@ -113,6 +136,13 @@ fn options() -> Options {
         extra_urls: Vec::new(),
         label: "local".to_string(),
         out: "dist/soak/local.jsonl".to_string(),
+        connect_delay_ms: 0,
+        connect_retries: 3,
+        max_connections: 0,
+        max_subscriptions: 0,
+        max_queue_bytes: 0,
+        max_total_queue_bytes: 0,
+        subscribe_chunk: 256,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -145,6 +175,34 @@ fn options() -> Options {
             }
             "--label" => o.label = value_of(&mut args, &arg),
             "--out" => o.out = value_of(&mut args, &arg),
+            "--connect-delay-ms" => {
+                o.connect_delay_ms = value_of(&mut args, &arg).parse().expect("connect delay")
+            }
+            "--connect-retries" => {
+                o.connect_retries = value_of(&mut args, &arg).parse().expect("connect retries")
+            }
+            "--max-connections" => {
+                o.max_connections = value_of(&mut args, &arg).parse().expect("max connections")
+            }
+            "--max-subscriptions" => {
+                o.max_subscriptions = value_of(&mut args, &arg)
+                    .parse()
+                    .expect("max subscriptions")
+            }
+            "--max-queue-bytes" => {
+                o.max_queue_bytes = value_of(&mut args, &arg).parse().expect("max queue bytes")
+            }
+            "--max-total-queue-bytes" => {
+                o.max_total_queue_bytes = value_of(&mut args, &arg)
+                    .parse()
+                    .expect("max total queue bytes")
+            }
+            "--subscribe-chunk" => {
+                o.subscribe_chunk = value_of(&mut args, &arg)
+                    .parse::<usize>()
+                    .expect("subscribe chunk")
+                    .max(1)
+            }
             "--bench" => {}
             other => panic!("unknown argument {other:?}"),
         }
@@ -218,7 +276,10 @@ fn stream_names(symbols: &[String], streams: usize, rotation: usize) -> Vec<Stri
     (0..streams)
         .map(|i| {
             let symbol = &symbols[(i + rotation) % symbols.len()];
-            format!("{}@{}", symbol, STREAM_PARTS[i % STREAM_PARTS.len()])
+            // Keep the stream kind constant across one full symbol pass so
+            // 4,096 / 1,024-budget runs produce unique (symbol, stream) keys.
+            let part = STREAM_PARTS[(i / symbols.len()) % STREAM_PARTS.len()];
+            format!("{symbol}@{part}")
         })
         .collect()
 }
@@ -286,18 +347,30 @@ async fn sample_metrics(url: &str) -> Option<Value> {
 async fn main() {
     let o = options();
 
-    let (ws_url, metrics_url, producer) = if o.mode == "local" {
+    let (ws_url, metrics_url, producer, service) = if o.mode == "local" {
         let specs = symbol_specs(&o.symbols);
         let mut config = Config::new("127.0.0.1:0", specs.clone());
-        config.max_connections = o.clients + 4;
+        config.max_connections = if o.max_connections > 0 {
+            o.max_connections
+        } else {
+            o.clients + 4
+        };
         config.max_streams = o.streams.max(8);
         config.fast_max_streams = o.streams.max(8);
+        if o.max_subscriptions > 0 {
+            config.max_subscriptions = o.max_subscriptions;
+        }
+        if o.max_queue_bytes > 0 {
+            config.max_queue_bytes = o.max_queue_bytes;
+        }
+        if o.max_total_queue_bytes > 0 {
+            config.max_total_queue_bytes = o.max_total_queue_bytes;
+        }
         config.queue = 1_024;
         config.broadcast_capacity = 4_096;
         config.snapshot_levels = 20;
         config.terminal_conflation_ms = 100;
         config.terminal_max_frames_per_second = 2_000;
-
         let mut txs = Vec::with_capacity(specs.len());
         let mut sources: Vec<(SymbolSpec, BoxedSource)> = Vec::with_capacity(specs.len());
         for spec in &specs {
@@ -331,15 +404,20 @@ async fn main() {
             format!("ws://{}/ws", service.addr),
             format!("http://{}/metrics", service.addr),
             Some(producer),
+            Some(service),
         )
     } else {
-        (o.ws_url.clone(), o.metrics_url.clone(), None)
+        (o.ws_url.clone(), o.metrics_url.clone(), None, None)
     };
 
     let client_stats = Arc::new(ClientStats::default());
     let names_by_symbol = symbol_names(&o.symbols);
+    let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = Vec::with_capacity(o.clients);
     for client_id in 0..o.clients {
+        if o.connect_delay_ms > 0 && client_id > 0 && client_id % 16 == 0 {
+            tokio::time::sleep(Duration::from_millis(o.connect_delay_ms)).await;
+        }
         let names = stream_names(
             &names_by_symbol,
             o.streams,
@@ -349,18 +427,25 @@ async fn main() {
         let url = ws_url.clone();
         let phase = o.phase;
         let duration = o.duration;
+        let connect_retries = o.connect_retries.max(1);
+        let mut stop_rx = stop_rx.clone();
         let slow = o.slow_fraction > 0.0 && (client_id as f64 / o.clients as f64) < o.slow_fraction;
         tasks.push(tokio::spawn(async move {
-            let mut ws = match tokio_tungstenite::connect_async(&url).await {
-                Ok((ws, _)) => ws,
-                Err(_) => {
-                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                    return;
+            let mut attempts = connect_retries;
+            let mut ws = loop {
+                match tokio_tungstenite::connect_async(&url).await {
+                    Ok((ws, _)) => break ws,
+                    Err(_) => {
+                        attempts -= 1;
+                        if attempts == 0 {
+                            stats.errors.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
                 }
             };
-            let subscribe =
-                Message::text(json!({"method":"SUBSCRIBE","params":names,"id":1}).to_string());
-            if ws.send(subscribe).await.is_err() {
+            if !send_subscriptions(&mut ws, &names, o.subscribe_chunk, 1).await {
                 stats.errors.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -381,11 +466,7 @@ async fn main() {
                             break;
                         }
                     }
-                    let _ = ws
-                        .send(Message::text(
-                            json!({"method":"SUBSCRIBE","params":names,"id":2}).to_string(),
-                        ))
-                        .await;
+                    let _ = send_subscriptions(&mut ws, &names, o.subscribe_chunk, 2_000).await;
                     stats.reconnects.fetch_add(1, Ordering::Relaxed);
                     // A new connection starts a new snapshot boundary; old
                     // sequence numbers no longer apply.
@@ -414,6 +495,7 @@ async fn main() {
                 }
                 if slow {
                     tokio::select! {
+                        _ = stop_rx.changed() => break,
                         _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                         frame = ws.next() => {
                             if !handle_frame(frame, &stats, &mut last_u) {
@@ -422,9 +504,15 @@ async fn main() {
                             }
                         }
                     }
-                } else if !handle_frame(ws.next().await, &stats, &mut last_u) {
-                    stats.close_other.fetch_add(1, Ordering::Relaxed);
-                    break;
+                } else {
+                    let frame = tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        frame = ws.next() => frame,
+                    };
+                    if !handle_frame(frame, &stats, &mut last_u) {
+                        stats.close_other.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
             }
         }));
@@ -457,11 +545,15 @@ async fn main() {
         let _ = writeln!(file, "{line}");
         let _ = file.flush();
     }
+    let _ = stop_tx.send(true);
     for task in tasks {
         let _ = task.await;
     }
     if let Some(producer) = producer {
         producer.abort();
+    }
+    if let Some(service) = service {
+        service.shutdown().await;
     }
     let summary = json!({
         "ts_ms": now_ms(),

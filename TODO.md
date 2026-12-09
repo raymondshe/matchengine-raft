@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-08. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-09. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -80,11 +80,13 @@ from ~41-43/47 to ~17-22/23-27 ms, and the fill p99 from ~62-72 to
 ~42-46 ms (`docs/LEDGER_PIPELINE_LATENCY.md`). Execution batches a claimed page into one engine `Batch` and one ledger
 `Batch`; the lab drain measured ~142 orders/s at `--batch-max 1` and ~3,300-3,700/s at 128 (#41b).
 Batch apply journals only the touched entries and rolls them back on failure (#41a). The
-current state machine is still in-memory with full-state snapshots; #43 tracks the durable
-storage/partitioning work needed for large user and asset counts. Not yet implemented: a separate
+current state machine is still in-memory with full-state snapshots; #43 has an accepted design
+([`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md)) but implementation is deferred.
+Not yet implemented: a separate
 clearing policy service, PostgreSQL
-projection/reconciliation, asset registry, scoped authorization, generic batched/streaming RPC
-and the database-failover drill; per-target ingestor leases and the HPA are implemented.
+projection/reconciliation, asset registry, scoped service authorization (#40a; user-facing
+authorization is postponed), generic batched/streaming RPC and the database-failover drill;
+per-target ingestor leases and the HPA are implemented.
 Design: `docs/IN_MEMORY_ASSET_MANAGEMENT.md`; code plan: `docs/LEDGER_RAFT_IMPLEMENTATION.md`.
 Order-system placement/tuning benchmark: `docs/ORDER_SYSTEM_BENCH.md`.
 Bare-metal 3-node ledger-vs-engine Raft comparison: `docs/RAFT_3NODE_COMPARISON.md`.
@@ -120,16 +122,21 @@ are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D
 **Working order.** The platform is the base. The perpetual V1 slice is landed, and **options are the
 next product build priority** ([survey](./docs/OPTIONS_SYSTEM_SURVEY.md)); the O1–O12 decisions are
 the planning gate. In parallel this round finishes the near-done platform security/rollout work
-(#14a, #20a, #7a-#7c), then feed correctness (#13a), the signed exchange API (#37g), the
-storage-engine decision (#43c), the 1M-account soak (#43d) and user-range partitioning (#43e).
-Options and the next perp vertical slice outrank not-started platform work. The full piece
+(#14a, #20a, #7a-#7c), then feed correctness (#13a), market-data parity/lifecycle (#23/#33), the
+PostgreSQL projection (#38a) and ledger service auth (#40a). The ledger scale implementation
+(#43c/#43e) is deferred; its design and sizing stay in `docs/LEDGER_SCALE_DESIGN.md`.
+User-management and user-facing authentication work (#1b, #37g, #40b, #18d) is postponed until an
+identity service exists; internal service hardening (#1a/#1c/#1d/#1e, #40a) remains. Options and
+the next perp vertical slice outrank not-started platform work. The full piece
 backlog is below the table; after each round, promote the next pieces and re-rank. Parent IDs stay
 stable (`#1`, `#45`, ...), piece IDs are `#<parent><letter>`, and a parent closes when every piece
 closes.
 
 Priority key: **P0** = known correctness/security defect, do first once its gate infrastructure
 exists; **P1** = production safety, correctness and operability; **P2** = evidence/verification,
-scale, observability and important non-blocking work; **P3** = later/optional. `Rank` is the current
+scale, observability and important non-blocking work; **P3** = later/optional. Postponed
+user-management/auth items use P3 sequencing even when their eventual production severity is
+P0/P1 (see the postponed section). `Rank` is the current
 working order; `Pri` is production severity. A P2 correctness
 defect can outrank a P1 production gate that is blocked or already partly validated in the lab.
 `Lab` says whether the full item can be reproduced on the single-host OrbStack lab: **yes** =
@@ -141,6 +148,53 @@ tier: correctness/data integrity, security, rollout/evidence, performance, then 
 Within a tier: impact, cheap prevention window, effort. Items marked **blocked** are production
 gates: they stay in the queue but do not count as progress in this lab.
 
+## Postponed: user management and user-facing authentication
+
+**Decision (2026-12-09).** There is no user-management system (registration, login, sessions,
+profiles, API keys, KYC) yet, so all user-facing identity and account features are postponed as a
+group. They keep their production severity but are **P3 for sequencing** and are not part of the
+ranked queue; do not start them piecemeal. Internal service identity/TLS, secret rotation,
+namespace RBAC, operator approvals and ledger service auth are not user-management features and
+stay in the security queue. Ledger accounts keyed by a numeric user id do not require registration,
+login or sessions; user-ID-keyed partitioning (#43e) has its own deferred implementation note below.
+
+| Piece | Scope | Status | Revisit condition |
+|---|---|---|---|
+| #1b | Per-route permissions, session-bound `user_id`, test/live isolation | postponed | User/session service exists |
+| #37g | Signed exchange API (`X-MBX-APIKEY`, HMAC, `recvWindow`, per-key permissions) | postponed | API-key issuance and quota policy exist |
+| #40b | Withdrawal holds, approvals and allowlists | postponed | User balances/withdrawal policy and custody flow exist |
+| #18d | Multi-host TLS/auth capacity run | postponed | End-user auth is deployed |
+| #12 | Public gateway | deferred | Secured public edge and a second client exist |
+| #46g compliance | KYC/eligibility/compliance residuals | postponed | User identity and jurisdiction policy exist |
+| Terminal OAuth star check | Verify a GitHub star instead of the local acknowledgement | postponed | OAuth app, backend session and HTTPS callback exist |
+
+**Revisit trigger:** an identity service (registration, login/session, API keys, withdrawal policy
+and audit) is selected and deployed. Re-rank #1b, #37g, #40b and #18d together, and add conformance
+tests for session isolation, key permissions, withdrawal idempotency and audit.
+
+## Deferred: ledger scale implementation (#43c/#43e)
+
+**Decision (2026-12-09).** The shared spot/perp scale and storage design is complete in
+[`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md), and the #43d 1M-account
+restart/soak is good enough for the current planning horizon. The implementation is deferred to a
+later phase; keep the design and sizing in `docs/` as the reference. Do not start the RocksDB
+`LedgerStore`, range router or shadow migration ad hoc.
+
+Deferred pieces:
+
+- **#43c (deferred — P3 implementation)** — RocksDB/LSM `LedgerStore` under OpenRaft, snapshot
+  checkpoints and crash/replay benchmark.
+- **#43e (deferred — P3 implementation)** — product-scoped user-range cells, sequence→cell router,
+  cross-cell clearing postings and shadow-cell migration drill.
+- The perp-facing user-range routing residual in #46g follows this deferral.
+
+**Revisit trigger:** any of:
+1. a cell reaches 80% of the published envelope (8M spot account rows/4M holds or the perp
+   position/margin budget);
+2. a storage/snapshot incident repeats at the current cell size;
+3. a product go-live or multi-region requirement needs more than one cell;
+4. the roadmap explicitly schedules the implementation phase.
+
 ## Ranked queue (authoritative)
 
 **Implementation-status audit (2026-12-08).** The queue contains only open work; completed pieces
@@ -149,13 +203,22 @@ were moved to History. The 2026-12-07 cleanup closed #14b, #14c, #37a, #37e, #37
 2026-12-08 batch closed #45d (shared backup/restore drill), #37b (per-target ingestor lease/HPA),
 #46o (perp status/metrics, HTTP probes and SIGTERM drain), #37c (live 202-handoff and ledger
 zero-sum probe) and #11 (pure rollout decision, invariant tests and the nightly acceptance matrix),
-and re-ranked the top 10. #46p (router/ingestor scale) and #43b (allocation-bounded reads) are
-landed. #46c is
+and re-ranked the top 10. #46p (router/ingestor scale), #43b (allocation-bounded reads), #43d
+(1M-account restart/soak), #41d (1M-account gRPC soak) and #18b (WebSocket aggregate/byte budget)
+are complete. #46c is
 code-complete for V1 (external multi-vantage oracle evidence remains lab-limited); #46g retains its
 product-depth/scale slice. The 2026-12-07 perp services audit added #46l–#46p for the remaining
 read/dispatcher/worker/status/router work; #46l–#46p are complete.
-P0 auth/TLS (#1a–#1e) remains the top production gate but is not lab-ranked because it is the
-largest item and only partly reproducible on one host.
+
+**2026-12-09 priority assignment:** user-management and user-facing authentication work is
+postponed (P3); #37g leaves the top 10. #43d, #41d and #18b are complete. The #43c/#43e design is
+accepted but its implementation is deferred (P3), so #23/#33 enter at ranks 7/8, #38a moves to 9
+and #40a enters at rank 10.
+
+Internal service identity/TLS and secrets (#1a/#1c/#1d/#1e) remain P0 production gates but are not
+lab-ranked because they are only partly reproducible on one host. User-facing authentication
+(#1b), the signed exchange API (#37g) and withdrawals (#40b) are postponed with user management
+(see above).
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
@@ -165,32 +228,34 @@ largest item and only partly reproducible on one host.
 | 4 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 5 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
 | 6 | #13a | #13 | P1 | Feed/Correctness | Aeron image-registration race | open | yes | Concurrent Aeron image registration must be deterministic; the lab has the external-driver IPC/multicast harness. |
-| 7 | #37g | #37 | P1 | Security/API | Signed exchange API | open | yes | Add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes; a signed request is accepted and a bad signature rejected. |
-| 8 | #43c | #43 | P1 | Scale/Storage | Storage-engine decision spike | open | yes | Compare a RocksDB state machine with TiKV/TiDB as the system of record; record a design/benchmark note and a go/no-go. |
-| 9 | #43d | #43 | P1 | Scale/Perf | 1M-account/hold restart and soak benchmark | open | yes | Run a 1M-account/hold restart and soak benchmark; record p50/p99, memory and recovery time. |
-| 10 | #43e | #43 | P1 | Scale/Storage | User-range partitioning and shadow-cell migration | open | yes | Write and exercise the user-range cell cutover/rollback drill; re-measure page p99 after the #43b bounded reads and #43d soak. |
+| 7 | #23 | — | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook | open | yes | Start two service instances on identical frames and assert identical payloads; document operator verification signals. |
+| 8 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. |
+| 9 | #38a | #38 | P1 | Scale/Projection | PostgreSQL projection schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
+| 10 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
 
-Behind the top 10: **#20b/#20c** once #20a lands; **#18b** aggregate capacity; **#41d**
-1M-account gRPC benchmark; **#23/#33** feed parity/lifecycle; then the **#38/#40**
-projection/authorization production gates. #39b's HPA
+Behind the top 10: **#20b/#20c** once #20a lands; then the **#38b-e/#40c** projection and audit
+gates. The #43c/#43e implementation is deferred until the cell envelope trigger. #39b's HPA
 is rendered; only a live CPU-scale drill remains. #18a's soak harness shipped (History); re-scope
-its local source/read-deadline residual before promoting it. #41a still gates large-state runs.
+its local source/read-deadline residual before promoting it.
 #46b, #46d, #46e and #46f are complete (History); #46c is code-complete for V1, and #46g HA is
-done (live three-voter cell and leader kill); user-range routing/read budgets/compliance remain as
-product-depth follow-ups. The external-oracle multi-vantage evidence for #46c stays a lab-limited
+done (live three-voter cell and leader kill); user-range routing is deferred with #43e, per-cell
+read budgets remain as product-depth follow-ups, and compliance is postponed with user management. The external-oracle
+multi-vantage evidence for #46c stays a lab-limited
 production gate. Re-rank after each round; the full backlog is below.
 
-**Production gates (not lab-ranked):** #1a–#1e (P0 auth/TLS), #38a/#40a (P1), #8 (P1
-multi-node NATS), #9/#10 (blocked on external storage and a second host) and #2 (P2 TDengine
-acceptance) keep their severity but cannot be fully verified on the single-host lab. The other
-`partial`/`no` rows stay in the backlog with their Lab flag.
+**Production gates (not lab-ranked):** #1a/#1c/#1d/#1e (P0 internal identity/TLS, browser and
+secret hardening), #38a/#40a (P1), #8 (P1 multi-node NATS), #9/#10 (blocked on external storage and
+a second host) and #2 (P2 TDengine acceptance) keep their severity but cannot be fully verified on
+the single-host lab. User-facing auth (#1b), signed API (#37g) and withdrawals (#40b) are postponed
+instead of being counted as gates. The other `partial`/`no` rows stay in the backlog with their
+Lab flag.
 
 ### Unsplit backlog (already round-sized)
 
 | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---|---|---|---|---|---|---|
 | #2 | P2 | Functional | Live TDengine 3.3.6.13 acceptance for authoritative history | open | partial | Remaining: verify `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes, and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
-| #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; production identity/mTLS is #1. A 3-pod lab is feasible; the current cell is single-node. |
+| #8 | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; service identity/mTLS is #1a. A 3-pod lab is feasible; the current cell is single-node. |
 | #15 | P2 | Ops/Perf | Observability integration | open | yes | Remaining: Grafana panels/alerts and manager status for queue bytes, encode CPU, close/decode/source-loss/history counters; restore the scaled-zero `match-observability` stack first. Metric emission/Prometheus exposure are in History. |
 | #42 | P2 | Perf/Func | Engine and ledger leader read offload and follower reads | open | yes | Remaining: measure `/metrics`, `/read-policy/status` and per-pod CPU under the 1 Hz state-poll load; add a dedicated follower-read benchmark row. Keep writes/apply, the lease/ReadIndex anchor and the market-data leader gate on the leader; stop tuning if apply/WAL dominates. Design/History: [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#leader-read-offload-bff-state-reads-and-event-streaming-2026-12-02). |
 | #23 | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook (U14) | open | yes | Start two service instances on identical frames and assert identical `trade`/`bookTicker`/`depth`/`kline` payloads; document the metrics/health signals operators use to verify a replica. Closes FP-X1 and the last non-blocked U14 item. Source: `MARKET_DATA_PLAN` U14; 2026-12-01 plan review. |
@@ -221,10 +286,13 @@ evidence the single-host lab cannot fully produce are production gates even thou
 listed here as execution units. Items left whole are single investigations/verifications or P3
 optional umbrellas.
 
-**#1 — production authentication and authorization (P0)**
+**#1 — production authentication and authorization (P0; user-facing auth postponed)**
+User-facing authentication (#1b) is postponed until a user-management system exists. Internal
+service identity/TLS, browser hardening, secret management and operator approvals do not require
+user accounts and stay queued.
 - **#1a (open)** — Internal identity/TLS for engine HTTP/gRPC, ledger API/Raft, BFF and market-data services, including certificate issuance and rotation. Done when a lab run rejects unauthenticated peers and a rotation drill keeps traffic healthy.
-- **#1b (open)** — Per-route permission bits, session-bound `user_id`, and test/live isolation (`409`). Done when every mutating route checks a scoped permission and cross-cell/test-live requests fail closed.
-- **#1c (open, overlaps #14)** — Console/desk browser hardening: CSP, nonce CSRF, redirect/URL policy, long-poll admission and console-proxy auth. Done when the abuse probes pass.
+- **#1b (postponed — P3 until user management)** — Per-route permission bits, session-bound `user_id`, and test/live isolation (`409`). Done when every mutating route checks a scoped permission and cross-cell/test-live requests fail closed. Revisit with #37g/#40b.
+- **#1c (open, overlaps #14)** — Console/desk browser hardening: CSP, nonce CSRF, redirect/URL policy, long-poll admission and console-proxy auth. The console-proxy auth dependency is #1b and postponed; the CSP/CSRF/redirect/admission probes remain. Done when the abuse probes pass.
 - **#1d (open)** — Secret management and transport TLS for TDengine, Grafana, NATS and backup credentials. Done when no manifest contains a literal credential and a rotation drill succeeds.
 - **#1e (open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
 
@@ -234,8 +302,9 @@ optional umbrellas.
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order: **#46g product depth (next perp slice)**. #46b–#46f, #46g HA, #46h–#46p are
 landed (History); #46c's external-oracle evidence remains lab-limited, and the #46g
-product-depth/scale residuals (user-range routing, per-cell read budgets, D19, compliance) remain.
-- **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
+product-depth/scale residuals (user-range routing, per-cell read budgets, D19) remain. Compliance
+and KYC residuals are postponed with user management.
+- **#46a (open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/PERPETUAL_SCALE_AUDIT.md`](./docs/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/PERPETUAL_INDUSTRY_NOTES.md`](./docs/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
 - **Later margin phases (TODO)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
   are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
@@ -249,18 +318,22 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 - **#46g (done — HA; live three-voter v20)** — The leader-aware `PerpLedgerClient`, the
   three-voter `perp_ha` test, the cross-cell router leader-kill test, per-cell liquidation budgets
   and the live OrbStack three-voter cell with `AddLearner`/`ChangeMembership` and a graceful leader
-  kill are landed (History). Residual product-depth/scale: user-range shard routing (D11),
-  per-cell read budgets, the portfolio-margin gap (D19) and compliance. The spot ledger remains
-  independently rollable.
+  kill are landed (History). Residual product-depth/scale: per-cell read budgets and the
+  portfolio-margin gap (D19); user-range shard routing (D11) is deferred with #43e, and compliance
+  is postponed with user management. The spot ledger remains independently rollable.
 
 **Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the audit-time one-voter `walSync: false` profile (the lab now runs three voters with `walSync: true`); re-measure after each slice. The first seven audit rows (#46h–#46n) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
 
 
-**#43 — ledger scale and storage (P1)**
-- **#43c (open)** — Storage-engine decision spike: RocksDB state machine versus TiKV/TiDB system of record. Done when a design/benchmark note records a go/no-go.
-- **#43d (open)** — 1M-account/hold restart and soak benchmark. Done when p50/p99, memory and recovery time are recorded.
-- **#43e (open)** — User-range partitioning and shadow-cell migration plan. Done when a cutover/rollback drill is documented and exercised.
-- Completed #43a (terminal retention) is in History.
+**#43 — ledger scale and storage (P1; design complete, implementation deferred)**
+Shared spot/perp design, sizing and target architecture:
+[`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md). The implementation is deferred to a
+later phase (see “Deferred: ledger scale implementation”); keep the design in `docs/`.
+- **#43c (deferred — P3 implementation)** — RocksDB/LSM `LedgerStore` under OpenRaft, checkpoint snapshots and crash/replay benchmark. Design decision recorded; implementation and 10M-row evidence deferred.
+- **#43e (deferred — P3 implementation)** — Product-scoped user-range cells, sequence→cell router, clearing-account postings and shadow-cell migration. Design decision recorded; two-cell/cutover drill deferred.
+- Completed #43a (terminal retention) and #43d (1M-account restart/soak; results in
+  [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d)) are in
+  History.
 
 **#38 — PostgreSQL projection and reconciliation (P1)**
 - **#38a (open)** — Schema/migrations plus projector batch and checkpoint. Done when committed ledger batches project exactly once.
@@ -269,13 +342,13 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 - **#38d (open)** — Engine open-order/hold and custody reconciliation. Done when a seeded mismatch is reported.
 - **#38e (open)** — Backup/restore drill for the projection database. Done when a restore matches the ledger checkpoint.
 
-**#40 — ledger authorization and withdrawals (P1)**
-- **#40a (open)** — Scoped mTLS/auth and permission bits for submit/settle/read/admin. Done when every ledger API rejects an unpermitted caller.
-- **#40b (open)** — Withdrawal holds, approvals and allowlists. Done when an approved withdrawal debits once and a denied one leaves balances unchanged.
+**#40 — ledger authorization and withdrawals (P1; user withdrawals postponed)**
+- **#40a (open)** — Scoped mTLS/auth and permission bits for submit/settle/read/admin. Done when every ledger API rejects an unpermitted caller. This is service-to-service authorization, not user management.
+- **#40b (postponed — P3 until user management)** — Withdrawal holds, approvals and allowlists. Done when an approved withdrawal debits once and a denied one leaves balances unchanged. Revisit with #1b/#37g.
 - **#40c (open)** — Dual-control adjustments and hash-chained audit. Done when the chain verifies and a single-actor adjustment is refused.
 
-**#37 — order-system/clearing hardening (P1)**
-- **#37g (open)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected.
+**#37 — order-system/clearing hardening (P1; #37g postponed)**
+- **#37g (postponed — P3 until user management)** — Signed exchange API: add `X-MBX-APIKEY` identity, HMAC-SHA256 `signature`, `recvWindow` and per-key permissions to the borrowed `/api/v3/*` routes. Done when a signed request is accepted and a bad signature is rejected. Revisit with #1b/#40b.
 - Completed #37a/#37b/#37c/#37d/#37e/#37f are in History.
 
 **#39 — ledger Raft/Kubernetes hardening (P1)**
@@ -291,14 +364,17 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 
 **#18 — capacity and soak assurance (P2)**
 - **#18a (open)** — Load generator plus local soak source/read-deadline fix. Done when a local soak runs without source lifetime errors.
-- **#18b (open)** — 4,096 × 1,024 aggregate tier and large/combined-frame byte budget. Done when the aggregate-cap result and byte limits are recorded.
 - **#18c (open)** — Real NATS/Aeron ingestion under load. Done when both transports pass the same fan-out shape.
-- **#18d (open)** — Multi-host, TLS/auth capacity run. Done when one run covers multiple hosts with authentication enabled.
+- **#18d (postponed — P3 until user management)** — Multi-host, TLS/auth capacity run. Done when one run covers multiple hosts with authentication enabled. Revisit after #1b/#40b.
+- Completed #18b (aggregate tier and frame-byte budget; results and residual large-frame/slow-consumer
+  follow-ups in [`PERFORMANCE.md`](./docs/PERFORMANCE.md#websocket-aggregate-tier-and-frame-byte-budget-18b-2026-12-09)
+  and [`MARKET_DATA_SOAK_DESIGN.md`](./docs/MARKET_DATA_SOAK_DESIGN.md#51-18b-follow-up-actions--aggregate-tier-and-large-frame-byte-budget))
+  is in History.
 
 **#41 — ledger performance (P2)**
 - **#41c (open)** — Zero-copy codec, buffer pool and dedicated runtime. Done when measured against the current baseline.
-- **#41d (open)** — 1M-account soak and gRPC p50/p99. Done when the numbers are recorded in `docs/ORDER_SYSTEM_BENCH.md`; run it on a fresh cell (or after #41a) so the per-page state clone does not dominate the result.
-- Completed #41a/#41b/#41e/#41f/#41g are in History.
+- Completed #41a/#41b/#41d/#41e/#41f/#41g are in History; #41d results are in
+  [`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
 
 **#7 — supply-chain and namespace hardening (P1)**
 - **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
@@ -315,20 +391,21 @@ product-depth/scale residuals (user-range routing, per-cell read budgets, D19, c
 
 ### First OrbStack passes
 
-#1 is the only P0 production gate, but it is the largest item and only partly reproducible in the
-lab. The ranked queue above is the current round queue (perpetual first, then platform); the passes below are the production-gate
-and mixed-evidence sequence, not a replacement for it. Completed #3/#6/#16/#5/#4/#22 work and the
-ledger foundation are recorded in History.
+#1a/#1c/#1d/#1e are the remaining P0 internal-security production gates, but they are only partly
+reproducible in the lab. User-facing authentication (#1b), the signed API (#37g) and withdrawals
+(#40b) are postponed with user management. The ranked queue above is the current round queue
+(perpetual first, then platform); the passes below are the production-gate and mixed-evidence
+sequence, not a replacement for it. Completed #3/#6/#16/#5/#4/#22 work and the ledger foundation
+are recorded in History.
 
 1. **#2 schema and acceptance** — shorten `KEEP` to force `410`, set a non-UTC TDengine timezone, run `--tdengine-auto-create=false` against a mismatched schema, and deploy three dnodes if capacity allows `REPLICA 3`/VGROUP.
-2. **#1/#14/#7 security** — TLS plus OIDC or mTLS, route permissions and namespace/RBAC/default-deny; correlation IDs remain #14a.
-3. **#37 hardening** — set `MATCHENGINE_HTTP_WRITES=0` (renderer guard landed); add the live
+2. **#7/#14/#1a/#1c/#1d security** — service identity/TLS, namespace/RBAC/default-deny, secret rotation and correlation IDs; user authentication remains postponed.
+3. **#37/#38/#40 hardening** — set `MATCHENGINE_HTTP_WRITES=0` (renderer guard landed); add the live
    202-timeout and
    `Σ user + clearing = 0` probes; the ingestor initial-`EventsStatus` backoff is landed. Then
-   #38–#40 (PostgreSQL projection, Raft
-   workload, authorization); #43's remaining storage slices (#43c–#43e) and #41a follow; #42 covers
-   read-offload measurement. The user-range cell (D7) is the scale-out follow-up after one cell's
-   throughput is measured.
+   #38 projection, #40a service auth and #40c audit; withdrawals (#40b) are postponed. The
+   #43c/#43e scale implementation and the user-range cell (D7) are deferred by design; #41a
+   follows, and #42 covers read-offload measurement.
 4. **#13/#23/#33 feed evidence** — embedded/external Aeron, two service instances on identical frames, and leadership transfer with publication lifecycle.
 5. **#20 change-window drill** — automate the backup/drain/stop/apply/restart/verify/re-enable sequence before the next wire or snapshot change; the recent OpenRaft 0.10.2 and ledger command rollouts were manual.
 
@@ -337,9 +414,9 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## Caveats and deferral decisions
 
-- **Gateway (#12):** no public gateway is built until TLS/auth and packaging land, a second client
-  that cannot use the Rust client appears, or cutover needs automating. The design stays in
-  `docs/GATEWAY_ROUTING.md`.
+- **Gateway (#12):** no public gateway is built until a secured public edge (service TLS and, when
+  user management exists, user authentication), packaging, a second non-Rust client or automated
+  cutover requires it. The design stays in `docs/GATEWAY_ROUTING.md`; user auth is postponed.
 - **Aeron Raft transport (#30):** not adopted; the gRPC/tonic transport is the only Raft
   transport. `docs/TRANSPORTS.md` is historical.
 - **Local-lease semantics (#26, Raft matrix):** idempotency keys cover retries; `Place.client_order_id`
@@ -372,6 +449,34 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-09 — WebSocket aggregate tier and byte budget (#18b).** Added cap tests for connection
+  and per-connection stream limits and a large-frame test; extended `ws_soak` with configurable
+  connection/subscription/queue limits, connect retry/stagger, service lifetime and chunked
+  subscriptions. Results: 4,096 connections × 4 streams = 16,384 subscriptions, 1,141,186 frames,
+  0 rejects/errors, 1,593,128 B queue peak at 6.5 cores; 16 × 1,024 = 16,384 subscriptions, 87,665
+  frames, 425,184 B queue peak at 1.6 cores. 200-level depth frame 12,278 B; combined envelope
+  12,317 B. The 4,096 × 1,024 product remains rejected by the 16,384 receiver budget. Recorded in
+  [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#websocket-aggregate-tier-and-frame-byte-budget-18b-2026-12-09);
+  large-frame aggregate and slow-consumer `1013` stress remain follow-ups.
+
+- **2026-12-09 — 1M-account gRPC soak (#41d).** Added `ledger/benches/grpc_accounts.rs` (feature
+  `bench-support`), which restores the 1M-user / 2M-account-row / 1M-hold fixture into a fresh
+  one-voter ledger and measures the gRPC read/write paths. Results: 1M `GetAccount` reads at
+  p50 42.25 µs/p99 139.58 µs (one client, ~19.1k RPS) and p50 255.75 µs/p99 456.83 µs (eight
+  clients, ~30.3k RPS); 100k sequential `Deposit` writes at p50 98-104 µs/p99 318-394 µs
+  (~8.1k RPS). Snapshot 55.2 MiB; startup 0.57-0.95 s. Recorded in
+  [`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
+
+- **2026-12-09 — 1M-account restart and soak (#43d).** Added `ledger/benches/accounts.rs` (feature
+  `bench-support`) and `LedgerStateMachine` benchmark helpers. The fixture creates 1,000,000 users,
+  2,000,001 account rows, 1,000,000 holds and 2,000,000 applied commands, then writes a canonical
+  snapshot, drops the state, and reopens it through `LedgerStateMachine::open` before a read/write
+  soak. Results: 55.2 MiB snapshot, 287–363 ms encode+write+fsync, **381.8–420.8 ms restart**
+  (read+CRC+decode+validate), 200k reads at p50 208 ns/p99 375–459 ns and 200k reserve/release
+  writes at p50 208 ns/p99 459–625 ns; peak RSS 786 MiB after setup, 924–927 MiB during snapshot,
+  and 1,025–1,177 MiB after restart. Post-restart/post-soak state is unchanged. Recorded in
+  [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d).
+
 - **2026-12-08 — allocation-bounded console/read paths (#43b).** Added the 200-row read family:
   newest-first `orderbook_orders_page`/`..._by_owner`, stop pages, best-price
   `orderbook_bids`/`orderbook_asks`, `orderbook_order:<sequence>` for ownership checks,
@@ -381,7 +486,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `/demo/api/book` instead of cloning the full book; cancel/amend ownership uses the single-order
   read. `p0_bench read-page` on the 100k-order fixture measured p50 11.95 ms / p99 16.38 ms and
   308,766 bytes/poll for six bounded reads versus a 4.8 MB full response and 1.49 GiB peak RSS.
-  The 1M-account fixture/soak remains #43d; the engine page test covers a 500-order book.
+  The 1M-account fixture/soak followed as #43d (completed 2026-12-09); the engine page test covers
+  a 500-order book.
 
 - **2026-12-08 — perp router/ingestor scale (#46p).** `PerpIngestorSet` and `RouterSet` now run one
   tick loop per target behind a shared `--max-inflight` semaphore, so one target in its 5 s unbound
@@ -2338,5 +2444,6 @@ in git history and the linked docs. For the full history, check out `TODO.md` fr
   plane) and documentation.
 
 Design decisions held: one 18-decimal `Fixed` scale; one symbol per process; plaintext internal
-HTTP/gRPC with TLS and authentication at the gateway; event order by `(log_index, ordinal)` only;
-no arena allocator on the apply path.
+HTTP/gRPC behind a trusted private network, with gateway TLS/user authentication deferred until a
+secured public edge and user management exist; event order by `(log_index, ordinal)` only; no arena
+allocator on the apply path.

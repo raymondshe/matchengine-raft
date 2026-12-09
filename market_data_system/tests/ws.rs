@@ -112,6 +112,31 @@ fn snapshot(boundary: u64) -> MarketMessage {
     )
 }
 
+fn large_snapshot(boundary: u64, levels: usize) -> MarketMessage {
+    let bids = (0..levels)
+        .map(|index| DepthLevel {
+            price: Fixed::from_units(1_085_000_000_000_000_000 - index as i128 * 1_000_000_000_000),
+            volume: Fixed::from_units(10),
+            orders: 1,
+        })
+        .collect();
+    let asks = (0..levels)
+        .map(|index| DepthLevel {
+            price: Fixed::from_units(1_086_000_000_000_000_000 + index as i128 * 1_000_000_000_000),
+            volume: Fixed::from_units(5),
+            orders: 2,
+        })
+        .collect();
+    message(
+        STREAM_DEPTH_SNAPSHOT,
+        flags::SNAPSHOT | flags::RESET,
+        boundary,
+        0,
+        1_000,
+        MessageBody::DepthSnapshot(DepthSnapshotRecord { bids, asks }),
+    )
+}
+
 fn bbo(seq: u64) -> MarketMessage {
     message(
         STREAM_BBO,
@@ -256,6 +281,18 @@ async fn next_json(ws: &mut Ws) -> Value {
         .expect("websocket error");
     match frame {
         Message::Text(text) => serde_json::from_str(text.as_str()).expect("valid JSON"),
+        other => panic!("expected text frame, got {other:?}"),
+    }
+}
+
+async fn next_text(ws: &mut Ws) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("websocket frame timed out")
+        .expect("websocket closed")
+        .expect("websocket error");
+    match frame {
+        Message::Text(text) => text.to_string(),
         other => panic!("expected text frame, got {other:?}"),
     }
 }
@@ -1722,6 +1759,114 @@ async fn startup_rejects_duplicate_symbol_ids_and_mismatched_sources() {
             .contains("does not match the configured symbol"),
         "{error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_limit_rejects_before_websocket_handshake() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.max_connections = 1;
+    config.max_subscriptions = 8;
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+
+    let first = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("first connection");
+    let second = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr)).await;
+    assert!(second.is_err(), "second connection should be rejected");
+
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(1, metrics["connections"]);
+    assert_eq!(1, metrics["connection_rejections"]);
+
+    drop(first);
+    for _ in 0..100 {
+        let (_, body) = http_get(&running.addr, "/metrics").await;
+        let metrics: Value = serde_json::from_str(&body).unwrap();
+        if metrics["connections"] == 0 {
+            running.shutdown().await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("connection slot was not released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_connection_stream_limit_rejects_the_next_subscription() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.max_streams = 2;
+    config.max_subscriptions = 8;
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect");
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["eurusd@bookTicker","eurusd@trade"],"id":1}"#,
+    ))
+    .await
+    .unwrap();
+    assert!(wait_result(&mut ws, 1).await["result"].is_null());
+
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["eurusd@kline_1s"],"id":2}"#,
+    ))
+    .await
+    .unwrap();
+    let rejection = wait_result(&mut ws, 2).await;
+    assert_eq!(2, rejection["code"], "{rejection}");
+
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(2, metrics["streams"]);
+    assert_eq!(2, metrics["subscriptions"]);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_depth_and_combined_frames_fit_the_byte_budget() {
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.snapshot_levels = 200;
+    let (tx, source) = channel_source(8);
+    let running = start_single(config.clone(), source).await;
+    tx.send(Ok(large_snapshot(1, 200)))
+        .await
+        .expect("seed snapshot");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut depth, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/ws/eurusd@depth@100ms", running.addr))
+            .await
+            .expect("depth connect");
+    let depth_text = next_text(&mut depth).await;
+    let (mut combined, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/stream?streams=eurusd@depth@100ms/eurusd@bookTicker",
+        running.addr
+    ))
+    .await
+    .expect("combined connect");
+    let combined_text = next_text(&mut combined).await;
+
+    let (_, body) = http_get(&running.addr, "/metrics").await;
+    let metrics: Value = serde_json::from_str(&body).unwrap();
+    let peak = metrics["queue_bytes_peak"].as_u64().unwrap_or(0);
+    println!(
+        "large-frame bytes depth={} combined={} queue_peak={} max_queue_bytes={}",
+        depth_text.len(),
+        combined_text.len(),
+        peak,
+        config.max_queue_bytes
+    );
+    assert!(!depth_text.is_empty() && !combined_text.is_empty());
+    assert!(
+        peak <= config.max_queue_bytes as u64,
+        "queue peak {peak} exceeds {}",
+        config.max_queue_bytes
+    );
+    running.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

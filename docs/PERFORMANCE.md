@@ -200,7 +200,50 @@ The bounded read path (#43b) caps a page at `MAX_ORDER_READ_PAGE = 200` and expo
 The order BFF now uses per-user pages for `/demo/api/state` and side pages for
 `/demo/api/book` instead of cloning the full book. `p0_bench read-page` measured 20 polls at
 p50 11.95 ms / p99 16.38 ms and 308,766 bytes/poll on the 100k-order fixture; the old full read
-was 4.8 MB per response and 1.49 GiB peak RSS. The 1M-account fixture/soak remains #43d.
+was 4.8 MB per response and 1.49 GiB peak RSS.
+
+## Ledger 1M-account restart and soak (#43d)
+
+Measured 2026-12-09 on the Apple-silicon development host with Rust 1.93.1, using the release
+bench profile:
+
+```sh
+LEDGER_BENCH_USERS=1000000 LEDGER_BENCH_READS=200000 LEDGER_BENCH_WRITE_PAIRS=100000 \
+  cargo bench --manifest-path ledger/Cargo.toml --features bench-support --bench accounts
+```
+
+The fixture creates one user account pair and one hold per user: 1,000,000 users,
+**2,000,001 account rows**, **1,000,000 holds** and 2,000,000 applied commands. Each user receives
+1,000 units and reserves 100. The benchmark then writes a full canonical snapshot (CRC header,
+postcard body, `fsync` + directory sync), drops the in-memory state, reopens it through
+`LedgerStateMachine::open` (read, CRC check, postcard decode and full `validate()`), and soaks the
+restored state with account reads plus reserve/release writes.
+
+| Phase | Result |
+|---|---|
+| Fixture setup (2M commands) | 313–453 ms |
+| Snapshot size | 57,900,982 bytes (55.2 MiB) |
+| Snapshot encode + write + fsync | 287–363 ms |
+| Restart (read + CRC + decode + validate) | 381.8–420.8 ms |
+| Soak reads (200,000 `account_view`) | p50 208 ns, p99 375–459 ns, max 47 µs–1.29 ms |
+| Soak writes (200,000 reserve/release) | p50 208 ns, p99 459–625 ns, max 37–58 µs |
+| Post-restart/post-soak state | 1,000,000 holds, 2,000,001 accounts (unchanged) |
+
+Peak RSS is the whole-process `getrusage(RUSAGE_SELF).ru_maxrss` value: 786 MiB after fixture
+setup, 924–927 MiB during snapshot encode/write, and 1,025–1,177 MiB after the restart. It includes
+the benchmark driver, both the fixture and the canonical snapshot buffers, and allocator
+retention; do not use it as a per-account estimate. Three runs differed mainly in the restart peak
+(cold/warm allocator state) and tail latency; snapshot size and restart latency stayed within the
+ranges above.
+
+For system footprint planning, use **~0.4 KiB live heap per spot account row**, **0.8–1.0 KiB per
+spot user with one active asset and one hold**, and **~58 B per user of snapshot**. Perp planning
+uses **1.0–1.25 KiB per open position** and **0.2–0.3 KiB per perp collateral account row**; see
+[`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units). The current cell
+is within the measured envelope, so the `#43c`/`#43e` implementation is deferred until a trigger in
+that design is reached. The gRPC soak for the same 1M-account fixture is in
+[`ORDER_SYSTEM_BENCH.md`](./ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09)
+(1M reads: p50 42.25 µs / p99 139.58 µs at one client; 100k deposits: p99 318–394 µs).
 
 ## Order-book microbenchmarks
 
@@ -1324,10 +1367,52 @@ framing CPU (0.032 µs/frame), `terminal_conflated` **16,528**. Eight engine nod
 once per second showed `market_data.dropped_frames = 0`, `gaps = 0` and `queued_peak = 0` while
 `raft.last_applied` advanced from ~747,000 to ~747,660 under the replay load; no engine pod
 restarted and both observability checks (before/after) passed. Raw JSONL samples and the generated
-report are under `dist/soak/lab-soak-pass/` (gitignored).
+report are under `dist/soak/lab-soak-pass/` (gitignored). These are single-node OrbStack results:
+they prove bounded per-instance fan-out and engine isolation, not multi-host fabric behaviour.
 
-These are single-node OrbStack results: they prove bounded per-instance fan-out and engine
-isolation, not multi-host fabric behaviour.
+### WebSocket aggregate tier and frame byte budget (#18b, 2026-12-09)
+
+Local `ws_soak` runs on the Apple-silicon development host (same-host loopback, client and service
+in one process), with the terminal profile, 100 ms conflation, 2,000 frames/s budget, queue 1,024,
+`max_queue_bytes=1 MiB`, `max_total_queue_bytes=256 MiB`, and the source emitting BBO only. The
+first two rows use 3 symbols and four stream keys per connection; the 16 × 1,024 row uses 256
+symbols so every connection can hold 1,024 unique `(symbol, stream)` keys.
+
+| Run | Connections | Subscriptions | Frames | Errors | Queue peak (process) | Duration | CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 × 1 BBO | 4,096 | 4,096 | 404,909 | 0 | 526,040 B | 10 s | not sampled |
+| 4,096 × 4 mixed | 4,096 | **16,384** | 1,141,186 | 0 | **1,593,128 B** | 10.85 s | 70.73 CPU-s (~6.5 cores) |
+| 16 × 1,024 mixed | 16 | **16,384** | 87,665 | 0 | **425,184 B** | 10.60 s | 17.49 CPU-s (~1.6 cores) |
+
+Command shape:
+
+```sh
+BIN=market_data_system/target/release/deps/ws_soak-*
+$BIN --mode local --phase steady --clients 4096 --streams 4 --duration 10 --rate 2000 \
+  --connect-delay-ms 2 --connect-retries 5 --max-connections 4096 --max-subscriptions 16384 \
+  --label b2-4096x4 --out /tmp/ws-soak-b2.jsonl
+```
+
+All three runs report `connection_rejections=0`, `subscription_rejections=0`,
+`close_code_1013=0`, `broadcast_lag=0` and zero client errors. The 4,096 × 4 row is the process
+aggregate tier: **16,384 live receivers**, exactly the configured `max_subscriptions`. The
+**4,096 × 1,024 = 4,194,304** product is intentionally not admitted; the receiver budget is
+16,384. Fast reduced-limit tests cover the connection and per-connection rejection path, and the
+large-frame test measures the byte budget:
+
+| Payload | Frame bytes |
+|---|---:|
+| 200-level depth snapshot | **12,278** |
+| Combined `/stream?streams=…` depth envelope | **12,317** |
+| Test queue peak (`max_queue_bytes=64 KiB`) | 12,317 |
+
+At the production 1 MiB per-connection cap, the 12.3 KB depth frame exhausts the **byte** budget
+after roughly 85 queued frames, before the 1,024-frame count cap; the 256 MiB process cap is the
+aggregate backstop. At 4,096 connections the average process allowance is 64 KiB per connection,
+so large/combined frames bind the byte budget first. These are same-host synthetic BBO/loopback
+measurements, not Aeron/NATS ingestion, real network latency or production TLS; the large-frame
+aggregate and slow-consumer `1013` rows remain follow-up stress work in
+[`MARKET_DATA_SOAK_DESIGN.md`](./MARKET_DATA_SOAK_DESIGN.md#51-18b-follow-up-actions--aggregate-tier-and-large-frame-byte-budget).
 
 ### Transport observability (2026-11-10)
 

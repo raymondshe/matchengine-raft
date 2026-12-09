@@ -5,6 +5,14 @@ current in-memory ledger does not scale to large user/asset counts, how TiKV
 approaches the same problem, and the migration options and guardrails. The
 tracking item is [#43](../TODO.md).
 
+> **Update 2026-12-09:** the decision-oriented design and Archify diagram are in
+> [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md). It is a shared design for
+> the spot and perpetual ledgers: local RocksDB-backed `LedgerStore` under
+> OpenRaft, product-scoped user-range cells and the shadow-cell migration
+> protocol. The two ledgers keep separate Raft groups and wire/snapshot release
+> trains. The design is accepted but implementation is **deferred**; this
+> document remains the detailed TiKV and option analysis behind it.
+
 ## 1. Problem
 
 `ledger::state::LedgerState` keeps every account row, hold, order intent,

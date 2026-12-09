@@ -28,7 +28,9 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
 - The ledger service is `ledger/` (OpenRaft 0.10; one-node recovery, three-voter failover and
   snapshot-install tests, the order-intent/outbox lifecycle, and engine event ingestion/settlement):
   `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`,
-  `cargo bench --bench wire` and `cargo bench --bench apply_batch` run from that directory.
+  `cargo bench --bench wire`, `cargo bench --bench apply_batch`,
+  `cargo bench --features bench-support --bench accounts` and
+  `cargo bench --features bench-support --bench grpc_accounts` run from that directory.
   `SettleBatch`/`ApplyEngineEvents` apply in place with an undo journal of touched entries
   (accounts, holds, orders, outbox records/leases, sequence bindings, terminal keys and seen
   fills); terminal/outbox pruning is deferred to commit, so `apply_batch` at 445k orders reports
@@ -641,10 +643,15 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --all -- --check` (and the `matc
   `history-arm64-v24` and terminal image `arm64-v8`, so the terminal chart seeds from TDengine.
   Measured ingest/query/precision numbers are §12. The reference-API measurements it builds on are
   in `docs/THIRD_PARTY_INVESTIGATION.md` Part VII.
-- [`docs/LEDGER_SCALING.md`](./docs/LEDGER_SCALING.md) analyses the in-memory ledger's limits and
-  compares a disk-backed state machine under the existing Raft with TiKV/TiDB as the system of
-  record; it covers Regions, RocksDB, MVCC/2PC, partitioning, retention/admission, snapshot/WAL
-  guardrails and the migration plan (TODO #43).
+- [`docs/LEDGER_SCALE_DESIGN.md`](./docs/LEDGER_SCALE_DESIGN.md) is the decision-oriented #43 design,
+  **shared by the spot and perpetual ledgers**: local RocksDB/LSM `LedgerStore` under the existing
+  OpenRaft group, product-scoped contiguous user-range cells, pre-trade holds plus per-cell
+  clearing-account postings for cross-cell fills, and the shadow-cell migration/epoch protocol. The
+  two ledgers keep separate Raft groups and wire/snapshot release trains. It includes the
+  interactive/static Archify diagram. The design is accepted; implementation is deferred until the
+  cell envelope/trigger is reached.
+  [`docs/LEDGER_SCALING.md`](./docs/LEDGER_SCALING.md) remains the detailed TiKV/MVCC/Region and
+  option analysis; the #43d 1M-account restart/soak is complete.
 - [`docs/QUEUE_OF_QUEUES.md`](./docs/QUEUE_OF_QUEUES.md) designs bounded per-target lane queues
   plus a batched writer for the ledger dispatcher and ingestor: the dispatcher coalesces a claimed
   page into one engine `Batch` and one `BindOrders` entry, and the ingestor coalesces event pages

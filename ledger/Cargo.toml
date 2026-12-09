@@ -44,7 +44,11 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 protoc-bin-vendored = "3.3.0"
 tonic-prost-build = "0.14.9"
 
+[features]
+bench-support = []
+
 [dev-dependencies]
+libc = "0.2.191"
 serde_json = "1.0.157"
 
 [[bench]]
@@ -58,3 +62,13 @@ harness = false
 [[bench]]
 name = "apply_batch"
 harness = false
+
+[[bench]]
+name = "accounts"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "grpc_accounts"
+harness = false
+required-features = ["bench-support"]

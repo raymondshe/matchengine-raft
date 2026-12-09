@@ -65,10 +65,13 @@ them:
 
 ## 📈 Scale-out
 
-The v1 ledger is one Raft cell. The scale-out axis is a **user-range cell**: one Raft group per
-contiguous user range, paired with the order-system BFF shard for the same range. A fill between
-cells is two idempotent postings, each consuming a pre-trade hold, with a per-cell clearing account
-and a projector reconciliation. Do not shard the trading ledger by asset or symbol; see
+The v1 ledger is one Raft cell. The scale-out axis is a **product-scoped user-range cell**: one
+Raft group per contiguous spot user range, paired with the order-system BFF shard for the same
+range. A fill between cells is two idempotent postings, each consuming a pre-trade hold, with a
+per-cell clearing account and a projector reconciliation. Do not shard the trading ledger by asset
+or symbol. The design is shared with the perp ledger (same store/cell/migration contract, separate
+Raft group and release train); implementation is deferred. See
+[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md) and
 [`docs/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/IN_MEMORY_ASSET_MANAGEMENT.md) §5.4.1 and §11.5.
 
 ## 🧩 Where it fits
@@ -334,6 +337,8 @@ From this directory:
 cargo test
 cargo bench --bench wire
 cargo bench --bench apply_batch -- --check
+cargo bench --features bench-support --bench accounts
+cargo bench --features bench-support --bench grpc_accounts
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 
@@ -386,10 +391,11 @@ close-only/quarantine, dispatcher crash between engine write and bind, and archi
 ## 💾 Scaling and durable storage
 
 The current state machine is in-memory and snapshots the full state. That is suitable for the demo
-and single-cell lab but not for millions of accounts or hundreds of assets. See
-[`docs/LEDGER_SCALING.md`](../docs/LEDGER_SCALING.md) for the TiKV comparison, the disk-backed
-RocksDB option under the existing Raft, the TiKV/TiDB stateless-ledger option, cross-Region 2PC,
-retention/admission and the migration plan; tracked as TODO #43.
+and single-cell lab but not for millions of accounts or hundreds of assets. The shared spot/perp
+decision is in [`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md): local RocksDB/LSM
+`LedgerStore` under the existing Raft, product-scoped user-range cells, clearing-account postings
+and shadow-cell migration. [`docs/LEDGER_SCALING.md`](../docs/LEDGER_SCALING.md) remains the
+detailed TiKV comparison and option analysis; tracked as TODO #43.
 
 ## 🔐 Account owners and the external boundary
 
@@ -564,6 +570,13 @@ and rejoin path is covered deterministically by the 3-voter partition test.
 
 `cargo bench --bench wire` prints postcard vs JSON encoded sizes and ns/op for the command and
 response. The local baseline is recorded in the implementation doc §8.4.
+`cargo bench --features bench-support --bench accounts` builds 1M users / 2M account rows / 1M
+holds, restarts a 55.2 MiB snapshot in ~0.4 s and soaks reads and reserve/release writes at
+sub-microsecond p99; the full table is in
+[`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#ledger-1m-account-restart-and-soak-43d).
+`cargo bench --features bench-support --bench grpc_accounts` runs the 1M-account gRPC read/write
+soak; the measured p50/p99 is in
+[`docs/ORDER_SYSTEM_BENCH.md`](../docs/ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
 
 ## 🔌 Compatibility
 

@@ -2,6 +2,11 @@
 
 **Status:** audit of [`PERPETUAL_DESIGN.md`](./PERPETUAL_DESIGN.md), 2026-12-05.
 
+> **Shared ledger design (2026-12-09):** the storage, cell-routing and migration contract shared by
+> the spot and perpetual ledgers is [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md); it is
+> accepted and its implementation is deferred. This audit remains the perp-specific scale/risk
+> evidence (positions, margin, mark, funding and liquidation).
+
 **Scenario:** 1,000–5,000 perp symbols, ~1,000,000 open positions, 1–100 user-range
 perp-ledger cells, 1 s mark checkpoints (the draft at audit time; since replaced by an off-ledger
 mark, decision-only mark commands and an optional 60 s checkpoint), 8 h funding, a 100k fills/s
@@ -125,18 +130,24 @@ meaningful order with fills; at 100k orders/s a 60 B mark is ~518 GB/day/voter o
 
 ### P1-1 — 1M-position memory and snapshot exceed the draft estimate and the 256 MiB cap
 
-A `Position` with 18-scale `Fixed` fields is ~144–160 bytes before map overhead. `FxHashMap`
-load factor/allocator overhead and the risk-index/account rows add materially:
+A `Position` is 128 bytes on the current build before map overhead. `FxHashMap` load
+factor/allocator overhead and the risk-index/account rows add materially:
 
 | Component | Estimate at 1M positions/users |
 |---|---:|
-| Position structs | ~150–200 MB |
+| Position structs | ~122 MB |
 | `FxHashMap` position overhead | ~100–200 MB |
 | Risk index (per instrument + entries) | ~50–100 MB |
 | Perp accounts (1M users × 2 buckets) | ~80–160 MB |
 | Orders/outbox/terminal retention | variable; can exceed positions if not pruned |
 | Canonical snapshot + encode buffers | 1.5–3× live state peak |
 | **Per-voter planning budget** | **1–3 GB**, not 100–200 MB |
+
+The 1M-position benchmark measured a **1.04 GiB whole-process peak** (figure includes the
+canonical fixture, restored state and bench harness); its snapshot body is **49.6 MiB**. The
+recommended planning values are **1.0–1.25 KiB per open position** and **0.2–0.3 KiB per perp
+account row** (see [`LEDGER_SCALE_DESIGN.md`](./LEDGER_SCALE_DESIGN.md#23-recommended-sizing-units)),
+so 1M positions + 1M accounts is ~1.3 GiB before orders/conditionals.
 
 The ledger's gRPC snapshot receive cap is **256 MiB** (`ledger/src/network/grpc.rs`). A
 1M-position perp snapshot can exceed it; the new perp service can raise its own cap, but install

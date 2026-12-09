@@ -585,6 +585,33 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Write a canonical snapshot for a benchmark fixture without going through a
+/// live Raft group. Used by `benches/accounts.rs`; not part of the service API.
+#[cfg(feature = "bench-support")]
+pub fn write_benchmark_snapshot(dir: &Path, state: &LedgerState) -> io::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    let meta = SnapshotMetaOf::<LedgerTypeConfig>::default();
+    let bytes = encode_snapshot(&meta, state)?;
+    let len = bytes.len();
+    write_snapshot(dir, &bytes)?;
+    Ok(len)
+}
+
+#[cfg(feature = "bench-support")]
+impl LedgerStateMachine {
+    /// Apply commands directly to the restored state for a benchmark soak.
+    pub async fn apply_commands_for_bench(
+        &self,
+        commands: &[crate::types::LedgerCommand],
+    ) -> Vec<LedgerResponse> {
+        let mut inner = self.inner.lock().await;
+        commands
+            .iter()
+            .map(|command| inner.state.apply(command))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

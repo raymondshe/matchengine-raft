@@ -18,9 +18,12 @@ trigger worker (#46c), and funding, liquidation/insurance/ADL, engine-order ADL,
 the 100k drill and the published latency SLO (#46f). The perp operations gap is closed: the ledger
 serves `/health`, `/ready` and `/metrics`, the renderer wires HTTP probes and scrape annotations, and
 every perp binary drains on SIGTERM. Router/ingestor scale (#46p) is landed; the next work is
-user-range routing and D19 portfolio-margin exploration. **Options are the next product build
-priority** across the platform (see the [options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); perp
-work continues alongside.
+user-range routing and D19 portfolio-margin exploration. The #43 ledger scale/storage design is
+shared with the spot ledger (same store/cell/migration contract; separate Raft group, wire/snapshot
+version and release train) and its implementation is deferred:
+[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). **Options are the next product build
+priority** across the platform (see the
+[options survey](../docs/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
 
 [![Perpetual architecture with HA design highlighted](../docs/perp-ha.png)](../docs/perp-ha.html)
 

@@ -1,8 +1,11 @@
 # Market-data fan-out and slow-consumer soak — design
 
 - **Date:** 2026-11-25
-- **Status:** implemented and validated on OrbStack; see `TODO.md` History (2026-11-26). This
-  design document is retained as the evidence and reproduction guide.
+- **Status:** the prior soak design is implemented and validated on OrbStack; see `TODO.md`
+  History (2026-11-26). The #18b core aggregate-cap/frame-byte evidence is recorded in
+  `PERFORMANCE.md` (2026-12-09); large-frame aggregate and slow-consumer `1013` runs remain
+  follow-up stress work in §5.1. This design document is retained as the evidence and reproduction
+  guide.
 - **Scope:** `market_data_system` WebSocket fan-out, the engine market-data tap, and the OrbStack
   deployment. Does **not** change matching semantics or prove multi-host Aeron/NATS behaviour.
 
@@ -224,6 +227,117 @@ decisions in the harness use the direct JSON `/metrics` endpoints.
 Thresholds are deliberately relative to a same-host baseline rather than absolute frame rates: the
 existing 110–186k frames/s table already covers local peak throughput, and third-party comparisons
 must not be claimed without a pinned host.
+
+## 5.1 #18b follow-up actions — aggregate tier and large-frame byte budget
+
+**Scope and current fact.** `4,096` connections and `1,024` streams per connection are independent
+protocol maxima. The process-wide `max_subscriptions` default is **16,384**, so the literal
+`4,096 × 1,024 = 4,194,304` receiver product is intentionally rejected. #18b is therefore a
+capacity-boundary proof, not a promise to serve four million subscriptions: record where admission
+stops, how the rejection behaves, and what a large or combined frame costs in queue bytes.
+
+### 5.1.1 Define the admissible shapes
+
+1. Record the current limits in one table: `max_connections=4,096`, `max_streams=1,024`,
+   `fast_max_streams=32`, `max_subscriptions=16,384`, `queue=1,024`,
+   `max_queue_bytes=1 MiB`, `max_total_queue_bytes=256 MiB`, `broadcast_capacity=1,024`.
+2. Treat **4,096 connections × 4 terminal streams** (16,384 subscriptions) as the aggregate tier.
+   Treat **16 connections × 1,024 streams** as the per-connection stream ceiling. The
+   `4,096 × 1,024` request is the rejection case. The production `snapshot_levels` default is
+   **200**; the existing fan-out bench sets 20, so measure both.
+3. Decide whether the process-wide cap should remain 16,384 or be derived from a published
+   per-connection average. Do not raise it without a measured RSS and queue-byte result.
+4. Expose the effective limits and rejection counters on `/metrics` and `/ready` (or document the
+   existing fields if already exposed): connections, subscriptions, `subscription_rejections`,
+   `slow_closes`, `queue_bytes`, `queue_bytes_peak`.
+
+### 5.1.2 Make cap behavior deterministic and testable
+
+5. Add fast cap tests with reduced limits in `market_data_system/tests/ws.rs` (or a new
+   `tests/capacity.rs`) for the boundary behavior, and assert the same rules at the real limits in
+   the opt-in harness:
+   - `max_connections` admits the configured count and rejects the next connection cleanly;
+   - `max_subscriptions` admits exactly the configured count and rejects the next subscription;
+   - `max_streams` admits 1,024 on one connection and rejects 1,025;
+   - a rejected subscription or connection does not increment accepted-subscriber/queue counters
+     or leak a receiver;
+   - the 4,096-connection and 16,384-subscription rows are bench/remote evidence, not CI unit tests.
+6. Record the actual rejection surface: HTTP status for the 4,097th upgrade (or handshake close),
+   WebSocket error frame/close code for a rejected stream, and the metric increments. Do not rely on
+   a client timeout to discover the cap.
+7. Verify that a rejected large subscription does not leave a subscriber count, broadcast receiver,
+   or queue-byte reservation behind after the connection closes.
+
+### 5.1.3 Extend the harness
+
+8. Add a local `--aggregate` mode to `ws_fanout` (or a `ws_soak` phase) that:
+   - accepts `--max-connections`, `--max-subscriptions`, `--max-streams`,
+     `--max-queue-bytes`, `--max-total-queue-bytes` and `--snapshot-levels`;
+   - supports `--connect-delay-ms`, `--connect-retries` and `--subscribe-chunk` for the
+     4,096-connection setup burst;
+   - supports `--streams-per-client`, a mixed stream set and a `--payload` selector for
+     `bookTicker`, `trade`, `kline`, `depth-update`, `depth-snapshot` and
+     `combined` (`/stream?streams=...` envelope);
+   - asserts the expected admitted/rejected counts and exits non-zero on a mismatch.
+9. Add a synthetic depth/large-frame source. The current local source emits only BBO; the
+   remote soak can use the live feed. For a deterministic run, generate a valid depth snapshot at
+   20 and 200 levels, depth deltas, and a combined envelope with a repeated stream wrapper.
+10. Sample and write JSONL per second: effective limits, connection count, subscription accepts and
+    rejects, `queue_bytes`, `queue_bytes_peak`, `slow_closes`, `broadcast_lag`, close codes, RSS and
+    FDs. Include the run label and exact image/config.
+
+### 5.1.4 Measure the byte budget
+
+11. Measure exact UTF-8 JSON frame sizes at the configured `snapshot_levels`:
+    BBO, trade, 1s/1m kline, depth update, 20-level depth snapshot, 200-level depth snapshot and a
+    combined envelope. Record p50/p99/max bytes per frame and the encoded/queued byte count.
+12. Compute worst cases before the run:
+    - per connection: `queue × max_frame_bytes` versus `max_queue_bytes` (1 MiB);
+    - process: `max_connections × average_frame_bytes` and the 256 MiB
+      `max_total_queue_bytes` ceiling.
+    State which limit binds first for BBO, depth and combined traffic.
+13. Run a slow-consumer phase with a depth snapshot client that stops reading. Confirm the
+    per-connection byte cap closes it with `1013`, the global cap does not starve healthy clients,
+    and a reconnect resyncs from the cached snapshot. Record queue-byte peak and close codes.
+14. Run the large-frame shape at the aggregate tier (4,096 connections × 4 streams) and at
+    `16 × 1,024`; record queue-byte peaks, RSS, FDs and any `1013` closes. Do not claim the
+    4,096 × 1,024 product.
+15. Run the final B2 and B7 evidence in **remote mode** with the driver in a separate process (or
+    against the deployed service). The in-process `ws_fanout` shares the host CPUs between client
+    and server and is a microbenchmark, not a capacity claim.
+16. Record HPA state and CPU/memory during B2/B7; the current HPA is CPU-only, so queue pressure and
+    idle non-readers do not trigger scale-out. State the configured max and whether it was reached.
+
+### 5.1.5 Run matrix and evidence
+
+| Run | Shape | Purpose |
+|---|---|---|
+| B1 | 4,096 × 1 BBO | Connection ceiling and baseline memory/FD cost |
+| B2 | 4,096 × 4 mixed | Aggregate 16,384-subscription tier |
+| B3 | 16 × 1,024 mixed | Per-connection stream ceiling |
+| B4 | 4,096 × 1,024 attempt | Rejection shape and counter/close behavior |
+| B5 | 1 × 1,025 request | Per-connection cap boundary |
+| B6 | 1,024 streams on one connection | Stream-ceiling stability |
+| B7 | 4,096 × 4 depth/combined | Large-frame byte budget at aggregate tier |
+| B8 | slow depth consumer + healthy peers | `1013` isolation and resync |
+| B9 | 1/64/256/1,024/4,096 progressive | RSS, FDs and queue-byte curve |
+
+Each run records: image tag, config, start/end time, admitted connections, accepted/rejected
+subscriptions, close codes, queue bytes/peak, broadcast lag, slow closes, RSS, FDs, and the engine
+tap/apply counters from the isolation check. The final report belongs in
+[`PERFORMANCE.md`](./PERFORMANCE.md) and a JSONL artifact under `dist/soak/`.
+
+**Progress (2026-12-09):** B1 (4,096 × 1), B2 (4,096 × 4, 16,384 subscriptions) and B3
+(16 × 1,024) passed with zero rejects/errors and queue peaks of 526,040 / 1,593,128 / 425,184 B;
+the 200-level depth and combined frames measured 12,278 / 12,317 B. B4's literal 4,096 × 1,024
+product remains rejected by the 16,384 subscription cap; B7 (large-frame aggregate), B8
+(slow-consumer `1013`) and RSS/FD curves remain follow-up stress work.
+
+**Acceptance for #18b (core):** the aggregate-cap result and byte limits are recorded, the
+4,096 × 1,024 product rejection is explicit, the 4,096 × 4 and 16 × 1,024 tiers pass their
+queue/error bounds, and the large/combined-frame budget is stated as a formula plus measured
+values. RSS/FD curves, the large-frame aggregate row and slow-consumer `1013` isolation remain
+follow-up stress work. No production claim is made for the rejected product.
 
 ## 6. Safety and stop conditions
 

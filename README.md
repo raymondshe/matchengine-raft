@@ -665,6 +665,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Ledger recovery matrix](./docs/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
 - [Spot ledger design](./docs/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
 - [Ledger Raft implementation](./docs/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
+- [Ledger scale design](./docs/LEDGER_SCALE_DESIGN.md) — shared spot/perp #43 storage and partitioning design, sizing, cross-cell settlement and the Archify diagram; implementation deferred.
 - [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared engine/spot/perp drill and state digests.
 
 **Shared platform**

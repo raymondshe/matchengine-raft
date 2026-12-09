@@ -1646,6 +1646,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "futures",
+ "libc",
  "matchengine-raft",
  "openraft",
  "openraft-legacy",

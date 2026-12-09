@@ -1,4 +1,4 @@
-# Order-system placement benchmark — 2026-12-03
+# Order-system placement benchmark — 2026-12-03, updated 2026-12-09
 
 This is the pre-tuning baseline for order entry through the ledger-enforced
 order-system BFF. It measures end-to-end placement latency and throughput for
@@ -594,3 +594,55 @@ the BFF's per-order `symbol_config` read and the ledger submit RPC.
 - The Python/httpx client is a closed-loop benchmark, not a production load
   generator. Its own overhead is small relative to the 12-24 ms p50 at C=1-8 but
   is present.
+
+## 1M-account ledger gRPC soak (#41d, 2026-12-09)
+
+This is a fresh-cell, in-process ledger measurement, separate from the
+OrbStack order-system HTTP runs above. It exercises the gRPC `GetAccount` and
+`Submit(Deposit)` paths after restoring a **1,000,000-user / 2,000,001-account-row
+/ 1,000,000-hold** snapshot. The fixture is written with the `accounts`
+benchmark helper, so the measured state is preloaded and the read path does not
+perform a full-state clone.
+
+- Apple-silicon development host, Rust 1.93.1, release bench profile.
+- One-voter OpenRaft ledger on loopback with no WAL fsync (`None`); API server
+  and client are in the same process.
+- Fixture snapshot: **57,900,982 bytes (55.2 MiB)**.
+- Startup below includes snapshot open/validate, Raft initialization and API
+  server bind; it excludes fixture construction.
+- Reads: 1,000,000 sequential `GetAccount` calls, split across 1 or 8
+  `LedgerClient`s. Writes: 100,000 sequential `Deposit` submissions (one Raft
+  entry each, no explicit client-side batching).
+- p50/p99 are per-request wall-clock round trips through tonic.
+
+Reproduce:
+
+```sh
+LEDGER_BENCH_GRPC_USERS=1000000 \
+LEDGER_BENCH_GRPC_READS=1000000 \
+LEDGER_BENCH_GRPC_CLIENTS=1 \
+LEDGER_BENCH_GRPC_WRITES=100000 \
+  cargo bench --manifest-path ledger/Cargo.toml --features bench-support \
+  --bench grpc_accounts
+```
+
+Set `LEDGER_BENCH_GRPC_CLIENTS=8` for the eight-client row.
+
+| Phase | n | Clients | p50 | p99 | Max | RPS |
+|---|---:|---:|---:|---:|---:|---:|
+| `GetAccount` | 1,000,000 | 1 | 42.25 µs | 139.58 µs | 44.73 ms | 19,086 |
+| `GetAccount` | 1,000,000 | 8 | 255.75 µs | 456.83 µs | 67.70 ms | 30,262 |
+| `Submit(Deposit)` | 100,000 | 1 | 104.00 µs | 318.00 µs | 19.42 ms | 8,113 |
+| `Submit(Deposit)` | 100,000 | 1 | 98.42 µs | 394.17 µs | 16.86 ms | 8,198 |
+
+The two write rows are two runs of the same shape. Startup measured
+0.57-0.95 s and fixture setup 1.00-1.11 s across the same runs.
+
+**Interpretation.** A point `GetAccount` stays in the tens of microseconds at
+1M accounts; eight concurrent clients raise per-request p50 because the loopback
+RPC and state lock are shared, but aggregate throughput rises from ~19k to
+~30k reads/s and p99 stays below 0.5 ms. Sequential gRPC deposits sustain
+~8.1k writes/s with p99 below 0.4 ms. These are loopback figures with no WAL
+fsync; they isolate API/state cost, not Kubernetes networking or durable-write
+latency. The read result is the relevant #41d check: the 1M-account state does
+not reintroduce a full-state clone on the point-read path.
