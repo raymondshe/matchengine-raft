@@ -60,6 +60,36 @@ function allowedRisk(status: string | undefined): boolean {
   return status === "trading" || status === "listed";
 }
 
+/// Split a plain decimal string into unscaled digits and a scale.
+function decimalParts(value: string): { digits: bigint; scale: number } | null {
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(value.trim());
+  if (!match) return null;
+  const whole = match[1] ?? "";
+  const fraction = match[2] ?? "";
+  if (!whole && !fraction) return null;
+  return { digits: BigInt((whole || "0") + fraction), scale: fraction.length };
+}
+
+/// Round a decimal string to the nearest multiple of `tick`.
+///
+/// The ledger rejects an option price that is not an exact tick multiple, and
+/// the pricer mark carries all 18 decimals. Snap seeds and hand-typed prices
+/// before quoting or submitting so a mark-derived close is accepted.
+function snapToTick(value: string, tick: string | undefined): string {
+  if (!tick) return value;
+  const amount = decimalParts(value);
+  const step = decimalParts(tick);
+  if (!amount || !step || step.digits <= 0n) return value;
+  const scale = Math.max(amount.scale, step.scale);
+  const scaledAmount = amount.digits * 10n ** BigInt(scale - amount.scale);
+  const scaledStep = step.digits * 10n ** BigInt(scale - step.scale);
+  const snapped = ((scaledAmount + scaledStep / 2n) / scaledStep) * scaledStep;
+  const digits = snapped.toString().padStart(scale + 1, "0");
+  const whole = digits.slice(0, digits.length - scale) || "0";
+  const fraction = scale > 0 ? digits.slice(digits.length - scale).replace(/0+$/, "") : "";
+  return fraction ? `${whole}.${fraction}` : whole;
+}
+
 export function OptionTicket({
   target,
   contract,
@@ -106,6 +136,8 @@ export function OptionTicket({
   const maxLeverage = Math.max(1, contract?.maxLeverage ?? 5);
   const minOrder = Number(contract?.minOrder ?? 1);
   const maxOrder = Number(contract?.maxOrder ?? 1_000_000);
+  const priceTick = contract?.priceTick;
+  const snappedPrice = snapToTick(price, priceTick);
 
   // A contract change seeds the price from the mark; a chain click passes the
   // clicked bid/ask, and the nonce lets the same price re-seed the ticket.
@@ -114,7 +146,7 @@ export function OptionTicket({
     if (lastContract.current !== contract.contractId) {
       lastContract.current = contract.contractId;
       setSide(seed?.side ?? "Buy");
-      setPrice(seed?.price || row?.mark || row?.last || "");
+      setPrice(snapToTick(seed?.price || row?.mark || row?.last || "", contract.priceTick));
       setVolume(String(Math.max(minOrder || 1, 1)));
       setLeverage(Math.min(5, maxLeverage));
       setReduceOnly(false);
@@ -128,7 +160,7 @@ export function OptionTicket({
     if (lastSeed.current === seed.nonce) return;
     lastSeed.current = seed.nonce;
     setSide(seed.side);
-    setPrice(seed.price || row?.mark || "");
+    setPrice(snapToTick(seed.price || row?.mark || "", contract.priceTick));
     if (seed.volume) setVolume(seed.volume);
     if (seed.reduceOnly !== undefined) setReduceOnly(seed.reduceOnly);
     setSeedNote(
@@ -186,7 +218,7 @@ export function OptionTicket({
     return () => cancelAnimationFrame(frame);
   }, [showMargin, marginSeed?.nonce]);
 
-  const priceValue = Number(price);
+  const priceValue = Number(snappedPrice);
   const volumeValue = Number(volume);
   const validShape =
     Number.isFinite(priceValue) &&
@@ -216,7 +248,7 @@ export function OptionTicket({
         target: target.id,
         userId,
         side,
-        price,
+        price: snappedPrice,
         volume,
         reduceOnly,
         marginMode,
@@ -242,7 +274,7 @@ export function OptionTicket({
     contract,
     userId,
     side,
-    price,
+    snappedPrice,
     volume,
     reduceOnly,
     marginMode,
@@ -297,7 +329,7 @@ export function OptionTicket({
         user_id: userId,
         target: target.id,
         side,
-        price,
+        price: snappedPrice,
         volume,
         reduce_only: reduceOnly,
         margin_mode: marginMode,
@@ -459,18 +491,19 @@ export function OptionTicket({
             inputMode="decimal"
             placeholder={contract?.priceTick ?? ""}
             onChange={(event) => setPrice(event.target.value)}
+            onBlur={() => setPrice(snapToTick(price, priceTick))}
           />
           <span className="line-unit">USD</span>
         </label>
 
         <div className="options-quick-prices">
-          <button type="button" disabled={!row || Number(row.bid) <= 0} onClick={() => setPrice(row?.bid ?? "")}>
+          <button type="button" disabled={!row || Number(row.bid) <= 0} onClick={() => setPrice(snapToTick(row?.bid ?? "", priceTick))}>
             Bid
           </button>
-          <button type="button" disabled={!row || Number(row.mark) <= 0} onClick={() => setPrice(row?.mark ?? "")}>
+          <button type="button" disabled={!row || Number(row.mark) <= 0} onClick={() => setPrice(snapToTick(row?.mark ?? "", priceTick))}>
             Mark
           </button>
-          <button type="button" disabled={!row || Number(row.ask) <= 0} onClick={() => setPrice(row?.ask ?? "")}>
+          <button type="button" disabled={!row || Number(row.ask) <= 0} onClick={() => setPrice(snapToTick(row?.ask ?? "", priceTick))}>
             Ask
           </button>
         </div>
