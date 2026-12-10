@@ -2837,19 +2837,24 @@ metadata:
 data:
   feed.py: |
     #!/usr/bin/env python3
-    """External QQQ/USD index feed for the quickstart pricer.
+    """External QQQ/USD index and quote feed for the quickstart pricer.
 
     Polls Yahoo's QQQ 1-minute chart with extended hours and takes the last
     non-null close, which tracks pre-market and after-hours prints. Yahoo's
-    regularMarketPrice is the fallback, then Nasdaq's last sale. The writer
-    publishes the atomic JSON file options-pricer reads with
-    --underlying-file.
+    regularMarketPrice is the fallback, then Nasdaq's last sale.
+
+    The feed writes the atomic underlying file options-pricer reads plus a
+    Black-Scholes quote file for the 20 configured contracts. Deriving the
+    quotes from the live index keeps every strike in the chain as QQQ moves;
+    the static demo quote file would drop deep-ITM contracts once the index
+    moved above its calibration.
 
     Public delayed data; lab use only.
     """
 
     import argparse
     import json
+    import math
     import os
     import re
     import time
@@ -2861,9 +2866,7 @@ data:
         "https://query1.finance.yahoo.com/v8/finance/chart/QQQ"
         "?interval=1m&range=1d&includePrePost=true"
     )
-    NASDAQ_URL = (
-        "https://api.nasdaq.com/api/quote/QQQ/info?assetclass=etf"
-    )
+    NASDAQ_URL = "https://api.nasdaq.com/api/quote/QQQ/info?assetclass=etf"
     HEADERS = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -2871,6 +2874,7 @@ data:
         ),
         "Accept": "application/json,text/plain,*/*",
     }
+    YEAR_MS = 365 * 24 * 60 * 60 * 1000
 
 
     def fetch_json(url: str, timeout: float) -> dict:
@@ -2907,9 +2911,7 @@ data:
         data = payload.get("data") or {}
         primary = data.get("primaryData") or {}
         for candidate in (primary.get("lastSalePrice"), data.get("lastTrade")):
-            match = re.search(
-                r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(candidate or "")
-            )
+            match = re.search(r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(candidate or ""))
             if match:
                 price = decimal_price(match.group(1))
                 if price is not None:
@@ -2917,13 +2919,61 @@ data:
         return None
 
 
+    def normal_cdf(value: float) -> float:
+        return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+
+
+    def black_scholes(
+        spot: float, strike: float, expiry_ms: int, right: str, now_ms: int, sigma: float
+    ) -> float:
+        seconds = max((expiry_ms - now_ms) / 1000.0, 24 * 60 * 60)
+        years = seconds / (365.0 * 24.0 * 60.0 * 60.0)
+        if spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
+            return 0.01
+        root = sigma * math.sqrt(years)
+        d1 = (math.log(spot / strike) + 0.5 * sigma * sigma * years) / root
+        d2 = d1 - root
+        if right == "call":
+            value = spot * normal_cdf(d1) - strike * normal_cdf(d2)
+        else:
+            value = strike * normal_cdf(-d2) - spot * normal_cdf(-d1)
+        return max(value, 0.01)
+
+
+    def load_contracts(path: str) -> list[dict]:
+        with open(path, "r", encoding="utf-8") as handle:
+            rows = json.load(handle)
+        contracts = []
+        for row in rows:
+            contracts.append(
+                {
+                    "contract": int(row["contract"]),
+                    "strike": float(str(row["strike"]).replace(",", "")),
+                    "expiry_ms": int(row.get("expiryTs", row.get("expiry_ts", 0))),
+                    "right": str(row["right"]).lower(),
+                }
+            )
+        return contracts
+
+
+    def write_json(path: str, payload) -> None:
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp, path)
+
+
     def main() -> None:
         parser = argparse.ArgumentParser()
         parser.add_argument("--output", default="/tmp/underlying.json")
+        parser.add_argument("--quotes-output", default="/tmp/quotes.json")
+        parser.add_argument("--contracts", default="/etc/options/contracts.json")
         parser.add_argument("--interval", type=float, default=5.0)
         parser.add_argument("--timeout", type=float, default=8.0)
+        parser.add_argument("--volatility", type=float, default=0.25)
         args = parser.parse_args()
         os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+        contracts = load_contracts(args.contracts)
         last = None
         while True:
             price = None
@@ -2939,14 +2989,36 @@ data:
             if price is not None:
                 last = price
             if last is not None:
-                payload = {
-                    "price": f"{last:.2f}",
-                    "tsMs": int(time.time() * 1000),
-                }
-                tmp = f"{args.output}.tmp"
-                with open(tmp, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle)
-                os.replace(tmp, args.output)
+                now_ms = int(time.time() * 1000)
+                write_json(
+                    args.output,
+                    {"price": f"{last:.2f}", "tsMs": now_ms},
+                )
+                spot = float(last)
+                quotes = []
+                for contract in contracts:
+                    mark = black_scholes(
+                        spot,
+                        contract["strike"],
+                        contract["expiry_ms"],
+                        contract["right"],
+                        now_ms,
+                        args.volatility,
+                    )
+                    bid = max(0.01, mark * 0.985)
+                    ask = max(bid + 0.01, mark * 1.015)
+                    quotes.append(
+                        {
+                            "contract": contract["contract"],
+                            "bid": f"{bid:.2f}",
+                            "ask": f"{ask:.2f}",
+                            "last": f"{mark:.2f}",
+                            "volume": "0",
+                            "openInterest": "0",
+                            "tsMs": now_ms,
+                        }
+                    )
+                write_json(args.quotes_output, quotes)
             time.sleep(max(0.5, args.interval))
 
 
@@ -3125,189 +3197,6 @@ data:
         "multiplier": "100"
       }
     ]
-  quotes.json: |
-    [
-      {
-        "contract": 1,
-        "bid": "49.75",
-        "ask": "51.75",
-        "last": "50.75",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 2,
-        "bid": "0.30",
-        "ask": "1.30",
-        "last": "0.80",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 3,
-        "bid": "40.60",
-        "ask": "42.60",
-        "last": "41.60",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 4,
-        "bid": "1.10",
-        "ask": "2.10",
-        "last": "1.60",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 5,
-        "bid": "32.00",
-        "ask": "34.00",
-        "last": "33.00",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 6,
-        "bid": "2.50",
-        "ask": "3.50",
-        "last": "3.00",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 7,
-        "bid": "24.30",
-        "ask": "26.30",
-        "last": "25.30",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 8,
-        "bid": "4.80",
-        "ask": "5.80",
-        "last": "5.30",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 9,
-        "bid": "17.60",
-        "ask": "19.60",
-        "last": "18.60",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 10,
-        "bid": "8.10",
-        "ask": "9.10",
-        "last": "8.60",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 11,
-        "bid": "12.10",
-        "ask": "14.10",
-        "last": "13.10",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 12,
-        "bid": "12.60",
-        "ask": "13.60",
-        "last": "13.10",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 13,
-        "bid": "7.80",
-        "ask": "9.80",
-        "last": "8.80",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 14,
-        "bid": "18.30",
-        "ask": "19.30",
-        "last": "18.80",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 15,
-        "bid": "4.70",
-        "ask": "6.70",
-        "last": "5.70",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 16,
-        "bid": "25.20",
-        "ask": "26.20",
-        "last": "25.70",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 17,
-        "bid": "2.50",
-        "ask": "4.40",
-        "last": "3.45",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 18,
-        "bid": "35.00",
-        "ask": "36.00",
-        "last": "35.50",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 19,
-        "bid": "1.00",
-        "ask": "3.00",
-        "last": "2.00",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      },
-      {
-        "contract": 20,
-        "bid": "45.00",
-        "ask": "46.00",
-        "last": "45.50",
-        "volume": "0",
-        "openInterest": "0",
-        "tsMs": 0
-      }
-    ]
   risk-policy.json: |
     {
       "underlying_id": 2782887729,
@@ -3370,7 +3259,7 @@ spec:
             - --contracts-file
             - /etc/options/contracts.json
             - --quotes-file
-            - /etc/options/quotes.json
+            - /tmp/quotes.json
             - --risk-policy-file
             - /etc/options/risk-policy.json
             - --quote-max-age-ms
@@ -3431,6 +3320,10 @@ spec:
           args:
             - --output
             - /tmp/underlying.json
+            - --quotes-output
+            - /tmp/quotes.json
+            - --contracts
+            - /etc/options/contracts.json
             - --interval
             - "5"
           env:
@@ -3453,12 +3346,15 @@ spec:
               command:
                 - python
                 - -c
-                - "import os,sys,time; p='/tmp/underlying.json'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 else 1)"
+                - "import os,sys,time; paths=['/tmp/underlying.json','/tmp/quotes.json']; sys.exit(0 if all(os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 for p in paths) else 1)"
             initialDelaySeconds: 10
             periodSeconds: 15
           volumeMounts:
             - name: index-feed
               mountPath: /app
+              readOnly: true
+            - name: config
+              mountPath: /etc/options
               readOnly: true
             - name: tmp
               mountPath: /tmp

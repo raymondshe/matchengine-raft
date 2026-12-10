@@ -205,6 +205,14 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
         "the pricer must read the external index file"
     );
     assert!(
+        text.contains("--quotes-file") && text.contains("/tmp/quotes.json"),
+        "the pricer must read the live-generated quote file"
+    );
+    assert!(
+        !text.contains("quotes.json: |"),
+        "the static quote file should be gone"
+    );
+    assert!(
         !text.contains("--underlying-price"),
         "a static --underlying-price would freeze the QQQ index"
     );
@@ -219,6 +227,10 @@ fn quickstart_option_pricer_uses_the_external_index_feed() {
     assert!(
         feed.contains("includePrePost=true"),
         "the index feed should include pre/post-market prints"
+    );
+    assert!(
+        feed.contains("quotes-output") && feed.contains("black_scholes"),
+        "the feed should derive quotes from the live index"
     );
     assert!(
         !feed.contains("math.sin"),
