@@ -215,6 +215,10 @@ class Bff:
                 balances[asset] = Decimal(str(balance.get("free", "0")))
         return balances
 
+    def book(self) -> dict:
+        query = urllib.parse.urlencode({"target": self.target, "limit": 20})
+        return self.get(f"/demo/api/book?{query}")
+
     def positions(self, user: int) -> List[dict]:
         query = urllib.parse.urlencode({"target": self.target, "user_id": user})
         return self.get(f"/options/v1/positions?{query}") or []
@@ -548,10 +552,51 @@ class Simulator:
         high = Decimal(str(mark.get("highPriceLimit", "0") or "0"))
         self.cancel_maker_orders()
         self.ladder = []
+        try:
+            book = self.bff.book()
+        except BffError as error:
+            LOG.debug("book read failed: %s", error)
+            book = {}
+
+        def top(rows: List[dict], pick) -> Decimal:
+            prices = []
+            for row in rows or []:
+                order = row.get("order") or {}
+                if int(order.get("owner_id") or 0) == self.args.maker_user:
+                    continue
+                price = Decimal(str(order.get("price", "0")))
+                if price > 0:
+                    prices.append(price)
+            return pick(prices) if prices else Decimal("0")
+
+        best_bid = top(book.get("bids") or [], max)
+        best_ask = top(book.get("asks") or [], min)
         for level in range(max(1, self.args.levels)):
             bid = q(mark_price - self.args.spread - self.args.step * level, self.tick)
             ask = q(mark_price + self.args.spread + self.args.step * level, self.tick)
             for side, price in (("Buy", bid), ("Sell", ask)):
+                # Post-only orders are rejected outright when they cross. An
+                # older manual close or a wide quote can sit inside the desired
+                # ladder, so shift the level by one tick and keep the book
+                # two-sided instead of logging a rejection every requote.
+                if side == "Buy" and best_ask > 0 and price >= best_ask:
+                    shifted = q(best_ask - self.tick, self.tick)
+                    LOG.info(
+                        "bid %s would cross the resting ask %s; quoting %s",
+                        fmt(price),
+                        fmt(best_ask),
+                        fmt(shifted),
+                    )
+                    price = shifted
+                elif side == "Sell" and best_bid > 0 and price <= best_bid:
+                    shifted = q(best_bid + self.tick, self.tick)
+                    LOG.info(
+                        "ask %s would cross the resting bid %s; quoting %s",
+                        fmt(price),
+                        fmt(best_bid),
+                        fmt(shifted),
+                    )
+                    price = shifted
                 if price <= 0:
                     continue
                 if low > 0 and price < low:
