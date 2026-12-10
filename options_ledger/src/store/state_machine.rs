@@ -286,6 +286,18 @@ impl OptionStateMachine {
         self.inner.lock().await.state.positions_page(after, limit)
     }
 
+    pub async fn orders_page(&self, limit: usize) -> Vec<OrderView> {
+        self.inner.lock().await.state.orders_page(limit)
+    }
+
+    pub async fn contracts_view(&self) -> Vec<OptionContractSpec> {
+        self.inner.lock().await.state.contracts_view()
+    }
+
+    pub async fn accounts_page(&self, limit: usize) -> Vec<crate::state::AccountRow> {
+        self.inner.lock().await.state.accounts_page(limit)
+    }
+
     pub async fn orders_by_contract(
         &self,
         contract: ContractId,

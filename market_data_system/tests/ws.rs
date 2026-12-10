@@ -2252,11 +2252,167 @@ async fn mark_price_source_publishes_the_public_stream() {
 /// Live-NATS ingest test. The source has no HTTP URL, so a healthy frame can
 /// only come from the subject; stopping the publisher must age the cached view
 /// out as `healthy=false` instead of freezing it.
+struct FakeNatsSubscriber {
+    conn: u64,
+    sid: String,
+    subject: String,
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+}
+
+#[derive(Default)]
+struct FakeNatsState {
+    next_conn: std::sync::atomic::AtomicU64,
+    subscribers: tokio::sync::Mutex<Vec<FakeNatsSubscriber>>,
+}
+
+struct FakeNatsBroker {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeNatsBroker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn nats_subject_matches(pattern: &str, subject: &str) -> bool {
+    let pattern: Vec<&str> = pattern.split('.').collect();
+    let subject: Vec<&str> = subject.split('.').collect();
+    for (index, token) in pattern.iter().enumerate() {
+        if *token == ">" {
+            return true;
+        }
+        let Some(actual) = subject.get(index) else {
+            return false;
+        };
+        if *token != "*" && token != actual {
+            return false;
+        }
+    }
+    pattern.len() == subject.len()
+}
+
+async fn fake_nats_connection(
+    conn: u64,
+    stream: tokio::net::TcpStream,
+    state: std::sync::Arc<FakeNatsState>,
+) {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let (reader, writer) = stream.into_split();
+    let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+    {
+        let mut writer = writer.lock().await;
+        let _ = writer
+            .write_all(
+                b"INFO {\"server_id\":\"test\",\"server_name\":\"test\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":false,\"auth_required\":false,\"tls_required\":false,\"max_payload\":1048576}\r\n",
+            )
+            .await;
+    }
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = trimmed.strip_prefix("PUB ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let Some(subject) = parts.first() else {
+                break;
+            };
+            let Some(size) = parts.last().and_then(|size| size.parse::<usize>().ok()) else {
+                break;
+            };
+            let mut payload = vec![0u8; size];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let mut crlf = [0u8; 2];
+            if reader.read_exact(&mut crlf).await.is_err() {
+                break;
+            }
+            let targets: Vec<(String, _)> = {
+                let subscribers = state.subscribers.lock().await;
+                subscribers
+                    .iter()
+                    .filter(|subscriber| nats_subject_matches(&subscriber.subject, subject))
+                    .map(|subscriber| (subscriber.sid.clone(), subscriber.writer.clone()))
+                    .collect()
+            };
+            for (sid, writer) in targets {
+                let mut writer = writer.lock().await;
+                let header = format!("MSG {subject} {sid} {size}\r\n");
+                if writer.write_all(header.as_bytes()).await.is_err()
+                    || writer.write_all(&payload).await.is_err()
+                    || writer.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("SUB ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2
+                && let (Some(subject), Some(sid)) = (parts.first(), parts.last())
+            {
+                state.subscribers.lock().await.push(FakeNatsSubscriber {
+                    conn,
+                    sid: sid.to_string(),
+                    subject: subject.to_string(),
+                    writer: writer.clone(),
+                });
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("UNSUB ") {
+            let sid = rest.split_whitespace().next().unwrap_or("");
+            state
+                .subscribers
+                .lock()
+                .await
+                .retain(|subscriber| subscriber.conn != conn || subscriber.sid != sid);
+        } else if trimmed.starts_with("PING") {
+            let _ = writer.lock().await.write_all(b"PONG\r\n").await;
+        }
+    }
+    state
+        .subscribers
+        .lock()
+        .await
+        .retain(|subscriber| subscriber.conn != conn);
+}
+
+async fn spawn_fake_nats_broker() -> FakeNatsBroker {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = std::sync::Arc::new(FakeNatsState::default());
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let conn = state
+                .next_conn
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let state = state.clone();
+            tokio::spawn(fake_nats_connection(conn, stream, state));
+        }
+    });
+    FakeNatsBroker {
+        url: format!("nats://{addr}"),
+        task,
+    }
+}
+
 #[tokio::test]
 async fn mark_price_source_ingests_nats_and_ages_out_without_http() {
-    let Ok(nats_url) = std::env::var("NATS_URL") else {
-        eprintln!("NATS_URL unset; skipping mark NATS ingest test");
-        return;
+    let (nats_url, _broker) = match std::env::var("NATS_URL") {
+        Ok(url) => (url, None),
+        Err(_) => {
+            let broker = spawn_fake_nats_broker().await;
+            (broker.url.clone(), Some(broker))
+        }
     };
     use matchengine_marketdata::config::MarkSourceSpec;
     use std::collections::HashMap;

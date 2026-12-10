@@ -444,11 +444,11 @@ impl ExpiryWorker {
             return Err(ExpiryError::Source("non-positive settlement price".into()));
         }
         let evidence = format!(
-            "sources={};accepted={};quorum_bps={};ts={}",
-            labels.join("|"),
+            "accepted={};quorum_bps={};ts={};sources={}",
             samples.len(),
             self.config.quorum_bps,
-            now_ms
+            now_ms,
+            labels.join("|")
         );
         Ok((price, evidence.chars().take(240).collect()))
     }

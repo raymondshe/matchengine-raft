@@ -262,6 +262,94 @@ async fn read<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&response.payload).unwrap()
 }
 
+async fn seed_filled_contract(
+    admin: &mut matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient<
+        tonic::transport::Channel,
+    >,
+) {
+    assert!(matches!(
+        submit(admin, OptionCommand::ConfigureContract { spec: spec() }).await,
+        OptionOutcome::Configured { .. }
+    ));
+    assert!(matches!(
+        submit(admin, OptionCommand::SetRiskPolicy { policy: policy() }).await,
+        OptionOutcome::RiskPolicy { .. }
+    ));
+    assert!(matches!(
+        submit(
+            admin,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await,
+        OptionOutcome::RiskCheckpoint { .. }
+    ));
+    for (user, transfer) in [(7, 1), (8, 2)] {
+        assert!(matches!(
+            submit(
+                admin,
+                OptionCommand::CreditCollateral {
+                    transfer_id: transfer,
+                    user,
+                    asset: asset_id("USD"),
+                    amount: Fixed::from_units(100_000),
+                }
+            )
+            .await,
+            OptionOutcome::Applied { .. }
+        ));
+    }
+    assert!(matches!(
+        submit(admin, place(10, 7, OrderSide::Buy, 12)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(matches!(
+        submit(admin, place(20, 8, OrderSide::Sell, 22)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    for (order_id, sequence) in [(10, 1), (20, 2)] {
+        assert!(
+            submit_ok(
+                admin,
+                OptionCommand::BindOptionOrder {
+                    order_id,
+                    engine_id: 1,
+                    engine_sequence: sequence,
+                }
+            )
+            .await
+        );
+    }
+    let fill = OptionEvent {
+        event_id: EventId {
+            log_index: 1,
+            ordinal: 0,
+        },
+        kind: OptionEventKind::Fill,
+        order_sequence: 1,
+        counterparty_sequence: Some(2),
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(100),
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    assert!(
+        submit_ok(
+            admin,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![fill]),
+            }
+        )
+        .await
+    );
+}
+
 fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
     ExpiryWorker::new(
         client.clone(),
@@ -511,6 +599,340 @@ async fn expiry_worker_advances_close_only_halt_and_settlement_across_restarts()
     let _ = state_machine;
     let _ = raft;
     api.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_quorum_settles_from_file_sources_with_evidence() {
+    let (dir, raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await,
+        OptionOutcome::Configured { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetRiskPolicy { policy: policy() }
+        )
+        .await,
+        OptionOutcome::RiskPolicy { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await,
+        OptionOutcome::RiskCheckpoint { .. }
+    ));
+    for (user, transfer) in [(7, 1), (8, 2)] {
+        assert!(matches!(
+            submit(
+                &mut admin,
+                OptionCommand::CreditCollateral {
+                    transfer_id: transfer,
+                    user,
+                    asset: asset_id("USD"),
+                    amount: Fixed::from_units(100_000),
+                }
+            )
+            .await,
+            OptionOutcome::Applied { .. }
+        ));
+    }
+    assert!(matches!(
+        submit(&mut admin, place(10, 7, OrderSide::Buy, 12)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(matches!(
+        submit(&mut admin, place(20, 8, OrderSide::Sell, 22)).await,
+        OptionOutcome::Intent { .. }
+    ));
+    for (order_id, sequence) in [(10, 1), (20, 2)] {
+        assert!(
+            submit_ok(
+                &mut admin,
+                OptionCommand::BindOptionOrder {
+                    order_id,
+                    engine_id: 1,
+                    engine_sequence: sequence,
+                }
+            )
+            .await
+        );
+    }
+    let fill = OptionEvent {
+        event_id: EventId {
+            log_index: 1,
+            ordinal: 0,
+        },
+        kind: OptionEventKind::Fill,
+        order_sequence: 1,
+        counterparty_sequence: Some(2),
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(100),
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![fill]),
+            }
+        )
+        .await
+    );
+
+    // Three files: two agree near 600.5 and the 800 outlier is dropped by the
+    // 50 bps quorum. The worker fetches the files only at settlement. Keep the
+    // paths short so the 240-character evidence still carries the quorum.
+    let source_names = ["a", "b", "c"].map(|suffix| {
+        std::env::temp_dir().join(format!("optq-{}-{suffix}.json", std::process::id()))
+    });
+    for (path, price) in source_names.iter().zip(["600", "601", "800"]) {
+        std::fs::write(path, format!(r#"{{"price":"{price}","ts_ms":0}}"#)).unwrap();
+    }
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let mut worker = ExpiryWorker::new(
+        client,
+        ExpiryConfig {
+            contract: 1,
+            cutoff_before_last_trade_ms: 5_000,
+            settlement_delay_ms: 0,
+            delist_after_ms: 0,
+            max_positions: 100,
+            min_sources: 2,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            page_limit: 128,
+        },
+        source_names
+            .iter()
+            .map(|path| SettlementSource::File(path.clone()))
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(worker.tick(NOW + 6_000).await.unwrap().phase, "close_only");
+    assert_eq!(worker.tick(NOW + 10_000).await.unwrap().phase, "halted");
+    assert_eq!(
+        worker.tick(NOW + 10_000).await.unwrap().phase,
+        "awaiting_settlement_window"
+    );
+    let stats = worker.tick(NOW + 30_000).await.unwrap();
+    assert!(stats.done);
+    assert_eq!(stats.phase, "settled");
+    assert_eq!(stats.settlement_price, Some(Fixed::from(600.5)));
+
+    let record: matchengine_options_ledger::types::ExpirySettlement =
+        read(&mut admin, "settlement:1").await;
+    assert_eq!(record.settlement_price, Fixed::from(600.5));
+    assert!(
+        record.evidence.contains("quorum_bps=50"),
+        "{}",
+        record.evidence
+    );
+    assert!(
+        record.evidence.contains("sources=file:"),
+        "{}",
+        record.evidence
+    );
+    let long: matchengine_options_ledger::types::OptionSettlement =
+        read(&mut admin, "settlement:1:7").await;
+    assert_eq!(long.intrinsic, Fixed::from(100.5));
+    assert_eq!(long.value, Fixed::from(10_050));
+    assert_eq!(long.shortfall, Fixed::ZERO);
+    let short: matchengine_options_ledger::types::OptionSettlement =
+        read(&mut admin, "settlement:1:8").await;
+    assert_eq!(short.value, Fixed::from(10_050));
+    assert_eq!(short.shortfall, Fixed::ZERO);
+    assert_eq!(
+        read::<matchengine_options_ledger::types::AccountView>(
+            &mut admin,
+            &format!("account:7:{}", asset_id("USD"))
+        )
+        .await
+        .available,
+        Fixed::from_units(100_050)
+    );
+    assert_eq!(
+        read::<matchengine_options_ledger::types::AccountView>(
+            &mut admin,
+            &format!("account:8:{}", asset_id("USD"))
+        )
+        .await
+        .available,
+        Fixed::from_units(99_950)
+    );
+
+    let _ = state_machine;
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+    for path in &source_names {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_delists_and_adopts_the_replicated_price() {
+    let (_dir, raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let config = ExpiryConfig {
+        contract: 1,
+        cutoff_before_last_trade_ms: 5_000,
+        settlement_delay_ms: 0,
+        delist_after_ms: 1_000,
+        max_positions: 100,
+        min_sources: 1,
+        quorum_bps: 50.0,
+        max_source_age_ms: 5_000,
+        page_limit: 128,
+    };
+    let mut first = ExpiryWorker::new(
+        client.clone(),
+        config.clone(),
+        vec![SettlementSource::Static(Fixed::from_units(600))],
+    )
+    .unwrap();
+    assert_eq!(first.tick(NOW + 6_000).await.unwrap().phase, "close_only");
+    assert_eq!(first.tick(NOW + 10_000).await.unwrap().phase, "halted");
+    assert_eq!(
+        first.tick(NOW + 10_000).await.unwrap().phase,
+        "awaiting_settlement_window"
+    );
+    let settled = first.tick(NOW + 30_000).await.unwrap();
+    assert!(settled.done);
+    assert_eq!(settled.phase, "settled");
+
+    // A second replica has a different source price but must adopt the
+    // replicated settlement instead of writing a second price.
+    let mut second = ExpiryWorker::new(
+        client,
+        config,
+        vec![SettlementSource::Static(Fixed::from_units(700))],
+    )
+    .unwrap();
+    let adopted = second.tick(NOW + 30_000).await.unwrap();
+    assert!(adopted.done);
+    assert_eq!(adopted.settlement_price, Some(Fixed::from_units(600)));
+    let record: matchengine_options_ledger::types::ExpirySettlement =
+        read(&mut admin, "settlement:1").await;
+    assert_eq!(record.settlement_price, Fixed::from_units(600));
+
+    let delisted = first.tick(NOW + 31_000).await.unwrap();
+    assert!(delisted.done);
+    assert_eq!(delisted.phase, "delisted");
+    assert_eq!(
+        read::<matchengine_options_ledger::types::OptionContractSpec>(&mut admin, "contract:1")
+            .await
+            .status,
+        matchengine_options_ledger::types::ContractStatus::Delisted
+    );
+    assert_eq!(
+        read::<matchengine_options_ledger::types::ExpirySettlement>(&mut admin, "settlement:1")
+            .await
+            .settlement_price,
+        Fixed::from_units(600)
+    );
+
+    let _ = state_machine;
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_does_not_invent_a_price_without_a_fresh_source() {
+    let (_dir, raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let source = std::env::temp_dir().join(format!("optq-missing-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&source);
+    let mut worker = ExpiryWorker::new(
+        client,
+        ExpiryConfig {
+            contract: 1,
+            cutoff_before_last_trade_ms: 5_000,
+            settlement_delay_ms: 0,
+            delist_after_ms: 0,
+            max_positions: 100,
+            min_sources: 1,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            page_limit: 128,
+        },
+        vec![SettlementSource::File(source.clone())],
+    )
+    .unwrap();
+    assert_eq!(worker.tick(NOW + 6_000).await.unwrap().phase, "close_only");
+    assert_eq!(worker.tick(NOW + 10_000).await.unwrap().phase, "halted");
+    assert_eq!(
+        worker.tick(NOW + 10_000).await.unwrap().phase,
+        "awaiting_settlement_window"
+    );
+    assert!(worker.tick(NOW + 30_000).await.is_err());
+    assert_eq!(
+        read::<matchengine_options_ledger::types::OptionContractSpec>(&mut admin, "contract:1")
+            .await
+            .status,
+        matchengine_options_ledger::types::ContractStatus::ExpiryHalt
+    );
+    assert!(
+        read::<Option<matchengine_options_ledger::types::ExpirySettlement>>(
+            &mut admin,
+            "settlement:1"
+        )
+        .await
+        .is_none()
+    );
+
+    std::fs::write(&source, br#"{"price":"600","ts_ms":0}"#).unwrap();
+    let settled = worker.tick(NOW + 30_000).await.unwrap();
+    assert!(settled.done);
+    assert_eq!(settled.settlement_price, Some(Fixed::from_units(600)));
+    assert_eq!(
+        read::<matchengine_options_ledger::types::ExpirySettlement>(&mut admin, "settlement:1")
+            .await
+            .settlement_price,
+        Fixed::from_units(600)
+    );
+
+    let _ = std::fs::remove_file(&source);
+    let _ = state_machine;
+    api.shutdown().await;
+    raft.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

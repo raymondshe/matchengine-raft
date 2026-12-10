@@ -6,6 +6,7 @@
 //! only Raft/state/submit counters that the Kubernetes probes and Prometheus
 //! scrape.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
@@ -14,20 +15,35 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use axum::Json;
 use axum::Router;
+use axum::extract::Query;
 use axum::extract::State;
+use axum::http::HeaderName;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::get;
 use openraft::Instant;
 use openraft::async_runtime::WatchReceiver;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::OptionRaft;
 use crate::OptionStateMachine;
+
+const CONSOLE_INDEX: &str = include_str!("../../ledger/web/console-lite/index.html");
+const CONSOLE_CSS: &str = include_str!("../../ledger/web/console-lite/app.css");
+const CONSOLE_JS: &str = include_str!("../../ledger/web/console-lite/app.js");
+const CONSOLE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
+                           connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
+                           form-action 'self'; frame-ancestors 'none'";
 
 /// Handle returned by [`spawn`]; dropping it leaves the server running.
 pub struct StatusHandle {
@@ -68,6 +84,12 @@ pub async fn spawn(
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
+        .route("/console", get(console_index))
+        .route("/console/", get(console_index))
+        .route("/console/app.css", get(console_css))
+        .route("/console/app.js", get(console_js))
+        .route("/console/api/summary", get(console_summary))
+        .route("/console/api/lookup", get(console_lookup))
         .with_state(state);
 
     let join = tokio::spawn(async move {
@@ -275,6 +297,242 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
         crate::api::AWAIT_PENDING_WAKEUPS.load(Ordering::Relaxed)
     );
     (StatusCode::OK, text).into_response()
+}
+
+async fn console_index() -> impl IntoResponse {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (
+                HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static(CONSOLE_CSP),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        ],
+        CONSOLE_INDEX,
+    )
+}
+
+async fn console_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        CONSOLE_CSS,
+    )
+}
+
+async fn console_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        CONSOLE_JS,
+    )
+}
+
+fn cluster_value(state: &StatusState) -> Value {
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    let membership = metrics.membership_config.membership();
+    let voters: BTreeSet<_> = membership.voter_ids().collect();
+    let nodes: Vec<Value> = membership
+        .nodes()
+        .map(|(id, node)| {
+            json!({
+                "id": id,
+                "addr": node.addr,
+                "voter": voters.contains(id),
+            })
+        })
+        .collect();
+    json!({
+        "node": metrics.id,
+        "leader": metrics.current_leader,
+        "voters": voters,
+        "nodes": nodes,
+    })
+}
+
+async fn console_summary(State(state): State<Arc<StatusState>>) -> Json<Value> {
+    let metrics = state.raft.metrics().borrow_watched().clone();
+    let stats = state.state_machine.stats().await;
+    let accounts = state.state_machine.accounts_page(200).await;
+    let positions = state.state_machine.positions_page(None, 200).await;
+    let orders = state.state_machine.orders_page(100).await;
+    let contracts = state.state_machine.contracts_view().await;
+    let outbox = state.state_machine.pending_outbox(100).await;
+    let bridge = state.state_machine.bridge_stats().await;
+    let bridge_pending: Vec<crate::types::BridgeTransferView> = state
+        .state_machine
+        .pending_bridge_transfers(50)
+        .await
+        .iter()
+        .map(crate::types::BridgeTransferView::from)
+        .collect();
+    let voters: BTreeSet<_> = metrics.membership_config.membership().voter_ids().collect();
+    let nodes: Vec<Value> = metrics
+        .membership_config
+        .membership()
+        .nodes()
+        .map(|(id, node)| {
+            json!({
+                "id": id,
+                "addr": node.addr,
+                "voter": voters.contains(id),
+            })
+        })
+        .collect();
+    Json(json!({
+        "product": "options",
+        "node": {
+            "id": metrics.id,
+            "state": format!("{:?}", metrics.state),
+            "leader": metrics.current_leader,
+            "term": metrics.current_term,
+            "last_log": metrics.last_log_index,
+            "applied": metrics.last_applied.map(|id| id.index),
+            "local_committed": metrics.local_committed.map(|id| id.index),
+            "cluster_committed": metrics.cluster_committed.map(|id| id.index),
+            "snapshot": metrics.snapshot.map(|id| id.index),
+            "purged": metrics.purged.map(|id| id.index),
+            "nodes": nodes,
+            "voters": voters,
+        },
+        "cluster": cluster_value(&state),
+        "stats": stats,
+        "accounts": accounts,
+        "positions": positions,
+        "orders": orders,
+        "contracts": contracts,
+        "outbox": outbox,
+        "bridge": { "stats": bridge, "pending": bridge_pending },
+        "ts_ms": now_ms(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct LookupQuery {
+    key: String,
+}
+
+fn bad_key(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+async fn console_lookup(
+    State(state): State<Arc<StatusState>>,
+    Query(query): Query<LookupQuery>,
+) -> Response {
+    let parts: Vec<&str> = query.key.split(':').collect();
+    let value = match parts.as_slice() {
+        ["stats"] => json!(state.state_machine.stats().await),
+        ["cluster"] => cluster_value(&state),
+        ["state_hash"] | ["state_digest"] => {
+            json!(state.state_machine.state_digest().await)
+        }
+        ["contract", id] => {
+            let Ok(id) = id.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.contract_view(id).await)
+        }
+        ["account", user, asset] => {
+            let Ok(user) = user.parse::<u64>() else {
+                return bad_key("invalid user");
+            };
+            let Ok(asset) = asset.parse::<u32>() else {
+                return bad_key("invalid asset");
+            };
+            json!(state.state_machine.account_view(user, asset).await)
+        }
+        ["positions", user] => {
+            let Ok(user) = user.parse::<u64>() else {
+                return bad_key("invalid user");
+            };
+            json!(state.state_machine.positions_view(user).await)
+        }
+        ["position", user, contract] => {
+            let Ok(user) = user.parse::<u64>() else {
+                return bad_key("invalid user");
+            };
+            let Ok(contract) = contract.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.position_view(user, contract).await)
+        }
+        ["order", id] => {
+            let Ok(id) = id.parse::<u128>() else {
+                return bad_key("invalid order id");
+            };
+            json!(state.state_machine.order_view(id).await)
+        }
+        ["order_by_sequence", target, sequence] => {
+            let Ok(target) = target.parse::<u64>() else {
+                return bad_key("invalid target");
+            };
+            let Ok(sequence) = sequence.parse::<u64>() else {
+                return bad_key("invalid sequence");
+            };
+            json!(
+                state
+                    .state_machine
+                    .order_by_sequence(target, sequence)
+                    .await
+            )
+        }
+        ["mark", contract] => {
+            let Ok(contract) = contract.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.mark_view(contract).await)
+        }
+        ["risk_checkpoint", underlying] => {
+            let Ok(underlying) = underlying.parse::<u32>() else {
+                return bad_key("invalid underlying");
+            };
+            json!(state.state_machine.risk_checkpoint_view(underlying).await)
+        }
+        ["risk", user, contract] => {
+            let Ok(user) = user.parse::<u64>() else {
+                return bad_key("invalid user");
+            };
+            let Ok(contract) = contract.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.account_risk(user, contract).await)
+        }
+        ["contract_risk", contract] => {
+            let Ok(contract) = contract.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.contract_risk(contract).await)
+        }
+        ["settlement", contract] => {
+            let Ok(contract) = contract.parse::<u32>() else {
+                return bad_key("invalid contract");
+            };
+            json!(state.state_machine.settlement_view(contract).await)
+        }
+        ["settlements", user] => {
+            let Ok(user) = user.parse::<u64>() else {
+                return bad_key("invalid user");
+            };
+            json!(state.state_machine.settlements_for_user(user).await)
+        }
+        ["target", id] => {
+            let Ok(id) = id.parse::<u64>() else {
+                return bad_key("invalid target");
+            };
+            json!(state.state_machine.target_status(id).await)
+        }
+        ["bridge_stats"] => json!(state.state_machine.bridge_stats().await),
+        ["pending_outbox"] => json!(state.state_machine.pending_outbox(100).await),
+        _ => return bad_key("unsupported read key"),
+    };
+    Json(json!({ "key": query.key, "value": value })).into_response()
 }
 
 fn now_ms() -> u64 {

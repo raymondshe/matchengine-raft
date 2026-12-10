@@ -1356,6 +1356,439 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_sources_apply_quorum_outlier_and_staleness_guards() {
+        use axum::routing::get;
+
+        let now = now_ms();
+        // Three fresh sources: the third is more than 50 bps away from the
+        // median and must be dropped, leaving the 100/100.2 quorum at 100.1.
+        let fresh = move || async move { Json(json!({ "price": "100", "tsMs": now })) };
+        let close = move || async move { Json(json!({ "price": "100.2", "tsMs": now })) };
+        let outlier = move || async move { Json(json!({ "price": "130", "tsMs": now })) };
+        let app = Router::new()
+            .route("/fresh", get(fresh))
+            .route("/close", get(close))
+            .route("/outlier", get(outlier));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let mut opt = test_opt(contracts, quotes, "100");
+        opt.underlying_price = None;
+        opt.min_underlying_sources = 2;
+        opt.underlying_quorum_bps = 50.0;
+        opt.underlying_urls = vec![
+            format!("http://{addr}/fresh"),
+            format!("http://{addr}/close"),
+            format!("http://{addr}/outlier"),
+        ];
+        let mut previous = None;
+        let mut pending = None;
+        let source = fetch_underlying(&opt, None, &mut previous, &mut pending, now)
+            .await
+            .expect("three fresh sources");
+        assert!((source.price.to_f64() - 100.1).abs() < 1e-9, "{source:?}");
+    }
+
+    #[tokio::test]
+    async fn http_sources_reject_stale_and_missing_quorum() {
+        use axum::routing::get;
+
+        let now = now_ms();
+        let stale = now.saturating_sub(60_000);
+        let fresh = move || async move { Json(json!({ "price": "100", "tsMs": now })) };
+        let old = move || async move { Json(json!({ "price": "100", "tsMs": stale })) };
+        let app = Router::new()
+            .route("/fresh", get(fresh))
+            .route("/stale", get(old));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let mut opt = test_opt(contracts, quotes, "100");
+        opt.underlying_price = None;
+        opt.underlying_max_age_ms = 5_000;
+        opt.min_underlying_sources = 2;
+        opt.underlying_urls = vec![
+            format!("http://{addr}/fresh"),
+            format!("http://{addr}/stale"),
+        ];
+        let mut previous = None;
+        let mut pending = None;
+        let error = fetch_underlying(&opt, None, &mut previous, &mut pending, now)
+            .await
+            .expect_err("one of two sources is stale");
+        assert!(error.contains("too_few_sources"), "{error}");
+
+        opt.underlying_urls = vec![format!("http://{addr}/stale")];
+        let error = fetch_underlying(&opt, None, &mut previous, &mut pending, now)
+            .await
+            .expect_err("every source is stale");
+        assert!(error.contains("stale_underlying"), "{error}");
+    }
+
+    struct FakeCheckpointLedger {
+        failures: usize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl matchengine_options_ledger::api::pb::ledger_api_server::LedgerApi for FakeCheckpointLedger {
+        async fn submit(
+            &self,
+            request: tonic::Request<matchengine_options_ledger::api::pb::SubmitRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::SubmitResponse>,
+            tonic::Status,
+        > {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.failures {
+                return Err(tonic::Status::internal("ledger unavailable"));
+            }
+            let command =
+                matchengine_options_ledger::wire::decode_command(&request.into_inner().command)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+            let OptionCommand::SetRiskCheckpoint { checkpoint } = command else {
+                return Err(tonic::Status::invalid_argument(
+                    "expected SetRiskCheckpoint",
+                ));
+            };
+            let response = matchengine_options_ledger::types::OptionResponse {
+                seq: call as u64 + 1,
+                outcome: OptionOutcome::RiskCheckpoint {
+                    underlying: checkpoint.underlying_id,
+                    epoch: checkpoint.epoch,
+                    contracts: checkpoint.marks.len() as u32,
+                },
+                records: Vec::new(),
+                batch: Vec::new(),
+            };
+            let mut buffer = Vec::new();
+            matchengine_options_ledger::wire::encode_response(&response, &mut buffer)
+                .map_err(|error| tonic::Status::internal(error.to_string()))?;
+            Ok(tonic::Response::new(
+                matchengine_options_ledger::api::pb::SubmitResponse { response: buffer },
+            ))
+        }
+
+        async fn submit_batch(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::SubmitBatchRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::SubmitBatchResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_account(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::AccountRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::AccountResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_user_state(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::UserStateRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::UserStateResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_order(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::OrderRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OrderResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_order_by_sequence(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::SequenceRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OrderResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_cursor(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::CursorRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::CursorResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn read(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::ReadRequest>,
+        ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::ReadResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn pending_outbox(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::OutboxRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OutboxResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn await_pending(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::AwaitPendingRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OutboxResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn claim_outbox(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::OutboxClaimRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::OutboxResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn init(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::InitRequest>,
+        ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::AdminReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn add_learner(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::AddLearnerRequest>,
+        ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::AdminReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn change_membership(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::ChangeMembershipRequest>,
+        ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::AdminReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn transfer_leader(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::TransferLeaderRequest>,
+        ) -> Result<tonic::Response<matchengine_options_ledger::api::pb::AdminReply>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+    }
+
+    async fn spawn_fake_checkpoint_ledger(
+        failures: usize,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = FakeCheckpointLedger {
+            failures,
+            calls: calls.clone(),
+        };
+        tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    matchengine_options_ledger::api::pb::ledger_api_server::LedgerApiServer::new(
+                        service,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+        (addr, calls)
+    }
+
+    async fn spawn_fake_nats() -> (String, Arc<tokio::sync::Mutex<Vec<(String, Vec<u8>)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let messages = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received = messages.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let received = received.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncBufReadExt;
+                    use tokio::io::AsyncReadExt;
+                    use tokio::io::AsyncWriteExt;
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(reader);
+                    let _ = writer
+                        .write_all(
+                            b"INFO {\"server_id\":\"test\",\"version\":\"2.10.0\",\"proto\":1,\"host\":\"127.0.0.1\",\"port\":4222,\"max_payload\":1048576}\r\n",
+                        )
+                        .await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if let Some(rest) = trimmed.strip_prefix("PUB ") {
+                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            let Some(subject) = parts.first() else {
+                                return;
+                            };
+                            let Some(size) = parts.last().and_then(|size| size.parse().ok()) else {
+                                return;
+                            };
+                            let mut payload = vec![0u8; size];
+                            if reader.read_exact(&mut payload).await.is_err() {
+                                return;
+                            }
+                            let mut crlf = [0u8; 2];
+                            let _ = reader.read_exact(&mut crlf).await;
+                            received.lock().await.push((subject.to_string(), payload));
+                        } else if trimmed.starts_with("PING") {
+                            let _ = writer.write_all(b"PONG\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("nats://{addr}"), messages)
+    }
+
+    #[tokio::test]
+    async fn publishes_the_latest_mark_view_over_nats() {
+        let now = now_ms();
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let mut opt = test_opt(contracts.clone(), quotes, "100");
+        opt.refresh_ms = 100;
+        opt.nats_prefix = "options.test".to_string();
+        let (nats_url, messages) = spawn_fake_nats().await;
+        opt.nats_url = Some(nats_url);
+        let metrics = Arc::new(Metrics::default());
+        let latest = Arc::new(RwLock::new(None));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_loop(
+            opt,
+            params(),
+            load_contracts(&contracts, 1).unwrap(),
+            None,
+            latest,
+            Arc::new(AtomicU64::new(1)),
+            metrics,
+            stop_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if messages
+                .lock()
+                .await
+                .iter()
+                .any(|(subject, _)| subject == "options.test.mark.1")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "pricer did not publish its mark view"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (_, payload) = messages
+            .lock()
+            .await
+            .iter()
+            .find(|(subject, _)| subject == "options.test.mark.1")
+            .cloned()
+            .unwrap();
+        let view: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(view["underlying"], 1);
+        assert_eq!(view["underlyingPrice"], "100");
+        assert_eq!(view["healthy"], true);
+        assert!(
+            view["marks"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_submission_retries_after_a_ledger_outage() {
+        let now = now_ms();
+        let contracts = temp_file("contracts.json", &json!([contract_json(now)]));
+        let quotes = temp_file("quotes.json", &quote_json(now));
+        let mut opt = test_opt(contracts.clone(), quotes, "100");
+        opt.refresh_ms = 100;
+        opt.checkpoint_refresh_ms = 100;
+        opt.risk_max_age_ms = 10_000;
+        let (addr, calls) = spawn_fake_checkpoint_ledger(2).await;
+        let client = OptionLedgerClient::connect_lazy_uris(&[addr.to_string()]).unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let metrics = Arc::new(Metrics::default());
+        let latest = Arc::new(RwLock::new(None));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_loop(
+            opt.clone(),
+            params(),
+            load_contracts(&opt.contracts_file, 1).unwrap(),
+            Some(client),
+            latest.clone(),
+            epoch.clone(),
+            metrics.clone(),
+            stop_rx,
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while metrics.checkpoints.load(Ordering::Acquire) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "checkpoint was not retried after the outage"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(metrics.checkpoint_errors.load(Ordering::Acquire) >= 2);
+        assert!(calls.load(Ordering::Acquire) >= 3);
+        assert_eq!(epoch.load(Ordering::Acquire), 2);
+        let snapshot = latest.read().await.clone().expect("snapshot");
+        assert!(snapshot.healthy);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn the_move_guard_requires_a_confirmed_second_quote() {
         let contracts = temp_file("contracts.json", &json!([contract_json(now_ms())]));
         let quotes = temp_file("quotes.json", &quote_json(now_ms()));

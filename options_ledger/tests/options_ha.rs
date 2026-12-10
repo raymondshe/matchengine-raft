@@ -95,15 +95,29 @@ struct Node {
 }
 
 async fn open_node(id: u64, api_port: u16, raft_port: u16) -> Node {
-    let dir = unique_dir();
+    open_node_at(unique_dir(), id, api_port, raft_port).await
+}
+
+async fn open_node_at(dir: PathBuf, id: u64, api_port: u16, raft_port: u16) -> Node {
+    open_node_with_election(dir, id, api_port, raft_port, 300, 600).await
+}
+
+async fn open_node_with_election(
+    dir: PathBuf,
+    id: u64,
+    api_port: u16,
+    raft_port: u16,
+    election_timeout_min: u64,
+    election_timeout_max: u64,
+) -> Node {
     std::fs::create_dir_all(&dir).unwrap();
     let log =
         OptionLogStore::open_with_segment_size_and_sync(dir.join("log"), 1 << 20, true).unwrap();
     let state_machine = OptionStateMachine::open(dir.join("snapshot")).unwrap();
     let config = openraft::Config {
         cluster_name: "options-ha-test".to_string(),
-        election_timeout_min: 300,
-        election_timeout_max: 600,
+        election_timeout_min,
+        election_timeout_max,
         heartbeat_interval: 100,
         enable_pre_vote: Some(true),
         ..Default::default()
@@ -142,6 +156,21 @@ async fn open_node(id: u64, api_port: u16, raft_port: u16) -> Node {
     }
 }
 
+/// Stop a node without deleting its data directory, so a test can reopen the
+/// same Raft id on the same log/snapshot.
+async fn stop_node(node: Node) -> PathBuf {
+    let dir = node.dir.clone();
+    node.api.shutdown().await;
+    node.raft_server.shutdown().await;
+    node.raft.shutdown().await.unwrap();
+    dir
+}
+
+async fn close_node(node: Node) {
+    let dir = stop_node(node).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn current_leader(nodes: &[Node]) -> Option<u64> {
     nodes
         .iter()
@@ -164,6 +193,85 @@ async fn wait_leader(nodes: &[Node], timeout: Duration) -> u64 {
             "option HA cluster did not elect a leader"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_learner_installs_the_purged_log_snapshot() {
+    let node1 = open_node(1, 27_401, 27_451).await;
+    node1
+        .raft
+        .initialize(BTreeMap::from([(1, BasicNode::new("127.0.0.1:27451"))]))
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_leader(std::slice::from_ref(&node1), Duration::from_secs(10)).await,
+        1
+    );
+    let client = OptionLedgerClient::connect_lazy_uri("127.0.0.1:27401").unwrap();
+    assert!(
+        client
+            .submit(&OptionCommand::ConfigureContract { spec: contract() })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        client
+            .credit_collateral(1, 7, usd(), Fixed::from_units(1_000))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    node1.raft.trigger().snapshot().await.unwrap();
+    let snapshot = loop {
+        if let Some(snapshot) = node1.raft.metrics().borrow_watched().snapshot {
+            break snapshot;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    node1
+        .raft
+        .trigger()
+        .purge_log(snapshot.index)
+        .await
+        .unwrap();
+
+    // The learner starts with an empty state machine; the purged log forces
+    // the snapshot-install path before it can read the contract.
+    let node2 = open_node(2, 27_402, 27_452).await;
+    client
+        .add_learner(2, "127.0.0.1:27452", true)
+        .await
+        .unwrap();
+    let learner = OptionLedgerClient::connect_lazy_uri("127.0.0.1:27402").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if learner
+            .contract(1)
+            .await
+            .unwrap()
+            .is_some_and(|spec| spec.contract_id == 1)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "learner did not install the snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        learner.account(7, usd()).await.unwrap().available,
+        Fixed::from_units(1_000)
+    );
+    client.change_membership(&[1, 2], true).await.unwrap();
+
+    for node in [node1, node2] {
+        node.api.shutdown().await;
+        node.raft_server.shutdown().await;
+        node.raft.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&node.dir);
     }
 }
 
@@ -206,6 +314,46 @@ async fn leader_aware_client_follows_a_three_voter_leader_kill() {
         Fixed::from_units(1_000)
     );
 
+    // Leave a real pending submit outbox record that the new leader must
+    // serve to a worker after the failover.
+    assert!(
+        client
+            .credit_collateral(30, 11, usd(), Fixed::from_units(20_000))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let mut engine_order = matchengine_raft::order_book::Order::new(
+        matchengine_raft::order_book::OrderSide::Buy,
+        Fixed::from_units(100),
+        Fixed::from_units(1),
+        0,
+    );
+    engine_order.symbol_id = 1;
+    assert!(
+        client
+            .submit(&OptionCommand::PlaceOptionIntent {
+                order_id: 900,
+                client_key: 900,
+                user: 11,
+                contract: 1,
+                side: matchengine_options_ledger::types::OrderSide::Buy,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                margin_mode: matchengine_options_ledger::types::MarginMode::Standard,
+                requested_leverage: 5,
+                expected_risk_epoch: 0,
+                max_initial_margin: Fixed::ZERO,
+                reduce_only: false,
+                hold_id: 900,
+                now_ms: 1,
+                engine_order,
+            })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
     let leader_index = nodes
         .iter()
         .position(|node| node.id == first_leader)
@@ -236,9 +384,15 @@ async fn leader_aware_client_follows_a_three_voter_leader_kill() {
         Fixed::from_units(1_000)
     );
 
-    // The replicated claim path is also leader-aware.
+    // The replicated claim path is also leader-aware and returns the pending
+    // record written before the kill.
     let claimed = client.claim_outbox(1, 1, 1_000, 8, &[1]).await.unwrap();
-    assert!(claimed.is_empty());
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].order_id, 900);
+    assert!(matches!(
+        claimed[0].kind,
+        matchengine_options_ledger::types::OutboxKind::Submit
+    ));
 
     let responses = client
         .submit_batch(&[
@@ -368,4 +522,248 @@ async fn one_voter_scales_to_three_and_survives_a_leader_kill() {
         node.raft_server.shutdown().await;
         node.raft.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_fail_closed_when_the_leader_loses_quorum() {
+    let base: u16 = 27_600;
+    let raft_base: u16 = 27_700;
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        nodes.push(open_node(id, base + id as u16, raft_base + id as u16).await);
+    }
+    nodes[0]
+        .raft
+        .initialize(BTreeMap::from([
+            (1, BasicNode::new(format!("127.0.0.1:{}", raft_base + 1))),
+            (2, BasicNode::new(format!("127.0.0.1:{}", raft_base + 2))),
+            (3, BasicNode::new(format!("127.0.0.1:{}", raft_base + 3))),
+        ]))
+        .await
+        .unwrap();
+    let leader = wait_leader(&nodes, Duration::from_secs(10)).await;
+    let members: Vec<String> = (1..=3)
+        .map(|id| format!("127.0.0.1:{}", base + id))
+        .collect();
+    let client = OptionLedgerClient::connect_lazy_uris(&members).unwrap();
+    assert!(
+        client
+            .submit(&OptionCommand::ConfigureContract { spec: contract() })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        client
+            .credit_collateral(1, 7, usd(), Fixed::from_units(100))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    let mut leader_node = None;
+    for node in nodes {
+        if node.id == leader {
+            leader_node = Some(node);
+        } else {
+            close_node(node).await;
+        }
+    }
+    let leader_node = leader_node.expect("elected leader");
+    let isolated =
+        OptionLedgerClient::connect_lazy_uri(&format!("127.0.0.1:{}", base + leader as u16))
+            .unwrap();
+    let result = isolated
+        .credit_collateral(2, 8, usd(), Fixed::from_units(100))
+        .await;
+    assert!(
+        result.is_err(),
+        "a write without a quorum must fail closed: {result:?}"
+    );
+    assert_eq!(
+        client.account(8, usd()).await.unwrap().available,
+        Fixed::ZERO
+    );
+    close_node(leader_node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_isolated_leaders_uncommitted_tail_is_reverted_on_rejoin() {
+    let base: u16 = 27_800;
+    let raft_base: u16 = 27_900;
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        nodes.push(
+            open_node_with_election(
+                unique_dir(),
+                id,
+                base + id as u16,
+                raft_base + id as u16,
+                3_000,
+                6_000,
+            )
+            .await,
+        );
+    }
+    nodes[0]
+        .raft
+        .initialize(BTreeMap::from([
+            (1, BasicNode::new(format!("127.0.0.1:{}", raft_base + 1))),
+            (2, BasicNode::new(format!("127.0.0.1:{}", raft_base + 2))),
+            (3, BasicNode::new(format!("127.0.0.1:{}", raft_base + 3))),
+        ]))
+        .await
+        .unwrap();
+    let members: Vec<String> = (1..=3)
+        .map(|id| format!("127.0.0.1:{}", base + id))
+        .collect();
+    let client = OptionLedgerClient::connect_lazy_uris(&members).unwrap();
+    assert!(
+        client
+            .submit(&OptionCommand::ConfigureContract { spec: contract() })
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        client
+            .credit_collateral(1, 7, usd(), Fixed::from_units(1_000))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let leader = wait_leader(&nodes, Duration::from_secs(10)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    for id in 1..=3 {
+        let local =
+            OptionLedgerClient::connect_lazy_uri(&format!("127.0.0.1:{}", base + id as u16))
+                .unwrap();
+        loop {
+            if local.account(7, usd()).await.unwrap().available == Fixed::from_units(1_000) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "node {id} did not apply the committed credit"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let mut leader_node = None;
+    let mut partitioned = Vec::new();
+    for node in nodes {
+        if node.id == leader {
+            leader_node = Some(node);
+        } else {
+            // Cut the follower's Raft transport first and keep its core alive
+            // for a moment, so the leader appends while its quorum lease is
+            // still valid but no follower can acknowledge the entry.
+            let Node {
+                id,
+                dir,
+                raft,
+                api,
+                raft_server,
+            } = node;
+            // Stop the follower core so it cannot acknowledge the proposal;
+            // the transport and API handles are closed after the isolated
+            // write so the ports are free for the restart.
+            raft.shutdown().await.unwrap();
+            partitioned.push((id, dir, api, raft_server));
+        }
+    }
+    let leader_node = leader_node.expect("elected leader");
+    let before = leader_node.raft.metrics().borrow_watched().last_log_index;
+    let uncommitted = OptionCommand::CreditCollateral {
+        transfer_id: 90,
+        user: 12,
+        asset: usd(),
+        amount: Fixed::from_units(500),
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_millis(500),
+        leader_node.raft.client_write(uncommitted),
+    )
+    .await;
+    assert!(
+        outcome.is_err(),
+        "an isolated leader committed or rejected a write: {outcome:?}"
+    );
+    let after = leader_node.raft.metrics().borrow_watched().last_log_index;
+    assert!(
+        after > before,
+        "the uncommitted entry was not appended to the isolated leader"
+    );
+    let leader_dir = stop_node(leader_node).await;
+    let mut follower_dirs = BTreeMap::new();
+    for (id, dir, api, raft_server) in partitioned {
+        api.shutdown().await;
+        raft_server.shutdown().await;
+        follower_dirs.insert(id, dir);
+    }
+
+    // The two followers form a quorum without the old leader and commit a
+    // conflicting entry at the same index.
+    let mut restarted = Vec::new();
+    for (id, dir) in follower_dirs {
+        restarted.push(
+            open_node_with_election(
+                dir,
+                id,
+                base + id as u16,
+                raft_base + id as u16,
+                3_000,
+                6_000,
+            )
+            .await,
+        );
+    }
+    let new_leader = wait_leader(&restarted, Duration::from_secs(20)).await;
+    assert_ne!(new_leader, leader);
+    let new_client = OptionLedgerClient::connect_lazy_uris(&members).unwrap();
+    assert!(
+        new_client
+            .credit_collateral(91, 9, usd(), Fixed::from_units(700))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // Reopening the old leader forces OpenRaft to truncate its conflicting
+    // suffix and install the committed entry.
+    let old = open_node_with_election(
+        leader_dir,
+        leader,
+        base + leader as u16,
+        raft_base + leader as u16,
+        3_000,
+        6_000,
+    )
+    .await;
+    let old_client =
+        OptionLedgerClient::connect_lazy_uri(&format!("127.0.0.1:{}", base + leader as u16))
+            .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let committed = old_client.account(9, usd()).await.unwrap().available;
+        if committed == Fixed::from_units(700) {
+            assert_eq!(
+                old_client.account(12, usd()).await.unwrap().available,
+                Fixed::ZERO,
+                "the uncommitted credit survived the rejoin"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the old leader did not revert to the committed log"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    for node in restarted {
+        close_node(node).await;
+    }
+    close_node(old).await;
 }

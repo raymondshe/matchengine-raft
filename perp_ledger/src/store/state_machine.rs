@@ -245,6 +245,22 @@ impl PerpStateMachine {
         self.inner.lock().await.state.positions_view(user)
     }
 
+    pub async fn positions_page(&self, limit: usize) -> Vec<PositionView> {
+        self.inner.lock().await.state.positions_page(limit)
+    }
+
+    pub async fn orders_page(&self, limit: usize) -> Vec<OrderView> {
+        self.inner.lock().await.state.orders_page(limit)
+    }
+
+    pub async fn instruments_view(&self) -> Vec<InstrumentSpec> {
+        self.inner.lock().await.state.instruments_view()
+    }
+
+    pub async fn accounts_page(&self, limit: usize) -> Vec<crate::state::AccountRow> {
+        self.inner.lock().await.state.accounts_page(limit)
+    }
+
     pub async fn user_state_view(
         &self,
         user: u64,

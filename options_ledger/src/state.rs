@@ -142,6 +142,14 @@ pub struct Buckets {
     pub held: Fixed,
 }
 
+/// One collateral row in the read-only status console.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountRow {
+    pub account: AccountKey,
+    pub available: Fixed,
+    pub held: Fixed,
+}
+
 impl Buckets {
     pub fn total(self) -> Fixed {
         self.available + self.held
@@ -372,6 +380,41 @@ impl OptionState {
             .collect();
         views.sort_by_key(|view| view.position.contract);
         views
+    }
+
+    /// Global newest-first order page for the read-only status console.
+    pub fn orders_page(&self, limit: usize) -> Vec<OrderView> {
+        let mut rows: Vec<OrderView> = self
+            .orders
+            .keys()
+            .filter_map(|order_id| self.order_view(*order_id))
+            .collect();
+        rows.sort_by_key(|view| std::cmp::Reverse(view.order.created_seq));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// All configured contracts, ordered by id.
+    pub fn contracts_view(&self) -> Vec<OptionContractSpec> {
+        let mut rows: Vec<OptionContractSpec> = self.contracts.values().cloned().collect();
+        rows.sort_by_key(|spec| spec.contract_id);
+        rows
+    }
+
+    /// Collateral rows for the read-only status console.
+    pub fn accounts_page(&self, limit: usize) -> Vec<AccountRow> {
+        let mut rows: Vec<AccountRow> = self
+            .accounts
+            .iter()
+            .map(|(account, buckets)| AccountRow {
+                account: *account,
+                available: buckets.available,
+                held: buckets.held,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.account);
+        rows.truncate(limit);
+        rows
     }
 
     /// Bounded risk sweep page. Closed positions are omitted; the cursor is
@@ -1641,6 +1684,13 @@ impl OptionState {
             return Err(OptionErrorCode::PositionLimit);
         }
         if reduce_only {
+            // Reduce-only is a side-specific close, not a general "volume <=
+            // position" allowance: a reduce-only buy cannot add to a long.
+            let reducing = (current_size.raw() > 0 && side == OrderSide::Sell)
+                || (current_size.raw() < 0 && side == OrderSide::Buy);
+            if !reducing {
+                return Err(OptionErrorCode::InvalidOrder);
+            }
             let reserved = self.reserved_reduce_volume(user, spec.contract_id, side);
             let closable = position.map_or(Fixed::ZERO, |position| position.abs_size()) - reserved;
             if volume > closable {
@@ -1744,13 +1794,26 @@ impl OptionState {
             if let Some(policy) = &policy
                 && policy.max_open_interest_per_contract > Fixed::ZERO
             {
-                let mut open_interest = Fixed::ZERO;
+                let mut longs = Fixed::ZERO;
+                let mut shorts = Fixed::ZERO;
                 for ((_, id), existing) in &self.positions {
-                    if *id == spec.contract_id && existing.is_open() {
-                        open_interest += existing.abs_size();
+                    if *id != spec.contract_id || !existing.is_open() {
+                        continue;
+                    }
+                    if existing.size.raw() > 0 {
+                        longs += existing.size;
+                    } else {
+                        shorts += existing.abs_size();
                     }
                 }
-                if open_interest + volume > policy.max_open_interest_per_contract {
+                // Open interest is the maximum of the two sides, not their
+                // sum: a matched long and short are the same contract, and a
+                // lone position still counts once against clearing.
+                let projected = match side {
+                    OrderSide::Buy => (longs + volume).max(shorts),
+                    OrderSide::Sell => longs.max(shorts + volume),
+                };
+                if projected > policy.max_open_interest_per_contract {
                     return Err(OptionErrorCode::PositionLimit);
                 }
             }
@@ -2183,8 +2246,24 @@ impl OptionState {
             .copied()
             .ok_or(OptionErrorCode::UnknownOrder)?;
         let Some(pending) = order.pending_amend else {
+            // A full fill clears the pending terms when it terminates the
+            // order. A late amend confirmation is a no-op, not an error.
+            if order.state.is_terminal() {
+                self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+                return self.order_outcome(order_id);
+            }
             return Err(OptionErrorCode::NoPendingAmend);
         };
+        // A fill or cancel can win the race before the amend confirmation.
+        // Keep the terminal order's executed terms and just retire the amend.
+        if order.state.is_terminal() {
+            if let Some(order) = self.orders.get_mut(&order_id) {
+                order.pending_amend = None;
+                order.updated_seq = seq;
+            }
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+            return self.order_outcome(order_id);
+        }
         if let Some(order) = self.orders.get_mut(&order_id) {
             order.price = pending.new_price;
             order.volume = pending.new_volume;
@@ -2491,6 +2570,15 @@ impl OptionState {
         }
         self.sequence_orders
             .insert((target, event.order_sequence), order_id);
+        if order.state.is_terminal() {
+            // The fill/cancel already superseded this amend. Advance the
+            // cursor and retire the outbox without reopening or repricing.
+            order.pending_amend = None;
+            order.updated_seq = event.event_id.log_index;
+            self.orders.insert(order_id, order);
+            self.mark_outbox(order_id, OutboxKind::Amend, OutboxState::Done);
+            return true;
+        }
         if let Some(pending) = order.pending_amend {
             order.price = pending.new_price;
             order.volume = pending.new_volume;

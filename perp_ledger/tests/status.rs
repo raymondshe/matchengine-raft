@@ -146,10 +146,23 @@ async fn health_ready_and_metrics_report_the_perp_raft_state() {
     ] {
         assert!(metrics.contains(key), "missing {key}:\n{metrics}");
     }
-    // The spot status listener exposes the console; the perp listener is
-    // metrics-only and must not grow an unauthenticated command surface.
+    // The read-only console shares the status listener and exposes no writes.
     let console = fetch(status.addr, "/console/").await;
-    assert!(console.contains("404 Not Found"), "{console}");
+    assert!(
+        console.contains("200 OK") && console.contains("Read-only Console"),
+        "{console}"
+    );
+    let summary = fetch(status.addr, "/console/api/summary").await;
+    assert!(summary.contains("200 OK"), "{summary}");
+    assert!(summary.contains("\"product\":\"perp\""), "{summary}");
+    assert!(summary.contains("\"owner\""), "{summary}");
+    let account = fetch(status.addr, "/console/api/lookup?key=account:7:2").await;
+    assert!(
+        account.contains("200 OK") && account.contains("\"available\""),
+        "{account}"
+    );
+    let bad = fetch(status.addr, "/console/api/lookup?key=nope").await;
+    assert!(bad.contains("400 Bad Request"), "{bad}");
 
     raft.shutdown().await.unwrap();
     let stopped = loop {

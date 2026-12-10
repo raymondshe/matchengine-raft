@@ -158,6 +158,15 @@ pub struct Buckets {
     pub held: Fixed,
 }
 
+/// One collateral row in the read-only status console.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountRow {
+    pub owner: AccountOwner,
+    pub asset: AssetId,
+    pub available: Fixed,
+    pub held: Fixed,
+}
+
 /// Per-instrument liquidation index. Longs and shorts are separate price
 /// maps so a mark-crossing scan never walks the other side.
 #[derive(Debug, Clone, Default)]
@@ -624,6 +633,68 @@ impl PerpState {
                     })
             })
             .collect()
+    }
+
+    /// Global snapshot for the read-only status console.
+    pub fn positions_page(&self, limit: usize) -> Vec<PositionView> {
+        let mut rows: Vec<PositionView> = self
+            .positions
+            .values()
+            .map(|position| PositionView {
+                position: *position,
+                mark: self.mark_checkpoint.get(&position.instrument).copied(),
+            })
+            .collect();
+        rows.sort_by_key(|view| (view.position.user, view.position.instrument));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// Global newest-first order page for the read-only status console.
+    pub fn orders_page(&self, limit: usize) -> Vec<OrderView> {
+        let mut rows: Vec<OrderView> = self
+            .orders
+            .keys()
+            .filter_map(|order_id| self.order_view(*order_id))
+            .collect();
+        rows.sort_by_key(|view| std::cmp::Reverse(view.order.created_seq));
+        rows.truncate(limit);
+        rows
+    }
+
+    /// All configured instruments, ordered by id.
+    pub fn instruments_view(&self) -> Vec<InstrumentSpec> {
+        let mut rows: Vec<InstrumentSpec> = self.instruments.values().cloned().collect();
+        rows.sort_by_key(|spec| spec.instrument_id);
+        rows
+    }
+
+    /// Collateral rows for the read-only status console. Internal owners are
+    /// included so a reconciliation view shows fees, clearing and insurance.
+    pub fn accounts_page(&self, limit: usize) -> Vec<AccountRow> {
+        let mut rows: Vec<AccountRow> = self
+            .accounts
+            .keys()
+            .filter(|key| key.bucket == Bucket::Available)
+            .map(|key| AccountRow {
+                owner: key.owner,
+                asset: key.asset,
+                available: self
+                    .accounts
+                    .get(key)
+                    .map_or(Fixed::ZERO, |row| row.available),
+                held: self
+                    .accounts
+                    .get(&AccountKey {
+                        bucket: Bucket::Held,
+                        ..*key
+                    })
+                    .map_or(Fixed::ZERO, |row| row.held),
+            })
+            .collect();
+        rows.sort_by_key(|row| (row.asset, row.owner));
+        rows.truncate(limit);
+        rows
     }
 
     pub fn mark_view(&self, instrument: InstrumentId) -> Option<MarkPoint> {

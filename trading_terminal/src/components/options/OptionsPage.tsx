@@ -15,6 +15,7 @@ import {
   type OptionSide,
 } from "../../lib/options";
 import { percent } from "../../lib/optionFormat";
+import { optionCloseSeed, parseOptionDeepLink } from "../../lib/optionTicket";
 import type { DeskTarget } from "../../lib/types";
 import { OrderBook } from "../OrderBook";
 import { Trades } from "../Trades";
@@ -44,17 +45,6 @@ function useMediaQuery(query: string): boolean {
     return () => media.removeEventListener("change", update);
   }, [query]);
   return matches;
-}
-
-function initialParam(name: string): string | null {
-  return new URLSearchParams(window.location.search).get(name);
-}
-
-function numericParam(name: string): number | null {
-  const raw = initialParam(name);
-  if (!raw) return null;
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function optionsOf(targets: DeskTarget[]): DeskTarget[] {
@@ -118,12 +108,13 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
 }
 
 export function OptionsPage({ targets, ready, userId }: Props) {
+  const deepLink = useRef(parseOptionDeepLink(window.location.search)).current;
   const optionsTargets = useMemo(() => optionsOf(targets), [targets]);
   const underlyings = useMemo(
     () => [...new Set(optionsTargets.map(underlyingOf))].sort(),
     [optionsTargets],
   );
-  const [underlying, setUnderlying] = useState<string | null>(() => initialParam("underlying"));
+  const [underlying, setUnderlying] = useState<string | null>(() => deepLink.underlying);
   const effectiveUnderlying =
     underlying && underlyings.includes(underlying) ? underlying : underlyings[0] ?? null;
 
@@ -153,12 +144,7 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     () => [...new Set(chain.rows.map((row) => row.expiryTs))].sort((a, b) => a - b),
     [chain.rows],
   );
-  const [expiry, setExpiry] = useState<number | "all" | null>(() => {
-    const raw = initialParam("expiry");
-    if (raw === "all") return "all";
-    const value = numericParam("expiry");
-    return value;
-  });
+  const [expiry, setExpiry] = useState<number | "all" | null>(() => deepLink.expiry);
   const nearestExpiry = useMemo(() => {
     const now = Date.now();
     return expiries.find((ts) => ts > now) ?? expiries[expiries.length - 1] ?? null;
@@ -183,7 +169,7 @@ export function OptionsPage({ targets, ready, userId }: Props) {
   const [minStrike, setMinStrike] = useState("");
   const [maxStrike, setMaxStrike] = useState("");
 
-  const urlContract = useRef<number | null>(numericParam("contract"));
+  const urlContract = useRef<number | null>(deepLink.contract);
   const [selection, setSelection] = useState<{
     contract: number;
     side: OptionSide;
@@ -192,7 +178,7 @@ export function OptionsPage({ targets, ready, userId }: Props) {
   const [seed, setSeed] = useState<TicketSeed | null>(null);
   const seedCounter = useRef(0);
   const [workspace, setWorkspace] = useState<Workspace>(() =>
-    initialParam("tab") === "chart" ? "chart" : "chain",
+    deepLink.tab === "chart" ? "chart" : "chain",
   );
   const [sheetOpen, setSheetOpen] = useState(false);
   const isMobile = useMediaQuery("(max-width: 767px)");
@@ -498,27 +484,16 @@ export function OptionsPage({ targets, ready, userId }: Props) {
       const chainRow = chain.rows.find(
         (entry) => entry.contract === contract,
       );
-      const size = Math.abs(Number(row.view.position.size));
-      const side: OptionSide = Number(row.view.position.size) >= 0 ? "Sell" : "Buy";
-      const fallback = row.mark ?? row.view.mark?.mark ?? "";
-      const price = chainRow
-        ? side === "Sell"
-          ? Number(chainRow.bid) > 0
-            ? chainRow.bid
-            : chainRow.mark
-          : Number(chainRow.ask) > 0
-            ? chainRow.ask
-            : chainRow.mark
-        : fallback;
-      setSelection({ contract, side, price });
+      const seed = optionCloseSeed(
+        Number(row.view.position.size),
+        chainRow?.bid ?? "",
+        chainRow?.ask ?? "",
+        chainRow?.mark ?? row.mark ?? row.view.mark?.mark ?? "",
+      );
+      if (!seed) return;
+      setSelection({ contract, side: seed.side, price: seed.price });
       seedCounter.current += 1;
-      setSeed({
-        side,
-        price,
-        volume: String(size),
-        reduceOnly: true,
-        nonce: seedCounter.current,
-      });
+      setSeed({ ...seed, nonce: seedCounter.current });
       revealTicket();
     },
     [chain.rows, revealTicket],

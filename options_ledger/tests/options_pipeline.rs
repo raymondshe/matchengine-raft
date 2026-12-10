@@ -177,6 +177,21 @@ fn order(side: OrderSide, user: u64, price: i128, volume: i128) -> Order {
     order
 }
 
+fn place_post_only(
+    order_id: u128,
+    user: u64,
+    side: OrderSide,
+    hold_id: u128,
+    price: i128,
+    volume: i128,
+) -> OptionCommand {
+    let mut command = place(order_id, user, side, hold_id, price, volume);
+    if let OptionCommand::PlaceOptionIntent { engine_order, .. } = &mut command {
+        engine_order.post_only = true;
+    }
+    command
+}
+
 fn place(
     order_id: u128,
     user: u64,
@@ -327,7 +342,7 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     let events = EngineEvents::connect(ENGINE_ADDR).unwrap();
     let mut ingestor = OptionIngestor::new(
         OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap(),
-        events,
+        events.clone(),
         TARGET,
         ENGINE_ID,
         500,
@@ -501,6 +516,55 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     assert_eq!(cancelled.available, Fixed::from_units(90_000));
     assert_eq!(cancelled.held, Fixed::ZERO);
 
+    // An engine-side rejection must terminate the ledger intent and release
+    // its hold. A post-only buy crossing the resting sell is rejected by the
+    // real engine before it can rest.
+    assert!(
+        option
+            .submit(&place(40, 8, OrderSide::Sell, 42, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    dispatcher.tick().await;
+    wait_for("order 40 to bind", || async {
+        option.order(40).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Open
+        })
+    })
+    .await;
+    assert!(
+        option
+            .submit(&place_post_only(50, 7, OrderSide::Buy, 52, 100, 1))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(
+        option.account(7, quote).await.unwrap().held,
+        Fixed::from_units(10_000)
+    );
+    dispatcher.tick().await;
+    wait_for("order 50 to reject", || async {
+        option.order(50).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Rejected
+        })
+    })
+    .await;
+    let rejected = option.account(7, quote).await.unwrap();
+    assert_eq!(rejected.available, Fixed::from_units(90_000));
+    assert_eq!(rejected.held, Fixed::ZERO);
+
+    // Leave the book empty before the ledger-only expiry settlement.
+    assert!(option.cancel_intent(40).await.unwrap().is_ok());
+    dispatcher.tick().await;
+    wait_for("order 40 to cancel", || async {
+        option.order(40).await.unwrap().is_some_and(|view| {
+            view.order.state == matchengine_options_ledger::types::OrderState::Cancelled
+        })
+    })
+    .await;
+
     // Expiry settlement pays the long intrinsic and charges the short.
     let response: OptionResponse = option
         .submit(&OptionCommand::SettleExpiryBatch {
@@ -549,6 +613,24 @@ async fn dispatcher_and_ingestor_turn_fills_into_positions_then_settle() {
     assert!(orders.is_empty(), "engine book not empty: {orders:?}");
     let stats = option.read_json("stats").await.unwrap();
     assert_eq!(stats["pending_outbox"], serde_json::json!(0));
+
+    // A persisted cursor older than the engine's retained window must close
+    // the target instead of silently skipping events.
+    let mut stale = OptionIngestor::new(
+        OptionLedgerClient::connect_lazy_uri(&options_api.addr.to_string()).unwrap(),
+        events,
+        TARGET,
+        ENGINE_ID,
+        500,
+        Duration::from_millis(25),
+    );
+    stale.set_cursor(Some(matchengine_raft::match_result::EventId {
+        log_index: 0,
+        ordinal: 0,
+    }));
+    stale.tick().await;
+    let target: serde_json::Value = option.read_json("target:1").await.unwrap();
+    assert_eq!(target["close_only"], true, "{target}");
 
     let _ = ingest_tx.send(());
     let _ = ingest_task.await;

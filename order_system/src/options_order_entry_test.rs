@@ -397,6 +397,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::amend_handler)
             .service(crate::options_api::contract_handler)
             .service(crate::options_api::chain_handler)
+            .service(crate::options_api::mark_handler)
+            .service(crate::options_api::orders_handler)
+            .service(crate::options_api::settlement_handler)
+            .service(crate::options_api::margin_quote_handler)
+            .service(crate::options_api::cancel_all_handler)
             .service(crate::api::wallet_transfer)
             .service(crate::eapi::exchange_info_handler)
             .service(crate::eapi::place_order)
@@ -404,6 +409,11 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::eapi::cancel_order)
             .service(crate::eapi::open_orders)
             .service(crate::eapi::history_orders)
+            .service(crate::eapi::batch_orders)
+            .service(crate::eapi::batch_cancel)
+            .service(crate::eapi::all_open_orders)
+            .service(crate::eapi::all_open_orders_by_underlying)
+            .service(crate::eapi::open_interest)
             .service(crate::eapi::margin_account)
             .service(crate::eapi::position_handler)
             .service(crate::eapi::user_trades)
@@ -515,6 +525,102 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let positions: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(1, positions.as_array().unwrap().len());
     assert_eq!("1", positions[0]["position"]["size"]);
+
+    // -- Native terminal-facing reads ---------------------------------------
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/contract?target=qqq-options")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let contract_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(contract_body["contractId"], CONTRACT);
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/chain?target=qqq-options&limit=10&right=call")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let chain_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(chain_body["contracts"].as_array().unwrap().len(), 1);
+    assert_eq!(chain_body["contracts"][0]["contract"], CONTRACT);
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/mark?target=qqq-options")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let mark_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(mark_body["markPrice"], "100");
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/account?target=qqq-options&user_id=7&asset=USD")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let account_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(account_body["account"]["available"], "90000");
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/margin/quote?target=qqq-options&user_id=8&side=sell&price=100&volume=1&reduce_only=false&margin_mode=standard&leverage=5")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let margin_quote: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(margin_quote["required_hold"], "10000");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/margin/quote?target=qqq-options&user_id=8&side=sell&price=100.001&volume=1&reduce_only=false&margin_mode=standard&leverage=5")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::BAD_REQUEST, response.status());
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/orders?target=qqq-options&user_id=7&open=false&limit=20")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let orders_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(!orders_body.as_array().unwrap().is_empty());
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/options/v1/orders/{buy_id}?target=qqq-options"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/settlement?target=qqq-options&user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let settlement_body: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(settlement_body.get("settlement").is_some());
 
     // -- Rejected amend keeps its hold --------------------------------------
     let resting = serde_json::json!({
@@ -819,6 +925,110 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let trades: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(1, trades.as_array().unwrap().len());
     assert_eq!("1", trades[0]["quantity"]);
+
+    let batch = serde_json::json!([{
+        "symbol": "QQQ-270115-500-C",
+        "side": "BUY",
+        "type": "LIMIT",
+        "timeInForce": "GTC",
+        "quantity": "1",
+        "price": "10",
+        "newClientOrderId": "eapi-batch-1"
+    }]);
+    let orders = serde_urlencoded::to_string([("orders", batch.to_string().as_str())]).unwrap();
+    let query = signed("bff-secret", &orders);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::post()
+            .uri(&format!("/eapi/v1/batchOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let batch_rows: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(1, batch_rows.as_array().unwrap().len());
+
+    // DELETE /eapi/v1/batchOrders cancels an explicit id list.
+    let batch_order_id = batch_rows[0]["orderId"].as_u64().unwrap();
+    let params = format!("symbol=QQQ-270115-500-C&orderIds={batch_order_id}");
+    let query = signed("bff-secret", &params);
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/batchOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    let status = response.status();
+    let body = actix_web::test::read_body(response).await;
+    assert_eq!(
+        actix_web::http::StatusCode::OK,
+        status,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let cancelled: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(1, cancelled.as_array().unwrap().len());
+    assert_eq!(batch_order_id, cancelled[0]["orderId"].as_u64().unwrap());
+
+    let query = signed("bff-secret", "symbol=QQQ-270115-500-C");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/allOpenOrders?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+
+    let query = signed("bff-secret", "underlying=QQQUSD");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::delete()
+            .uri(&format!("/eapi/v1/allOpenOrdersByUnderlying?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+
+    let query = signed("bff-secret", "");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/openInterest?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let interest: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert!(!interest.as_array().unwrap().is_empty());
+
+    let query = signed("bff-secret", "");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/exerciseRecord?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+
+    let query = signed("bff-secret", "");
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/eapi/v1/bill?{query}"))
+            .insert_header(("X-MBX-APIKEY", "bff-secret"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
 
     let query = signed("bff-secret", "");
     let response = actix_web::test::call_service(
