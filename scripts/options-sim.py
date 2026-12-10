@@ -13,12 +13,15 @@ Example (live OrbStack services):
       --target QQQ-261225-630-C \
       --maker-user 1 --taker-user 2 \
       --levels 2 --size 1 --spread 0.20 --step 0.10 \
-      --trade-every 4 --requote 6
+      --trade-every 2 --requote 3 --burst 2 --max-position 3
 
 `--target` accepts a configured BFF target id (`qqq-630c`, `qqq-options`), a
 contract symbol (`QQQ-261225-630-C`), or a strike alias (`qqq-500c`). The
 symbol and alias forms are resolved through `/demo/api/backends` and the chain,
-so an operator does not need to know the lab's ad-hoc target ids.
+so an operator does not need to know the lab's ad-hoc target ids. The ladder
+adds a small random jitter and a bounded random walk around the mark, and the
+taker builds inventory up to `--max-position` before selling it down, so both
+sides of the tape print.
 
 Run it with `--dry-run --once` first to inspect the mark and the planned
 ladder. The taker needs option premium; when its options collateral is low the
@@ -31,6 +34,7 @@ close a counterparty.
 import argparse
 import json
 import logging
+import random
 import re
 import signal
 import sys
@@ -329,6 +333,7 @@ class Quote:
     order_id: str
     state: str = "pending"
     filled: Decimal = Decimal("0")
+    engine_sequence: Optional[int] = None
 
     @property
     def live(self) -> bool:
@@ -348,6 +353,9 @@ class Simulator:
         self.leverage = args.leverage
         self.ladder: List[Quote] = []
         self.seq = 0
+        self.rng = random.Random(args.seed)
+        self.center_offset = Decimal("0")
+        self.taker_adding = True
 
     # ---- lifecycle -----------------------------------------------------
     def load_contract(self) -> None:
@@ -485,14 +493,23 @@ class Simulator:
         order = self.wait_order(order_id, terminal_only=not post_only)
         state = state_key(order.get("state"))
         if state in TERMINAL_STATES and state not in {"filled"}:
-            LOG.warning(
-                "%s %s x%s @ %s ended %s",
-                side,
-                self.args.target,
-                volume,
-                fmt(price),
-                order.get("state"),
-            )
+            if not post_only and state in {"cancelled", "canceled", "expired"}:
+                LOG.info(
+                    "taker %s x%s @ %s not filled (%s)",
+                    side,
+                    volume,
+                    fmt(price),
+                    order.get("state"),
+                )
+            else:
+                LOG.warning(
+                    "%s %s x%s @ %s ended %s",
+                    side,
+                    self.args.target,
+                    volume,
+                    fmt(price),
+                    order.get("state"),
+                )
             return None
         LOG.info(
             "%s %s x%s @ %s -> %s (%s)",
@@ -550,6 +567,11 @@ class Simulator:
             return []
         low = Decimal(str(mark.get("lowPriceLimit", "0") or "0"))
         high = Decimal(str(mark.get("highPriceLimit", "0") or "0"))
+        excluded = {
+            quote.engine_sequence
+            for quote in self.ladder
+            if quote.engine_sequence is not None
+        }
         self.cancel_maker_orders()
         self.ladder = []
         try:
@@ -562,7 +584,9 @@ class Simulator:
             prices = []
             for row in rows or []:
                 order = row.get("order") or {}
-                if int(order.get("owner_id") or 0) == self.args.maker_user:
+                # Ignore the ladder just cancelled by id: a manual order by the
+                # same user must still block a crossing post-only quote.
+                if int(order.get("sequence") or 0) in excluded:
                     continue
                 price = Decimal(str(order.get("price", "0")))
                 if price > 0:
@@ -571,9 +595,31 @@ class Simulator:
 
         best_bid = top(book.get("bids") or [], max)
         best_ask = top(book.get("asks") or [], min)
+
+        if self.args.drift > 0:
+            step = Decimal(
+                str(self.rng.uniform(-float(self.args.drift), float(self.args.drift)))
+            )
+            self.center_offset = max(
+                -self.args.drift, min(self.args.drift, self.center_offset + step)
+            )
+        center = mark_price + self.center_offset
+        if center <= 0:
+            center = mark_price
         for level in range(max(1, self.args.levels)):
-            bid = q(mark_price - self.args.spread - self.args.step * level, self.tick)
-            ask = q(mark_price + self.args.spread + self.args.step * level, self.tick)
+            jitter_bid = Decimal("0")
+            jitter_ask = Decimal("0")
+            if self.args.jitter > 0:
+                jitter_bid = Decimal(
+                    str(self.rng.uniform(-float(self.args.jitter), float(self.args.jitter)))
+                )
+                jitter_ask = Decimal(
+                    str(self.rng.uniform(-float(self.args.jitter), float(self.args.jitter)))
+                )
+            bid = q(center - self.args.spread - self.args.step * level + jitter_bid, self.tick)
+            ask = q(center + self.args.spread + self.args.step * level + jitter_ask, self.tick)
+            if ask <= bid:
+                ask = q(bid + self.tick, self.tick)
             for side, price in (("Buy", bid), ("Sell", ask)):
                 # Post-only orders are rejected outright when they cross. An
                 # older manual close or a wide quote can sit inside the desired
@@ -649,6 +695,7 @@ class Simulator:
                 )
                 if order is None:
                     continue
+                sequence = order.get("engine_sequence")
                 self.ladder.append(
                     Quote(
                         side=side,
@@ -657,68 +704,118 @@ class Simulator:
                         order_id=str(order.get("id", "")),
                         state=str(order.get("state", "")),
                         filled=Decimal(str(order.get("filled_volume", "0") or "0")),
+                        engine_sequence=int(sequence) if sequence is not None else None,
                     )
                 )
         bids = [quote for quote in self.ladder if quote.side == "Buy"]
         asks = [quote for quote in self.ladder if quote.side == "Sell"]
         LOG.info(
-            "ladder: %s bid(s) / %s ask(s) around mark %s",
+            "ladder: %s bid(s) / %s ask(s) around %s (mark %s, drift %s)",
             len(bids),
             len(asks),
-            fmt(q(mark_price, self.tick)),
+            fmt(q(center, self.tick)),
+            fmt(mark_price),
+            fmt(self.center_offset),
         )
         return self.ladder
 
     # ---- taker ---------------------------------------------------------
+    def live_bbo(self) -> tuple[Optional[Decimal], Optional[Decimal]]:
+        try:
+            book = self.bff.book()
+        except BffError as error:
+            LOG.debug("book read failed: %s", error)
+            return None, None
+
+        def prices(rows: List[dict], pick) -> Optional[Decimal]:
+            values = []
+            for row in rows or []:
+                price = Decimal(str((row.get("order") or {}).get("price", "0")))
+                if price > 0:
+                    values.append(price)
+            return pick(values) if values else None
+
+        return prices(book.get("bids") or [], max), prices(book.get("asks") or [], min)
+
     def taker_trade(self) -> None:
         position = self.bff.position_size(self.args.taker_user, self.contract_id)
-        if position > 0:
-            best_bid = self.best("Buy")
-            if best_bid is None:
-                LOG.warning("no bid to close taker long %s", fmt(position))
+        if position < 0:
+            LOG.warning("taker has an unexpected short %s; covering", fmt(position))
+            _, best_ask = self.live_bbo()
+            if best_ask is None:
+                LOG.warning("no ask to cover taker short %s", fmt(position))
                 return
-            volume = max(1, min(int(abs(position)), int(self.args.size)))
-            price = best_bid.price
             self.place(
                 self.args.taker_user,
-                "Sell",
-                price,
-                volume,
+                "Buy",
+                best_ask,
+                max(1, min(int(abs(position)), int(self.args.size))),
                 tif="IOC",
                 post_only=False,
                 reduce_only=True,
                 expected_risk_epoch=0,
-                kind="taker-close",
+                kind="taker-cover",
             )
             return
-        if position < 0:
-            LOG.warning("taker has an unexpected short %s; not adding", fmt(position))
-            return
-        best_ask = self.best("Sell")
-        if best_ask is None:
-            LOG.warning("no ask to buy from")
-            return
-        volume = max(1, int(self.args.size))
-        premium = best_ask.price * self.multiplier * Decimal(volume)
-        if self.bff.options_free(self.args.taker_user) < premium:
-            self.ensure_funded(self.args.taker_user, premium + Decimal("100"))
-        if self.bff.options_free(self.args.taker_user) < premium:
-            LOG.warning(
-                "taker available %s < premium %s; not buying",
-                fmt(self.bff.options_free(self.args.taker_user)),
-                fmt(premium),
+
+        max_position = max(int(self.args.max_position), int(self.args.size))
+        if position <= 0:
+            self.taker_adding = True
+        if self.taker_adding and position >= max_position:
+            self.taker_adding = False
+
+        if self.taker_adding:
+            volume = max(1, min(int(self.args.size), max_position - int(position)))
+            _, best_ask = self.live_bbo()
+            if best_ask is None:
+                local = self.best("Sell")
+                best_ask = local.price if local is not None else None
+            if best_ask is None:
+                LOG.warning("no ask to buy from")
+                return
+            premium = best_ask * self.multiplier * Decimal(volume)
+            if self.bff.options_free(self.args.taker_user) < premium:
+                self.ensure_funded(self.args.taker_user, premium + Decimal("100"))
+            if self.bff.options_free(self.args.taker_user) < premium:
+                LOG.warning(
+                    "taker available %s < premium %s; not buying",
+                    fmt(self.bff.options_free(self.args.taker_user)),
+                    fmt(premium),
+                )
+                return
+            self.place(
+                self.args.taker_user,
+                "Buy",
+                best_ask,
+                volume,
+                tif="IOC",
+                post_only=False,
+                reduce_only=False,
+                expected_risk_epoch=0,
+                kind="taker-buy",
             )
+            return
+
+        # Reducing inventory: sell reduce-only into the best live bid so the
+        # tape prints a sell after the buy cycle.
+        volume = max(1, min(int(self.args.size), max(1, int(position))))
+        best_bid, _ = self.live_bbo()
+        if best_bid is None:
+            local = self.best("Buy")
+            best_bid = local.price if local is not None else None
+        if best_bid is None:
+            LOG.warning("no bid to sell into")
             return
         self.place(
             self.args.taker_user,
-            "Buy",
-            best_ask.price,
+            "Sell",
+            best_bid,
             volume,
             tif="IOC",
             post_only=False,
-            reduce_only=False,
+            reduce_only=True,
             expected_risk_epoch=0,
-            kind="taker-buy",
+            kind="taker-sell",
         )
 
     # ---- run -----------------------------------------------------------
@@ -755,24 +852,52 @@ class Simulator:
             "" if self.args.maker_only else " and flattening taker",
         )
         if not self.args.maker_only:
-            try:
-                position = self.bff.position_size(self.args.taker_user, self.contract_id)
+            for _ in range(8):
+                try:
+                    position = self.bff.position_size(self.args.taker_user, self.contract_id)
+                except BffError as error:
+                    LOG.warning("position read failed during cleanup: %s", error)
+                    break
+                if position == 0:
+                    break
+                best_bid, best_ask = self.live_bbo()
                 if position > 0:
-                    best_bid = self.best("Buy")
-                    if best_bid is not None:
-                        self.place(
-                            self.args.taker_user,
-                            "Sell",
-                            best_bid.price,
-                            max(1, min(int(abs(position)), int(self.args.size))),
-                            tif="IOC",
-                            post_only=False,
-                            reduce_only=True,
-                            expected_risk_epoch=0,
-                            kind="cleanup",
-                        )
-            except BffError as error:
-                LOG.warning("flatten failed: %s", error)
+                    if best_bid is None:
+                        local = self.best("Buy")
+                        best_bid = local.price if local is not None else None
+                    if best_bid is None:
+                        LOG.warning("no bid to flatten taker long %s", fmt(position))
+                        break
+                    side = "Sell"
+                    price = best_bid
+                else:
+                    if best_ask is None:
+                        local = self.best("Sell")
+                        best_ask = local.price if local is not None else None
+                    if best_ask is None:
+                        LOG.warning("no ask to flatten taker short %s", fmt(position))
+                        break
+                    side = "Buy"
+                    price = best_ask
+                volume = max(1, min(int(abs(position)), int(self.args.size)))
+                try:
+                    filled = self.place(
+                        self.args.taker_user,
+                        side,
+                        price,
+                        volume,
+                        tif="IOC",
+                        post_only=False,
+                        reduce_only=True,
+                        expected_risk_epoch=0,
+                        kind="cleanup",
+                    )
+                except BffError as error:
+                    LOG.warning("flatten failed: %s", error)
+                    break
+                if filled is None:
+                    break
+                time.sleep(0.3)
         self.cancel_maker_orders()
         try:
             maker = self.bff.position_size(self.args.maker_user, self.contract_id)
@@ -861,8 +986,11 @@ class Simulator:
                             self.place_ladder(mark)
                     next_requote = now + self.args.requote
                 if now >= next_trade and not self.args.maker_only:
-                    self.taker_trade()
-                    time.sleep(0.3)
+                    for _ in range(max(1, self.args.burst)):
+                        self.taker_trade()
+                        if self.stop:
+                            break
+                        time.sleep(0.25)
                     mark = self.refresh_mark()
                     if mark is not None:
                         self.place_ladder(mark)
@@ -894,12 +1022,19 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         help="quote the ladder without taker trades (liquidity for a manual close)",
     )
     parser.add_argument("--levels", type=int, default=2)
-    parser.add_argument("--size", type=int, default=1, help="contracts per level")
+    parser.add_argument("--size", type=int, default=1, help="contracts per level and per taker order")
     parser.add_argument("--spread", default="0.20", help="distance from mark, per share")
     parser.add_argument("--step", default="0.10", help="distance between levels, per share")
+    parser.add_argument("--jitter", default="0.02", help="random +/- price offset per level")
+    parser.add_argument("--drift", default="0.05", help="max random-walk offset from the mark")
     parser.add_argument("--leverage", type=int, default=5)
-    parser.add_argument("--trade-every", type=float, default=4.0)
-    parser.add_argument("--requote", type=float, default=6.0)
+    parser.add_argument("--trade-every", type=float, default=2.0)
+    parser.add_argument("--requote", type=float, default=3.0)
+    parser.add_argument("--burst", type=int, default=2, help="taker orders per trade event")
+    parser.add_argument(
+        "--max-position", type=int, default=3, help="taker inventory cap before selling down"
+    )
+    parser.add_argument("--seed", type=int, default=None, help="random seed for jitter/drift")
     parser.add_argument("--duration", type=float, default=0.0)
     parser.add_argument("--interval", type=float, default=0.5)
     parser.add_argument("--fund", default="10000", help="spot -> options top-up in USD")
@@ -914,6 +1049,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     args.spread = Decimal(args.spread)
     args.step = Decimal(args.step)
+    args.jitter = Decimal(args.jitter)
+    args.drift = Decimal(args.drift)
     args.fund = Decimal(args.fund)
     args.min_collateral = Decimal(args.min_collateral)
     args.maker_min_collateral = Decimal(args.maker_min_collateral)
@@ -921,6 +1058,12 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         parser.error("--size must be at least 1")
     if args.spread < 0 or args.step < 0:
         parser.error("--spread and --step must be non-negative")
+    if args.jitter < 0 or args.drift < 0:
+        parser.error("--jitter and --drift must be non-negative")
+    if args.burst < 1:
+        parser.error("--burst must be at least 1")
+    if args.max_position < 1:
+        parser.error("--max-position must be at least 1")
     return args
 
 

@@ -163,12 +163,15 @@ python3 scripts/options-sim.py \
   --target QQQ-261225-630-C \
   --maker-user 1 --taker-user 2 \
   --levels 2 --size 1 --spread 0.20 --step 0.10 \
-  --trade-every 4 --requote 6
+  --trade-every 2 --requote 3 --burst 2 --max-position 3
 ```
 
 `--target` accepts a configured BFF target id (`qqq-630c`), the contract symbol
 (`QQQ-261225-630-C`), or a strike alias such as `qqq-500c`; the symbol and
-alias forms are resolved through `/demo/api/backends` and the chain. Open
+alias forms are resolved through `/demo/api/backends` and the chain. The maker
+adds a small random jitter and a bounded random walk around the mark
+(`--jitter`/`--drift`), and the taker builds inventory up to `--max-position`
+before selling it down, so the tape prints runs of buys and sells. Open
 <http://terminal.match-eu-1.example/?underlying=QQQ&expiry=1798156800000&view=options&contract=47&tab=chart>
 and select **Chart & book** to see the live ladder and tape. The options simulator tops up option
 collateral from the user's spot USD through the BFF wallet transfer when `--min-collateral` or the

@@ -422,10 +422,13 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   short); `scripts/perp-sim.py` is the perpetual counterpart: it keeps a
   two-sided maker ladder around the live mark (`--levels`/`--step`) and sends
   market orders from a taker user to create positions; `scripts/options-sim.py`
-  is the options counterpart: it quotes a post-only ladder around the pricer
-  `/options/v1/mark`, sends alternating taker IOC buys and reduce-only sells,
-  and tops up options collateral from spot. `--dry-run --once` previews any of
-  them; all three are documented in the RUNBOOK bare-metal demo.
+  is the options counterpart: it quotes a jittered, drifting post-only ladder
+  around the pricer `/options/v1/mark`, cycles the taker's inventory up to
+  `--max-position` and back down with IOC buys and reduce-only sells, and tops
+  up options collateral from spot. `--target` accepts a BFF target id, the
+  contract symbol or a strike alias; `--maker-only` quotes without trades.
+  `--dry-run --once` previews any of them; all three are documented in the
+  RUNBOOK bare-metal demo.
   `target_scale.rs` covers 1,000 targets and `tests/perp_router.rs` covers a two-cell split,
   duplicate-posting skip, amend re-binding and unbound/expired-cursor close-only; `perp_bridge.rs`
   proves the spot escrow round trip, crash recovery after each spot leg, duplicate-safe completion
