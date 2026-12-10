@@ -323,6 +323,11 @@ mod tests {
         assert!(INDEX.contains("/demo/"));
         assert!(INDEX.contains("<th>Order desk</th>"));
         assert!(INDEX.contains("Demo order desk"));
+        assert!(INDEX.contains("market-table order-system-table"));
+        assert!(INDEX.contains(".order-system-table th:nth-child(3)"));
+        assert!(INDEX.contains(".service-image"));
+        assert!(INDEX.contains("order-target-list"));
+        assert!(INDEX.contains("more of ${systemTargets.length}"));
         assert!(INDEX.contains("the manager does not proxy"));
         assert!(INDEX.contains("data-order-upgrade="));
         assert!(INDEX.contains("function upgradeOrderSystem"));
@@ -368,6 +373,20 @@ mod tests {
         // The options contract list needs its own wide column.
         assert!(INDEX.contains("option-ledger-table"));
         assert!(INDEX.contains("option-contract-row"));
+    }
+
+    #[test]
+    fn option_symbols_use_the_public_label_convention() {
+        assert!(INDEX.contains("function symbolLabel(symbol)"));
+        assert!(INDEX.contains("catalog?.symbolLabels?.[symbol]"));
+        assert!(INDEX.contains("esc(symbolLabel(deployment.spec.symbolRef))"));
+        assert!(INDEX.contains("esc(symbolLabel(row.symbol))"));
+        assert!(INDEX.contains("esc(symbolLabel(target.symbol))"));
+        assert!(INDEX.contains("String(contract.series || \"\").toUpperCase()"));
+        assert!(INDEX.contains("symbols.map(symbolLabel)"));
+        assert!(INDEX.contains(".symbol-cell { white-space: nowrap; }"));
+        assert!(INDEX.contains("symbolLabel(symbol.symbol)"));
+        assert!(INDEX.contains("symbolLabel(market.symbol)"));
     }
 
     #[test]

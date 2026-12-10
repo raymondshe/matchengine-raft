@@ -1877,6 +1877,9 @@ pub struct PerpLedgerService {
 pub struct PerpLedgerServiceSpec {
     pub cell: String,
     pub image: String,
+    /// Optional console host for the perp ledger's read-only `/console/` UI.
+    #[serde(default)]
+    pub console_host: String,
     #[serde(default)]
     pub release: PerpLedgerRelease,
     /// Voter count: 1 for the V1 lab default, 3 for a leader-aware HA cell.
@@ -2782,6 +2785,85 @@ fn default_option_insurance_pool() -> u32 {
     1
 }
 
+/// Canonical public option symbol: `QQQ-261225-500-C` / `QQQ-261225-500-P`.
+///
+/// The CR/engine name stays a lowercase Kubernetes-safe identifier; this is
+/// the Binance-compatible label the BFF and terminal already expose.
+pub fn option_display_symbol(
+    underlying: &str,
+    expiry_ts: u64,
+    strike: &str,
+    right: &str,
+) -> String {
+    format!(
+        "{}-{}-{}-{}",
+        option_underlying_base(underlying),
+        option_yymmdd(expiry_ts),
+        option_strike_text(strike),
+        option_right_code(right)
+    )
+}
+
+/// `QQQUSD`, `qqq/usd` and `QQQ` all reduce to `QQQ`.
+fn option_underlying_base(value: &str) -> String {
+    let compact: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    for suffix in ["USDT", "USDC", "USD"] {
+        if compact.len() > suffix.len() && compact.ends_with(suffix) {
+            return compact[..compact.len() - suffix.len()].to_string();
+        }
+    }
+    compact
+}
+
+/// Keep the decimal exact while dropping insignificant trailing zeros.
+fn option_strike_text(value: &str) -> String {
+    let text = value.trim();
+    match text.split_once('.') {
+        Some((whole, fraction)) => {
+            let fraction = fraction.trim_end_matches('0');
+            if fraction.is_empty() {
+                whole.to_string()
+            } else {
+                format!("{whole}.{fraction}")
+            }
+        }
+        None => text.to_string(),
+    }
+}
+
+fn option_right_code(value: &str) -> &'static str {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("put") || value.eq_ignore_ascii_case("p") {
+        "P"
+    } else {
+        "C"
+    }
+}
+
+/// Unix milliseconds to `YYMMDD` in UTC.
+fn option_yymmdd(ts_ms: u64) -> String {
+    let (year, month, day) = civil_from_days((ts_ms / 86_400_000) as i64);
+    format!("{:02}{:02}{:02}", year % 100, month, day)
+}
+
+/// Howard Hinnant's days-from-civil inverse, valid for the Unix epoch range.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
 /// Per-underlying options margin policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2891,6 +2973,9 @@ pub struct OptionLedgerService {
 pub struct OptionLedgerServiceSpec {
     pub cell: String,
     pub image: String,
+    /// Optional console host for the options ledger's read-only `/console/` UI.
+    #[serde(default)]
+    pub console_host: String,
     #[serde(default)]
     pub release: OptionLedgerRelease,
     #[serde(default = "default_option_ledger_replicas")]
@@ -3220,6 +3305,98 @@ mod tests {
         assert_eq!(Phase::Settling, option_expiry_phase(&spec, 1_050_000).0);
         assert_eq!(Phase::Settled, option_expiry_phase(&spec, 1_125_000).0);
         assert_eq!(Phase::Delisted, option_expiry_phase(&spec, 1_230_000).0);
+
+        // Exact boundaries: close-only starts at last trade minus cutoff,
+        // expiry at last trade, settling at expiry, settled after the delay
+        // and delisted after the retention window.
+        assert_eq!(Phase::Trading, option_expiry_phase(&spec, 849_999).0);
+        assert_eq!(Phase::CloseOnly, option_expiry_phase(&spec, 850_000).0);
+        assert_eq!(Phase::CloseOnly, option_expiry_phase(&spec, 899_999).0);
+        assert_eq!(Phase::Expired, option_expiry_phase(&spec, 900_000).0);
+        assert_eq!(Phase::Expired, option_expiry_phase(&spec, 999_999).0);
+        assert_eq!(Phase::Settling, option_expiry_phase(&spec, 1_000_000).0);
+        assert_eq!(Phase::Settling, option_expiry_phase(&spec, 1_119_999).0);
+        assert_eq!(Phase::Settled, option_expiry_phase(&spec, 1_120_000).0);
+        assert_eq!(Phase::Settled, option_expiry_phase(&spec, 1_219_999).0);
+        assert_eq!(Phase::Delisted, option_expiry_phase(&spec, 1_220_000).0);
+
+        // `delist_after_ms = 0` keeps the contract settled indefinitely.
+        let mut retained = spec.clone();
+        retained.delist_after_ms = 0;
+        assert_eq!(Phase::Settled, option_expiry_phase(&retained, 2_000_000).0);
+    }
+
+    #[test]
+    fn option_display_symbol_follows_the_canonical_convention() {
+        assert_eq!(
+            "QQQ-261225-500-C",
+            option_display_symbol("QQQ", 1_798_156_800_000, "500", "call")
+        );
+        assert_eq!(
+            "QQQ-261224-500-P",
+            option_display_symbol("qqq/usd", 1_798_070_400_000, "500.00", "put")
+        );
+        assert_eq!(
+            "QQQ-261225-500.5-C",
+            option_display_symbol("QQQUSD", 1_798_156_800_000, "500.50", "C")
+        );
+        assert_eq!(
+            "QQQ-261225-400-P",
+            option_display_symbol("QQQ", 1_798_156_800_000, " 400 ", "P")
+        );
+    }
+
+    #[test]
+    fn options_contract_alerts_cover_close_only_and_unsettled() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("deploy/prometheus/prometheus.yaml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut alerts_yaml = None;
+        for document in serde_yaml::Deserializer::from_str(&text) {
+            let value = serde_yaml::Value::deserialize(document).unwrap();
+            if value["kind"].as_str() == Some("ConfigMap")
+                && value["metadata"]["name"].as_str() == Some("prometheus-rules")
+                && let Some(raw) = value["data"]["alerts.yaml"].as_str()
+            {
+                alerts_yaml = Some(raw.to_string());
+            }
+        }
+        let alerts_yaml = alerts_yaml.expect("prometheus-rules ConfigMap");
+        let config: serde_yaml::Value = serde_yaml::from_str(&alerts_yaml).unwrap();
+        let rules = config["groups"]
+            .as_sequence()
+            .expect("prometheus rule groups")
+            .iter()
+            .flat_map(|group| group["rules"].as_sequence().cloned().unwrap_or_default())
+            .collect::<Vec<_>>();
+        let find = |name: &str| {
+            rules
+                .iter()
+                .find(|rule| rule["alert"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing alert {name}"))
+        };
+        let close_only = find("OptionsContractCloseOnly");
+        assert!(
+            close_only["expr"]
+                .as_str()
+                .is_some_and(|expr| expr.contains("options_contracts_close_only"))
+        );
+        let unsettled = find("OptionsContractUnsettled");
+        assert!(
+            unsettled["expr"]
+                .as_str()
+                .is_some_and(|expr| expr.contains("options_contracts_expired")
+                    && expr.contains("options_contracts_settled"))
+        );
+        assert_eq!(
+            some_severity(unsettled),
+            Some("critical"),
+            "an expired contract must page"
+        );
+    }
+
+    fn some_severity(rule: &serde_yaml::Value) -> Option<&str> {
+        rule["labels"]["severity"].as_str()
     }
 
     #[test]

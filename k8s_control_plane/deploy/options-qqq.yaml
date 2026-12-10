@@ -6544,6 +6544,7 @@ metadata:
 spec:
   cell: eu-1
   image: matchengine-options-ledger:arm64-v6
+  consoleHost: options-ledger.match-eu-1.example
   replicas: 3
   storage:
     className: local-path

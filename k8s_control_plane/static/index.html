@@ -146,6 +146,23 @@
   .perp-ledger-table th:nth-child(3), .perp-ledger-table td:nth-child(3) { width: 31%; }
   .perp-ledger-table th:nth-child(4), .perp-ledger-table td:nth-child(4) { width: 19%; }
   .perp-ledger-table th:nth-child(5), .perp-ledger-table td:nth-child(5) { width: 21%; }
+  /* An order system can carry every spot, perp and option target, so the
+     engine-target column needs more room than the shared market-table gives
+     it. Keep the first few visible and collapse the rest into a scroller. */
+  .order-system-table { min-width: 980px; }
+  .order-system-table th:nth-child(1), .order-system-table td:nth-child(1) { width: 20%; }
+  .order-system-table th:nth-child(2), .order-system-table td:nth-child(2) { width: 14%; }
+  .order-system-table th:nth-child(3), .order-system-table td:nth-child(3) { width: 28%; }
+  .order-system-table th:nth-child(4), .order-system-table td:nth-child(4) { width: 10%; }
+  .order-system-table th:nth-child(5), .order-system-table td:nth-child(5) { width: 13%; }
+  .order-system-table th:nth-child(6), .order-system-table td:nth-child(6) { width: 15%; }
+  .order-system-table .ledger-target-row { flex-wrap: wrap; }
+  .service-image { font-size: 10px; overflow-wrap: anywhere; }
+  .symbol-cell { white-space: nowrap; }
+  .order-target-list {
+    margin-top: 4px; max-height: 220px; overflow: auto; padding: 4px 6px;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--panel);
+  }
   .ledger-target-row {
     display: flex;
     align-items: baseline;
@@ -991,6 +1008,13 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
 }[c]));
 
 let catalog = null;
+
+// Public option labels (`QQQ-261225-500-C`) keyed by the lowercase CR/engine
+// symbol. Non-option symbols keep their internal name.
+function symbolLabel(symbol) {
+  return catalog?.symbolLabels?.[symbol] || symbol;
+}
+
 let currentView = "engine";
 let selected = null;
 let detail = null;
@@ -1245,7 +1269,7 @@ function renderMarketDataLive() {
       ? `${esc(symbol.feed.transport || "")} ${esc(symbol.feed.subject_prefix || symbol.feed.channel || "")} @${esc(symbol.feed.stream_base ?? "—")}`
       : "—";
     return `<tr>
-      <td><div class="service-name mono">${esc(symbol.symbol)}</div>${discoveredBadge}
+      <td><div class="service-name mono symbol-cell" title="${esc(symbol.symbol)}">${esc(symbolLabel(symbol.symbol))}</div>${discoveredBadge}
         <div class="muted mono">${esc(symbol.registration_id || "")}</div></td>
       <td>${readyBadge} ${history}<div class="muted">${esc(symbol.state || "")}${symbol.depth_stale ? " · stale" : ""}${symbol.snapshot_seen === false ? " · no snapshot" : ""}</div></td>
       <td class="mono">${feed}</td>
@@ -1812,7 +1836,7 @@ function renderLedgerServices() {
     return `<tr>
       <td><div class="service-name">${esc(service.name)}</div>
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
-        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
         ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
         <div style="margin-top:6px">
@@ -1896,7 +1920,7 @@ function renderPerpLedgerServices() {
     const phase = status.phase || (spec.paused ? "Paused" : "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const marketRows = (spec.markets || []).map((market) =>
-      `<div class="ledger-market-row"><span class="mono">${esc(market.symbol)}</span><span class="muted mono">target ${esc(market.target ?? "—")} · instrument ${esc(market.instrument ?? "—")}</span></div>`).join("");
+      `<div class="ledger-market-row"><span class="mono symbol-cell" title="${esc(market.symbol)}">${esc(symbolLabel(market.symbol))}</span><span class="muted mono">target ${esc(market.target ?? "—")} · instrument ${esc(market.instrument ?? "—")}</span></div>`).join("");
     const workers = [
       spec.workers?.dispatcher !== false ? "dispatcher" : null,
       spec.workers?.ingestor !== false ? "ingestor" : null,
@@ -1905,8 +1929,9 @@ function renderPerpLedgerServices() {
     return `<tr>
       <td><div class="service-name">${esc(service.name)}</div>
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
-        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
         <div style="margin-top:6px">
           <button type="button" data-perp-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
         </div></td>
@@ -1987,7 +2012,8 @@ function renderOptionLedgerServices() {
     const contractRows = (spec.contracts || []).map((contract) => {
       const listing = listings.get(contract.series);
       const phase = listing?.phase ? `<span class="badge ${listing.phase === "Trading" ? "ok" : listing.phase === "CloseOnly" ? "warn" : listing.phase === "Settled" ? "" : "warn"}">${esc(listing.phase)}</span>` : "";
-      return `<div class="option-contract-row">${phase}<span class="option-contract-symbol">${esc(contract.series)}</span><span class="muted mono option-contract-meta">contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</span></div>`;
+      const series = String(contract.series || "").toUpperCase();
+      return `<div class="option-contract-row">${phase}<span class="option-contract-symbol" title="${esc(contract.series)}">${esc(series)}</span><span class="muted mono option-contract-meta">contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</span></div>`;
     }).join("");
     const workers = [
       spec.workers?.dispatcher !== false ? "dispatcher" : null,
@@ -1999,9 +2025,10 @@ function renderOptionLedgerServices() {
     return `<tr>
       <td><div class="service-name">${esc(service.name)}</div>
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
-        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <div class="muted mono">wire/snapshot ${esc(spec.release?.wireVersion ?? "—")}/${esc(spec.release?.snapshotVersion ?? "—")}</div>
         <a class="mono" href="/api/v1/option-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-option-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
           <button type="button" data-option-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">scale</button>
@@ -2128,8 +2155,14 @@ function renderOrderSystems() {
     const status = system.status || {};
     const shardRows = (spec.shards || []).map((shard) =>
       `${esc(shard.name)}: ${esc(shard.userIdMin)}–${esc(shard.userIdMax)}`).join("<br>");
-    const targetRows = (spec.targets || []).map((target) =>
-      `${esc(target.label || target.symbol)} <span class="muted mono">${esc(target.symbol)}</span>`).join("<br>");
+    const systemTargets = spec.targets || [];
+    const targetRow = (target) =>
+      `<div class="ledger-target-row"><span>${esc(target.label || target.symbol)}</span><span class="muted mono" title="${esc(target.symbol)}">${esc(symbolLabel(target.symbol))}</span></div>`;
+    const targetRows = systemTargets.slice(0, 3).map(targetRow).join("");
+    const targetMore = systemTargets.length > 3
+      ? `<details><summary>+${systemTargets.length - 3} more of ${systemTargets.length}</summary><div class="order-target-list">${systemTargets.slice(3).map(targetRow).join("")}</div></details>`
+      : "";
+    const targetCell = systemTargets.length ? `${targetRows}${targetMore}` : "—";
     const phase = status.phase || (spec.paused ? "Paused" : "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const serviceRows = (status.shards || []).map((shard) =>
@@ -2151,14 +2184,14 @@ function renderOrderSystems() {
     return `<tr>
       <td><div class="service-name">${esc(system.name)}</div>
         <div class="muted mono">${esc(system.namespace || "")} · ${esc(spec.cell || "—")}</div>
-        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/order-systems/${encodeURIComponent(system.name)}/manifests" target="_blank">manifests</a>
         <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" data-order-state="${stateAction}" data-order-name="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="${esc(stateTitle)}">${stateLabel}</button>
           <button type="button" data-order-upgrade="${esc(system.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new image to every user shard"${spec.paused ? " disabled" : ""}>upgrade</button>
         </div></td>
       <td>${shardRows || "—"}</td>
-      <td>${targetRows || "—"}</td>
+      <td>${targetCell}</td>
       <td>${serviceRows || "—"}${hpa}</td>
       <td>${webuiRows || "—"}</td>
       <td><span class="badge ${phaseClass}">${esc(phase)}</span>
@@ -2166,7 +2199,7 @@ function renderOrderSystems() {
     </tr>`;
   }).join("");
   $("orderSystemRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>User-ID shards</th><th>Engine targets</th><th>Ready</th><th>Order desk</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table order-system-table"><thead><tr><th>Service</th><th>User-ID shards</th><th>Engine targets</th><th>Ready</th><th>Order desk</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OrderSystem</span> objects yet. Create one with
        <span class="mono">POST /api/v1/order-systems</span>.</div>`;
   document.querySelectorAll("[data-order-upgrade]").forEach((button) => {
@@ -2372,7 +2405,7 @@ function renderTradingTerminals() {
     return `<tr>
       <td><div class="service-name">${esc(terminal.name)}</div>
         <div class="muted mono">${esc(terminal.namespace || "")} · ${esc(spec.cell || "—")}</div>
-        <div class="muted mono" style="overflow-wrap:anywhere">${esc(spec.image || "")}</div>
+        <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/trading-terminals/${encodeURIComponent(terminal.name)}/manifests" target="_blank">manifests</a>
         <div style="margin-top:6px"><button type="button" data-terminal-upgrade="${esc(terminal.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)" title="Roll a new stateless terminal image">upgrade</button></div></td>
       <td>${upstreamRows}</td>
@@ -2580,7 +2613,10 @@ function renderShards() {
     const allStopped = deployments.length === 0 && stopped > 0;
     const phaseClass = phase === "Ready" ? "good" : phase === "Degraded" || phase === "Failed" ? "bad" : phase === "Progressing" ? "warn" : "";
     const meta = `${esc(shard.spec.cell)} · ${esc(shard.spec.replicas)} voters · ${deployments.length} process${deployments.length === 1 ? "" : "es"}${stopped ? ` · ${stopped} stopped` : ""}`;
-    const symbolChip = allStopped ? "all stopped" : empty ? "no symbols" : esc(symbols.join(", "));
+    const labels = symbols.map(symbolLabel);
+    const symbolChip = allStopped ? "all stopped" : empty ? "no symbols"
+      : labels.length <= 3 ? esc(labels.join(", ")) : `${labels.length} symbols`;
+    const symbolTitle = labels.length > 3 ? esc(labels.join(", ")) : "";
     const phaseChip = allStopped ? "Disabled" : empty ? "reserved" : esc(phase);
     return `<div class="shard ${shard.name === selected ? "active" : ""}" data-shard="${esc(shard.name)}" role="button" tabindex="0" aria-pressed="${shard.name === selected}">
       <div class="name">${esc(shard.name)}</div>
@@ -2588,7 +2624,7 @@ function renderShards() {
       <div class="chips">
         <span class="chip ${esc(shard.spec.class.toLowerCase())}">${esc(shard.spec.class)}</span>
         <span class="chip ${shard.spec.packing.mode === "supervisor" ? "good" : ""}">${esc(shard.spec.packing.mode)}</span>
-        <span class="chip ${empty ? "reserved" : ""}">${symbolChip}</span>
+        <span class="chip ${empty ? "reserved" : ""}" title="${symbolTitle}">${symbolChip}</span>
         <span class="chip ${empty ? "reserved" : allStopped ? "" : phaseClass}">${phaseChip}</span>
         ${shard.spec.paused ? '<span class="chip bad">paused</span>' : ""}
       </div>
@@ -2724,7 +2760,7 @@ function renderOverview() {
           : "";
     return `
     <tr class="${disabled ? "disabled-row" : ""}">
-      <td class="mono">${esc(deployment.spec.symbolRef)}</td>
+      <td class="mono symbol-cell" title="${esc(deployment.spec.symbolRef)}">${esc(symbolLabel(deployment.spec.symbolRef))}</td>
       <td class="mono">${esc(deployment.name)}</td>
       <td><span class="badge ${stateClass}">${esc(stateText)}</span></td>
       <td class="mono">${esc(deployment.spec.placement.slot)}</td>
@@ -2750,7 +2786,7 @@ function renderOverview() {
     const entry = consoles[row.symbol];
     const address = `${detail.shard.name}-${row.pod}.${detail.shard.name}-headless.${detail.shard.namespace}.svc.cluster.local:${port}`;
     return `<tr>
-      <td class="mono">${esc(row.symbol)}</td>
+      <td class="mono symbol-cell" title="${esc(row.symbol)}">${esc(symbolLabel(row.symbol))}</td>
       <td class="mono">${esc(detail.shard.name)}-${esc(row.pod)}</td>
       <td class="mono">${entry ? `<a href="${esc(entry.proxyUrl || entry.url)}" target="_blank" rel="noreferrer" title="Open the engine console on this leader through the manager">${esc(address)} ↗</a>` : esc(address)}</td>
       <td><span class="badge ${row.ready ? "ok" : "err"}">${row.ready ? "ready" : "not ready"}</span></td>

@@ -458,6 +458,7 @@ fn catalog_value(catalog: &Catalog, report: &Report) -> Value {
         "cells": catalog.cells,
         "shards": catalog.shards,
         "symbols": catalog.symbols,
+        "symbolLabels": catalog.symbol_labels(),
         "deployments": catalog.deployments,
         "routes": catalog.routes,
         "marketDataServices": catalog.market_data_services,

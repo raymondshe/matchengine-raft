@@ -20,6 +20,7 @@ use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService,
     OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
     SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    option_display_symbol,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +101,65 @@ impl Catalog {
 
     pub fn option_expiry(&self, name: &str) -> Option<&OptionExpiry> {
         self.option_expiries.get(name)
+    }
+
+    /// Public display labels keyed by the internal engine/CR symbol.
+    ///
+    /// CR names stay lowercase and Kubernetes-safe. The console uses one
+    /// dash-separated convention for every product: options are
+    /// `QQQ-261225-500-C`, perps are `BTC-USDT-PERP`, and spot is `GBP-USD`.
+    pub fn symbol_labels(&self) -> BTreeMap<String, String> {
+        let option_labels: BTreeMap<&str, String> = self
+            .option_series
+            .values()
+            .filter_map(|series| {
+                let expiry = self.option_expiry(&series.spec.expiry)?;
+                let underlying = self.option_underlying(&series.spec.underlying)?;
+                Some((
+                    series.spec.symbol.as_str(),
+                    option_display_symbol(
+                        &underlying.spec.code,
+                        expiry.spec.expiry_ts,
+                        &series.spec.strike,
+                        &series.spec.right,
+                    ),
+                ))
+            })
+            .collect();
+        let option_symbols: BTreeSet<&str> = self
+            .option_series
+            .values()
+            .map(|series| series.spec.symbol.as_str())
+            .collect();
+        let perp_symbols: BTreeSet<&str> = self
+            .perp_ledger_services
+            .values()
+            .flat_map(|service| service.spec.markets.iter())
+            .map(|market| market.symbol.as_str())
+            .collect();
+        self.symbols
+            .values()
+            .map(|symbol| {
+                let label = if let Some(label) = option_labels.get(symbol.name.as_str()) {
+                    label.clone()
+                } else if option_symbols.contains(symbol.name.as_str()) {
+                    // Keep the internal name when a referenced option series
+                    // is incomplete rather than showing a misleading spot pair.
+                    symbol.name.clone()
+                } else {
+                    let base = symbol.spec.base.code.trim().to_ascii_uppercase();
+                    let quote = symbol.spec.quote.code.trim().to_ascii_uppercase();
+                    if base.is_empty() || quote.is_empty() {
+                        symbol.name.clone()
+                    } else if perp_symbols.contains(symbol.name.as_str()) {
+                        format!("{base}-{quote}-PERP")
+                    } else {
+                        format!("{base}-{quote}")
+                    }
+                };
+                (symbol.name.clone(), label)
+            })
+            .collect()
     }
 
     pub fn route_for_symbol(&self, symbol: &str) -> Option<&SymbolRoute> {
@@ -673,6 +733,130 @@ mod tests {
             deployment.spec.desired_state = DeploymentState::Disabled;
         }
         assert!(catalog.market_data_symbols(&service).is_empty());
+    }
+
+    #[test]
+    fn symbol_labels_use_one_dash_separated_convention() {
+        use serde_json::json;
+
+        let mut catalog = demo_catalog();
+        let underlying: crate::model::OptionUnderlying = serde_json::from_value(json!({
+            "name": "qqq",
+            "namespace": "match-eu-1",
+            "spec": { "code": "QQQ", "quote": "USD", "settlement": "USD" }
+        }))
+        .unwrap();
+        let expiry: crate::model::OptionExpiry = serde_json::from_value(json!({
+            "name": "qqq-261225",
+            "namespace": "match-eu-1",
+            "spec": {
+                "expiryTs": 1_798_156_800_000_u64,
+                "lastTradeTs": 1_798_070_400_000_u64,
+                "settlementTs": 1_798_243_200_000_u64,
+                "settlementPrice": "600",
+                "minSources": 1
+            }
+        }))
+        .unwrap();
+        let series: crate::model::OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-261225-500-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-261225",
+                "symbol": "qqq-options",
+                "strike": "500.00",
+                "right": "call",
+                "priceTick": "0.01",
+                "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        let orphan: crate::model::OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-orphan",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "missing-expiry",
+                "symbol": "qqq-orphan",
+                "strike": "500",
+                "right": "put",
+                "priceTick": "0.01",
+                "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        catalog
+            .option_underlyings
+            .insert(underlying.name.clone(), underlying);
+        catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        catalog.option_series.insert(series.name.clone(), series);
+        catalog.option_series.insert(orphan.name.clone(), orphan);
+        for (name, symbol_id) in [("qqq-options", 7_u32), ("qqq-orphan", 8_u32)] {
+            let symbol: crate::model::TradingSymbol = serde_json::from_value(json!({
+                "name": name,
+                "namespace": "match-eu-1",
+                "spec": {
+                    "symbolId": symbol_id,
+                    "base": { "code": "QQQ", "class": "etf", "decimals": 2 },
+                    "quote": { "code": "USD", "class": "fiat", "decimals": 2 },
+                    "priceDecimals": 2,
+                    "priceTick": "0.01",
+                    "baseLot": "1"
+                }
+            }))
+            .unwrap();
+            catalog.symbols.insert(symbol.name.clone(), symbol);
+        }
+
+        let perp_symbol: crate::model::TradingSymbol = serde_json::from_value(json!({
+            "name": "btcusdt-perp",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolId": 9,
+                "base": { "code": "BTC", "class": "crypto", "decimals": 8 },
+                "quote": { "code": "USDT", "class": "stablecoin", "decimals": 6 },
+                "priceDecimals": 2,
+                "priceTick": "0.01",
+                "baseLot": "0.0001"
+            }
+        }))
+        .unwrap();
+        let perp_service: crate::model::PerpLedgerService = serde_json::from_value(json!({
+            "name": "perp-btcusdt",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-perp-ledger:test",
+                "spotLedger": "ledger-ha",
+                "markets": [{
+                    "symbol": "btcusdt-perp",
+                    "target": 1,
+                    "instrument": 1
+                }]
+            }
+        }))
+        .unwrap();
+        catalog
+            .symbols
+            .insert(perp_symbol.name.clone(), perp_symbol);
+        catalog
+            .perp_ledger_services
+            .insert(perp_service.name.clone(), perp_service);
+
+        let labels = catalog.symbol_labels();
+        assert_eq!(
+            labels.get("qqq-options"),
+            Some(&"QQQ-261225-500-C".to_string())
+        );
+        assert_eq!(labels.get("eurusd"), Some(&"EUR-USD".to_string()));
+        assert_eq!(labels.get("gbpusd"), Some(&"GBP-USD".to_string()));
+        assert_eq!(labels.get("btcusdt"), Some(&"BTC-USDT".to_string()));
+        assert_eq!(
+            labels.get("btcusdt-perp"),
+            Some(&"BTC-USDT-PERP".to_string())
+        );
+        assert_eq!(labels.get("qqq-orphan"), Some(&"qqq-orphan".to_string()));
     }
 
     #[test]

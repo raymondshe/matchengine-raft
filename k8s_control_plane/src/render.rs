@@ -4253,6 +4253,56 @@ pub fn render_ledger_service(
 // Perpetual ledger service
 // ---------------------------------------------------------------------------
 
+/// Pin the browser UI (and its peer queries) to one voter so consecutive API
+/// calls describe the same node. Leader-only actions are forwarded by the
+/// console itself. Shared by the perp and options ledger consoles.
+fn ledger_console_service(name: &str, namespace: &str, status: u16, labels: Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": format!("{name}-console"),
+            "namespace": namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "selector": { "statefulset.kubernetes.io/pod-name": format!("{name}-0") },
+            "ports": [
+                { "name": "status", "port": status, "targetPort": "status" },
+            ],
+        },
+    })
+}
+
+fn ledger_console_ingress(name: &str, namespace: &str, host: &str, labels: Value) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "Ingress",
+        "metadata": {
+            "name": format!("{name}-console"),
+            "namespace": namespace,
+            "labels": labels,
+        },
+        "spec": {
+            "rules": [{
+                "host": host,
+                "http": {
+                    "paths": [{
+                        "path": "/",
+                        "pathType": "Prefix",
+                        "backend": {
+                            "service": {
+                                "name": format!("{name}-console"),
+                                "port": { "name": "status" },
+                            },
+                        },
+                    }],
+                },
+            }],
+        },
+    })
+}
+
 struct PerpLedgerCtx<'a> {
     service: &'a PerpLedgerService,
     cell: &'a Cell,
@@ -4451,6 +4501,12 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                 },
                 {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
+                },
+                {
+                    // The ledger console Ingress reaches the pod-0 console
+                    // Service, which targets this status port.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ingress-nginx" } } }],
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
             ],
@@ -4883,6 +4939,15 @@ pub fn render_perp_ledger_service(
             "spec.image must be one image reference without whitespace",
         ));
     }
+    if !service.spec.console_host.trim().is_empty()
+        && (service.spec.console_host.contains("://") || service.spec.console_host.contains('/'))
+    {
+        return Err(market_data_error(
+            "perp_ledger_service_console_host",
+            name,
+            "spec.consoleHost must be a host name without a scheme or path",
+        ));
+    }
     if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 {
         return Err(market_data_error(
             "perp_ledger_service_replicas",
@@ -5116,6 +5181,20 @@ pub fn render_perp_ledger_service(
     objects.push(perp_ledger_network_policy(&ctx));
     objects.push(perp_ledger_bootstrap_config(&ctx));
     objects.push(perp_ledger_stateful_set(&ctx));
+    objects.push(ledger_console_service(
+        &ctx.name(),
+        &ctx.namespace,
+        ctx.status_port(),
+        labels_value(&perp_ledger_meta_labels(&ctx)),
+    ));
+    if !service.spec.console_host.trim().is_empty() {
+        objects.push(ledger_console_ingress(
+            &ctx.name(),
+            &ctx.namespace,
+            service.spec.console_host.trim(),
+            labels_value(&perp_ledger_meta_labels(&ctx)),
+        ));
+    }
     objects.extend(perp_ledger_worker_objects(&ctx));
     Ok(objects)
 }
@@ -5417,6 +5496,12 @@ fn option_ledger_network_policy(ctx: &OptionLedgerCtx<'_>) -> Value {
                 },
                 {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
+                },
+                {
+                    // The ledger console Ingress reaches the pod-0 console
+                    // Service, which targets this status port.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ingress-nginx" } } }],
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
             ],
@@ -6208,6 +6293,15 @@ pub fn render_option_ledger_service(
             "spec.image must be one image reference without whitespace",
         ));
     }
+    if !service.spec.console_host.trim().is_empty()
+        && (service.spec.console_host.contains("://") || service.spec.console_host.contains('/'))
+    {
+        return Err(market_data_error(
+            "option_ledger_service_console_host",
+            name,
+            "spec.consoleHost must be a host name without a scheme or path",
+        ));
+    }
     if service.spec.replicas == 0 || service.spec.replicas % 2 == 0 || service.spec.replicas > 9 {
         return Err(market_data_error(
             "option_ledger_service_replicas",
@@ -6567,6 +6661,20 @@ pub fn render_option_ledger_service(
     objects.push(option_ledger_network_policy(&ctx));
     objects.push(option_ledger_bootstrap_config(&ctx));
     objects.push(option_ledger_stateful_set(&ctx));
+    objects.push(ledger_console_service(
+        &ctx.name(),
+        &ctx.namespace,
+        ctx.status_port(),
+        labels_value(&option_ledger_meta_labels(&ctx)),
+    ));
+    if !service.spec.console_host.trim().is_empty() {
+        objects.push(ledger_console_ingress(
+            &ctx.name(),
+            &ctx.namespace,
+            service.spec.console_host.trim(),
+            labels_value(&option_ledger_meta_labels(&ctx)),
+        ));
+    }
     objects.extend(option_ledger_worker_objects(&ctx));
     objects.extend(option_ledger_registrations(&ctx));
     Ok(objects)
@@ -10393,6 +10501,48 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(args.iter().any(|arg| arg == "--max-decisions"));
+
+        let mut service = catalog
+            .option_ledger_services
+            .get("options-qqq")
+            .cloned()
+            .expect("options service");
+        service.spec.console_host = "options-ledger.match-eu-1.example".to_string();
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service);
+        let objects = render_option_ledger_service(&catalog, "options-qqq", None).unwrap();
+        let console = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Service" && object["metadata"]["name"] == "options-qqq-console"
+            })
+            .expect("options console service");
+        assert_eq!(
+            console["spec"]["selector"]["statefulset.kubernetes.io/pod-name"],
+            "options-qqq-0"
+        );
+        let ingress = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Ingress" && object["metadata"]["name"] == "options-qqq-console"
+            })
+            .expect("options console ingress");
+        assert_eq!(
+            ingress["spec"]["rules"][0]["host"],
+            "options-ledger.match-eu-1.example"
+        );
+        let policy = object(&objects, "NetworkPolicy");
+        let console_admitted = policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                    == "ingress-nginx"
+                    && rule["ports"][0]["port"] == 7402
+            });
+        assert!(console_admitted, "{policy}");
     }
 
     #[test]
@@ -10473,5 +10623,47 @@ mod tests {
                     && rule["ports"][0]["port"] == 7202
             });
         assert!(observability, "{policy}");
+
+        let mut service = catalog
+            .perp_ledger_services
+            .get("perp-btcusdt")
+            .cloned()
+            .expect("perp service");
+        service.spec.console_host = "perp-ledger.match-eu-1.example".to_string();
+        catalog
+            .perp_ledger_services
+            .insert(service.name.clone(), service);
+        let objects = render_perp_ledger_service(&catalog, "perp-btcusdt", None).unwrap();
+        let console = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Service" && object["metadata"]["name"] == "perp-btcusdt-console"
+            })
+            .expect("perp console service");
+        assert_eq!(
+            console["spec"]["selector"]["statefulset.kubernetes.io/pod-name"],
+            "perp-btcusdt-0"
+        );
+        let ingress = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Ingress" && object["metadata"]["name"] == "perp-btcusdt-console"
+            })
+            .expect("perp console ingress");
+        assert_eq!(
+            ingress["spec"]["rules"][0]["host"],
+            "perp-ledger.match-eu-1.example"
+        );
+        let policy = object(&objects, "NetworkPolicy");
+        let console_admitted = policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"]
+                    == "ingress-nginx"
+                    && rule["ports"][0]["port"] == 7202
+            });
+        assert!(console_admitted, "{policy}");
     }
 }

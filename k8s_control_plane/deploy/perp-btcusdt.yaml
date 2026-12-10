@@ -164,6 +164,7 @@ metadata:
 spec:
   cell: eu-1
   image: matchengine-perp-ledger:arm64-v23
+  consoleHost: perp-ledger.match-eu-1.example
   release:
     wireVersion: 8
     snapshotVersion: 8

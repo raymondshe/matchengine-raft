@@ -1455,13 +1455,62 @@ pub fn drop_shard(
         }
     });
     let mut removed_symbols = Vec::new();
-    for symbol in dropped_symbols {
+    // A shard's symbols may still be declared by cell/global market-data
+    // services. Detach them first; otherwise validation sees a service that
+    // references a symbol this drop just removed and rejects the whole drop.
+    let mut detached_market_data = Vec::new();
+    for service in candidate.market_data_services.values_mut() {
+        let before = service.spec.symbols.len()
+            + service
+                .spec
+                .feed_groups
+                .iter()
+                .map(|group| group.symbols.len())
+                .sum::<usize>();
+        service
+            .spec
+            .symbols
+            .retain(|symbol| !dropped_symbols.contains(symbol));
+        for group in &mut service.spec.feed_groups {
+            group
+                .symbols
+                .retain(|symbol| !dropped_symbols.contains(symbol));
+        }
+        service
+            .spec
+            .feed_groups
+            .retain(|group| !group.symbols.is_empty());
+        let after = service.spec.symbols.len()
+            + service
+                .spec
+                .feed_groups
+                .iter()
+                .map(|group| group.symbols.len())
+                .sum::<usize>();
+        if before != after {
+            detached_market_data.push(service.name.clone());
+        }
+    }
+    for symbol in &dropped_symbols {
         let still_used = candidate
             .deployments
             .values()
-            .any(|deployment| deployment.spec.symbol_ref == symbol);
-        if !still_used && candidate.symbols.remove(&symbol).is_some() {
-            removed_symbols.push(symbol);
+            .any(|deployment| deployment.spec.symbol_ref == *symbol);
+        if !still_used && candidate.symbols.remove(symbol).is_some() {
+            removed_symbols.push(symbol.clone());
+        }
+    }
+    // Order-entry BFFs carry a target list of their own; a stale target would
+    // point at an engine this drop removes.
+    let mut detached_order_systems = Vec::new();
+    for system in candidate.order_systems.values_mut() {
+        let before = system.spec.targets.len();
+        system
+            .spec
+            .targets
+            .retain(|target| !dropped_symbols.contains(&target.symbol));
+        if system.spec.targets.len() != before {
+            detached_order_systems.push(system.name.clone());
         }
     }
     let report = validate_catalog(&candidate);
@@ -1497,6 +1546,24 @@ pub fn drop_shard(
             detail: format!(
                 "delete the {} StatefulSet, Services, PodDisruptionBudget, NetworkPolicy and ConfigMap; all engines are already Disabled",
                 shard.name
+            ),
+        });
+    }
+    if !detached_market_data.is_empty() {
+        steps.push(LifecycleStep {
+            action: "detach-market-data".to_string(),
+            detail: format!(
+                "removed the dropped symbol(s) from market-data service(s): {}",
+                detached_market_data.join(", ")
+            ),
+        });
+    }
+    if !detached_order_systems.is_empty() {
+        steps.push(LifecycleStep {
+            action: "detach-order-systems".to_string(),
+            detail: format!(
+                "removed the dropped symbol(s) from order-system target(s): {}",
+                detached_order_systems.join(", ")
             ),
         });
     }
@@ -2431,6 +2498,90 @@ mod tests {
                 .audit
                 .iter()
                 .any(|entry| entry.action == "drop-shard" && entry.target == "fx-eu-02")
+        );
+    }
+
+    #[test]
+    fn drop_shard_detaches_dropped_symbols_from_dependents() {
+        let mut catalog = supervisor_catalog();
+        shutdown_symbol(&mut catalog, "eurusd", false).unwrap();
+        shutdown_symbol(&mut catalog, "gbpusd", false).unwrap();
+        let market_data = MarketDataService {
+            name: "global-marketdata".to_string(),
+            namespace: "match-eu-1".to_string(),
+            spec: MarketDataServiceSpec {
+                history: None,
+                mark_sources: Vec::new(),
+                discovery: Default::default(),
+                cell: "eu-1".to_string(),
+                symbols: Vec::new(),
+                feed_groups: vec![MarketDataFeedGroup {
+                    name: "fx-feed".to_string(),
+                    symbols: vec![
+                        "eurusd".to_string(),
+                        "gbpusd".to_string(),
+                        "btcusdt".to_string(),
+                    ],
+                    stream_base: 2001,
+                    channel: None,
+                }],
+                image: "matchengine-marketdata:test".to_string(),
+                release: Default::default(),
+                replicas: 1,
+                transport: MarketDataTransport {
+                    mode: MarketDataTransportMode::Nats,
+                    nats_url: Some("nats://nats.match-eu-1.svc.cluster.local:4222".to_string()),
+                    ..MarketDataTransport::default()
+                },
+                websocket: crate::model::MarketDataWebSocket {
+                    port: 8081,
+                    ..Default::default()
+                },
+                autoscaling: Default::default(),
+                resources: None,
+                paused: false,
+            },
+            status: Default::default(),
+        };
+        catalog
+            .market_data_services
+            .insert(market_data.name.clone(), market_data);
+        let orders: crate::model::OrderSystem = serde_json::from_value(serde_json::json!({
+            "name": "orders",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-order-system:test",
+                "targets": [
+                    { "symbol": "eurusd" },
+                    { "symbol": "btcusdt" }
+                ]
+            }
+        }))
+        .unwrap();
+        catalog.order_systems.insert(orders.name.clone(), orders);
+        let result = drop_shard(&mut catalog, "fx-eu-01", true).unwrap();
+        let service = &catalog.market_data_services["global-marketdata"];
+        assert!(service.spec.symbols.is_empty());
+        assert_eq!(service.spec.feed_groups.len(), 1);
+        assert_eq!(
+            service.spec.feed_groups[0].symbols,
+            vec!["btcusdt".to_string()]
+        );
+        let orders = &catalog.order_systems["orders"];
+        assert_eq!(orders.spec.targets.len(), 1);
+        assert_eq!(orders.spec.targets[0].symbol, "btcusdt");
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| step.action == "detach-market-data")
+        );
+        assert!(
+            result
+                .steps
+                .iter()
+                .any(|step| step.action == "detach-order-systems")
         );
     }
 

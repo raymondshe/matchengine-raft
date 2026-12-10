@@ -2550,6 +2550,7 @@ mod tests {
                 spec: PerpLedgerServiceSpec {
                     cell: "eu-1".to_string(),
                     image: "matchengine-perp-ledger:test".to_string(),
+                    console_host: String::new(),
                     release: PerpLedgerRelease::default(),
                     replicas: 3,
                     storage: StorageSpec {
@@ -2581,6 +2582,7 @@ mod tests {
                 spec: OptionLedgerServiceSpec {
                     cell: "eu-1".to_string(),
                     image: "matchengine-options-ledger:test".to_string(),
+                    console_host: String::new(),
                     release: OptionLedgerRelease::default(),
                     replicas: 3,
                     storage: StorageSpec {

@@ -7016,6 +7016,72 @@ mod tests {
     }
 
     #[test]
+    fn option_listing_statuses_follow_the_expiry_calendar() {
+        use crate::model::{OptionExpiry, OptionLedgerService, OptionSeries};
+        let mut catalog = demo_catalog();
+        let expiry: OptionExpiry = serde_json::from_value(json!({
+            "name": "qqq-expiry",
+            "namespace": "match-eu-1",
+            "spec": {
+                "expiryTs": 1_000_000u64,
+                "lastTradeTs": 900_000u64,
+                "settlementTs": 1_100_000u64,
+                "cutoffMs": 50_000u64,
+                "settlementDelayMs": 20_000u64,
+                "delistAfterMs": 100_000u64,
+                "settlementPrice": "500",
+                "minSources": 1
+            }
+        }))
+        .unwrap();
+        let series: OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-series",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-expiry",
+                "symbol": "qqq-options",
+                "strike": "500",
+                "right": "call",
+                "priceTick": "0.01"
+            }
+        }))
+        .unwrap();
+        let service: OptionLedgerService = serde_json::from_value(json!({
+            "name": "options-qqq",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "spotLedger": "ledger-ha",
+                "contracts": [{"contract": 1, "target": 31, "series": "qqq-series", "engineId": 1}]
+            }
+        }))
+        .unwrap();
+        catalog.option_expiries.insert(expiry.name.clone(), expiry);
+        catalog.option_series.insert(series.name.clone(), series);
+        let phases: Vec<Phase> = [849_999, 850_000, 900_000, 1_000_000, 1_120_000, 1_220_000]
+            .into_iter()
+            .map(|now| {
+                let listings = option_listing_statuses(&catalog, &service, now);
+                assert_eq!(1, listings.len(), "{now}");
+                listings[0].phase
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                Phase::Trading,
+                Phase::CloseOnly,
+                Phase::Expired,
+                Phase::Settling,
+                Phase::Settled,
+                Phase::Delisted
+            ]
+        );
+    }
+
+    #[test]
     fn option_status_reports_discovery_and_listing_phase() {
         use crate::model::{OptionExpiry, OptionLedgerService, OptionSeries};
         let mut catalog = demo_catalog();
