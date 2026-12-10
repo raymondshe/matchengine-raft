@@ -1043,7 +1043,7 @@ impl EngineBackend {
         asks_page.sort_by(|a, b| a.price.cmp(&b.price).then(a.sequence.cmp(&b.sequence)));
         asks_page.truncate(limit);
         let mut stops_page: Vec<Order> = stops.iter().copied().collect();
-        stops_page.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+        stops_page.sort_by_key(|a| std::cmp::Reverse(a.sequence));
         stops_page.truncate(limit);
         let counts = OrderCounts {
             bids: orders
@@ -3786,7 +3786,7 @@ fn page_from_book(
         .copied()
         .filter(|order| owner.is_none_or(|owner| order.owner_id == Some(owner)))
         .collect();
-    rows.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.sequence));
     let total = rows.len() as u64;
     let has_more = rows.len() > MAX_STATE_ORDERS;
     rows.truncate(MAX_STATE_ORDERS);
