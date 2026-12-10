@@ -7,10 +7,11 @@
 
 The Spot service is the balance-owning side of the exchange. This crate (`matchengine-ledger`) is its
 core Raft ledger: it owns balances, holds, order intents and settlement, and it is the authority the
-spot order path writes before the matching engine sees an order. The perpetual service has its own
-[`perp_ledger`](../perp_ledger/README.md); the two ledgers are separate Raft groups and roll
-independently. Options V1 is implemented and uses a separate
-[`options_ledger`](../options_ledger/README.md), not this spot schema (see the
+spot order path writes before the matching engine sees an order. The perpetual and options services
+have their own [`perp_ledger`](../perp_ledger/README.md) and
+[`options_ledger`](../options_ledger/README.md); all three are separate Raft groups with independent
+wire/snapshot versions, so they roll and fail independently. The options ledger is not this spot
+schema (see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md) and
 [live-contract billboard](../docs/CONTRACT_BILLBOARD.md)).
 
@@ -92,7 +93,7 @@ The order system calls the ledger for `PlaceIntent`/cancel/amend and reads balan
 clearing submits idempotent settlement instructions. The order intent/outbox state machine, fills,
 engine-event ingestion, batch settlement, Raft transport/API, snapshots, the claim/lease dispatcher,
 per-target ingestor Lease/HPA, follower reads, reconciliation and the shared backup/restore drill are
-implemented. A separate clearing policy service and the PostgreSQL projector remain next milestones.
+implemented. A separate clearing policy service and the PostgreSQL projector are not implemented yet.
 The demo order desk enables spot enforcement with `--ledger-addr`; without it, it keeps the labelled
 estimate-only path.
 
@@ -140,7 +141,7 @@ payload is rejected with `duplicate_client_key`. The engine submission is an ide
 
 A fill that arrives while an amend is pending is rejected with `amend_pending`; the ingestor blocks
 the page and retries after `ConfirmAmend`. This is the one deliberate ordering constraint in the
-slice.
+ledger.
 
 ## 📥 Engine event ingestion
 
@@ -189,7 +190,7 @@ the postings, so a crash cannot advance the cursor without settling the page.
   dispatcher/outbox owns a matching intent). A fill for an unknown sequence still blocks; it is
   never silently applied.
 
-## ✅ Current slice
+## ✅ Ledger capabilities
 
 - `LedgerTypeConfig` for OpenRaft 0.10.
 - Fixed-width command/response fields; the command enum is `Clone` rather than `Copy` because
@@ -303,7 +304,7 @@ still returns the terminal intent; a retry after it can create a new intent, mat
 engine client-order-id window. A v6 snapshot with more than 100,000 terminal orders is
 pruned during load, so the v7 migration also bounds an existing oversized cell.
 
-Quarantined unbound submits no longer require a cell wipe. After confirming the engine has no order
+Quarantined unbound submits can be bulk-rejected without a cell wipe. After confirming the engine has no order
 for the intent, the leader console accepts:
 
 ```sh
@@ -323,15 +324,15 @@ hold and marks the order `rejected`; the terminal retention cap then prunes it. 
 
 Not implemented yet: a separate clearing policy service, PostgreSQL projection/reconciliation and
 an asset registry. The `min_seq` read barrier, membership/bootstrap RPCs, `TransferLeader`, the
-status listener and the 3/5-voter profiles are implemented; the Raft `read_index`/lease read policy
+status listener and the 3/5-voter profiles; the Raft `read_index`/lease read policy
 remains a throughput optimization.
 
 <a name="run"></a>
 ## 🚀 Run
 
-For the complete laptop exchange (engines, both ledgers, BFF, market data, terminal and
+For the complete laptop spot+perp exchange (engines, both ledgers, BFF, market data, terminal and
 simulators), see
-[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-perpetual-and-options-simulators).
 
 From this directory:
 
@@ -423,25 +424,23 @@ default and exposes them through the **Internal accounts** toggle.
 The ledger is in-memory: it decodes the latest snapshot, then replays the retained WAL tail at
 startup. A 512 MiB voter limit is enough for a small demo but OOMs once the log and intent/outbox
 maps grow past roughly a hundred thousand commands, especially while snapshotting. The lab and the
-renderer default are now 1 GiB request / 4 GiB limit. Keep enough headroom for the largest state
+renderer default are 1 GiB request / 4 GiB limit. Keep enough headroom for the largest state
 plus one snapshot build, and lower `--snapshot-logs` if a cell has long-lived high write load. The
-`ledger-ha` cell OOMed at 512 MiB after a sustained order-entry load generated ~210k entries; the
-console then returned 503 because all three voters were restarting. See the runbook for the recovery
-procedure (reset the cell if the log cannot be replayed within the memory budget).
+lab's `ledger-ha` cell exhausted a 512 MiB limit under sustained order-entry load, so size voters
+from the replay and snapshot budget rather than the steady-state maps. See the runbook for the
+recovery procedure (reset the cell if the log cannot be replayed within the memory budget).
 
 The node binary fsyncs the WAL on every append by default (`--wal-sync true`).
 `--wal-fsync-ms N` (rendered from `LedgerService.spec.walFsyncMs`) keeps the
 writes but fsyncs the active segment every N ms on a background task: placement
-no longer waits for a disk flush and the crash window is bounded to N ms.
+does not wait for a disk flush and the crash window is bounded to N ms.
 `--wal-sync false` disables fsync entirely and is only for a deliberately
 non-durable lab run. Removing `walFsyncMs` restores the durable default; the lab
-now runs the durable default, and the server-side submit coalescer (wire 6
-`Batch`) amortises one fsync over every command that queued while a write was in
-flight, plus up to eight 128-command entries per `client_write_many` call
-(`LEDGER_SUBMIT_ENTRIES_PER_WRITE`, default 8). Measured before the coalescer on the OrbStack lab, the 2 ms mode raised
-single-client placement from 33 to 321 orders/s (p50 19.9 ms -> 2.0 ms) and C=8
-from 241 to 465 orders/s in the short sweep, with no CPU throttling (see
-`docs/ORDER_SYSTEM_BENCH.md`).
+runs the durable default, and the server-side submit coalescer (wire 6 `Batch`)
+amortises one fsync over every command that queued while a write was in flight,
+plus up to eight 128-command entries per `client_write_many` call
+(`LEDGER_SUBMIT_ENTRIES_PER_WRITE`, default 8). Benchmarks are in
+[`docs/ORDER_SYSTEM_BENCH.md`](../docs/ORDER_SYSTEM_BENCH.md).
 
 ## ☸️ Kubernetes lab deployment
 
@@ -478,8 +477,8 @@ intent.
 
 The manager exposes `/api/v1/ledger-services` (list/create, detail,
 manifests, scale, upgrade, image inventory) and the GUI **ledger** view. The static
-`ledger-ha.yaml` is a bootstrap/fallback only and must not be applied to a CR-managed cell. The
-former single-voter `ledger.yaml` cell has been removed. The image is
+`ledger-ha.yaml` is a bootstrap/fallback only and must not be applied to a CR-managed cell; there
+is no single-voter `ledger.yaml` cell. The image is
 `ledger/docker/k8s.Dockerfile` (build from the repository root because the crate has a path
 dependency on `match_engine`).
 
@@ -492,7 +491,12 @@ in the lab). Console actions are leader-forwarded, so a load-balanced Service ma
 the Ingress and NetworkPolicy admit the `ingress-nginx` namespace. The lab URL is
 `http://ledger.match-eu-1.example/console/`.
 
-The `ledger-probe` binary is the live integrity probe (#37c). It places a tiny far-from-market
+The spot console's HTML/CSS/JS live in `ledger/web/console/`. The perpetual and options ledgers
+embed the read-only shared assets in `ledger/web/console-lite/`; they only expose their own state
+(`/console/api/summary` and `/console/api/lookup`), so the spot actions above are never reachable
+from those listeners.
+
+The `ledger-probe` binary is the live integrity probe. It places a tiny far-from-market
 order through the order BFF with `wait_ms: 0` (the per-request override of `--order-wait-ms`), which
 returns the BFF's immediate 202 handoff, polls the durable intent until it is open, cancels it, and
 sums every user and internal/clearing row from the console snapshot to assert `Σ user + clearing =
@@ -532,8 +536,8 @@ Only ordinal 0 calls `--init`; the other voters start empty and receive the init
 the leader. A follower's `ForwardToLeader` response maps the leader's Raft address to its API port
 with the `--api-port-offset` rule (default 1 in Kubernetes, so 7101→7100); `LedgerClient` re-dials
 the leader pod and caches it, so writes and `min_seq` reads through the multi-voter API Service work
-without a leader-only selector. `--status-addr 0.0.0.0:7102` serves `/health`, `/ready` and
-`/metrics`; the kubelet probes use HTTP, so no sidecar is needed.
+without a leader-only selector. `--status-addr 0.0.0.0:7102` serves `/health`, `/ready`,
+`/metrics` and the embedded `/console/`; the kubelet probes use HTTP, so no sidecar is needed.
 
 Pods use `imagePullPolicy: IfNotPresent`; bump the tag on every rebuild (v7, v8, ...) so a
 recreated voter does not keep the cached image.
@@ -582,32 +586,30 @@ soak; the measured p50/p99 is in
 
 ## 🔌 Compatibility
 
-The wire envelope is now 6 and snapshots are v7 (v6/v5/v4 snapshots still load). A v7
-snapshot is not readable by older voters: upgrade every voter before a v7 leader writes a
-snapshot. The new
-`Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command and
-a writer task drains up to 128 already-queued commands into one entry, then up to
-`LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8) entries into one `client_write_many` call, so one
-WAL append/fsync covers many placements while FIFO order is preserved. Apply recurses through the
+The wire envelope is 6 and snapshots are v7 (v6/v5/v4 snapshots still load). A v7 snapshot is not
+readable by older voters: upgrade every voter before a v7 leader writes a snapshot.
+
+The `Batch` command/response is the API submit coalescer: the `Submit` handler enqueues a command
+and a writer task drains up to 128 already-queued commands into one entry, then up to
+`LEDGER_SUBMIT_ENTRIES_PER_WRITE` (default 8) entries into one `client_write_many` call, so one WAL
+append/fsync covers many placements while FIFO order is preserved. Apply recurses through the
 normal path, so every sub-command keeps its own sequence. Only a new leader writes a `Batch`, so
 roll workers off, upgrade every voter, then start workers.
 
-The added `SubmitBatch` RPC carries 1..=128 commands as one `Batch` entry and returns one response
-per command in order; the edge rejects empty, oversized, nested-`Batch` and over-weight requests
-before Raft. It does not change the command wire, so old `Submit` clients keep working; upgrade
-every ledger voter before rolling the BFF that calls it. On the bare-metal 3-voter every-append
-profile it measured 14.4k intents/s at C=1/batch=128, 155k/s at C=32/batch=128 and 159-161k/s at
-C=64-128 (see `docs/RAFT_3NODE_COMPARISON.md`). The BFF's `/demo/api/orders/batch` and
+The `SubmitBatch` RPC carries 1..=128 commands as one `Batch` entry and returns one response per
+command in order; the edge rejects empty, oversized, nested-`Batch` and over-weight requests before
+Raft. It does not change the command wire, so old `Submit` clients keep working; upgrade every
+ledger voter before rolling the BFF that calls it. On the bare-metal 3-voter every-append profile it
+measures 14.4k intents/s at C=1/batch=128, 155k/s at C=32/batch=128 and 159-161k/s at C=64-128 (see
+`docs/RAFT_3NODE_COMPARISON.md`). The BFF's `/demo/api/orders/batch` and
 `/demo/api/orders/cancel/batch` use it.
 
-The earlier `ClaimOutbox` command and `OutboxClaimed` response carry the replicated
-dispatcher lease; `ClaimOutbox` also increments the record's replicated `attempts` count, which
-gates quarantine (a record is only quarantined after an earlier claim). Snapshot v6 adds the
-replicated outbox leases;
-v5 adds the quarantined outbox state and the replicated target gate. The recovery slice added the
-complete engine order payload to the intent, so a data directory written by the version-3 ingestion
-slice is rejected. Wipe the ledger `--data-dir` when moving a development node across this change.
-There is no mixed wire-version cluster support yet.
+`ClaimOutbox` and `OutboxClaimed` carry the replicated dispatcher lease; `ClaimOutbox` also
+increments the record's replicated `attempts` count, which gates quarantine (a record is only
+quarantined after an earlier claim). Snapshot v7 stores the replicated outbox leases, the
+quarantined outbox state and the replicated target gate. An intent carries the complete engine order
+payload, so an older data directory is rejected: wipe the ledger `--data-dir` when moving a
+development node across this layout change. There is no mixed wire-version cluster support yet.
 
 ## 📌 Dependency pins
 
@@ -626,7 +628,7 @@ src/dispatch.rs              outbox recovery dispatcher and engine gRPC client
 src/wire.rs                  versioned postcard encode/decode
 src/bin/ledger.rs            node binary (Raft + API + optional CL1 ingest)
 src/store/state_machine.rs   RaftStateMachine + durable snapshot
-src/network/mod.rs           no-op peer network for the one-node slice
+src/network/mod.rs           no-op peer network for single-node runs
 src/network/grpc.rs          gRPC Raft transport + server
 src/api.rs                   internal gRPC ledger API
 src/client.rs                internal gRPC ledger client

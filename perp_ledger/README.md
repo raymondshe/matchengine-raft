@@ -11,18 +11,18 @@ dispatcher→engine→ingestor path turns perp intents into positions. USDT move
 perp ledgers only through an idempotent collateral bridge, so the two services roll and fail
 independently.
 
-**Status:** the V1 vertical slice is landed and lab-exercised — the position/margin core (#46d), the
-dispatcher/ingestor hardening with leases, per-target coalescing, multi-target ingest, amend and the
-D21 sequence→cell router (#46e), the collateral bridge (#46b), the live index/mark service and
-trigger worker (#46c), and funding, liquidation/insurance/ADL, engine-order ADL, the backstop auction,
-the 100k drill and the published latency SLO (#46f). The perp operations gap is closed: the ledger
-serves `/health`, `/ready` and `/metrics`, the renderer wires HTTP probes and scrape annotations, and
-every perp binary drains on SIGTERM. Router/ingestor scale (#46p) is landed; the next work is
-user-range routing and D19 portfolio-margin exploration. The #43 ledger scale/storage design is
+**Status:** V1 is complete and lab-exercised — the position/margin core, the dispatcher/ingestor
+with leases, per-target coalescing, multi-target ingest, amend and the D21 sequence→cell router,
+the collateral bridge, the live index/mark service and trigger worker, funding,
+liquidation/insurance/ADL, engine-order ADL, the backstop auction, the 100k drill and the published
+latency SLO. The operations path serves `/health`, `/ready`, `/metrics` and a read-only `/console/`,
+with HTTP probes, scrape annotations, a console Service/Ingress and SIGTERM drain for every perp
+binary. Router/ingestor scale is complete; the next work is user-range routing and D19
+portfolio-margin exploration. The #43 ledger scale/storage design is
 shared with the spot ledger (same store/cell/migration contract; separate Raft group, wire/snapshot
 version and release train) and its implementation is deferred:
-[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). **Options are the top product build
-priority** across the platform (see the
+[`docs/LEDGER_SCALE_DESIGN.md`](../docs/LEDGER_SCALE_DESIGN.md). The options service runs on the
+same platform with its own ledger (see the
 [options survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); perp work continues alongside.
 
 [![Perpetual architecture with HA design highlighted](../docs/perp/perp-ha.png)](../docs/perp/perp-ha.html)
@@ -31,7 +31,7 @@ priority** across the platform (see the
 
 ## 🗺️ Service map
 
-The service is one product slice over the shared Raft platform:
+The service is one product on the shared Raft platform:
 
 | Piece | What it does | Where |
 |---|---|---|
@@ -96,25 +96,17 @@ position + margin + entry/realized/unrealized PnL
   accepts a configurable received-snapshot cap (`--max-snapshot-bytes`,
   default 256 MiB). The builder clones the state once under the apply lock and
   moves that copy into the blocking encoder; at 1M positions the bench measures
-  ~66 ms clone, ~190 ms canonical encode and a 49.6 MiB body. Snapshot v7 added
-  the terminal-retention watermark; v8 adds the engine-order ADL/backstop
-  auction semantics with an unchanged body shape, and v7/v6 snapshots load.
-  Terminal orders, conditionals and bridge transfers are capped at 100,000
-  each; `seen_fills` is a 262,144-event ring plus a cursor skip, and pending
-  outbox records are indexed per target for claims.
+  ~66 ms clone, ~190 ms canonical encode and a 49.6 MiB body. Terminal orders,
+  conditionals and bridge transfers are capped at 100,000 each; `seen_fills` is
+  a 262,144-event ring plus a cursor skip, and pending outbox records are
+  indexed per target for claims.
 - **Wire schema v8 / snapshot v8:** versioned postcard commands/responses. It is
-  not the spot ledger's schema and the two services roll independently. Wire v8
-  appends `StartLiquidationAuction` after the existing variants (old log entries
-  keep their indices); snapshot v8 keeps the v7 body and adds the auction
-  semantics, so v7 snapshots load unchanged. v7 added terminal-order/
-  conditional/bridge retention and the persisted `terminal_watermark`; v6 adds
-  the collateral-bridge transfer table
-  and backing observations; v5 added
-  conditional TP/SL orders, bounded decisions, target status, router bindings
-  and cross-cell postings; v4 added amend intents/confirmations and pending
-  amend state; v3 added replicated outbox leases; v2 added funding
-  state/sweeps, grouped insurance pools and the position/risk core. Older
-  snapshots are rejected (pre-release, wipe the perp data directory).
+  not the spot ledger's schema, and the perp and spot services roll independently.
+  `StartLiquidationAuction` is an appended command variant, so existing log entry
+  indices stay stable; snapshot v8 keeps the v7 body and applies the engine-order
+  ADL/backstop auction semantics. v7/v6 snapshots load; older snapshots are rejected.
+  A v8 snapshot is not readable by older voters, so upgrade every perp voter together
+  or stop the group.
 - **Instruments:** `InstrumentSpec` with price/qty ticks, leverage/margin tiers,
   funding parameters, fees, position/order caps, price band and insurance pool.
 - **Collateral:** perp available/held USDT buckets and holds.
@@ -144,7 +136,7 @@ position + margin + entry/realized/unrealized PnL
   increase/reduce/flip, price-weighted entry, realized PnL, fees, hold→position
   margin movement, proportional margin release on partial close, per-target
   cursor and fill dedupe.
-- **Position/risk core (introduced in schema v2):** per-position isolated margin, entry and
+- **Position/risk core:** per-position isolated margin, entry and
   realized PnL, liquidation price from the maintenance-margin tier, a separate
   long/short per-instrument liquidation ladder ordered by price, liquidation
   candidates nearest the mark, incremental open-interest/position counts, and
@@ -175,13 +167,13 @@ position + margin + entry/realized/unrealized PnL
   out-of-band risk-increasing perp placement before the ledger or engine write;
   reduce-only orders skip the gate. See
   [`docs/perp/MARK_PRICE.md`](../docs/perp/MARK_PRICE.md).
-- **Funding producer (#46f):** `perp-funding` computes
+- **Funding producer:** `perp-funding` computes
   `clamp(venue_rate + interest, ±cap) * interval / 8h`, the next cumulative
   price-weighted index and drives `BeginFundingSweep`/`SettleFundingChunk`/
   `EndFundingSweep`. A restart resumes from `last_chunk + 1`; a payer is capped
   at margin and the funding-account shortfall is covered by the insurance/ADL
   waterfall at `EndFundingSweep`.
-- **Liquidation/insurance/ADL (#46f):** `StartLiquidationAuction` (used by
+- **Liquidation/insurance/ADL:** `StartLiquidationAuction` (used by
   `perp-liquidator`) validates the mark epoch, position sequence, health and
   volume, caps the IOC to the position size minus the user's working reduce-only
   volume, computes the bankruptcy price and creates one reduce-only IOC order at
@@ -280,10 +272,10 @@ position + margin + entry/realized/unrealized PnL
   unbound sequence within a bind grace. With repeated
   `--cell cell=ledger_addr` mappings the same binary runs the D21
   `PerpRouter`/`RouterSet` instead of a single-cell ingestor.
-- **Ingestor/router scale (#46p):** `PerpIngestorSet` and `RouterSet` run one
+- **Ingestor/router scale:** `PerpIngestorSet` and `RouterSet` run one
   tick loop per target behind a shared `--max-inflight` permit budget, so one
   target waiting out its 5 s unbound grace does not hold back another target. A routed page honors
-  `--page-limit` up to 1,000 (the former 64-page clamp is gone), applies
+  `--page-limit` up to 1,000, applies
   independent cells with bounded `--cell-concurrency` (default 16), and reads
   `bindings_page:<after_seq>:<limit>` so each refresh carries the replicated
   binding watermark. Local sequence→cell entries at or below that watermark are
@@ -293,7 +285,7 @@ position + margin + entry/realized/unrealized PnL
   and a compatibility test pins it. The 100-target × 500-event routing fixture
   measures sub-millisecond p99 (about **0.3–0.4 ms**) at both 1 and 10 cells
   (`ten_cells_hundred_targets_keep_page_routing_flat`); the slot scheduler test
-  proves a 250 ms stalled target no longer delays later targets
+  proves a 250 ms stalled target does not delay later targets
   (`bounded_slots_refill_around_a_stalled_target`).
 
 ## ⌨️ Commands
@@ -346,7 +338,7 @@ page-aligned, and at most one posting per cell per engine event is applied
 
 For a running laptop demo that includes the spot ledger, engines, BFF, terminal and the spot/perp
 simulators, see
-[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-perpetual-and-options-simulators).
 
 Perp ledger:
 
@@ -373,13 +365,18 @@ the offset defaults to the local `raft_port - api_port` (1 for Kubernetes Raft 7
 | `/health` | 200 while the Raft core is running; 503 after it stops. Liveness probe. |
 | `/ready` | 200 only with a running core, a known leader and an applied state machine; 503 on a leaderless or stopped node. Readiness probe. |
 | `/metrics` | Prometheus text: Raft term/log/applied/snapshot/leader/voters, quorum-ack and leader-contact age, state `seq`, accounts/holds/instruments/positions/orders/conditionals/decisions/bindings, pending outbox/leases, funding sweeps, insurance pools, liquidations, bridge pending/complete/failed, and the submit/await-pending counters. |
+| `/console/` | Read-only embedded perp console (shared `ledger/web/console-lite` assets): node/cluster state, accounts, positions, orders, instruments, outbox/leases, bridge, funding/insurance/liquidation counters and per-key lookup. |
+| `/console/api/summary`, `/console/api/lookup` | JSON pages behind the console; large `u128` order/hold/transfer IDs are serialized as strings. |
 
-The listener is read-only and internal-only; it does not expose the spot ledger console or any write
-action. The Kubernetes renderer adds the status port, HTTP startup/readiness/liveness probes and the
-`prometheus.io` scrape annotations to the `PerpLedgerService` StatefulSet, and the operator/NetworkPolicy
-admits the observability namespace to it. All perp binaries now drain on SIGTERM as well as SIGINT, so
-a pod roll exits promptly instead of waiting out `terminationGracePeriodSeconds`; the ledger stops the
-status listener, aborts the snapshot timer and shuts Raft down before exiting.
+The listener is read-only and internal-only; it has no console command or write endpoint, so the
+spot ledger's guarded leadership/snapshot/purge actions are not reachable from it. The renderer
+always adds a pod-0-pinned `<name>-console` Service; `spec.consoleHost` on a `PerpLedgerService`
+adds an Ingress, and the manager's **perpetual** view links to `http://<consoleHost>/console/`. The Kubernetes renderer adds the status port, HTTP
+startup/readiness/liveness probes and the `prometheus.io` scrape annotations to the
+`PerpLedgerService` StatefulSet, and the operator/NetworkPolicy admits the observability namespace
+to it. All perp binaries drain on SIGTERM as well as SIGINT, so a pod roll exits promptly instead
+of waiting out `terminationGracePeriodSeconds`; the ledger stops the status listener, aborts the
+snapshot timer and shuts Raft down before exiting.
 
 Funding producer and liquidation proposer:
 
@@ -403,7 +400,7 @@ rejected/illiquid candidate does not consume it. Up to 128 decisions are collect
 and refunded if the ledger rejects it. `perp-funding` settles 10,000 positions per
 `SettleFundingChunk` by default.
 
-`perp-cli` now exposes `funding`, `funding-settle`, `liquidations`,
+`perp-cli` exposes `funding`, `funding-settle`, `liquidations`,
 `liquidate` (with `--auction`), `risk-orders`, `backstop`, `insurance`,
 `fund-insurance`, `target-status`, `open-target`, `order-by-sequence`, `order`,
 `pending-outbox`, `cancel`, `add-learner`, `change-membership`, `transfer-leader`
@@ -599,7 +596,7 @@ outbox:<limit>
 cargo test
 cargo test --test perp_ha            # 3-voter leader kill + leader-aware client
 cargo test --test perp_router_ha     # cross-cell router + perp-cell leader kill
-cargo test --test status             # /health, /ready, /metrics and the SIGTERM drain
+cargo test --test status             # /health, /ready, /metrics, /console and the SIGTERM drain
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo bench --bench positions
@@ -643,15 +640,15 @@ At 1M positions the per-user `positions_view` measured ~2 µs,
 i.e. well under 1% of a one-second apply window; the per-user conditional/transfer
 indexes keep those reads O(rows), not O(cell).
 
-## 🧭 Next slices (priority order)
+## 🧭 Next work (priority order)
 
 The options V1 surface is complete
-([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md)); the perp-specific slices below continue
+([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md)); the perp-specific work below continues
 alongside it.
 
 1. **#46g product depth** — user-range shard routing (D11), per-cell read budgets, the
    portfolio-margin gap (D19) and compliance. The leader-aware client, three-voter leader-kill drill,
-   cross-cell router leader-kill drill and liquidator decision/notional budgets are landed;
-   conditional entry/TP-SL, risk panels and public risk fields are landed.
+   cross-cell router leader-kill drill, liquidator decision/notional budgets, conditional
+   entry/TP-SL, risk panels and public risk fields are in place.
 2. **Cross-margin/portfolio shortfall**, dynamic premium/interest curves and insurance/socialized-loss
-   governance remain later policy slices.
+   governance remain later policy work.

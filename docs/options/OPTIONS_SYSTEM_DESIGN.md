@@ -24,8 +24,9 @@ future work. **Design revision (2026-12-09):** the options engine placement reus
 per underlying/capacity bucket runs one single-symbol engine child per contract per pod; each
 contract group has one voter per pod. Adding/removing a daily-expiry contract updates
 `processes.json` and starts/stops one child per pod, with no pod restart and no multi-book engine
-change. Dedicated shards remain for hot/single contracts. Current code is still dedicated-only; the
-S1–S5 slices are in §2.2 and `TODO.md`, and the full comparison is in
+change. Dedicated shards remain for hot/single contracts. S1/S2 and the risk/expiry worker
+supervisors are implemented and live; S3–S5 remain (§2.2 and `TODO.md`). The live QQQ chain runs
+82 contracts in one 3-pod family shard. The full comparison is in
 [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
 The product survey and
 feature inventory are in [`OPTIONS_SYSTEM_SURVEY.md`](./OPTIONS_SYSTEM_SURVEY.md); this document
@@ -96,7 +97,8 @@ control plane ──► contracts, expiries, risk policy
 
 ### 2.1 Contract registry and control plane
 
-The control plane owns immutable reference data and the listing/expiry calendar. Proposed CRDs:
+The control plane owns immutable reference data and the listing/expiry calendar. The catalog
+implements these CRDs:
 
 - `OptionUnderlying` — index/underlying identity, quote/settlement assets, index sources.
 - `OptionSeries` — underlying, expiry, strike, right, exercise/settlement style, multiplier,
@@ -104,6 +106,7 @@ The control plane owns immutable reference data and the listing/expiry calendar.
 - `OptionExpiry` — last trading time, cutoff, settlement window, settlement source/fallback,
   auto-exercise rule, delisting time.
 - `OptionsRiskPolicy` — price bands, position/exercise limits, stress parameters and margin tiers.
+- `OptionLedgerService` — the options cell, engine placement/shard, workers and console host link.
 
 The control plane writes listing/activation commands to the options ledger (the ledger stores the
 contract snapshot used for validation). The engine receives contract specs through the dispatcher;
@@ -225,6 +228,11 @@ Collateral enters from the spot ledger through an idempotent bridge (the quote a
 options collateral; USD for QQQ/USD). Perp collateral can be added later through the same
 bridge/aggregator contract. The options ledger is the authority for premium, collateral, positions
 and settlement, never the engine or PostgreSQL.
+
+The ledger's status listener also serves a read-only `/console/` (node/cluster state, accounts,
+positions, orders, contracts, outbox/leases and the bridge) with `/console/api/summary` and
+`/console/api/lookup` as its JSON reads. `OptionLedgerService.spec.consoleHost` adds the manager
+link; the console has no command or write surface.
 
 ### 2.4 Dispatcher and ingestor
 
@@ -549,22 +557,23 @@ order, not the current working ranks.
    (`Trading → CloseOnly → Expired → Settling → Settled → Delisted`) and the cell status mirrors
    each contract phase. Gate: create/load/settle a contract; invalid terms rejected; replay
    identical.
-2. **Contract-family supervisor (dedicated mode implemented; family supervisor revised 2026-12-09)**
-   — the current control plane resolves each `OptionSeries` to one dedicated
-   `TradingSymbol`/`SymbolShard`, rejects duplicate contract/target/series and non-dedicated
-   shards, renders the options cell/workers and bootstraps the contract/risk policy. The revised
-   design keeps each contract as its own single-symbol engine/Raft group but **reuses the existing
-   supervisor mode** to pack all contracts of one family shard into **3 supervisor pods**: each pod
-   runs one engine process per contract, each contract group has one voter per pod, and
-   `processes.json` adds/removes a child without a pod-template change. `maxProcessesPerPod` is 20
-   today; split above it into another family shard. The supervisor must allocate unique slots/ports/Raft-ID ranges, render
-   per-contract `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, expose per-contract member sets
-   to the BFF/dispatcher/ingestor, derive one `MarketDataRegistration` per contract, gate on the
-   market-data `/ready` symbol acknowledgement and retain history per contract.
+2. **Contract-family supervisor (S1/S2 implemented and live; S3–S5 open)** — the control plane
+   resolves each `OptionSeries` to a single-symbol `TradingSymbol`/`SymbolShard` and supports both
+   dedicated shards and the packed family shard; it rejects duplicate contract/target/series and
+   renders the options cell/workers and bootstraps the contract/risk policy. The family shard keeps
+   each contract as its own single-symbol engine/Raft group but **reuses the existing supervisor
+   mode** to pack all contracts of one family into **3 supervisor pods**: each pod runs one engine
+   process per contract, each contract group has one voter per pod, and `processes.json`
+   adds/removes a child without a pod-template change. `maxProcessesPerPod` is 20 for production
+   and 100 for the lab full-chain profile; split above it into another family shard. The supervisor
+   allocates unique slots/ports/Raft-ID ranges, renders per-contract
+   `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`, exposes per-contract member sets to the
+   BFF/dispatcher/ingestor, derives one `MarketDataRegistration` per contract, gates on the
+   market-data `/ready` symbol acknowledgement and retains history per contract.
    Gate: add/remove a strike without restarting other children; all contracts survive one pod
    loss with 2/3 quorum; registration + ready ack; graceful child SIGTERM; matching smoke tests
-   pass with no engine state-machine change. **Current code still implements dedicated mode only**;
-   the supervisor family-shard slices S1–S5 are tracked in §2.2 and `TODO.md`.
+   pass with no engine state-machine change. **S1/S2 and the risk/expiry worker supervisors are
+   live; S3–S5 remain** and are tracked in §2.2 and `TODO.md`.
 3. **Market-data discovery** — register/retire protocol, dynamic symbol runtime, feed/WS catalogue,
    history child tables and writer Lease, ready ack and quarantine. Gate: add a contract without a
    restart; first trade/depth/bar captured; service restart rediscovers; retire keeps history.
@@ -609,13 +618,14 @@ order, not the current working ranks.
 8. **Cross-product collateral** — aggregator inputs and priority between spot, perp and options.
 9. **Regulatory/product eligibility** — jurisdiction and KYC remain with the user-management work.
 10. **Pricing model details** — forward/rate/dividend inputs, surface fit and arbitrage checks.
-11. **Engine packing** — the revised target reuses the existing supervisor mode in a **family supervisor shard**: 3 pods, one
-    single-symbol engine process per contract per pod, every contract group replicated 3×. This is
-    process packing, not a multi-book engine; it requires no matching-state change. Current code
-    is dedicated-only. Open parameters: `maxProcessesPerPod` (production 20 conservative; lab full-chain profile 100, validator ceiling 128), voter count
-    (3 lab / 4 production), chain split threshold, member-set routing vs an optional family
-    gateway, and target-cardinality limits in the BFF. The deferred multi-book alternative and its
-    E1–E6 trigger are in [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md); it is a
+11. **Engine packing** — the family supervisor reuses the existing supervisor mode in a **family
+    shard**: 3 pods, one single-symbol engine process per contract per pod, every contract group
+    replicated 3×. This is process packing, not a multi-book engine; it requires no matching-state
+    change. S1/S2 are implemented and live; dedicated shards remain the compatibility path. Open
+    parameters: `maxProcessesPerPod` (production 20 conservative; lab full-chain profile 100,
+    validator ceiling 128), voter count (3 lab / 4 production), chain split threshold, member-set
+    routing vs an optional family gateway, and target-cardinality limits in the BFF. The deferred
+    multi-book alternative and its E1–E6 trigger are in [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md); it is a
     separate, larger matching-state project and not part of this design.
 12. **Discovery transport and ready quorum** — NATS announcements with a probe (recommended) or a
     Kubernetes CR watch; whether a contract needs one `ready` ack or all market-data replicas.

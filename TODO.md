@@ -198,10 +198,12 @@ gates: they stay in the queue but do not count as progress in this lab.
 **Decision (2026-12-09).** There is no user-management system (registration, login, sessions,
 profiles, API keys, KYC) yet, so all user-facing identity and account features are postponed as a
 group. They keep their production severity but are **P3 for sequencing** and are not part of the
-ranked queue; do not start them piecemeal. Internal service identity/TLS, secret rotation,
-namespace RBAC, operator approvals and ledger service auth are not user-management features and
-stay in the security queue. Ledger accounts keyed by a numeric user id do not require registration,
-login or sessions; user-ID-keyed partitioning (#43e) has its own deferred implementation note below.
+ranked queue; do not start them piecemeal. The public gateway (#12) is listed here because it is
+also deferred, but it is **P2** (P1 when its trigger fires), not P3. Internal service
+identity/TLS, secret rotation, namespace RBAC, operator approvals and ledger service auth are not
+user-management features and stay in the security queue. Ledger accounts keyed by a numeric user
+id do not require registration, login or sessions; user-ID-keyed partitioning (#43e) has its own
+deferred implementation note below.
 
 | Piece | Scope | Status | Revisit condition |
 |---|---|---|---|
@@ -209,7 +211,7 @@ login or sessions; user-ID-keyed partitioning (#43e) has its own deferred implem
 | #37g | Signed exchange API (`X-MBX-APIKEY`, HMAC, `recvWindow`, per-key permissions) | postponed | API-key issuance and quota policy exist |
 | #40b | Withdrawal holds, approvals and allowlists | postponed | User balances/withdrawal policy and custody flow exist |
 | #18d | Multi-host TLS/auth capacity run | postponed | End-user auth is deployed |
-| #12 | Public gateway | deferred | Secured public edge and a second client exist |
+| #12 | Public gateway | deferred (P2) | Secured public edge and a second client exist |
 | #46g compliance | KYC/eligibility/compliance residuals | postponed | User identity and jurisdiction policy exist |
 | Terminal OAuth star check | Verify a GitHub star instead of the local acknowledgement | postponed | OAuth app, backend session and HTTPS callback exist |
 
@@ -242,14 +244,33 @@ Deferred pieces:
 
 ## Ranked queue (authoritative)
 
-**Priority review (2026-12-10, post options supervisor).** #47–#52 are complete and are no longer
+**Priority review (2026-12-10, post options V1 close-out).** #47–#52 are complete and are no longer
 ranked; their detail remains below and in History. #54's supervisor family shard and risk/expiry
 worker supervisors are live, so only its S3–S5 pieces remain. The queue now starts with the
 near-done platform security/rollout gates and feed-correctness items, then the `LiveContract`
 billboard read model, the dynamic target catalog, the PostgreSQL projection and ledger service
 auth. #53 is split into B1–B5 so the read model can land without waiting for the whole billboard.
-P0 internal-security gates are listed separately because
-they are only partly reproducible on one host.
+P0 internal-security gates are listed separately because they are only partly reproducible on one
+host.
+
+**Priority rubric.** `Pri` is the execution priority for the next rounds, not the size of the item
+or the strategic weight of its parent:
+
+- **P0** — external-exposure, data-integrity or consensus-safety gate; do not expose the service
+  publicly until it is closed.
+- **P1** — required for a safe, operable production cell or a committed product slice; schedule in
+  the current or next round. Dependency-gated P1 work stays P1 but waits for its parent.
+- **P2** — important follow-up, evidence or product-depth work with a working fallback; schedule
+  after P1.
+- **P3** — optional, deferred by decision, or postponed with user management; revisit only on the
+  stated trigger.
+
+A parent can be P0/P1 strategically while its next slice is P2 (for example #46/#46g and
+#43/#43c/#43e). A child inherits the parent's priority only when it is on the critical path.
+
+**Execution rule.** P0 preempts everything. Otherwise take the lowest rank whose dependencies are
+closed; an item waiting on external hardware or identity evidence does not block a lab-verifiable
+item behind it. Do not start a P2/P3 item while an unblocked P1 item is available.
 
 | Rank | Piece | Parent | Pri | Class | Scope | Status | Lab | Notes / sources |
 |---:|---:|---:|---|---|---|---|---|---|
@@ -261,8 +282,8 @@ they are only partly reproducible on one host.
 | 6 | #13d | #13 | P1 | Feed/Correctness | 5–30 s watchdog without restart loops | open | yes | A stalled feed alerts/restarts exactly once; no restart storm. |
 | 7 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 8 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 9 | #53a | #53 | P1 | Functional/Ops | B1 `LiveContract` read-model projection | design | yes | One operator-written object per contract; terms, engine, feed, ledger, risk, grouping, phase and settlement, with a monotonic revision. Unblocks #53b–#53d and #54-S3. Design [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). |
-| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | open | yes | The 82-contract chain is live with 82 risk and 82 expiry children under two worker supervisors. A new strike still needs a BFF target-file reconcile/restart; consume the `LiveContract` revision so the BFF/dispatcher/ingestor hot-add a contract. S4/S5 follow. |
+| 9 | #53a | #53 | P1 | Functional/Ops | B1 `LiveContract` read-model projection | open | yes | One operator-written object per contract; terms, engine, feed, ledger, risk, grouping, phase and settlement, with a monotonic revision. Unblocks #53b–#53d and #54-S3. Design [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). |
+| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | blocked on B1 | yes | The 82-contract chain is live with 82 risk and 82 expiry children under two worker supervisors. A new strike still needs a BFF target-file reconcile/restart; consume the `LiveContract` revision so the BFF/dispatcher/ingestor hot-add a contract. S4/S5 follow. |
 | 11 | #53b | #53 | P1 | Functional/Ops | B2 spot/perp `MarketDataRegistration` | blocked on B1 | yes | Extend the existing options-only per-contract registration to spot/perp; remove the static-feed restart. |
 | 12 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
 | 13 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
@@ -270,34 +291,76 @@ they are only partly reproducible on one host.
 | 15 | #49c | #49 | P2 | Functional | Options private/public WebSocket streams | open | yes | Private `/private/stream` order/position updates and public `/market`/`/public` aliases; the REST path is complete. |
 | 16 | #39b | #39 | P2 | Ops | Clearing-tier HPA live scale/soak drill | open | yes | HPA is rendered; prove CPU-driven scale keeps settlement semantics unchanged. |
 | 17 | #18a | #18 | P2 | Capacity | Load generator, local soak source/read-deadline fix and #18b frame follow-ups | open | yes | Re-scope the residual after the shipped soak harness; a local soak must run without source-lifetime errors, including the #18b large-frame/slow-consumer `1013` stress. |
-| 18 | #46g | #46 | P2 | Functional/Scale | Perp product-depth residual | partial | partial | HA/three-voter work is done; remaining per-cell read budgets and D19 portfolio margin. User-range routing is deferred with #43e; compliance is postponed. |
+| 18 | #46g | #46 | P2 | Functional/Scale | Perp product-depth residual | partial | partial | HA/three-voter work is done; the remaining P2 item is per-cell read budgets. D19 portfolio margin is the P3 later policy slice; user-range routing is deferred with #43e and compliance is postponed. |
 | 19 | #23 | — | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook | open | yes | Start two service instances on identical frames and assert identical payloads; document operator verification signals. |
 | 20 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. |
 | 21 | #2 | — | P2 | Functional | Live TDengine 3.3.6.13 acceptance | open | partial | Remaining: `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
 
-Ranks 1–6 are the current security/feed-correctness round; ranks 7–13 are the security and
-product/ops enablement round; ranks 14–21 are the P2 evidence/product-depth track. Behind them,
-once their dependencies land: **#20b/#20c** after #20a; **#38b–#38e** after #38a; **#40c** after
-#40a; **#39c** after #38; **#53c/#53d** after #53a; **#54-S4/S5** after the S3 catalog. The
-remaining P2 items are #13b (single-node multi-subscriber), #21 (docs synchronization), #41c
-(zero-copy/runtime), #42 (read-offload measurement), #15 (observability integration), #17 (archive
-importer), #24 (CRD scale/soak), #25 (pre-trade rule pipeline), #26 (Raft evidence), #31 (archive
-durability), #18c (real NATS/Aeron ingestion) and #47 D4. #46a's remaining design decisions
-(D3–D17, D19–D20) are P2; #46g compliance is P3 postponed. The P3/optional backlog is #27
-(deferred performance experiments), #28 (GUI/runbooks), #29 (lab-only hardening), #30 (engine
-optional work), #32 (optional Aeron profiles), #34 (wire v8 quote volume) and #53e; #43c/#43e are
-deferred.
+The table is **14 P1 and 7 P2** items. Ranks 1–6 are the current security/feed-correctness round;
+ranks 7–13 are the security and product/ops enablement round; ranks 14–21 mix the P1 multi-node
+NATS gate with the P2 evidence/product-depth track. Behind them, once their dependencies land:
+**#20b/#20c** (P1) after #20a; **#38b–#38e** (P1) after #38a; **#40c** (P1) after #40a;
+**#39c** (P1) after #38; **#53b** (P1) and **#53c/#53d** (P2) after #53a; **#54-S4/S5**
+(P2) after the S3 catalog. The remaining P2 items not ranked above are #13b (single-node
+multi-subscriber), #21 (docs synchronization), #41c (zero-copy/runtime),
+#42 (read-offload measurement), #15 (observability integration), #17 (archive importer),
+#24 (CRD scale/soak), #25 (pre-trade rule pipeline), #26 (Raft evidence),
+#31 (archive durability), #18c (real NATS/Aeron ingestion) and #47 D4.
+#46a's remaining design decisions (D3–D17, D19–D20) are P2; #46g compliance is P3 postponed.
+The P3/optional backlog is #27 (deferred performance experiments), #28 (GUI/runbooks),
+#29 (lab-only hardening), #30 (engine optional work), #32 (optional Aeron profiles),
+#34 (wire v8 quote volume) and #53e; #43c/#43e are deferred.
 
 **Production gates (not lab-ranked):** #1a/#1c/#1d/#1e are P0 internal identity/TLS, browser and
 secret hardening; #1c's lab-ready abuse probes can run in the security round while its
 console-proxy auth waits for the postponed #1b. #9/#10 are P1 blocker evidence (object storage/CSI
-and a second host), and #12 is P1 deferred by decision. #8 is ranked 14 because a 3-pod lab is
-feasible, with service identity/mTLS following #1a. #38a/#40a are P1 and ranked in the active queue
+and a second host), and #12 is P2 deferred by decision (P1 when the public-edge trigger fires).
+#8 is ranked 14 because a 3-pod lab is feasible and the current single-node NATS is a production
+SPOF; service identity/mTLS follows #1a. #38a/#40a are P1 and ranked in the active queue
 because a meaningful subset is reproducible. User-facing auth (#1b), signed API (#37g), withdrawals
 (#40b) and the multi-host TLS run (#18d) are P3 sequencing, postponed with user management; #18d's
 severity remains P1 when it returns.
 
+### Options integration-test coverage (#55)
+
+A 2026-12-10 review mapped the remaining end-to-end gaps on the options surface. Unit-only coverage
+is noted explicitly; each item is a separate test slice.
+
+- [x] **#55a Reduce-only end-to-end** — over-close rejection, wrong-side/flip guard, partial reduce,
+  reduce-only amend, close-only/ExpiryHalt reduction while new risk is blocked, target-closed
+  reduction.
+- [x] **#55b Fees and partial fills** — nonzero maker/taker/settlement fees, multiplier-scaled fee
+  postings, partial and multiple fills, cancel remainder, terminal `filled_volume` and hold release.
+- [x] **#55c Risk policy caps and placement gates** — max short notional/contracts/open interest,
+  `PositionLimit`, stale `expected_risk_epoch`, `max_initial_margin`, close-only and bridge-backed
+  gates through the place path.
+- [x] **#55d Expiry edge cases** — OTM/zero-intrinsic settlement, no positions, settlement fee,
+  `delist_after_ms` → `Delisted`, stale/failed sources leaving the contract unsettled without
+  inventing a price, and adopting another replica’s settlement.
+- [x] **#55e Dispatcher/ingestor rejection and races** — engine rejection through
+  `RejectOptionOrder` and hold release, fill-before-amend supersession, cancel-after-fill
+  idempotence, expired cursor setting the target close-only gate.
+- [x] **#55f HA/storage depth** — late-learner snapshot install, a real pending-outbox claim
+  after a leader kill, fail-closed writes without a quorum, and an isolated leader’s uncommitted tail
+  being reverted when it rejoins the new quorum.
+- [x] **#55g Terminal-facing BFF reads** — `/options/v1/chain` filters/paging, `/contract`, `/mark`,
+  `/account`, `/margin/quote` success/error paths, `/settlement(s)`, `/liquidations`, filtered
+  `/orders`.
+- [x] **#55h eapi gaps** — `batchOrders` place and cancel, `allOpenOrders`,
+  `allOpenOrdersByUnderlying`, `openInterest`, `bill` and `exerciseRecord` are exercised end-to-end;
+  the auth and rate-limit paths are unit-tested in `eapi.rs`.
+- [x] **#55i Pricer/market data** — HTTP source quorum/outlier/staleness, the pricer’s NATS
+  `mark.<underlying>` publication, the self-contained market-data mark ingest (fake broker when
+  `NATS_URL` is unset), and checkpoint retry after a simulated ledger outage.
+- [x] **#55j Control-plane lifecycle and terminal UI** — exact listing-phase boundaries, the
+  `OptionsContractCloseOnly`/`OptionsContractUnsettled` rules and the operator listing projection;
+  terminal deep-link parsing, tick snapping, reduce-only Close and the Add-margin request are covered
+  by `npm test`.
+
 ### Unsplit backlog (already round-sized)
+
+Rows are grouped by workstream, not ranked; the ranked queue above is the execution order.
+Every row carries the same P0–P3 priority used in the ranked queue.
 
 | ID | Pri | Class | Item | Status | Lab | Notes / sources |
 |---|---|---|---|---|---|---|
@@ -314,7 +377,7 @@ severity remains P1 when it returns.
 | #25 | P2 | Functional | Ordered pre-trade rule pipeline | open | yes | Typed first-failure-wins halt/blacklist/notional/flow/cancel-ratio/STP policy outside the stateless desk and matching core. |
 | #9 | P1 | Ops | Backup, registry and storage close-out | blocked here | no | Remaining: real object-storage cycle, real registry/digest pull and CSI snapshot drill. Local PVC, `docker save`/`load` and signed CRD drill are in History. |
 | #10 | P1 | Evidence | Multi-host fabric and bare-metal evidence | blocked here | no | Remaining: second host, Linux four-voter read/write and lease A/B, real clock drift, Aeron multicast, cgroup v2 isolation and pinned bare-metal workflow. E08 forced fallback is in History. |
-| #12 | P1 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
+| #12 | P2 | Deferred | Gateway integration | deferred by decision | partial | `docs/GATEWAY_ROUTING.md`: activate only for a secured public edge, a second non-Rust client or automated cutover. Keep keyed retries and typed leader redirects; do not build A/F speculatively. |
 | #21 | P2 | Docs | Documentation synchronization | open | n/a | Reconcile the contradictions identified in the 2026-11-30 review: CRD counts, stateless order-system layout, typed 503/dedupe, TDengine PVC/schema/finality, Prometheus reload, wire v7 and completed soak counters. Also correct `MARKET_DATA_PLAN` status/version drift (header v2, U8 v5, U9 v6→v7, code v7; U10/U14/U15 partials) and add generated-doc diff checks and paired EN/CN updates. |
 | #27 | P3 | Performance | Deferred performance experiments | open | yes | F4b/F6/F7/F8 and A4/B3/B4. Bench first; do not repeat the reverted inline fill buffer, arena allocator, or losing bucket/sorted-vector prototypes without a new measured hypothesis. |
 | #28 | P3 | Docs | GUI, automation, federation and operator runbooks | open | partial | Remaining order-system forms/actions, migration forms, filters/pagination/diffs/SSE, CLI/OpenAPI/admission surface, multi-cell projection and capacity/DR troubleshooting docs. |
@@ -343,21 +406,21 @@ user accounts and stay queued.
 - **#1d (P0; open)** — Secret management and transport TLS for TDengine, Grafana, NATS and backup credentials. Done when no manifest contains a literal credential and a rotation drill succeeds.
 - **#1e (P0; open)** — Destructive-action approvals and audit for transfer-leader, snapshot, purge-log, rebind, cancel-intent and quarantine. Done when the audit chain verifies and approval/denial paths are tested.
 
-**#45 — retention boundaries and recovery (P1)**
+**#45 — retention boundaries and recovery (closed)**
 - Completed #45a–#45g are in History.
 
 **#46 — perpetual markets and position management (P0 strategic priority)**
 Build order within the perp program: **#46g product depth (next perp slice)**, after the P1
 platform/security round and in parallel with the billboard/projection work where slots allow. #46b–#46f, #46g HA, #46h–#46p are
-landed (History); #46c's external-oracle evidence remains lab-limited, and the #46g
-product-depth/scale residuals (user-range routing, per-cell read budgets, D19) remain. Compliance
-and KYC residuals are postponed with user management.
+landed (History); #46c's external-oracle evidence remains lab-limited, and the #46g P2 residual is
+per-cell read budgets. User-range routing is deferred with #43e, D19 portfolio margin is the P3
+later policy slice, and compliance/KYC residuals are postponed with user management.
 - **#46a (P2; open, design; D1, D2, D11, D18 and D21 decided)** — D1 is settled: separate perp ledger + bridge. D2 is settled: isolated margin v1; cross/portfolio margin is a later phase tracked with D19. D11 is settled: user-range sharding aligned with the spot/order-system shards, engine per symbol. D21 is settled: one cell v1 with the sequence→cell router and cross-cell postings for sharding (implemented). D18 is settled: an idempotent bridge worker with a durable transfer table in the perp ledger and the existing spot `Deposit`/`Withdraw` primitives (implemented). Sign off the remaining [`PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) decisions D3–D10, D12–D17 and D19–D20: one-way vs hedge, collateral, linear/inverse, oracle/mark and mark transport/WAL budget (D20), funding, liquidation/insurance/ADL, leverage tiers, reduce-only, perp shard routing details, performance target, independent wire/snapshot rollout, fees, chart of accounts, cross-product margin, compliance (postponed with user management) and API scope. The scale audit for thousands of symbols and ~1M positions is [`docs/perp/PERPETUAL_SCALE_AUDIT.md`](./docs/perp/PERPETUAL_SCALE_AUDIT.md); the competitive review is [`docs/perp/PERPETUAL_INDUSTRY_NOTES.md`](./docs/perp/PERPETUAL_INDUSTRY_NOTES.md), and its practices (three-reference mark, price bands, grouped insurance, incremental liquidation, portfolio-margin gap) are folded into the design. Done when the decisions are recorded, the capacity budget is published, and the v1 contract spec is versioned.
-- **Later margin phases (TODO)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
+- **Later margin phases (P3; deferred)** — D2 is isolated v1. Cross margin and portfolio margin (D19)
   are deliberately deferred; revisit after the isolated perp market, bridge and liquidation path
   are proven. Do not add cross-margin fields to the v1 wire/snapshot.
 
-- **Cross-margin and dynamic curves (later policy)** — #46f's engine-order ADL,
+- **Cross-margin and dynamic curves (P3; deferred later policy)** — #46f's engine-order ADL,
   bankruptcy-price backstop auction, 100k drill and latency SLO are complete
   (History). Cross-margin/portfolio shortfall, socialized-loss governance and
   dynamic premium/interest curves remain later policy slices; do not add them to
@@ -366,11 +429,12 @@ and KYC residuals are postponed with user management.
 - **#46g (partial — HA done; P2 product-depth residual)** — The leader-aware `PerpLedgerClient`, the
   three-voter `perp_ha` test, the cross-cell router leader-kill test, per-cell liquidation budgets
   and the live OrbStack three-voter cell with `AddLearner`/`ChangeMembership` and a graceful leader
-  kill are landed (History). Residual product-depth/scale: per-cell read budgets and the
-  portfolio-margin gap (D19); user-range shard routing (D11) is deferred with #43e, and compliance
-  is postponed with user management. The spot ledger remains independently rollable.
+  kill are landed (History). Residual product-depth/scale: per-cell read budgets (P2); the
+  portfolio-margin gap (D19) is the P3 later policy slice. User-range shard routing (D11) is
+  deferred with #43e, and compliance is postponed with user management. The spot ledger remains
+  independently rollable.
 
-**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the audit-time one-voter `walSync: false` profile (the lab now runs three voters with `walSync: true`); re-measure after each slice. The first seven audit rows (#46h–#46n) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups:
+**Perp services performance audit (2026-12-07).** Measured on this host with `cargo bench --bench positions` (1M positions, 122.1 MiB fixture) and a live empty-cell dispatcher probe: fill apply p50 **0.79 µs**, 10k-position funding chunk **7.2-7.6 ms**, bounded liquidation query **10.4 µs/100**, but full `PerpState` clone **180 ms**, canonical encode **~197 ms**, derived-index rebuild **404-425 ms**, a per-user `positions_view` **10.5 ms**, and **139 replicated dispatcher entries in 5 s** while idle. The apply math is not the bottleneck; the items below cover the O(history) scans, retention, snapshots and worker plumbing around it. Numbers are single-host (the encode figure includes the bench's blake3 pass) and exclude the audit-time one-voter `walSync: false` profile (the lab now runs three voters with `walSync: true`); re-measure after each slice. The first seven audit rows (#46h–#46n) are fixed (History); the numbers above are the audit-time baseline. Remaining follow-ups: none from this audit; the #46g product-depth residual is P2.
 
 
 **Options V1 vertical slices (#47–#52 done; #49c and #53 open)**
@@ -427,7 +491,7 @@ Design: [`OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) §
   `LiquidateOptionPosition` at 1.00 with frozen decision/evidence, margin release, insurance draw
   and recorded shortfall. `tests/workers.rs` covers the stale skip and one-shot close; `options_e2e`
   covers the exact waterfall, replay idempotence and snapshot persistence. V1 closes through the
-  backstop path directly; a reduce-only IOC/auction before the backstop is a later refinement.
+  backstop path directly; a reduce-only IOC/auction before the backstop is a later refinement (P2).
   Wire/snapshot are now **v2** (all options voters must upgrade together).
 
 **#51 — options control plane, CRDs and contract-family supervisor (done — 2026-12-09)**
@@ -494,7 +558,7 @@ frontend and a client of the existing chain/BFF services.
   populated the chart/tape/positions. The add-margin panel completed a 1,000 USD and a 50 USD
   spot→options bridge deposit; Positions showed the resolved contract and the Add margin action.
 
-**#53 — live contract billboard (design complete; B1–B5 open — 2026-12-09)**
+**#53 — live contract billboard (P1; design complete; B1–B5 open — 2026-12-09)**
 Design: [`docs/CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). etcd is already the
 control-plane store through the Kubernetes API server, and options already create one
 `MarketDataRegistration` per contract; spot/perp feeds remain static. Today the live-contract facts
@@ -522,7 +586,7 @@ non-Kubernetes deployments. The current registration map is in
 - **#53e (P3; deferred)** — Optional direct-etcd billboard service for non-Kubernetes
   deployments; no product component gets an etcd client.
 
-**#54 — options supervisor family shard (S1/S2 and worker supervisors live for QQQ; S3–S5 open — 2026-12-10)**
+**#54 — options supervisor family shard (P1; S1/S2 and worker supervisors live for QQQ; S3–S5 open — 2026-12-10)**
 Design: [`OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2,
 [`OPTIONS_ENGINE_GROUPING.md`](./docs/options/OPTIONS_ENGINE_GROUPING.md) and
 [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md) §7.4. The revised target reuses the
@@ -545,8 +609,9 @@ live:** the control plane accepts a packed supervisor shard, renders per-contrac
 the supervisor `processes.json` and the risk/expiry worker ConfigMaps/Deployments, and the options
 ledger/BFF use per-contract three-member sets; `deploy/options-qqq.yaml` is the supervisor
 full-chain reference. The static BFF target file still needs a reconcile/restart for a new strike,
-so the `LiveContract`-driven dynamic catalog is **S3** (unblocked by #53a); **S4**
-readiness/add/remove/drain/upgrade drills and **S5** a live multi-expiry rotation remain open. A
+so the `LiveContract`-driven dynamic catalog is **S3** (P1; unblocked by #53a); **S4**
+readiness/add/remove/drain/upgrade drills and **S5** a live multi-expiry rotation remain open
+(**P2**, after S3). A
 multi-book engine group is the deferred alternative if the live contract count outgrows process
 packing; the trigger and E1–E6 are in the grouping note.
 
@@ -561,14 +626,14 @@ later phase (see “Deferred: ledger scale implementation”); keep the design i
   History.
 
 **#38 — PostgreSQL projection and reconciliation (P1)**
-- **#38a (open)** — Schema/migrations plus projector batch and checkpoint. Done when committed ledger batches project exactly once.
+- **#38a (P1; open)** — Schema/migrations plus projector batch and checkpoint. Done when committed ledger batches project exactly once.
 - **#38b (P1; open)** — Rebuild from journal plus outbox/idempotency. Done when a full rebuild reproduces the ledger view.
 - **#38c (P1; open)** — Projector lag/backpressure/health metrics and alerts. Done when lag is visible and a stalled projector alerts.
 - **#38d (P1; open)** — Engine open-order/hold and custody reconciliation. Done when a seeded mismatch is reported.
 - **#38e (P1; open)** — Backup/restore drill for the projection database. Done when a restore matches the ledger checkpoint.
 
 **#40 — ledger authorization and withdrawals (P1; user withdrawals postponed)**
-- **#40a (open)** — Scoped mTLS/auth and permission bits for submit/settle/read/admin. Done when every ledger API rejects an unpermitted caller. This is service-to-service authorization, not user management.
+- **#40a (P1; open)** — Scoped mTLS/auth and permission bits for submit/settle/read/admin. Done when every ledger API rejects an unpermitted caller. This is service-to-service authorization, not user management.
 - **#40b (postponed — P3 until user management)** — Withdrawal holds, approvals and allowlists. Done when an approved withdrawal debits once and a denied one leaves balances unchanged. Revisit with #1b/#37g.
 - **#40c (P1; open)** — Dual-control adjustments and hash-chained audit. Done when the chain verifies and a single-actor adjustment is refused.
 
@@ -582,7 +647,7 @@ later phase (see “Deferred: ledger scale implementation”); keep the design i
 - Completed #39a/#39d/#39e are in History.
 
 **#13 — Profile A feed hardening (P1)**
-- **#13a (open)** — Aeron image-registration race. Done when concurrent registration is deterministic in the lab.
+- **#13a (P1; open)** — Aeron image-registration race. Done when concurrent registration is deterministic in the lab.
 - **#13b (P2; open)** — Single-node multi-subscriber behavior. Done when two subscribers on one node receive identical frames.
 - **#13c (P1; open)** — Readiness-gated source startup or source generation. Done when a source restart cannot publish stale frames.
 - **#13d (P1; open)** — 5–30 s watchdog without restart loops. Done when a stalled feed alerts/restarts exactly once.
@@ -602,15 +667,15 @@ later phase (see “Deferred: ledger scale implementation”); keep the design i
   [`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md#1m-account-ledger-grpc-soak-41d-2026-12-09).
 
 **#7 — supply-chain and namespace hardening (P1)**
-- **#7a (open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
-- **#7b (open)** — Restricted/default-deny namespaces and TDengine policy. Done when an unlisted namespace cannot reach the services.
-- **#7c (open)** — Namespace-scoped bridge/backup RBAC. Done when bridge/backup tokens cannot read unrelated namespaces.
+- **#7a (P1; open)** — Pin Actions/base images, `contents: read`, advisory/SBOM job. Done when CI enforces the pins and publishes an SBOM.
+- **#7b (P1; open)** — Restricted/default-deny namespaces and TDengine policy. Done when an unlisted namespace cannot reach the services.
+- **#7c (P1; open)** — Namespace-scoped bridge/backup RBAC. Done when bridge/backup tokens cannot read unrelated namespaces.
 
 **#14 — defence in depth (P1)**
-- **#14a (open)** — Correlation IDs at the manager edge (request id in logs, audit and response headers) and end-to-end traceability. The CSP/nonce, cross-origin mutation guard and `/events` long-poll admission are in History (#14b/#14c).
+- **#14a (P1; open)** — Correlation IDs at the manager edge (request id in logs, audit and response headers) and end-to-end traceability. The CSP/nonce, cross-origin mutation guard and `/events` long-poll admission are in History (#14b/#14c).
 
 **#20 — incompatible-upgrade drill (P1)**
-- **#20a (open)** — Automation for backup/drain/stop/apply/restart/verify/re-enable. Done when one command runs the sequence.
+- **#20a (P1; open)** — Automation for backup/drain/stop/apply/restart/verify/re-enable. Done when one command runs the sequence.
 - **#20b (P1; open)** — Ledger change-window dry run. Done when the ledger cell survives the automated drill.
 - **#20c (P1; open)** — Engine change-window dry run. Done when one shard survives the automated drill.
 
@@ -618,9 +683,10 @@ later phase (see “Deferred: ledger scale implementation”); keep the design i
 
 #1a/#1c/#1d/#1e are the remaining P0 internal-security production gates, but they are only partly
 reproducible in the lab. User-facing authentication (#1b), the signed API (#37g) and withdrawals
-(#40b) are postponed with user management. The ranked queue above is the current round queue
-(options first, then platform); the passes below are the production-gate and mixed-evidence
-sequence, not a replacement for it. Completed #3/#6/#16/#5/#4/#22 work and the ledger foundation
+(#40b) are postponed with user management. The ranked queue above is the current round queue:
+P0/P1 security, feed-correctness and rollout gates first, then the options close-out, then platform
+enablement. The passes below are the production-gate and mixed-evidence sequence, not a replacement
+for it. Completed #3/#6/#16/#5/#4/#22 work and the ledger foundation
 are recorded in History.
 
 1. **Platform security/rollout + feed correctness** — #14a correlation IDs, #20a automated
@@ -638,22 +704,24 @@ are recorded in History.
 5. **Capacity/performance/product depth** — #18a local soak, #39b HPA drill, #42 read-offload,
    #41c codec/runtime, #46g perp product depth, #47 D4 discovery HA, #15/#17/#24–#26/#31 evidence.
 6. **Production-gate track** — #1a/#1c/#1d/#1e (P0), #9/#10 multi-host storage/fabric evidence
-   (P1), #12 gateway decision (P1 deferred), and the postponed user-auth items. Run these when the
-   lab/hardware or identity gate exists; do not let them block the P1/P2 lab queue.
+   (P1), #12 gateway decision (P2 deferred; P1 when triggered), and the postponed user-auth items.
+   Run these when the lab/hardware or identity gate exists; do not let them block the P1/P2 lab
+   queue.
 
 The `P0`–`P5` phases inside the historical-bar design are implementation phases, not this file's
-P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in History) is P1/P2 here.
+P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in History) is P2 here.
 
 ## Caveats and deferral decisions
 
 - **Options priority (#47–#54; #49c and #53/#54 S3–S5 open):** options remains the top product
   track. The ledger, discovery, pricer, BFF/REST, expiry/risk workers, control plane, terminal,
-  supervisor family shard and risk/expiry worker supervisors are live. Do not start the deferred
-  ledger-scale implementation (#43c/#43e), user management or optional perp-depth work ahead of the
-  remaining options slices; a P0 correctness/security defect is the only routine preemption. The
-  remaining pieces are the `LiveContract` billboard (#53a–#53d), the dynamic target catalog
-  (#54 S3), the readiness/rotation drills (#54 S4/S5), #49c streams and #47 D4 (durable/HA
-  registry).
+  supervisor family shard and risk/expiry worker supervisors are live. The P0/P1 security,
+  feed-correctness and rollout gates in the ranked queue run first; within product work, do not
+  start the deferred ledger-scale implementation (#43c/#43e), user management or optional
+  perp-depth work ahead of the remaining options slices. A P0 correctness/security defect
+  preempts everything. The remaining pieces are the `LiveContract` billboard (#53a–#53d), the
+  dynamic target catalog (#54 S3), the readiness/rotation drills (#54 S4/S5), #49c streams and
+  #47 D4 (durable/HA registry).
 - **Gateway (#12):** no public gateway is built until a secured public edge (service TLS and, when
   user management exists, user authentication), packaging, a second non-Rust client or automated
   cutover requires it. The design stays in `docs/GATEWAY_ROUTING.md`; user auth is postponed.
@@ -673,8 +741,8 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   `/metrics` runbook are #23; Aeron publication lifecycle is #33; bar `q`/wire v8 is deferred in
   #34 because the service derives kline `q` itself; the Linux pinned fan-out run left open by U15
   is in #18. The feed still has no bar timer, so a quiet market publishes no kline until a fill.
-- **History writer rollout (#3):** live on `operator-v122`: all four writable history services run
-  `history-arm64-v25` as one `Recreate` replica with an HPA capped at one and a bound 1 Gi
+- **History writer rollout (#3; P2 residual):** live on `operator-v122`: all four writable history
+  services run `history-arm64-v25` as one `Recreate` replica with an HPA capped at one and a bound 1 Gi
   `ReadWriteOnce` spool PVC; btcusdt wrote a spool file, rejected a higher fence, restarted, and
   replayed the post-cursor fill. Remaining: PVC quota/eviction behavior and a true two-writer
   split-brain drill.
@@ -689,6 +757,28 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   entries there.
 
 ## History
+
+- **2026-12-10 — roadmap priority review.** Added the P0–P3 rubric, aligned parent/child priorities,
+  made untagged P1 pieces explicit, moved the deferred gateway (#12) to P2 (P1 on its trigger),
+  marked #53a implementation-ready, set #54 S4/S5 to P2 after S3, and clarified that P0/P1
+  security/feed/rollout gates run before the options close-out while options remains the top
+  product track. No code changes.
+
+- **2026-12-10 — options integration coverage (#55a–#55j).** Added end-to-end tests for reduce-only
+  side/reservation gates (`options_e2e`), nonzero maker/taker/settlement fees and partial fills,
+  policy caps/stale epoch/max margin/open-interest and bridge-backed gates, OTM/empty-contract
+  settlement, worker delist/source-failure/replica-price adoption, engine rejection and
+  superseded-amend/cancel-after-fill races (`options_pipeline`), expired-cursor close-only, a
+  pending-outbox claim after a leader kill and late-learner snapshot install (`options_ha`), the
+  terminal-facing native BFF reads and the remaining eapi order/OI/bill/exercise endpoints.
+  Production fixes found by these tests: a wrong-side reduce-only order is now refused, open
+  interest counts the larger side instead of double-counting matched longs and shorts, a late amend
+  cannot rewrite an already-filled order, and the perp console serializes `u128` order IDs as
+  strings. The pricer now has HTTP-source quorum and checkpoint-outage tests plus a NATS publish
+  test; the market-data mark NATS test runs against an in-test broker; the control plane checks the
+  expiry-calendar boundaries and options alerts, and the terminal gained pure helper tests for deep
+  links, tick snapping, reduce-only Close and Add margin. The HA suite now also proves quorum-loss
+  fail-closed writes and truncation of an isolated leader’s uncommitted tail on rejoin.
 
 - **2026-12-09 — options family supervisor, discovery gate and listing lifecycle (#51b/#51c).**
   The operator now derives one `MarketDataRegistration` per option contract, keeps a

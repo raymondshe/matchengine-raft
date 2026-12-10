@@ -1,8 +1,9 @@
 # 📡 Market-data system
 
-> **Shared service:** the market-data plane for both [Spot](../README.md#spot-service) and
-> [Perpetual](../README.md#perpetual-service). It serves the spot book/trades/history and the public
-> perp `markPrice`/index/funding stream.
+> **Shared service:** the market-data plane for [Spot](../README.md#spot-service),
+> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-service). It serves
+> the spot book/trades/history, the public perp `markPrice`/index/funding stream and each discovered
+> option contract's public streams.
 
 A standalone service that consumes the engine's deterministic market-data feed
 and serves **Binance-style WebSocket streams**. It is a separate process and
@@ -47,11 +48,11 @@ launcher serves the public Binance-compatible catalogue; pass `--extensions`
 to add the engine's `@sweep`, `@status` and `@lifecycle` streams for internal
 diagnostics.
 
-The reference implementation currently ships **Aeron** ingestion and the JSONL fallback. For
+The reference implementation ships **Aeron**, direct **NATS** and JSONL ingestion. For
 Kubernetes/AWS EKS, **Profile A (direct Aeron multicast)** is the default implementation; it needs
 a multicast-capable platform (Cilium/Isovalent multicast, or Multus with AWS Transit Gateway
-multicast), and the default VPC CNI cannot carry it. Direct NATS and the per-pod bridge are
-fallbacks; the transport comparison and multicast caveats are in
+multicast), and the default VPC CNI cannot carry it. Direct NATS is the Profile N alternative; the
+per-pod Aeron bridge remains design-level. The transport comparison and multicast caveats are in
 [`docs/AERON_K8S_MESSAGE_BUS.md`](../docs/AERON_K8S_MESSAGE_BUS.md).
 The WebSocket protocol design is in
 [`docs/MARKET_DATA_WEBSOCKET.md`](../docs/MARKET_DATA_WEBSOCKET.md) and the feed implementation
@@ -91,7 +92,7 @@ The production path is built for a live feed, not a request/response API:
   snapshot plus deltas; add instances behind a load balancer without any engine
   involvement.
 
-The feed path has been load-tested at 500k fills/s (495k fills/s, zero drops
+The feed path handles 500k fills/s under load (495k fills/s, zero drops
 at the 8,192-frame tap queue; see [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md)).
 The Aeron transport keeps that same backpressure contract: a slow instance
 falls behind and re-syncs from the next snapshot rather than slowing the
@@ -247,16 +248,18 @@ protocol, validation and failure model; `k8s_control_plane/deploy/crds.yaml`
 defines the CRD and `MarketDataService.spec.discovery.k8s` renders the token,
 RBAC and API-server egress.
 
-## 🧩 Binance Options API compatibility (design)
+## 🧩 Binance Options API compatibility
 
-The [Binance Options API design](../docs/options/OPTIONS_BINANCE_API.md) exposes the public
-`/eapi/v1` market-data endpoints here: `ping`, `time`, `depth`, `trades`, `klines`, `mark`,
+The [Binance Options API design](../docs/options/OPTIONS_BINANCE_API.md) specifies public
+`/eapi/v1` market-data endpoints for this service: `ping`, `time`, `depth`, `trades`, `klines`, `mark`,
 `ticker` and `index`; `exchangeInfo`, `openInterest` and `exerciseHistory` come from the options
 read model. The WebSocket surface is `/market/stream` and `/public/stream` with the current
 Binance stream names (`optionTrade`, `depth`, `bookTicker`, `kline`, `optionMarkPrice`,
 `!index@arr`, `!optionSymbol`, `optionOpenInterest`, `optionTicker`), plus the existing `/ws` and
 `/stream` aliases. The service maps the engine `TRADE`/`BBO`/depth/bar feed and the pricer mark view
-to Binance payloads; the native hub protocol stays unchanged. Status: **design only**.
+to Binance payloads; the native hub protocol stays unchanged. The signed `/eapi/v1` REST subset is
+implemented by the order BFF (`order_system/src/eapi.rs`). The market-data service's public
+`/eapi/v1` endpoint set and options WebSocket aliases are not implemented yet.
 
 ## 📼 Archive and replay
 
@@ -383,12 +386,12 @@ SIGTERM/SIGINT, stops the HTTP/WebSocket server gracefully and then stops an
 embedded driver, which is what the Kubernetes `preStop` drain relies on.
 
 Expected result: both service `/ready` endpoints return `200`, both `/metrics`
-counters advance for the same order flow and now include a per-symbol
+counters advance for the same order flow and include a per-symbol
 `symbols` object (`ready`, `last_ts_ms`, `streams`, `subscribers`), a WebSocket `@depth@100ms` client gets
 a `depthSnapshot` immediately on subscribe (via stream 2010) rather than waiting
 for the periodic snapshot, and killing one service does not affect the other.
 
-**Verified 2026-11-11** in the OrbStack x86_64 lab:
+**Lab-verified on OrbStack x86_64:**
 
 - IPC: external driver plus engine/service; service ready `200`; `snapshot_requests=1`;
   the first `depthSnapshot` arrived in ~0.06 s with the configured bid/ask book.
@@ -397,16 +400,16 @@ for the periodic snapshot, and killing one service does not affect the other.
   received a populated `depthSnapshot`; killing one service left the other ready
   and receiving.
 - The first stream-2010 request can arrive before its Aeron publication has
-  connected. The source now keeps that request pending and retries it instead
-  of dropping it; this was found during the validation.
+  connected. The source keeps that request pending and retries it instead of
+  dropping it.
 - A freshly created Aeron subscription can occasionally miss the image
-  registration race and receive no fragments. Each source now re-subscribes
+  registration race and receive no fragments. Each source re-subscribes
   after 5 s without a fragment, backing off to 30 s, and resets the watchdog on
   the first message. This also recovers a feed after an engine leader transfer.
   Engine publishers keep `interface={pod_ip}`; market-data receivers strip the
   parameter and bind wildcard so several pods on one node can join the same
   group.
-- **Kubernetes (2026-11-16):** a single-node OrbStack engine pod -> market-data
+- **Kubernetes:** a single-node OrbStack engine pod -> market-data
   pod feed is live (`/ready` 200, `MarketDataService.status.phase=Ready`) when
   the channel uses `interface={pod_ip}`; the control plane expands it to each
   pod's `POD_IP`. `interface=eth0` starts but never emits multicast and the
@@ -429,9 +432,9 @@ Measured on the reference macOS host (loopback, channel source, `bookTicker`):
 64 clients delivered 110,649 frames (1,728.9/client) at 110,571 frames/s at a
 5k/s offer rate; at 20k/s the effective fan-out was 186,217 frames/s with more
 latest-value coalescing. A 16-client, 20k offers/s run delivered 158,052
-frames/s. The #18b aggregate tier and 200-level/combined frame-byte evidence is in
+frames/s. The aggregate tier and 200-level/combined frame-byte evidence is in
 [`docs/PERFORMANCE.md`](../docs/PERFORMANCE.md#websocket-aggregate-tier-and-frame-byte-budget-18b-2026-12-09);
-`ws_soak` now accepts connection/subscription/queue limits, connect retry/stagger and chunked
+`ws_soak` accepts connection/subscription/queue limits, connect retry/stagger and chunked
 subscriptions for those runs.
 
 `bookTicker` is a latest-value stream, so slow clients intentionally
@@ -504,7 +507,7 @@ remain internal to the engine.
 Raw URLs (`/ws/<stream>`), combined streams (`/stream?streams=a/b`, wrapped in
 `{"stream":...,"data":...}`), subscribe-time snapshots for `bookTicker`,
 `depth` and `kline`, ping/pong, a 24-hour connection lifetime, a 1024-stream
-cap, a 1024-message FIFO and close code 1013 for slow consumers are implemented.
+cap, a 1024-message FIFO and close code 1013 for slow consumers.
 
 ### Two WebSocket profiles
 
@@ -574,7 +577,7 @@ empty frame, and widens `U` to `previous u + 1` when a coarser window or the
 other speed already covered intervening ids, so the emitted range stays
 contiguous.
 
-## 📊 Historical bars (TDengine, phase P0)
+## 📊 Historical bars (TDengine)
 
 `--history` enables the TDengine-backed tier described in
 [`docs/HISTORICAL_BARS.md`](../docs/HISTORICAL_BARS.md). The writer is one process
@@ -651,7 +654,7 @@ The global market-data service is built from `docker/k8s-history.Dockerfile`
 (`matchengine-marketdata:history-arm64-v31`) and receives `--history` plus the
 DSN from `MarketDataService.spec.history`; the options-cell discovery service uses
 `history-arm64-v32` for its dynamic history. The terminal image
-(`matchengine-trading-terminal:arm64-v52`) seeds its chart through the same-origin
+(`matchengine-trading-terminal:arm64-v66`) seeds its chart through the same-origin
 `/md/klines` proxy. That is a lab profile, not the three-dnode `REPLICA 3`
 production topology in §4.7.2 of the design.
 

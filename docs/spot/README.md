@@ -8,7 +8,7 @@ in [`docs/`](../).
 - [In-memory asset management](IN_MEMORY_ASSET_MANAGEMENT.md) — spot ledger accounts/holds,
   double-entry postings, order intents, settlement and the database projection contract.
 - [Ledger Raft implementation](LEDGER_RAFT_IMPLEMENTATION.md) — the spot ledger's OpenRaft group,
-  gRPC transport, snapshots and implemented slices.
+  gRPC transport, snapshots and current capabilities.
 - [Ledger recovery matrix](LEDGER_RECOVERY_MATRIX.md) — submission/event eviction, quarantine,
   restart and archive resync scenarios.
 - [Ledger pipeline latency](LEDGER_PIPELINE_LATENCY.md) — placement-to-settlement latency and the

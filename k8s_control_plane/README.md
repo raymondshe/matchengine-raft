@@ -1,9 +1,10 @@
 # ☸️ Kubernetes control plane (reference demo)
 
-> **Shared deployment plane:** renders and operates both the
-> [Spot](../README.md#spot-service) and [Perpetual](../README.md#perpetual-service) services —
-> `LedgerService` for spot, `PerpLedgerService` for perpetual, plus the shared engine, market-data,
-> order-system and terminal CRDs.
+> **Shared deployment plane:** renders and operates the [Spot](../README.md#spot-service),
+> [Perpetual](../README.md#perpetual-service) and [Options](../docs/options/README.md)
+> services — `LedgerService` for spot, `PerpLedgerService` for perpetual, `OptionLedgerService` plus
+> the option reference-data CRDs for options, plus the shared engine, market-data, order-system and
+> terminal CRDs.
 
 Reference implementation of the design in
 [`docs/KUBERNETES_CONTROL_PLANE.md`](../docs/KUBERNETES_CONTROL_PLANE.md): the CRD-shaped
@@ -23,19 +24,30 @@ etcd directly.
 
 ![Kubernetes control plane manager GUI](../docs/kubernetes-control-plane.png)
 
-The reference manager GUI has four top-level views: **matching engine** (shard catalog, packing
+The reference manager GUI has seven top-level views: **matching engine** (shard catalog, packing
 mode, validation, preview plan, backup status, image upgrade, manifests, audit and engine-console
-links), **market data**, **order systems**, and **trading terminal**. The terminal view lists the
-nginx-backed WebUI link, pinned md/desk upstreams, readiness and an image upgrade; it never renders
-an order ticket or calls engine `/write` — order entry stays on the order-system BFF. The market-data view has **terminal** (multi-symbol
-services with `websocket.fastOnly=false`) and **fast** (single-symbol shard services with
-`websocket.fastOnly=true`) second-level tabs. Both market-data tabs are independent of the
+links), **market data**, **order systems**, **spots**, **perpetual**, **options**, and **trading
+terminal**. The ledger views list each cell's voters, workers, image actions and a **console** link
+when `spec.consoleHost` is set; the read-only consoles themselves are served by each ledger's own
+status listener (see below). The terminal view lists the nginx-backed WebUI link, pinned md/desk
+upstreams, readiness and an image upgrade; it never renders an order ticket or calls engine
+`/write` — order entry stays on the order-system BFF. The market-data view has **terminal**
+(multi-symbol services with `websocket.fastOnly=false`) and **fast** (single-symbol shard services
+with `websocket.fastOnly=true`) second-level tabs. Both market-data tabs are independent of the
 selected shard. The order-systems view lists the capacity ranges, engine targets, readiness and one
-**Demo order desk** link to the base host, plus an **upgrade** action; its image picker lists every
+**Demo order desk** link to the base host, plus an **upgrade** action; long target lists show the
+first three plus an expandable `+N more of M` scroller. Its image picker lists every
 node-cached, running, or catalog-recorded order-system image. The matching-engine shard tabs are
 **overview**, **upgrade**, **backup**, **preview plan**, **manifests** and **objects**; the
 **backup** tab renders the status published by the scheduled backup Jobs (see below). The
-screenshot shows the live `fx-eu-01` shard with `eurusd` and `gbpusd` Ready.
+screenshot shows the live `fx-eu-01` shard with both spot symbols Ready.
+
+The GUI displays one canonical, dash-separated label for every symbol while the underlying
+`TradingSymbol`/`SymbolDeployment` names stay lowercase and Kubernetes-safe: spot is `GBP-USD`,
+perpetual is `BTC-USDT-PERP`, and an option is `QQQ-261225-500-C`
+(`BASE-YYMMDD-STRIKE-C|P`). The mapping is served as `symbolLabels` on
+`GET /api/v1/catalog`; tables keep the internal name in the tooltip. The engine
+process/leader, order-system, market-data and perp-market views all use the same label.
 
 ```
 k8s_control_plane/
@@ -92,9 +104,11 @@ renders:
 set and sends the last applied sequence as `min_seq`. The lab runs three voters with `walSync: true`;
 scale a cell with `perp-cli add-learner`/`change-membership` and delete a voter gracefully (a force
 delete on the same local-path PVC can start the replacement before PID 1 exits and corrupt the WAL).
-Each voter also exposes `/health`, `/ready` and `/metrics` on `apiPort + 2`; the renderer adds HTTP
-startup/readiness/liveness probes, Prometheus scrape annotations and the observability
-NetworkPolicy rule. All perp binaries drain on SIGTERM, so a voter roll does not wait out the grace
+Each voter also exposes `/health`, `/ready` and `/metrics` on `apiPort + 2`, plus the read-only
+embedded `/console/` UI. The renderer always adds a pod-0-pinned `<name>-console` Service on the
+status port; `spec.consoleHost` adds an Ingress in front of it.
+The renderer adds HTTP startup/readiness/liveness probes, Prometheus scrape annotations and the
+observability NetworkPolicy rule. All perp binaries drain on SIGTERM, so a voter roll does not wait out the grace
 period.
 
 The manager API is `GET/POST /api/v1/perp-ledger-services`, with
@@ -111,9 +125,9 @@ USER_A=103 USER_B=104 SEED=1 ./scripts/perp-mvp-k8s-smoke.sh http://orders.match
 
 The smoke script drives the real BFF: spot seed, collateral deposit, limit and
 market fills, a reduce-only close and a withdrawal. The namespace hosts are
-`http://terminal.match-eu-1.example/` (shared spot/perp terminal),
+`http://terminal.match-eu-1.example/` (shared terminal),
 `http://console.match-eu-1.example/` (manager/API),
-`http://orders.match-eu-1.example/demo/` (shared spot/perp BFF) and
+`http://orders.match-eu-1.example/demo/` (shared order BFF) and
 `ws://ws-perp-btcusdt.match-eu-1.example/ws` (perp market data).
 
 ## 📈 Options ledger service
@@ -124,7 +138,7 @@ strike/right/multiplier/tick envelope and an engine target.
 `OptionLedgerService.spec.contracts` binds one contract id and target to a
 series, and `spec.riskPolicy` names an `OptionsRiskPolicy`.
 
-Both placements are implemented. A dedicated cell keeps one
+Both placements are supported. A dedicated cell keeps one
 `TradingSymbol`/`SymbolShard` per series and a per-contract leader Service. A
 packed **supervisor family shard** uses one `SymbolShard` with
 `packing.mode: supervisor` and 3 pods to host every contract of an
@@ -145,7 +159,9 @@ multi-book is deferred. Design:
 renderer emits:
 
 - an options-ledger StatefulSet with API/headless Services (API, Raft and
-  status ports), PDB, NetworkPolicy and one PVC per voter;
+  status ports), PDB, NetworkPolicy and one PVC per voter; the status port
+  serves a read-only `/console/` UI, a pod-0-pinned `<name>-console` Service
+  is always rendered, and `spec.consoleHost` adds an Ingress for it;
 - a bootstrap ConfigMap with `contracts.json` and `risk-policy.json`; the
   elected leader applies both idempotently (`--bootstrap-contracts` and
   `--bootstrap-risk-policy`);
@@ -186,9 +202,9 @@ the cell's PVCs and catalog objects. The shared order BFF carries the options
 target (the `order_system/README.md` shape); the terminal's **Options** page
 renders the windowed chain, contract/underlying chart, WebSocket book/tape,
 margin ticket, add-margin/collateral flow and positions/history panels against
-`/options/v1` and the public `/eapi/v1` reads. The discovery-ready gate, one-at-a-time voter roll, listing/expiry statuses,
-option metrics/alerts and `backup --kind option-ledger` are landed (#51b/#51c), with live
-OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
+`/options/v1` and the public `/eapi/v1` reads. The discovery-ready gate, one-at-a-time voter roll,
+listing/expiry statuses, option metrics/alerts and `backup --kind option-ledger` are live,
+with OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
 
 ## 🚀 Quick start
 
@@ -314,9 +330,10 @@ publication. The market-data **subscriber** args strip the `interface` parameter
 the wildcard address; this lets a shard fast service and the global service both receive the same
 group on a single-node lab. Do not hard-code `interface=eth0` on the publisher, which leaves the
 Aeron publication backpressured.
-Profile A (direct Aeron multicast) is the only rendered transport today; NATS and the per-pod
-bridge remain designed fallbacks. HPA/canary policy, ServiceMonitor and explicit WebSocket close
-reasons are still P1/P2 in `TODO.md`.
+Profile A (direct Aeron multicast) is the default. Profile N (direct NATS) is also rendered end
+to end through `spec.transport.mode: nats`; the per-pod Aeron bridge remains design-level. HPA
+rendering is in place; canary policy and `ServiceMonitor` remain follow-ups, and the live HPA
+scale/soak evidence is #39b in `TODO.md`.
 
 Market-data pods are stateless. `POST /api/v1/market-data-services/{name}/upgrade` writes a new
 image (and optional release) to the CR; the operator rolls the Deployment with `maxUnavailable: 0`
@@ -449,7 +466,7 @@ each shard with the same deterministic renderer as the manager, and reconciles t
   adds an Ingress to the embedded ledger console, and the operator rolls stale voters one at a
   time, followers first.
 - **Prune** — managed objects labeled `app.kubernetes.io/managed-by=match-engine-operator` that are
-  no longer desired are deleted. Shard render failures are treated as unsafe and their objects are
+  not desired are deleted. Shard render failures are treated as unsafe and their objects are
   not pruned. PVCs are never deleted by the operator.
 - **Leader Service labels** — for a dedicated shard, the pod whose engine reports leadership gets
   `matching.io/role=leader`; all other pods have that label removed. The rendered
@@ -528,12 +545,11 @@ The operator also drives the engine lifecycle once the workload exists:
   (`perpLedgerAddr`/`perpInstrument`/`perpTarget`) or **options**
   (`optionsLedgerAddr`/`optionsContract`/`optionsTarget`/`optionsUnderlying`, with optional
   `optionsPricerAddr`/`marketDataAddr`), so one order-system deployment carries all three
-  products. `requireLedger` validates the matching pair per product. The perpetual V1 slice is
-  landed: ledger foundation, BFF dual-ledger path, dispatcher/ingestor, position/margin core,
-  bridge, index/mark service, funding producer and liquidation/insurance/ADL MVP. **Options V1 is
-  complete** ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
-  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); remaining perp risk hardening and the perp
-  risk UI continue alongside.
+  products. `requireLedger` validates the matching pair per product. The perpetual path includes
+  the ledger foundation, BFF multi-ledger path, dispatcher/ingestor, position/margin core, bridge,
+  index/mark service, funding producer and liquidation/insurance/ADL. **Options V1 is complete**
+  ([design](../docs/options/OPTIONS_SYSTEM_DESIGN.md),
+  [survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)); #46g product depth continues.
 
 The operator ServiceAccount needs `pods/delete`, PVC list/patch/delete, and CR `patch`/`update` in
 addition to list/watch; `deploy/rbac.yaml` includes them. The manager ServiceAccount additionally
@@ -561,7 +577,7 @@ shows discovered contracts that are not yet reflected in the CR status.
 |---|---|---|
 | `GET` | `/` | embedded GUI |
 | `GET` | `/api/v1/health` | catalog counts and validation summary |
-| `GET` | `/api/v1/catalog` | full catalog plus validation report |
+| `GET` | `/api/v1/catalog` | full catalog plus validation report and the internal-symbol → display-label map (`symbolLabels`) |
 | `GET` | `/api/v1/backup-status?shard={name}` | newest bundle and signed drill published by the backup/status Jobs, with ages, limits and stale reasons |
 | `GET` | `/api/v1/images?shard={name}`, `?marketDataService={name}` or `?orderSystem={name}` | selectable images from `Node.status.images` and running engine/market-data/order-system pods, merged with catalog references; marks the configured (`current`) and running (`runningHere`) image |
 | `GET/POST` | `/api/v1/market-data-services` | list or upsert a `MarketDataService` desired-state object (feed groups, transport profile, image/release, replicas and WebSocket settings) |
@@ -825,7 +841,9 @@ apply the image/release and start the shard again.
 
 Dropping is only allowed after every engine in the shard is stopped. The **drop shard** button is
 disabled while any process is active; the API returns `409 shard_not_idle` and names the symbols
-that still need to be shut down. Dropping an idle shard never restarts another engine.
+that still need to be shut down. Dropping an idle shard never restarts another engine, and it
+detaches the shard's stopped symbols from every `MarketDataService` and `OrderSystem` target list
+so no feed or desk keeps a route to a removed engine.
 
 The drop dialog asks the storage question before anything is removed:
 
@@ -1014,15 +1032,16 @@ cargo test --manifest-path k8s_control_plane/Cargo.toml --locked
 ```
 
 The suite covers the CRD model, validation rules, renderer output (including the stable supervisor
-pod template and disabled-process filtering), JSON persistence, the CRD manifests/status
+pod template, disabled-process filtering and the read-only console Service/Ingress), the canonical
+internal-symbol → display-label mapping (`symbolLabels`), JSON persistence, the CRD manifests/status
 subresources, catalog ↔ CRD backup/restore and spec/status diffing, the operator's Lease expiry,
 status/route computation, leader-label selection and workload rendering, every API endpoint
 (including the containers restart guard, the supervisor zero-impact shutdown, the retained-data
 start and the idle-shard drop with both storage choices), and each planner path (fresh bootstrap,
 blocked bootstrap, membership drift, config drift, leader loss, rolling upgrade, stop-the-world
-backup gate, paused shard, disabled processes). The operator was also exercised against OrbStack:
+backup gate, paused shard, disabled processes). The operator is also exercised against OrbStack:
 Lease acquisition/handover, apply/prune of a reserved and a dedicated shard, PVC retention, status
-conditions and leader-label removal. A separate OrbStack run proved the full operator lifecycle on
+conditions and leader-label removal. A separate OrbStack run proves the full operator lifecycle on
 a packed containers shard: four-voter `/init`, `ConfigureSymbol`, leader label/Service, adding a
 second symbol, stopping it, re-adding it, image and config rolls, with the per-pod quorum gate and
 leader handoff. The root crate adds `tests/cluster/test_supervisor.rs` (add/remove PID stability,
@@ -1044,7 +1063,7 @@ and retained PVC. The rollout candidate is the pure `decide_shard_rollout`; unit
 terminating-pod, replacement-ready, non-running/non-leader/leader order, unsafe-pod skip and release
 block invariants.
 
-The full nine-phase matrix passed in 705s on `operator-v141`/engine `k8s-nats-arm64-v12`. Cleanup
+The full nine-phase matrix passes in ~705s on the OrbStack runner. Cleanup
 prunes the acceptance feed groups the manager adds to every market-data service, and the NATS probe
 uses a Service port-forward so a market-data image does not need `curl` in its runtime. A nightly
 `.github/workflows/operator-acceptance.yml` job runs `render` plus the full matrix on a self-hosted
@@ -1063,7 +1082,7 @@ crate on Rust 1.89.
   cross-shard cutover/rollback with `raftIdOffset`.
 - No admission webhooks, finalizers or multi-version CRD conversion. The CRD schema uses
   preserve-unknown fields; typed schemas are a follow-up.
-- Supervisor mode is implemented as a reference pod agent (`src/bin/match_supervisor.rs`); it
+- Supervisor mode is a reference pod agent (`src/bin/match_supervisor.rs`); it
   manages children under the shared container CPU/memory limit with bounded restart backoff,
   max-child backpressure, orphan cleanup, opt-in per-child cgroup v2 placement and optional
   rotating per-child logs. Cgroup writes are fail-open when the pod cannot delegate a writable
@@ -1071,12 +1090,12 @@ crate on Rust 1.89.
 - Status is synthesized for the demo; there is no per-process status endpoint in the engine yet
   (phase 2 in the design doc). CRD status writes are rate-limited coalescing writes, not a full
   operator status controller.
-- Engine PVC backup/restore is implemented in the `backup`/`restore` CLI, and `deploy/backup.yaml`
+- Engine PVC backup/restore lives in the `backup`/`restore` CLI, and `deploy/backup.yaml`
   adds the scheduled upload, retention, signed drill and freshness checks. The local demo has no
   CSI `VolumeSnapshot`/`VolumeGroupSnapshot` CRDs or snapshot driver, so only the checksummed
   CRD/etcd bundle path is live-validated. Validate the volume path on a snapshot-capable cluster.
-  CRD backup/restore and the scheduled CRD drill are implemented and tested.
-- The spot and perp ledgers are rendered as `LedgerService`/`PerpLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c), perp HTTP status/probes (#46o) and user-range routing (#46g).
+  CRD backup/restore and the scheduled CRD drill are tested.
+- The spot, perpetual and options ledgers are rendered as `LedgerService`/`PerpLedgerService`/`OptionLedgerService` (voters, Services, PDB, NetworkPolicy and workers). Remaining: the PostgreSQL projection/failover drill (#38/#39c) and user-range routing (#46g).
 - No authentication or authorization. The real manager and operator sit behind the platform's
   SSO and RBAC; the public engine edge remains plaintext behind the gateway.
 - The demo audit log is in-memory. Production audit belongs in an append-only store, not etcd.

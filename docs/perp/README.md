@@ -19,6 +19,7 @@ in [`docs/`](../).
 
 The shared spot/perp ledger scale and storage design is
 [`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md). The `perp_ledger/` crate README remains
-the implementation guide. Contract/feed registration is mapped in
+the implementation guide, including the read-only `/console/` on the status listener and the
+`spec.consoleHost` manager link. Contract/feed registration is mapped in
 [`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the proposed normalized live-contract billboard
 (including perp feed registration) is [`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).

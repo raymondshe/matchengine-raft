@@ -1,14 +1,14 @@
 # 🖥️ Trading terminal
 
 > **Shared UI:** one SPA with **Spots / Perpetuals / Options / Wallet** pages for the
-> [services](../README.md#two-services-one-platform).
+> [services](../README.md#three-services-one-platform).
 
 A Binance-style spot, perpetual **and options** trading terminal for the
 matchengine fleet: order book, trade tape, candlestick chart, order ticket,
 ledger wallet, collateral bridge, chain-first option workspace and positions
 panels, deployed to the OrbStack cluster as a static React SPA behind nginx.
 
-**Options V1 is implemented.** The chain-first options mode is implemented in this
+**Options V1 is implemented.** The chain-first options mode lives in this
 SPA: an underlying/expiry strip, strike filters, a two-sided call/put chain, an option
 margin/leverage ticket with payoff, and positions/open orders/history/exercise/transactions. See
 [`docs/options/OPTIONS_TRADING_UI.md`](../docs/options/OPTIONS_TRADING_UI.md) and the
@@ -79,15 +79,17 @@ reinvented:
   ticket bodies) from `order_system/web/app.js`
 - `src/lib/options.ts` — options chain/contract/mark/state/order/margin
   client, including the durable 202 intent and cancel path
+- `src/lib/optionTicket.ts` — pure option deep-link parsing, tick snapping and
+  the reduce-only Close seed, covered by `tests/options.test.ts`
 - `src/hooks/` — the desk's state poll (1 s), event cursor-follow (700 ms,
   trim-aware reset), debounced freeze preview (250 ms), options chain
   (1 s), selected-contract market feed (WS or 700 ms REST), account/orders/
   portfolio (1-2 s) and mark (1.5 s) hooks
 
-New in the terminal: the Binance trade-page layout (book+tape left, chart over
+The terminal uses the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
-on the spread, amend via a form instead of `window.prompt`, and the
-ledger-backed wallet strip and ticket `Max` described below.
+on the spread, amend via a form, and the ledger-backed wallet strip and ticket
+`Max` described below.
 
 ### Wallet and ticket balances
 
@@ -155,15 +157,16 @@ terminal switches to the isolated perp layout:
   ingestor applies the engine event.
 
 Perp `Avbl`/`Max` use quote collateral and leverage; a reduce-only `Max` uses
-the opposite position size. Unrealized PnL needs a mark checkpoint from the
-#46c mark service; until then the table shows `—` and the position's realized
-PnL/margin/liquidation price remain authoritative.
+the opposite position size. Unrealized PnL uses the replicated mark checkpoint
+published by the perp mark service; if no fresh mark is available the table
+shows `—` and the position's realized PnL/margin/liquidation price remain
+authoritative.
 
-The feed book is still market-data-fed; the BFF state poll is only for orders,
+The feed book is market-data-fed; the BFF state poll is only for orders,
 positions and wallet.
 
 The local V1 MVP starts a BTC/USDT perp engine, market-data WebSocket service,
-both ledgers, dispatcher, ingestor, bridge and BFF with
+the spot and perp ledgers, dispatcher, ingestor, bridge and BFF with
 [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh). Run the terminal
 against it with:
 
@@ -178,7 +181,9 @@ npm run dev -- --port 24600
 
 The **Options** page (`?view=options`, deep-linked as
 `?view=options&underlying=QQQ&expiry=…&contract=…`) is a pure client of the
-order-system options BFF and the off-ledger pricer:
+order-system options BFF and the off-ledger pricer. Option API symbols follow
+`UNDERLYING-YYMMDD-STRIKE-C|P` (for example `QQQ-261225-500-C`); the lowercase
+engine/CR symbol is internal and the manager displays the same canonical label:
 
 - the underlying strip shows the index price, ATM IV, expiry and a live
   countdown; expiry tabs and the Around-ATM/strike-range filters are applied in
@@ -237,9 +242,9 @@ terminal image must be rebuilt because nginx proxies `/options/v1/*`, `/eapi/v1/
 
 ### Chart data path
 
-The engine's feed only publishes a kline bar when a later fill lands in the same
-or a newer window, so a quiet market produces no `kline_*` frames at all (see
-`TODO.md` P2 item 11). The terminal therefore builds bars from the trade stream
+The engine's feed publishes a live kline bar on the first fill in a window and
+gates updates to 1 Hz, but it has no bar timer, so a quiet market produces no new
+`kline_*` frames. The terminal therefore builds bars from the trade stream
 itself (`src/lib/bars.ts`): every print folds into the `1s` and `1m` windows, and
 a service kline frame overwrites the window it covers, because it carries the
 exact volume/trade count and the closed flag. The chart calls `setData` with the
@@ -271,21 +276,22 @@ cd trading_terminal
 npm install
 npm run dev          # proxies /md and /demo/api to the live fleet
 npm run check        # tsc --noEmit
+npm test             # pure option-ticket/deep-link tests (node:test)
 npm run build        # dist/
 ```
 
 For the complete local spot+perp stack and the simulator commands, see
-[the bare-metal demo](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+[the bare-metal demo](../docs/RUNBOOK.md#spot-perpetual-and-options-simulators).
 
 ## ☸️ Deploy (OrbStack lab)
 
 ```sh
 npm run build                                     # or let Docker build it
-docker build -t matchengine-trading-terminal:arm64-v52 .
+docker build -t matchengine-trading-terminal:arm64-v66 .
 # create a TradingTerminal CR through the manager (GUI or API):
 curl -X POST http://console.match-eu-1.example/api/v1/trading-terminals \
   -H 'content-type: application/json' \
-  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v52","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
+  -d '{"name":"terminal-eu","spec":{"cell":"eu-1","image":"matchengine-trading-terminal:arm64-v66","ingress":"terminal.match-eu-1.example","mdUpstream":"http://global-marketdata.match-eu-1.svc.cluster.local:24804","deskUpstream":"http://orders.match-eu-1.svc.cluster.local:24300"}}'
 open http://terminal.match-eu-1.example/
 ```
 

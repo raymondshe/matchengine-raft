@@ -1,7 +1,7 @@
 # 🧾 Order entry — Spot, Perpetual and Options
 
 > **Shared service:** one stateless order-entry BFF for [Spot](../README.md#spot-service),
-> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-next-priority)
+> [Perpetual](../README.md#perpetual-service) and [Options](../README.md#options-service)
 > targets.
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
@@ -28,28 +28,28 @@ The demo has two pieces:
 `ledgerAddr`/`ledgerTarget`, a perpetual target uses
 `perpLedgerAddr`/`perpInstrument`/`perpTarget`, and an options target uses
 `optionsLedgerAddr`/`optionsContract`/`optionsTarget`; one process serves all three.
-A perp target now uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
+A perp target uses ledger-only entry by default: `perp-dispatcher` is the sole engine writer and
 `perp-ingestor` applies fills to positions. The inline perp write remains only as the `orderEntry:
-"inline"` migration fallback. The perp ledger's #46d position/margin core (isolated margin, PnL,
-liquidation price, per-instrument risk index, funding sweeps, insurance registration) and the #46e
-lease/coalescing/multi-target/amend hardening and the mark-based TP/SL decision log plus the D21
-sequence→cell router are landed. Perp amend is ledger-only: the BFF returns a pending amend and the
+"inline"` migration fallback. The perp ledger provides the position/margin core (isolated margin,
+PnL, liquidation price, per-instrument risk index, funding sweeps, insurance registration), the
+lease/coalescing/multi-target/amend path, the mark-based TP/SL decision log and the D21
+sequence→cell router. Perp amend is ledger-only: the BFF returns a pending amend and the
 ingestor confirms the replicated `Amended` event. Conditional TP/SL orders are accepted by the perp
-ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the #46c mark worker.
+ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the perp mark worker.
 `perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
-idempotent legs and a `bridge_not_backed` risk gate. The demo desk now has a **Wallet** page backed
+idempotent legs and a `bridge_not_backed` risk gate. The demo desk has a **Wallet** page backed
 by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfers` and
 `GET /demo/api/perp/positions`, covering spot, perpetual and options accounts so a user can
 deposit, trade and withdraw from the browser. See `trading_terminal/` for the UI; the page polls
 only the spot pairs plus the selected perp/options accounts instead of all 82 option contracts.
-`GET /demo/api/state` now carries the same positions, conditionals and transfers from one cached
+`GET /demo/api/state` carries the same positions, conditionals and transfers from one cached
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
-[`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding, liquidation/ADL,
-conditional TP/SL, the perp control-plane flow, the #46o operations slice and #46p router scale are
-landed; #46g product depth continues. Options V1 is also implemented
-([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)): the options BFF, the
-`OptionLedgerService` control-plane cell and the chain-first terminal are landed. An options
+[`docs/perp/PERPETUAL_MVP.md`](../docs/perp/PERPETUAL_MVP.md). The index/mark service, funding,
+liquidation/ADL, conditional TP/SL, the perp control-plane flow, the operations path and
+router/ingestor scale round out the service; #46g product depth continues. Options V1 is also
+available ([survey](../docs/options/OPTIONS_SYSTEM_SURVEY.md)): the options BFF, the
+`OptionLedgerService` control-plane cell and the chain-first terminal complete the stack. An options
 target reserves premium/stress IM through the options ledger, the options
 dispatcher remains the sole engine writer, and the BFF serves both native `/options/v1` reads and
 a Binance-compatible `/eapi/v1` REST surface. The terminal uses `/eapi/v1/depth|trades` as its
@@ -80,7 +80,7 @@ Open <http://127.0.0.1:24400/demo/>.
 
 For the complete laptop spot+perp stack (both ledgers, engines, market data, terminal and the
 spot/perp simulators), see
-[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+[docs/RUNBOOK.md](../docs/RUNBOOK.md#spot-perpetual-and-options-simulators).
 
 For a Spot-only desk, start and initialize one engine first:
 
@@ -153,7 +153,7 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
   engine sequence and `202`s on timeout. A placement can override it per request with the optional
   `wait_ms` body field (`0..=300000`); the live `ledger-probe` uses `wait_ms: 1` to force and verify
   the timeout path.
-- User-ID ranges are no longer enforced in the process. Deployments are stateless and any replica
+- User-ID ranges are not enforced in the process. Deployments are stateless and any replica
   serves any user; per-user state would live in a sharded store (design-level, see
   `docs/GATEWAY_ROUTING.md`).
 
@@ -251,10 +251,10 @@ EUR/USD as `received` but Perpetual BTC/USDT as `quote`. Resting perp orders use
 the ticket preview uses the worse of maker/taker. The perpetual engine still matches an ordinary
 cash order for its configured symbol — it has no product, leverage or margin field. In enforced
 mode the perp ledger owns the isolated margin hold, perp account and position state; the demo
-no longer treats margin as a purely local estimate. The BFF reads positions and the mark from the
-perp ledger; `perp-ingestor` applies engine fills, so positions update in the running vertical
-slice. The funding-index sweep and position/risk views are landed; the live funding schedule,
-liquidation/ADL execution and mark-price risk decisions remain the perp ledger's later slices. Product/leverage tags live in demo-process memory
+treats margin as ledger-owned rather than a local estimate. The BFF reads positions and the mark
+from the perp ledger; `perp-ingestor` applies engine fills, so positions update in the running
+stack. The funding-index sweep, live funding schedule, liquidation/ADL execution, mark-price risk
+decisions and position/risk views are available. Product/leverage tags live in demo-process memory
 keyed by the backend's order sequence, so they survive a page reload but not a demo restart. See
 [`docs/spot/FEE_DEDUCTION.md`](../docs/spot/FEE_DEDUCTION.md) §6.6.3 for the general derivative policy and
 [`perp_ledger/README.md`](../perp_ledger/README.md) for the perp service.
@@ -299,14 +299,15 @@ older `PlaceIntent -> engine write -> bind` path. The default `auto` uses the le
 `ledgerAddr` is set; the inline path exists only for a controlled rollback. The handoff contract and
 failure rules are in [`docs/ENGINE_WRITE_OWNERSHIP.md`](../docs/ENGINE_WRITE_OWNERSHIP.md).
 
-The standalone spot dispatcher and the inline migration fallback are implemented; the replicated
-claim/lease is in snapshot v6. A separate clearing policy service and the PostgreSQL projector
-remain. **One BFF process can serve both ledgers:** spot targets use `ledgerAddr` and perpetual
-targets use `perpLedgerAddr`. Perp placement is ledger-only by default: the BFF returns the durable
-pending intent, `perp-dispatcher` performs the engine write and binds/rejects it, and
-`perp-ingestor` applies ordered fills to perp positions. `orderEntry: "inline"` keeps the older BFF
-write→bind fallback for a controlled migration. The spot and perp ledgers keep independent
-wire/snapshot versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
+The standalone spot dispatcher and the inline migration fallback are available; the replicated
+claim/lease is persisted in snapshot v7. A separate clearing policy service and the PostgreSQL
+projector are not implemented yet. **One BFF process can serve all three ledgers:** spot targets use
+`ledgerAddr`, perpetual targets use `perpLedgerAddr`, and options targets use `optionsLedgerAddr`.
+Perp placement is ledger-only by default: the BFF returns the durable pending intent,
+`perp-dispatcher` performs the engine write and binds/rejects it, and `perp-ingestor` applies
+ordered fills to perp positions. `orderEntry: "inline"` keeps the older BFF write→bind fallback for
+a controlled migration. The spot, perpetual and options ledgers keep independent wire/snapshot
+versions. Spot enforcement still requires base-volume orders and a Received/Quote fee policy (a
 Base-policy sell holds quote collateral, which the current spot intent model does not represent). Deposits are an admin/custody
 operation, not a demo route; seed the ledger before enabling enforcement. Existing resting makers
 must also be ledger intents, because a fill for an unmapped maker sequence blocks the ingestor;
@@ -316,7 +317,7 @@ Engine and ledger clients are gRPC only; setting `MATCHENGINE_HTTP_WRITES=0` dis
 JSON order-write routes.
 
 The demo derives ledger asset ids by hashing the symbol's base/quote codes; a production deployment
-should use the shared asset registry (a later slice).
+should use the shared asset registry (a later step).
 
 The design and current implementation are in
 [`docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md`](../docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md),
@@ -365,6 +366,10 @@ create the replicated outbox record; `options-dispatcher` performs the only engi
 `options-ingestor` applies fills to the signed position. The BFF returns `202` with the durable
 intent status URL; `waitMs`/`newOrderRespType=RESULT` can wait for the dispatcher bind.
 
+Option API symbols follow `UNDERLYING-YYMMDD-STRIKE-C|P` (for example `QQQ-261225-500-C`); the
+lowercase engine/CR symbol (for example `qqq-400c`) is internal only. Both `/options/v1` and
+`/eapi/v1` accept the canonical symbol and resolve it to the target contract.
+
 Native reads and mutations:
 
 | Method/path | Purpose |
@@ -393,12 +398,12 @@ the spot escrow legs. A perp↔options ticket is two idempotent legs through spo
 derivative ledgers settle different quote assets the route is rejected with
 `transfer_asset_mismatch`; a transfer cannot change assets, so use spot or convert first. The
 terminal Wallet page shows spot, perpetual and options accounts, a from/to transfer form and one
-merged history (`GET /demo/api/wallet/transfers` returns both ledgers); `/demo/api/assets` now
+merged history (`GET /demo/api/wallet/transfers` returns the perp and options histories); `/demo/api/assets`
 returns the options ledger's collateral for an options target. The options add-margin panel and
 Transactions tab continue to use the same transfer record; the read is the `transfers` list in
 `GET /options/v1/state`.
 
-The Binance-compatible `/eapi/v1` surface is implemented for the common options client:
+The Binance-compatible `/eapi/v1` surface covers the common options client:
 
 - public: `ping`, `time`, `exchangeInfo`, `depth`, `trades`, `klines`, `mark`, `ticker`, `index`,
   `openInterest`, `exerciseHistory`;

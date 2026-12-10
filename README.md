@@ -24,27 +24,27 @@
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
 **Three exchange services — Spot, Perpetual and Options — on one Raft-replicated matching
-platform. The options V1 ledger slice is landed.**
+platform. The options V1 product surface is complete.**
 
 <sub>[中文 README](./README_CN.md)</sub>
 
-Matchengine Raft runs a spot exchange and a USDT-margined perpetual futures exchange on the same
-deterministic core. Both services share the matching engine, market-data plane, order-entry BFF,
-trading terminal and Kubernetes control plane; each has its own Raft ledger, order lifecycle and
-risk model. Every state change is observable: replay the log, dump a snapshot, reproduce a fill, or
-watch the book live in the operational console.
+Matchengine Raft runs spot, USDT-margined perpetual and European options exchanges on the same
+deterministic core. All three services share the matching engine, market-data plane, order-entry
+BFF, trading terminal and Kubernetes control plane; each has its own Raft ledger, order lifecycle
+and risk model. Every state change is observable: replay the log, dump a snapshot, reproduce a
+fill, or watch the book live in the operational console.
 
-**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 📈 [Options](#options-next-priority) · 🧱 [Shared foundation](#shared-foundation-for-all-services) ·
+**🧭 This page:** ♾️ [Perpetual](#perpetual-service) · 💱 [Spot](#spot-service) · 📈 [Options](#options-service) · 🧱 [Shared foundation](#shared-foundation-for-all-services) ·
 🏗️ [Architecture](#architecture) · 🚀 [Quick start](#quick-start) · 🔐 [Security](#security-and-deployment-boundary) ·
 📊 [Performance](#performance) · 📚 [Documentation](#documentation-and-testing).
 
-<a name="two-services-one-platform"></a>
+<a name="three-services-one-platform"></a>
 ## 🌐 Three services, one platform
 
 | | ♾️ **Perpetual service** | 💱 **Spot service** | 📈 **Options service** |
 |---|---|---|---|
 | **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement | European cash-settled single-leg options; one single-symbol engine process per contract, reusing the spot supervisor mode to pack a chain into 3-pod family shards; QQQ/USD reference |
-| **Status** | **V1 vertical slice landed and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live 82-contract QQQ supervisor chain and supervisor-managed risk/expiry workers; dynamic target catalog/rotation drills (S3–S5) remain |
+| **Status** | **V1 complete and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live 82-contract QQQ supervisor chain and supervisor-managed risk/expiry workers; dynamic target catalog/rotation drills (S3–S5) remain |
 | **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v2** |
 | **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk | Stress IM/MM, 5×/8× policy caps, close-only and forced liquidation |
@@ -52,41 +52,39 @@ watch the book live in the operational console.
 | **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` | `kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml`; `./scripts/options-orbstack-smoke.sh` |
 | **Next** | [#46g product depth](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale | #49c private user-data WS, UI-4 strategy/IV surface, #53 live-contract billboard, #54 dynamic target catalog/rotation drills |
 
-The **Perpetual service is the landed primary product path**, and the **options V1 product surface is
+The **Perpetual service is the primary product path**, and the **options V1 product surface is
 complete** on the same engine, market-data and control-plane foundation, with a separate options
-ledger. The V1 options ledger is
-landed in [`options_ledger/`](./options_ledger/README.md), with the off-ledger
-[`options-pricer`](./options_ledger/README.md) (#48) publishing marks/IV/Greeks and the replicated
-stress checkpoint. #47 dynamic market-data discovery, #49 the options BFF/Binance-compatible REST
-surface and #50 the expiry/risk-close workers are also complete, #51a added the options CRDs
-plus the `OptionLedgerService` control-plane renderer/API/GUI, #51b/#51c added the family
-discovery/ready gate and listing/expiry lifecycle, #54 landed the packed supervisor family shard
-and the risk/expiry worker supervisors (82 contracts in one 3-pod shard, two worker pods), and
-#52a–#52c added the chain-first terminal with a windowed 500-strike chain, chart/book tab,
-WebSocket book/tape, add-margin flow and phone sheet. The options V1 product surface is complete;
-the strategy/IV builder (UI-4), the private user-data WebSocket (#49c) and the dynamic target
+ledger. The options ledger is
+[`options_ledger/`](./options_ledger/README.md), with the off-ledger
+[`options-pricer`](./options_ledger/README.md) publishing marks/IV/Greeks and the replicated
+stress checkpoint. The options stack includes dynamic market-data discovery, the options BFF and
+Binance-compatible REST surface, the expiry/risk-close workers, the options CRDs plus the
+`OptionLedgerService` control-plane renderer/API/GUI, the family discovery/ready gate and
+listing/expiry lifecycle, the packed supervisor family shard and risk/expiry worker supervisors
+(82 contracts in one 3-pod shard, two worker pods), and the chain-first terminal with a windowed
+500-strike chain, chart/book tab, WebSocket book/tape, add-margin flow and phone sheet. The
+strategy/IV builder (UI-4), the private user-data WebSocket (#49c) and the dynamic target
 catalog/rotation drills (S3–S5) remain. The spot service is the balance-owning foundation and the
 reference implementation of ledger-only order entry. See the
 [options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) and
 [survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the component architecture, feature inventory,
 reuse map and open decisions.
 
-<a name="options-next-priority"></a>
-### 📈 Options — V1 ledger, pricing and terminal
+<a name="options-service"></a>
+### 📈 Options — ledger, pricing, control plane and terminal
 
-Options V1 is implemented after the landed perpetual V1 slice. The ledger is
-implemented in
+Options V1 sits alongside the perpetual service. The ledger lives in
 [`options_ledger/`](./options_ledger/README.md) as a separate OpenRaft group with its own wire and
 snapshot version, and supports the [design's](./docs/options/OPTIONS_SYSTEM_DESIGN.md) first shape:
 European, cash-settled, single-leg contracts on one liquid ETF/fiat underlying, using QQQ/USD as
 the reference example and settling in its quote asset (USD), with one unchanged engine/Raft group
 per contract. The off-ledger
-[`options-pricer`](./options_ledger/README.md) (#48) computes Black-Scholes marks, bid/ask IV,
+[`options-pricer`](./options_ledger/README.md) computes Black-Scholes marks, bid/ask IV,
 Greeks and the QQQ/USD stress checkpoint, publishes a NATS mark/IV/Greeks view and serves the
-bounded `/v1/chain`/`/v1/surface` read model. The options BFF (#49) adds a ledger-only options
+bounded `/v1/chain`/`/v1/surface` read model. The options BFF adds a ledger-only options
 target to [`order_system/`](./order_system/README.md), native `/options/v1` account/position/margin/
 chain/order reads and a signed `/eapi/v1` Binance-compatible REST subset. `options-expiry` and
-`options-risk` (#50) drive close-only/expiry settlement and the health-triggered forced close with
+`options-risk` drive close-only/expiry settlement and the health-triggered forced close with
 the insurance/shortfall waterfall; both can run under one `options-worker-supervisor` pod per
 component with one child per contract. Each new
 contract engine registers with the market-data service, which adds its feed, WebSocket streams and
@@ -123,18 +121,18 @@ deliberately later phases.
 | `options-worker-supervisor` | One pod per risk/expiry component runs one child per contract from a rendered `workers.json`; starts/stops children on config change, restarts failures with bounded backoff and serves `/health`, `/ready`, `/processes` |
 | [`trading_terminal/`](./trading_terminal/README.md) | Chain-first options page: windowed chain, contract/underlying chart, live book/tape, margin ticket, add-margin flow and mobile sheet |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell, contract-family/discovery gate, listing/expiry status and option backup |
-| Contract-family supervisor | Landed for the live QQQ chain: reuses the existing `supervisor` mode with one 3-pod shard per underlying/capacity bucket, one single-symbol engine child per contract per pod, and `processes.json` add/remove for daily expiry rotation; dedicated shards remain for hot/single contracts, and the dynamic target catalog/rotation drills (S3–S5) remain. Multi-book is deferred ([grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)). |
+| Contract-family supervisor | Live for the QQQ chain: reuses the existing `supervisor` mode with one 3-pod shard per underlying/capacity bucket, one single-symbol engine child per contract per pod, and `processes.json` add/remove for daily expiry rotation; dedicated shards remain for hot/single contracts, and the dynamic target catalog/rotation drills (S3–S5) remain. Multi-book is deferred ([grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)). |
 
 ![Options 500-strike virtualization stress view](./docs/options/trading-terminal-options-stress.jpg)
 
 *Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes update every second; only 31 rows are mounted while the full 500-strike scroll height is preserved. This is a rendering/performance fixture, not live market data; the production page uses the live QQQ chain.*
 
-The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk and expiry run as two `options-worker-supervisor` pods with 82 children each, so a new strike only updates the rendered ConfigMap. The 500-strike image above remains the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk and expiry run as two `options-worker-supervisor` pods with 82 children each, so a new strike only updates the rendered ConfigMap. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
 
-The perpetual service is a complete, isolated-margin perpetual exchange vertical slice. It owns
+The perpetual service is a complete isolated-margin perpetual exchange. It owns
 collateral, positions and risk in a **separate Raft group** from spot, so perp traffic, snapshots,
 wire upgrades and failures do not touch spot balances. USDT moves between the two ledgers only
 through an idempotent, crash-resumable collateral bridge.
@@ -296,7 +294,7 @@ and risk) for the BFF's 1 Hz poll. The JSON `Read` surface covers `stats`, `inst
 `outbox` and lease stats. See [`perp_ledger/README.md`](./perp_ledger/README.md) for the full key
 list and command reference.
 
-### Perpetual evidence and next slices
+### Perpetual evidence and next work
 
 - Tests: `perp_ha` (three-voter leader kill; reads, writes, `ClaimOutbox` and `SubmitBatch` continue),
   `perp_router_ha` (cross-cell fills through a taker-cell leader kill), `perp_pipeline` (full
@@ -304,12 +302,12 @@ list and command reference.
   `target_scale` (1,000 targets), `perp_bridge` (escrow round trip and crash recovery).
 - Evidence: 1M-position bench (`cargo bench --bench positions`), 100k-direction mass-crash drill with
   a published **p99 ≤ 50 µs and drain ≤ 2 s** SLO (`PERP_SLO_CHECK=1 ... -- --check`), and the live
-  three-voter `#37d` spot and `#46g` perp matrices.
-- Landed in the lab: three perp-ledger voters with `walSync: true`, a three-voter perp engine shard,
+  three-voter spot and perp matrices.
+- Lab deployment: three perp-ledger voters with `walSync: true`, a three-voter perp engine shard,
   graceful leader kill/rejoin, cross-cell router failover, the V1 wallet/positions/conditional UI,
-  the collateral bridge and the perp status/metrics/probe/SIGTERM operations slice.
-- Next: **#46p** router/ingestor scale, user-range routing (D11), per-cell read budgets,
-  portfolio-margin exploration (D19) and compliance.
+  the collateral bridge and the perp status/metrics/probe/SIGTERM operations path.
+- Next: user-range routing (D11), per-cell read budgets, portfolio-margin exploration (D19) and
+  compliance.
 
 Design: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
 [scale audit](./docs/perp/PERPETUAL_SCALE_AUDIT.md) ·
@@ -392,13 +390,13 @@ See [`ledger/README.md`](./ledger/README.md) for the node, dispatcher and ingest
 *The shared terminal in Spot mode: market-data-fed ladder, trade tape, history-seeded chart and the
 ledger-backed wallet.*
 
-### Spot evidence and next slices
+### Spot evidence and next work
 
 - Tests: ledger intent/outbox/settlement, three-voter leader kill, dispatcher crash recovery,
   reconcile mismatch classes, follower redirects, backup/restore digest equality, engine cluster
   recovery and replay.
-- Landed in the lab: six ledger-enforced symbols, 3-voter `ledger-ha`, per-target Lease + HPA,
-  follower reads, the live `#37d` HTTP-write guard/leader-kill/ingestor-restart matrix and the
+- Lab deployment: six ledger-enforced symbols, 3-voter `ledger-ha`, per-target Lease + HPA,
+  follower reads, the HTTP-write guard/leader-kill/ingestor-restart matrix and the
   `ledger-cli reconcile` clean check.
 - Next: **#37g** signed exchange API, **#38** PostgreSQL projection and reconciliation, **#40**
   scoped auth/withdrawals, **#43** large-account storage/partitioning.
@@ -411,12 +409,12 @@ order intent type and risk model, not in the matching/market-data/operations fou
 
 | Component | What it provides | Used by | README |
 |---|---|---|---|
-| [`match_engine/`](./match_engine/README.md) | Deterministic price-time book, full order-type lifecycle, exact 18-decimal arithmetic, Raft/WAL/snapshots, replicated events and the market-data tap | Both — one engine group per symbol per service | [Engine](./match_engine/README.md) |
-| [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL consumer, Binance-style WebSocket streams, TDengine historical bars and the public `markPrice` stream | Both — spot book/trades and perp mark/index | [Market data](./market_data_system/README.md) |
-| [`order_system/`](./order_system/README.md) | Stateless order-entry BFF/WebUI with spot, perp and options targets, wallet bridge, positions and borrowed Binance-style `/api/v3` + signed `/eapi/v1` REST subsets | Both | [Order desk](./order_system/README.md) |
-| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance-style terminal with Spot/Perpetual switch, chart, wallet, positions and conditional orders | Both | [Terminal](./trading_terminal/README.md) |
-| [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRDs, Lease-elected operator, rendering/rollouts, `LedgerService`, `PerpLedgerService`, market data, order systems, terminal and signed backups | Both | [Control plane](./k8s_control_plane/README.md) |
-| [`match_engine::store`](./docs/STORAGE.md) | Segmented WAL, atomic snapshots, recovery and the portable backup/verify/restore bundle with service state digests | Both | [Storage](./docs/STORAGE.md) · [Backup drill](./docs/RAFT_BACKUP_RESTORE.md) |
+| [`match_engine/`](./match_engine/README.md) | Deterministic price-time book, full order-type lifecycle, exact 18-decimal arithmetic, Raft/WAL/snapshots, replicated events and the market-data tap | All three — one engine group per symbol per service | [Engine](./match_engine/README.md) |
+| [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL consumer, Binance-style WebSocket streams, TDengine historical bars and the public `markPrice` stream | All three — spot and option book/trades, perp mark/index | [Market data](./market_data_system/README.md) |
+| [`order_system/`](./order_system/README.md) | Stateless order-entry BFF/WebUI with spot, perp and options targets, wallet bridge, positions and borrowed Binance-style `/api/v3` + signed `/eapi/v1` REST subsets | All three | [Order desk](./order_system/README.md) |
+| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance-style terminal with Spot/Perpetual switch, chain-first options page, chart, wallet, positions and conditional orders | All three | [Terminal](./trading_terminal/README.md) |
+| [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRDs, Lease-elected operator, rendering/rollouts, `LedgerService`, `PerpLedgerService`, `OptionLedgerService`, market data, order systems, terminal and signed backups | All three | [Control plane](./k8s_control_plane/README.md) |
+| [`match_engine::store`](./docs/STORAGE.md) | Segmented WAL, atomic snapshots, recovery and the portable backup/verify/restore bundle with service state digests | Engine and all three ledger services | [Storage](./docs/STORAGE.md) · [Backup drill](./docs/RAFT_BACKUP_RESTORE.md) |
 
 ### Matching engine
 
@@ -462,23 +460,32 @@ view. Order entry goes through the BFF; the browser never calls engine `/write`.
 
 ### Kubernetes control plane
 
-- Ten `matching.io/v1` CRDs, including `LedgerService`, `PerpLedgerService`, `MarketDataService`,
-  `OrderSystem` and `TradingTerminal`; desired state lives in the Kubernetes API server, never in
-  etcd directly.
+- Fifteen `matching.io/v1` CRDs, including `LedgerService`, `PerpLedgerService`, the options catalog
+  (`OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`, `OptionLedgerService`),
+  `MarketDataService`, `OrderSystem` and `TradingTerminal`; desired state lives in the Kubernetes
+  API server, never in etcd directly.
 - A Lease-elected operator applies/prunes workloads, bootstraps Raft, applies symbol config, rolls
   one pod at a time behind quorum/release/capacity gates, retains expired PVCs and performs
   cross-shard cutover/rollback.
 - Perp cells get a dedicated engine shard, a `PerpLedgerService` StatefulSet, dispatcher/ingestor/
-  bridge Deployments, an instrument bootstrap ConfigMap, HTTP status probes and a scraped
-  `/metrics` listener; spot cells get a `LedgerService` with optional ingestor/dispatcher workers
-  and per-target Lease/HPA.
+  bridge Deployments, an instrument bootstrap ConfigMap, HTTP status probes, a scraped `/metrics`
+  listener and a read-only `/console/`; options cells get an `OptionLedgerService` with the same
+  probes/console, per-contract workers and a discovery-gated feed; spot cells get a `LedgerService`
+  with optional ingestor/dispatcher workers and per-target Lease/HPA.
+- Read-only spot, perpetual and options ledger consoles are served by each ledger's status
+  listener and linked from the manager via `spec.consoleHost`; only the spot console keeps the
+  guarded admin actions.
 - Signed backup/drill bundles, a manager GUI, the observability stack (metrics-server, Prometheus
   bridge, Grafana, Loki) and the reference acceptance matrix are in place.
+- The manager maps internal lowercase CR/engine names to canonical display labels through
+  `symbolLabels` on `/api/v1/catalog`: spot `GBP-USD`, perpetual `BTC-USDT-PERP`, and options
+  `QQQ-261225-500-C` (`BASE-YYMMDD-STRIKE-C|P`).
 
 ![Kubernetes control plane manager GUI](./docs/kubernetes-control-plane.png)
 
 *The manager GUI: shard catalog, placement/validation, per-shard release/capacity gates, backup
-status, upgrades and engine-console links, alongside market-data, order-system and terminal views.*
+status, upgrades and engine-console links, alongside market-data, order-system, spots, perpetual,
+options and terminal views.*
 
 <a name="architecture"></a>
 ## 🏗️ Architecture
@@ -490,13 +497,21 @@ groups: one group per spot symbol engine, one per perpetual symbol engine, one p
 engine, one spot ledger group, one perp ledger group and one options ledger group per underlying
 (plus per-cell groups when the D21 router is sharded).
 
-<p align="center"><strong>🏗️ Overall spot/perp architecture</strong></p>
+<p align="center"><strong>🏗️ Spot and perpetual architecture</strong></p>
 
 <p align="center">
   <a href="./docs/matchengine-raft-spot-perp.html"><img src="./docs/matchengine-raft-spot-perp.png" alt="matchengine-raft spot and perpetual platform: shared order BFF, separate spot and perp Raft ledgers and engines, NATS market-data bus, market-data service and TDengine, and the Kubernetes control plane" width="1000"></a>
 </p>
 
-<p align="center"><em>Spot and perpetual run separate Raft ledgers and symbol engines; the outbox dispatcher is the sole engine writer, and NATS carries engine and mark frames to the market-data plane. Options uses the same pattern with one unchanged engine group per contract packed into a supervisor family shard, a separate options ledger per underlying, and supervisor-managed risk/expiry workers (<a href="./docs/options/OPTIONS_SYSTEM_DESIGN.md">options design</a>). 🖼️ <a href="./docs/matchengine-raft-spot-perp.html">Open the interactive diagram</a>.</em></p>
+<p align="center"><em>Spot and perpetual run separate Raft ledgers and symbol engines; the outbox dispatcher is the sole engine writer, and NATS carries engine and mark frames to the market-data plane. 🖼️ <a href="./docs/matchengine-raft-spot-perp.html">Open the interactive diagram</a>.</em></p>
+
+<p align="center"><strong>📈 Options architecture</strong></p>
+
+<p align="center">
+  <a href="./docs/options/options-system-architecture.html"><img src="./docs/options/options-system-architecture.svg" alt="Options architecture: chain-first terminal and BFF, an options ledger per underlying, dispatcher and ingestor, one 3-voter engine per contract in a packed supervisor family shard, off-ledger pricer and risk, supervisor-managed expiry/risk workers, market-data discovery and the Kubernetes control plane" width="1000"></a>
+</p>
+
+<p align="center"><em>Options reuses the same pattern: one unchanged 3-voter engine group per contract packed into a 3-pod supervisor family shard, a separate options ledger per underlying, and one dispatcher/ingestor pair. Pricing, mark and IV stay off-ledger; risk and expiry workers run under one supervisor pod per component per cell. 🖼️ <a href="./docs/options/options-system-architecture.html">Open the interactive diagram</a> · <a href="./docs/options/OPTIONS_SYSTEM_DESIGN.md">Options design</a>.</em></p>
 
 <p align="center"><strong>⚙️ Runtime architecture</strong></p>
 
@@ -507,8 +522,8 @@ engine, one spot ledger group, one perp ledger group and one options ledger grou
 <p align="center"><em>Three-voter engine cluster, order-desk tier shared by user ID, and the leader-gated feed fanned out to stateless market-data instances.</em></p>
 
 Peer-to-peer Raft RPCs, the trusted-service `MatchEngineApi`, and the `EventService` stream use gRPC
-on `port + 1000`; the public application/management JSON API stays on `--http-addr`. The perp ledger
-and spot ledger each expose their own gRPC API and wire/snapshot version. The BFF and clearing
+on `port + 1000`; the public application/management JSON API stays on `--http-addr`. The spot, perp
+and options ledgers each expose their own gRPC API and wire/snapshot version. The BFF and clearing
 workers use gRPC; `MATCHENGINE_HTTP_WRITES=0` closes the JSON order-write routes once clients have
 migrated.
 
@@ -576,7 +591,7 @@ python3 scripts/perp-sim.py --bff http://127.0.0.1:24900 \
   --mark-url http://127.0.0.1:24980/ready
 ```
 
-See [the simulator and resource-footprint guide](docs/RUNBOOK.md#spot-and-perpetual-simulators) for
+See [the simulator and resource-footprint guide](docs/RUNBOOK.md#spot-perpetual-and-options-simulators) for
 the ladder, position and `ps`/`top` options.
 
 <a name="security-and-deployment-boundary"></a>
@@ -616,7 +631,7 @@ rows exclude HTTP, Raft and WAL; replicated rows use four in-process loopback vo
 disabled. Methodology, percentiles, durability modes and caveats are in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md).
 
-**Laptop footprint.** The complete 12-process Rust path — two engines, two ledgers, BFF,
+**Laptop footprint.** The complete 12-process spot+perp Rust path — two engines, two ledgers, BFF,
 market-data service and workers — measured about **257 MiB RSS** in the debug demo with both
 simulators trading, and about **153 MiB** in release with market data and no terminal. `top`
 sampled the busy matching and ingestion processes at 1–2% CPU each. The Vite dev server is a
@@ -632,10 +647,9 @@ funding chunk measures ~6 ms. The 1M-position fixture restores derived indexes a
 ~49.6 MiB snapshot; per-user position/state reads stay in the microsecond range. See
 [`perp_ledger/README.md`](./perp_ledger/README.md#verify).
 
-**Ledger-only order entry (2026-12-04, OrbStack lab).** Placement no longer pays one WAL fsync per
-order: the ledger API coalesces every `Submit` that queued behind the in-flight write into one
-`Batch` Raft entry. The BFF commits the durable reservation and returns `202`; execution (the
-dispatcher's engine write and bind) is a separate, later step.
+**Ledger-only order entry (OrbStack lab).** The ledger API coalesces every `Submit` that queued
+behind the in-flight write into one `Batch` Raft entry. The BFF commits the durable reservation and
+returns `202`; execution (the dispatcher's engine write and bind) is a separate, later step.
 
 | Workload | Result |
 |---|---:|
@@ -644,25 +658,14 @@ dispatcher's engine write and bind) is a separate, later step.
 | BFF placements, C=128 with two BFF replicas | **8,907** orders/s |
 | Execution drain, one engine write + one bind per record | ~20–25 orders/s against the lab engine's every-append fsync |
 
-The old 465 orders/s ceiling came from one Raft entry per write through a single starved ingress
-controller. The coalescer alone raised the durable C=64 intent rate from 6,945 to 8,010/s (+15%);
-the rest of the headroom is the ingress CPU fix and the fsync amortisation. The `202` contract is a
-durable reservation, not a fill: the dispatcher is still one engine write and one ledger bind per
-outbox record, which is the next batching slice
+The `202` contract is a durable reservation, not a fill: the dispatcher performs one engine write
+and one ledger bind per outbox record
 ([`docs/QUEUE_OF_QUEUES.md`](./docs/QUEUE_OF_QUEUES.md)). These are OrbStack lab numbers with three
 voters and every-append fsync, not the Apple M4 reference machine; method and per-concurrency
 percentiles are in [`docs/ORDER_SYSTEM_BENCH.md`](./docs/ORDER_SYSTEM_BENCH.md).
 
-**Standout order-book and apply-path gains (2026-11-26).** Indexed parked stops, GTD deadlines and
-pegged orders removed three scans that previously ran on every request; responses are built only
-when a client is waiting.
-
-| Path | Before | After |
-|---|---:|---:|
-| Book-only realistic replay (`replay_mix`) | 616k ops/s | **3.09M ops/s** (~5x) |
-| Peg discovery, 5k-order book, no pegs | ~19 µs/apply | **0.41 µs/apply** (~45x) |
-| Peg discovery, 32 pegged orders | ~16–19 µs/apply | **2.3 µs/apply** |
-| `apply_path` rest / cancel / fill allocations per entry | 3.17 / 3.00 / 4.00 | **0.17 / 0.00 / 1.00** |
+**Order-book and apply-path performance.** Indexed parked stops, GTD deadlines and pegged orders
+remove three scans from every request; responses are built only when a client is waiting.
 
 | Workload | Result |
 |---|---:|
@@ -670,6 +673,9 @@ when a client is waiting.
 | Order-book deep cancels | 19.63M cancels/s |
 | BBO advance / BBO query | 20.37M advances/s / 434.5M queries/s |
 | Realistic mixed replay (add/cancel/amend/stop/iceberg/taker) | 3.09M ops/s |
+| Peg discovery, 5k-order book, no pegs | 0.41 µs/apply |
+| Peg discovery, 32 pegged orders | 2.3 µs/apply |
+| `apply_path` allocations per entry (rest / cancel / fill) | 0.17 / 0.00 / 1.00 |
 | Replicated writes, 512 in flight (pre-connected) | 114,484 writes/s, p99 5.76 ms |
 | Replicated writes, 1,024 in flight (pre-connected) | 99,330 writes/s, p99 8.74 ms |
 | Replicated sequential 128-order batches | 227,319 orders/s |
@@ -681,10 +687,9 @@ when a client is waiting.
 Book-only figures are best-case single-process order-book numbers, not end-to-end capacity. The
 four-node rows use a 3-of-4 quorum on loopback with all nodes in one process; they do not model
 cross-host network latency, independent disk contention or host failure. Pre-connected writes
-plateau at 512–1,024 in flight; the earlier connection-storm sweep included TCP setup and understated
-capacity. Every-append durability is much lower on the single-node sequential path (262 writes/s)
-but still reaches 180k orders/s for 100 × 32 batches on one node; see PERFORMANCE.md for that
-trade-off.
+plateau at 512–1,024 in flight. Every-append durability is much lower on the single-node sequential
+path (262 writes/s), while 100 × 32 batches reach 180k orders/s on one node; see PERFORMANCE.md
+for that trade-off.
 
 **Recommended production profile.** For maximum throughput, leave `RAFT_WAL_FSYNC_MS` unset
 (default; requires at least four voters), keep `RAFT_CORE_WORKERS` unset and the OpenRaft
@@ -731,9 +736,9 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 - [Liquidation and funding](./docs/perp/LIQUIDATION_AND_FUNDING.md) — auction, ADL, insurance, socialized loss and funding sweeps.
 - [Ledger recovery matrix](./docs/spot/LEDGER_RECOVERY_MATRIX.md) — crash, eviction, quarantine and resync scenarios.
 - [Spot ledger design](./docs/spot/IN_MEMORY_ASSET_MANAGEMENT.md) — holds, double-entry postings, the solution survey and the database projection contract.
-- [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, slices and performance.
+- [Ledger Raft implementation](./docs/spot/LEDGER_RAFT_IMPLEMENTATION.md) — OpenRaft reuse, gRPC transport, snapshots, capabilities and performance.
 - [Ledger scale design](./docs/LEDGER_SCALE_DESIGN.md) — shared spot/perp #43 storage and partitioning design, sizing, cross-cell settlement and the Archify diagram; implementation deferred.
-- [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared engine/spot/perp drill and state digests.
+- [Backup and restore](./docs/RAFT_BACKUP_RESTORE.md) — the shared drill contract and per-service state digests.
 
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, engine configuration and internals.

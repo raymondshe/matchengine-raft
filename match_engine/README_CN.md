@@ -1,18 +1,19 @@
 # ⚡ match_engine
 
-**共享基础**：同时服务 [永续](../README_CN.md#永续服务) 和 [现货](../README_CN.md#现货服务)。
-它是两套服务共用的 Raft 复制、确定性撮合核心，负责复制订单簿、WAL/快照、gRPC Raft 传输、事件日志
-和行情 feed。引擎刻意不持有余额：[现货账本](../ledger/README.md) 与
+**共享基础**：同时服务 [现货](../README_CN.md#现货服务)、[永续](../README_CN.md#永续服务) 和
+[期权](../README_CN.md#期权服务)。它是三套服务共用的 Raft 复制、确定性撮合核心，负责复制
+订单簿、WAL/快照、gRPC Raft 传输、事件日志和行情 feed。引擎刻意不持有余额：[现货账本](../ledger/README.md) 与
 [永续账本](../perp_ledger/README.md) 分别负责余额、冻结或保证金与结算。
 
 | 服务 | 引擎职责 |
 |---|---|
 | ♾️ **永续** | 执行永续限价/市价/reduce-only 订单；成交进入永续 ingestor 和仓位/保证金核心 |
 | 💱 **现货** | 执行现货订单；成交进入现货 ingestor 和冻结/手续费结算 |
+| 📈 **期权** | 每个合约一个引擎进程/Raft group；成交进入期权 ingestor 和仓位/保证金核心 |
 
-两套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
+三套服务总览、演示、Kubernetes 控制平面、安全边界和性能总表见 [根 README](../README_CN.md)。
 
-**期权（Options）V1 已实现。** 每个合约一个不变的单 symbol engine 进程/Raft group，由
+**期权（Options）V1 已实现。** 每个合约保持一个不变的单 symbol engine 进程/Raft group，由
 contract-family supervisor 管理。实盘 QQQ 链复用现有 supervisor 模式，将 82 个合约打包进一个
 **3-pod 合约族 shard**（每个 pod 每个合约一个引擎进程；每个合约 group 在每个 pod 一个 voter），
 引擎本身不需要期权字段或多合约订单簿；热/单合约仍可用 dedicated shard。更密集的 multi-book

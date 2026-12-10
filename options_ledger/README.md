@@ -19,21 +19,23 @@ market maker); premium is never the margin base. See
 [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) and
 [`docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md`](../docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md).
 
-**Status:** the V1 ledger slice is implemented and tested — contracts and declarative bootstrap,
+**Status:** V1 is implemented and tested — contracts and declarative bootstrap,
 risk policy/checkpoint/mark, collateral and the spot bridge, premium/IM reservation, the replicated
 submit/cancel/amend outbox with leases, the dispatcher (sole engine writer) and ordered ingestor,
 fills into signed positions with premium/margin accounting, margin quotes and account risk,
 paged deterministic expiry settlement with insurance/shortfall accounting, and the
 `options-expiry`/`options-risk` phase and risk-close workers, deployed per contract or under one
 `options-worker-supervisor` pod per component with one child per contract. The **off-ledger
-`options-pricer`/risk service** is also implemented: Black-Scholes marks, IV/Greeks, the stress
+`options-pricer`/risk service** is part of the stack: Black-Scholes marks, IV/Greeks, the stress
 checkpoint, source quorum/staleness/deviation guards, NATS mark publication and the HTTP chain
-read model. The order-entry BFF is implemented in
+read model. The status listener also serves a read-only `/console/` (accounts, positions, orders,
+contracts, outbox/leases and the bridge) linked from the manager via `spec.consoleHost`. The
+order-entry BFF lives in
 [`order_system/`](../order_system/README.md): an options target reserves premium/IM through this
 ledger, and the BFF serves native `/options/v1` plus a signed Binance-compatible `/eapi/v1` REST
-subset. The `OptionLedgerService` control-plane cell and the chain-first terminal are implemented
-too ([`k8s_control_plane/`](../k8s_control_plane/README.md),
-[`trading_terminal/`](../trading_terminal/README.md)); the strategy/IV surface and the private
+subset. The `OptionLedgerService` control-plane cell and the chain-first terminal complete the stack
+([`k8s_control_plane/`](../k8s_control_plane/README.md),
+[`trading_terminal/`](../trading_terminal/README.md)); the UI-4 strategy/IV surface and the private
 user-data WS (#49c) remain future work. The live-contract billboard design (terms, engine, feed,
 ledger, grouping, phase, settlement) is in
 [`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
@@ -105,7 +107,7 @@ signed position + premium/margin accounting
   defaults to every append; `--wal-fsync-ms N` batches it. `--snapshot-logs`,
   `--snapshot-interval-ms` and `--max-snapshot-bytes` control snapshots.
 - **Wire v2 / snapshot v2:** versioned postcard commands/responses and an independent snapshot
-  format (`MROPTSNP`, version 2). The v2 train adds `LiquidateOptionPosition` and the frozen
+  format (`MROPTSNP`, version 2). The v2 train includes `LiquidateOptionPosition` and the frozen
   liquidation-decision log; v1 snapshots are rejected, so upgrade every options voter together or
   stop the group. The option schema is not the perp schema and does not share a mixed-version
   rolling upgrade with the spot or perpetual trains.
@@ -178,10 +180,15 @@ JSON reads (`Read`) include:
   `bridge_backing:<asset>`
 - `stats`, `cluster`, `state_hash` / `state_digest`
 
-`options-ledger --status-addr` serves `GET /health`, `/ready` and `/metrics`; metrics include Raft
-state, `options_state_seq`, account/hold/contract/position/order/settlement/liquidation counts,
-outbox and lease counts, insurance and bridge gauges, submit coalescing counters and
-`AwaitPending` counters.
+`options-ledger --status-addr` serves `GET /health`, `/ready`, `/metrics` and a read-only
+`/console/` (shared `ledger/web/console-lite` assets). The console shows node/cluster state,
+accounts, positions, orders, contracts, outbox/leases and the bridge, with `/console/api/summary`
+and `/console/api/lookup` as its JSON reads; there is no console command or write route.
+The renderer always adds a pod-0-pinned `<name>-console` Service; `spec.consoleHost` on an
+`OptionLedgerService` adds an Ingress, and the manager's **options** view links to
+`http://<consoleHost>/console/`. Metrics include Raft state,
+`options_state_seq`, account/hold/contract/position/order/settlement/liquidation counts, outbox and
+lease counts, insurance and bridge gauges, submit coalescing counters and `AwaitPending` counters.
 
 ## ▶️ Run
 
@@ -306,20 +313,32 @@ From `options_ledger/`:
 - `cargo test` — 41 library/unit tests plus the integration suites:
   - `pricer.rs`: IV round-trip and Greeks, a ledger `OptionState` margin quote from the pricer
     checkpoint (`IM`/`MM` parity, stale checkpoint blocks new shorts), chain sorting/pagination,
-    surfaces and underlying source quorum/move guards.
+    surfaces, the HTTP source quorum/outlier/staleness path, NATS mark publication, and checkpoint
+    retry after a simulated ledger outage.
   - `options_e2e.rs`: single-voter collateral → intent → claim/lease → bind → fill → cancel →
     paged expiry settlement, the risk-close insurance/shortfall waterfall and decision replay,
     snapshot reopen, bootstrap idempotence, idle-dispatcher `AwaitPending` (no write), and
-    backup/restore state-digest parity.
-  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, and the
-    risk worker's stale-mark skip, bounded health sweep and one-shot forced close.
+    backup/restore state-digest parity; plus reduce-only side/flip/amend gates, nonzero maker/taker/
+    settlement fees with partial and multiple fills, risk-policy caps/open-interest/bridge gates,
+    and OTM and no-position expiry.
+  - `workers.rs`: expiry close-only → halt/cancel → settlement across a worker restart, the risk
+    worker's stale-mark skip, bounded health sweep and one-shot forced close, delisting, a
+    stale/failed source leaving the contract unsettled without inventing a price, and adoption of
+    another replica's settlement.
   - `options_pipeline.rs`: a real match engine, dispatcher and ingestor turn option intents into
-    positions, amend through the engine, release holds on cancel, and settle at expiry.
+    positions, amend through the engine, release holds on cancel, and settle at expiry; a
+    post-only engine rejection reaches `RejectOptionOrder` and releases its hold, a superseded
+    amend is idempotent after a fill, and an expired ingestor cursor moves the target close-only.
   - `options_ha.rs`: three-voter leader kill and one-to-three voter growth with the leader-aware
-    client, replicated claims and `SubmitBatch`.
+    client, replicated claims and `SubmitBatch`, a real pending-outbox claim after failover, a
+    late learner installing the purged-log snapshot, quorum-loss fail-closed writes, and an
+    isolated leader's uncommitted tail reverting when it rejoins.
   - `options_bridge.rs`: deposit/withdraw exactly-once, crash recovery after each spot leg,
     reconciliation and the under-backed risk gate.
+  - `status.rs`: `/health`, `/ready`, `/metrics`, the read-only `/console/` pages and the real-binary
+    SIGTERM drain.
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets -- -D warnings`
 
-`options-ledger --status-addr` and the real binary SIGTERM path are covered by `tests/status.rs`.
+`options-ledger --status-addr`, the console pages and the real binary SIGTERM path are covered by
+`tests/status.rs`.

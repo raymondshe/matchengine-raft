@@ -1,7 +1,8 @@
 # Options engine grouping — supervisor mode vs. multi-book
 
-**Status:** design decision, 2026-12-09. This note records the engine-placement debate for the
-options product. The matching engine itself is unchanged: one single-symbol engine process and one
+**Status:** design decision, 2026-12-09; S1/S2 and the risk/expiry worker supervisors are
+implemented and live, 2026-12-10. This note records the engine-placement debate for the options
+product. The matching engine itself is unchanged: one single-symbol engine process and one
 Raft group per contract. The question is how those processes are packed and managed.
 
 ## 1. Problem
@@ -23,8 +24,8 @@ The requirements are:
 
 | Shape | Pods for 20 contracts | Pods for 100 | Pods for 400 | Engine change | Add/remove cost |
 |---|---:|---:|---:|---|---|
-| **Dedicated** (current reference) | 60 (3 per contract) | 300 | 1,200 | none | new 3-pod Raft group per contract |
-| **Supervisor packing** (recommended now) | **3** (1 shard) | **15** (5 shards) | **60** (20 shards) | none | one child process per pod; no pod restart |
+| **Dedicated** (compatibility) | 60 (3 per contract) | 300 | 1,200 | none | new 3-pod Raft group per contract |
+| **Supervisor packing** (current reference) | **3** (1 shard) | **15** (5 shards) | **60** (20 shards) | none | one child process per pod; no pod restart |
 | **Multi-book group** (deferred) | **3** | **3** | **3** | multi-book state machine, reads/events/tap | add/remove a book |
 
 Assumptions: 3 voters per group/shard, one contract = one child process per pod. The table uses
@@ -80,7 +81,7 @@ spec:
     mode: supervisor          # dedicated | supervisor
     shard: me-qqq-options
     voters: 3                 # 3 lab / 4 production
-    maxContractsPerPod: 20    # current cap
+    maxContractsPerPod: 20    # production cap; lab full-chain 100 (validator ceiling 128)
     image: matchengine-raft:k8s-nats-arm64-v12
     release: { wireVersion: 7, snapshotVersion: 11 }
     placement: per_underlying # per_underlying | expiry_bucket
@@ -149,15 +150,15 @@ process and one Raft group per contract, not one pod set.
   family gateway can reduce connection count later without changing the ledger contract.
 - **Dynamic target catalog:** a `LiveContract` billboard (or the options ledger contract list)
   hot-adds the target/member set so a new strike does not restart the BFF, dispatcher or ingestor.
-- **Workers:** the current per-contract expiry/risk workers can be consolidated to one expiry
-  worker per expiry and one risk worker per underlying later; that is independent of engine
-  placement.
+- **Workers:** `options-risk` and `options-expiry` run under one `options-worker-supervisor` per
+  component per cell (one child per contract; 82 children each in the live QQQ chain), so the
+  chain uses two worker pods instead of 164. Per-contract Deployments remain the compatibility
+  fallback; that is independent of engine placement.
 
-Today the options preflight (`render.rs`) requires `class: dedicated`,
-`shard_deployments(shard).len() == 1` and builds a `<shard>-leader` address. S1/S2 add a supervisor
-branch that accepts `class: packed`/`packing.mode: supervisor`, uses the shard headless Service
-plus the contract's child port and resolves the per-contract member set; the dedicated branch stays
-unchanged.
+The options preflight (`render.rs`) accepts both `class: dedicated` and
+`class: packed`/`packing.mode: supervisor`. The supervisor branch uses the shard headless Service
+plus the contract's child port and resolves the per-contract member set; the dedicated branch keeps
+the `<shard>-leader` address and is unchanged.
 
 ### 3.5 Failure and upgrade
 
@@ -181,9 +182,9 @@ unchanged.
   costs tens of shards.
 - Per-contract footprint can be reduced with smaller `--max-events`, snapshots, WAL segments and
   connection limits. The supervisor currently passes one global `--max-events`/quota to every
-  child; S1 should allow optional per-process `maxEvents`/`maxInflightWrites`/snapshot settings in
-  `processes.json` for small option books. Measure before raising the 20-process cap; do not assume
-  50 or 100 is safe.
+  child; optional per-process `maxEvents`/`maxInflightWrites`/snapshot settings in `processes.json`
+  remain an open tuning follow-up for small option books. Measure before raising the 20-process
+  cap; do not assume 50 or 100 is safe.
 - Split a large chain by expiry window or strike bucket. A hot contract or expiry can be moved to a
   dedicated shard without changing the ledger or terminal.
 

@@ -1,9 +1,10 @@
 # ⚡ match_engine
 
-**Shared foundation for the [Perpetual](../README.md#perpetual-service) and
-[Spot](../README.md#spot-service) services.** The engine is the Raft-replicated, deterministic
-matching core all three services run: it owns the replicated order book, WAL/snapshots, gRPC Raft
-transport, event log and market-data feed. It is deliberately balance-agnostic: the
+**Shared foundation for the [Spot](../README.md#spot-service),
+[Perpetual](../README.md#perpetual-service) and
+[Options](../README.md#options-service) services.** The engine is the Raft-replicated,
+deterministic matching core all three services run: it owns the replicated order book,
+WAL/snapshots, gRPC Raft transport, event log and market-data feed. It is deliberately balance-agnostic: the
 [spot ledger](../ledger/README.md) and [perp ledger](../perp_ledger/README.md) own balances, holds or
 margin, and settlement.
 
@@ -11,12 +12,13 @@ margin, and settlement.
 |---|---|
 | ♾️ **Perpetual** | Executes perp limit/market/reduce-only orders; fills feed the perp ingestor and the position/margin core |
 | 💱 **Spot** | Executes spot orders; fills feed the spot ingestor and hold/fee settlement |
+| 📈 **Options** | Runs one contract per engine process/Raft group; fills feed the options ingestor and position/margin core |
 
 See the [root README](../README.md) for the multi-service overview, demos, Kubernetes control plane,
 security boundary and benchmark headline table.
 
-**Options V1 is implemented.** It keeps one unchanged single-symbol engine process/Raft group per
-contract, managed by a contract-family supervisor. The live QQQ chain uses the existing
+**Options V1 is implemented.** Each contract keeps one unchanged single-symbol engine
+process/Raft group, managed by a contract-family supervisor. The live QQQ chain uses the existing
 **supervisor mode** to pack 82 contracts into one **3-pod family shard** (one engine process per
 contract per pod; each contract group has one voter per pod), so the engine itself needs no option
 fields or multi-book state; dedicated shards remain for hot/single contracts. A multi-book engine
@@ -76,7 +78,7 @@ The runbook covers manual startup, membership changes, failure drills and recove
 ([`docs/RUNBOOK.md`](../docs/RUNBOOK.md)). The OrbStack Linux lab is documented in
 [`docs/ORBSTACK_LAB.md`](../docs/ORBSTACK_LAB.md). For a complete laptop exchange (spot + perp,
 BFF, market data, terminal and simulators), start with
-[the bare-metal demo](../docs/RUNBOOK.md#spot-and-perpetual-simulators).
+[the bare-metal demo](../docs/RUNBOOK.md#spot-perpetual-and-options-simulators).
 
 ## ⚙️ Engine configuration
 
