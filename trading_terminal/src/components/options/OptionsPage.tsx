@@ -272,6 +272,14 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     urlContract.current = null;
     const row = fromUrl ?? nearestRow(chain.rows, activeExpiry, underlyingPriceNum);
     if (!row) return;
+    if (fromUrl) {
+      // A deep link names the contract the user came to see. Deep-ITM strikes
+      // sit outside the default ±N ATM window, so widen this one view instead
+      // of landing on a "hidden by the current filters" banner.
+      setWindowSize(0);
+      setMinStrike("");
+      setMaxStrike("");
+    }
     if (fromUrl && activeExpiry !== "all" && row.expiryTs !== activeExpiry) {
       setExpiry(row.expiryTs);
     }
