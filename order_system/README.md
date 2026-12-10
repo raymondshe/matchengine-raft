@@ -17,6 +17,8 @@ The demo has two pieces:
   as `min_applied_index`, so a follower read waits for the write or the client falls back to the
   leader. Ledger reads use `LedgerReadMode::PreferFollower` and the client's `seq` watermark, so
   balances and intents can be served by a voter without going through the leader on every poll.
+  The desk keeps one shared full-book snapshot per target (1 s TTL, coalesced across callers) and
+  filters it by `owner_id` locally, so adding clients does not multiply engine order-book reads.
   Freeze/settlement and linear-perpetual margin estimates live in
   `order_system/src/freeze.rs`.
 - a dependency-free HTML/CSS/JavaScript UI (`order_system/web/`) that reuses the engine
@@ -35,9 +37,11 @@ sequence→cell router are landed. Perp amend is ledger-only: the BFF returns a 
 ingestor confirms the replicated `Amended` event. Conditional TP/SL orders are accepted by the perp
 ledger (`PlacePerpConditional`/`CancelPerpConditional`) and triggered by the #46c mark worker.
 `perp-bridge` moves collateral between the spot escrow and the perp account with crash-safe
-idempotent legs and a `bridge_not_backed` risk gate. The demo desk now has a **Collateral wallet**
-panel backed by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfers` and
-`GET /demo/api/perp/positions`, so a user can deposit, trade and withdraw from the browser.
+idempotent legs and a `bridge_not_backed` risk gate. The demo desk now has a **Wallet** page backed
+by `POST /demo/api/wallet/transfer`, `GET /demo/api/wallet/transfers` and
+`GET /demo/api/perp/positions`, covering spot, perpetual and options accounts so a user can
+deposit, trade and withdraw from the browser. See `trading_terminal/` for the UI; the page polls
+only the spot pairs plus the selected perp/options accounts instead of all 82 option contracts.
 `GET /demo/api/state` now carries the same positions, conditionals and transfers from one cached
 per-user `GetUserState` read; the dedicated endpoints remain API-compatible. The
 full V1 stack is [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
@@ -376,11 +380,23 @@ Native reads and mutations:
 | `GET /options/v1/account`, `/positions`, `/margin`, `/margin/quote`, `/settlement` | Ledger reads and the exact stress-margin quote. |
 | `POST /options/v1/orders/cancel-all` | Cancel every open order for a user. |
 
-`POST /demo/api/wallet/transfer` also accepts an options target: it writes `BeginBridgeTransfer`
-with a deterministic per-user/client transfer id and returns the durable `202` record; the
-standalone `options-bridge` worker performs the spot → escrow → options legs (or the reverse for a
-withdrawal). The terminal's add-margin panel and the options Transactions tab use this path; the
-read is the `transfers` list in `GET /options/v1/state`.
+`GET /options/v1/state` filters the ledger-wide position list to the target's contract, so a
+terminal that polls one state per contract target sees each position once. Transfers remain
+ledger-wide and are deduplicated by transfer id in the UI.
+
+`POST /demo/api/wallet/transfer` is the unified wallet path. A ticket can carry `target` +
+`direction` (legacy spot↔perp / spot↔options) or explicit `from`/`to` accounts (`spot`, `perp`,
+`options`). It writes `BeginBridgeTransfer` with a deterministic per-user/client transfer id and
+returns the durable `202` record(s); the standalone `perp-bridge`/`options-bridge` workers perform
+the spot escrow legs. A perp↔options ticket is two idempotent legs through spot: the BFF waits
+(bounded) for the source leg to reach `complete`, then creates the destination leg. When the two
+derivative ledgers settle different quote assets the route is rejected with
+`transfer_asset_mismatch`; a transfer cannot change assets, so use spot or convert first. The
+terminal Wallet page shows spot, perpetual and options accounts, a from/to transfer form and one
+merged history (`GET /demo/api/wallet/transfers` returns both ledgers); `/demo/api/assets` now
+returns the options ledger's collateral for an options target. The options add-margin panel and
+Transactions tab continue to use the same transfer record; the read is the `transfers` list in
+`GET /options/v1/state`.
 
 The Binance-compatible `/eapi/v1` surface is implemented for the common options client:
 

@@ -28,7 +28,6 @@ interface Props {
   targets: DeskTarget[];
   ready: boolean;
   userId: number;
-  onUserId: (id: number) => void;
 }
 
 type Workspace = "chain" | "chart";
@@ -118,7 +117,7 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
   return String(ivs.reduce((sum, value) => sum + value, 0) / ivs.length);
 }
 
-export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
+export function OptionsPage({ targets, ready, userId }: Props) {
   const optionsTargets = useMemo(() => optionsOf(targets), [targets]);
   const underlyings = useMemo(
     () => [...new Set(optionsTargets.map(underlyingOf))].sort(),
@@ -210,13 +209,16 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
       ? null
       : chain.rows.find((row) => row.contract === selection.contract) ?? null;
   const selectedTarget = useMemo(() => {
-    if (!selectedRow) return source;
+    // Resolve by contract id, not by the visible chain row: a deep strike can
+    // be absent from the pricer chain while the user still holds a position.
+    const contract = selection?.contract;
+    if (contract === undefined) return source;
     return (
       targetsForUnderlying.find(
-        (target) => target.options_contract === selectedRow.contract,
+        (target) => target.options_contract === contract,
       ) ?? source
     );
-  }, [selectedRow, targetsForUnderlying, source]);
+  }, [selection?.contract, targetsForUnderlying, source]);
 
   const account = useOptionsAccount(selectedTarget, userId);
   const orders = useOptionsOrders(source, userId);
@@ -320,16 +322,19 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
   const openMargin = useCallback(
     (row?: OptionsPositionRow) => {
       if (row) {
+        const contract = row.view.position.contract;
         const chainRow = chain.rows.find(
-          (entry) => entry.contract === row.view.position.contract,
+          (entry) => entry.contract === contract,
         );
-        if (chainRow) {
-          setSelection({
-            contract: chainRow.contract,
-            side: selection?.side ?? "Buy",
-            price: chainRow.mark,
-          });
-        }
+        setSelection({
+          contract,
+          side: selection?.side ?? "Buy",
+          price:
+            chainRow?.mark ??
+            row.mark ??
+            row.view.mark?.mark ??
+            "",
+        });
       }
       marginCounter.current += 1;
       setMarginSeed({ nonce: marginCounter.current });
@@ -358,19 +363,46 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
     portfolio.refresh();
   }, [chain.refresh, account.refresh, orders.refresh, portfolio.refresh]);
 
+  // The visible chain can omit deep strikes with no live quote, but order and
+  // position history still carries the numeric ledger contract. Resolve the
+  // label from the target catalog before falling back to "contract N".
+  const contractLabel = useCallback(
+    (contract: number) => {
+      const chainRow = chain.rows.find((row) => row.contract === contract);
+      if (chainRow) return chainRow.symbol;
+      const target = targetsForUnderlying.find(
+        (entry) => entry.options_contract === contract,
+      );
+      return target?.label ?? target?.id ?? `contract ${contract}`;
+    },
+    [chain.rows, targetsForUnderlying],
+  );
+
   const positions = useMemo<OptionsPositionRow[]>(() => {
-    return portfolio.entries.flatMap((entry) =>
-      entry.state.state.positions.map((view) => {
-        const chainRow = chain.rows.find((row) => row.contract === view.position.contract);
-        return {
-          target: entry.target,
+    // One row per contract. The ledger user-state read is account-wide, so a
+    // per-target merge can see the same position from several targets; dedupe
+    // here as a safety net during rolling upgrades.
+    const seen = new Set<number>();
+    const rows: OptionsPositionRow[] = [];
+    for (const entry of portfolio.entries) {
+      for (const view of entry.state?.state?.positions ?? []) {
+        const contract = view.position.contract;
+        if (seen.has(contract)) continue;
+        seen.add(contract);
+        const chainRow = chain.rows.find((row) => row.contract === contract);
+        rows.push({
+          target:
+            targetsForUnderlying.find(
+              (target) => target.options_contract === contract,
+            ) ?? entry.target,
           view,
-          symbol: chainRow?.symbol ?? `contract ${view.position.contract}`,
+          symbol: contractLabel(contract),
           mark: chainRow?.mark ?? view.mark?.mark ?? null,
-        };
-      }),
-    );
-  }, [portfolio.entries, chain.rows]);
+        });
+      }
+    }
+    return rows;
+  }, [portfolio.entries, chain.rows, contractLabel, targetsForUnderlying]);
 
   const positionByContract = useMemo(() => {
     const map = new Map<number, string>();
@@ -383,16 +415,15 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
   const settlements = useMemo(
     () =>
       portfolio.entries.flatMap((entry) => {
-        const record = entry.state.state.settlement;
+        const record = entry.state?.state?.settlement;
         if (!record) return [];
-        const chainRow = chain.rows.find((row) => row.contract === record.contract);
         return [{
           target: entry.target,
           record,
-          symbol: chainRow?.symbol ?? `contract ${record.contract}`,
+          symbol: contractLabel(record.contract),
         }];
       }),
-    [portfolio.entries, chain.rows],
+    [portfolio.entries, contractLabel],
   );
 
   const transfers = useMemo(() => {
@@ -401,7 +432,7 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
     const seen = new Set<string>();
     const rows = [];
     for (const entry of portfolio.entries) {
-      for (const transfer of entry.state.state.transfers) {
+      for (const transfer of entry.state?.state?.transfers ?? []) {
         if (seen.has(transfer.transfer_id)) continue;
         seen.add(transfer.transfer_id);
         rows.push({ target: entry.target, transfer });
@@ -455,21 +486,23 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
 
   const closePosition = useCallback(
     (row: OptionsPositionRow) => {
+      const contract = row.view.position.contract;
       const chainRow = chain.rows.find(
-        (entry) => entry.contract === row.view.position.contract,
+        (entry) => entry.contract === contract,
       );
-      if (!chainRow) return;
       const size = Math.abs(Number(row.view.position.size));
       const side: OptionSide = Number(row.view.position.size) >= 0 ? "Sell" : "Buy";
-      const price =
-        side === "Sell"
+      const fallback = row.mark ?? row.view.mark?.mark ?? "";
+      const price = chainRow
+        ? side === "Sell"
           ? Number(chainRow.bid) > 0
             ? chainRow.bid
             : chainRow.mark
           : Number(chainRow.ask) > 0
             ? chainRow.ask
-            : chainRow.mark;
-      setSelection({ contract: chainRow.contract, side, price });
+            : chainRow.mark
+        : fallback;
+      setSelection({ contract, side, price });
       seedCounter.current += 1;
       setSeed({
         side,
@@ -622,7 +655,6 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
           state={account.state}
           mark={account.mark}
           userId={userId}
-          onUserId={onUserId}
           seed={seed}
           marginSeed={marginSeed}
           sheetOpen={sheetOpen}
@@ -644,6 +676,7 @@ export function OptionsPage({ targets, ready, userId, onUserId }: Props) {
         positions={positions}
         orders={relevantOrders}
         chain={chain.rows}
+        symbolFor={contractLabel}
         settlements={settlements}
         transfers={transfers}
         onSelectPosition={selectPosition}

@@ -43,7 +43,7 @@ trade panel.
 
 ```text
 Terminal header
-  brand · Spot | Perpetual | Options · user/wallet · connection
+  brand · Spots | Perpetuals | Options | Wallet · user · connection
 Options header
   underlying strip (QQQ/USD 500.00 · ATM IV 25%) · expiry tabs · time to expiry
   filter row (Around ATM · Strike Range · Distance · Expected Range · settings)
@@ -76,7 +76,7 @@ preferences are persisted in `localStorage`.
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ Header: brand · Spot / Perpetual / Options · wallet · user · feed status     │
+│ Header: brand · Spots / Perpetuals / Options / Wallet · user · feed status  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ QQQ/USD 500.00  ATM IV 25.0%   │ All  12-11  12-18  12-25  01-29           │
 │ Time to expiry 16d 03:12:44    │ Around ATM  Strike Range  Distance  ⚙     │
@@ -105,8 +105,8 @@ preferences are persisted in `localStorage`.
 
 ### 3.1 Header and underlying strip
 
-- Reuse the existing terminal header and add **Options** to the product switch (Spot / Perpetual /
-  Options).
+- Reuse the existing terminal header and keep the **Spots / Perpetuals / Options / Wallet** page
+  tabs; the user id is selected once in the header.
 - Underlying tabs: `QQQ/USD 500.00`, optionally `SPY/USD`, `IWM/USD`; each shows the index price
   and **ATM IV** (a VQQQ-style index can replace ATM IV later).
 - Show the quote asset, 24 h change and feed freshness as a tooltip.
@@ -162,7 +162,10 @@ The right panel is 320–360 px on desktop and contains:
 3. **Buy/Sell segmented control** (green/red), default side from the clicked cell.
 4. **Order type:** Limit / Market (extension); limit price in USD per share; contracts; TIF
    (`GTC`, `IOC`, `FOK`, `GTX`); reduce-only toggle.
-5. **Account strip:** available USD, free margin, IM/MM, health; "Add margin" link to the wallet.
+5. **Account strip:** available USD, free margin, IM/MM, health; "Add margin" shortcut. The
+   terminal **Wallet** page now lists spot, perpetual and options accounts together, with a
+   from/to transfer form and one merged transfer history; options collateral is read from the
+   options ledger (`GET /demo/api/assets` on an options target).
 6. **Sell-only margin block:** margin mode (`Cash-secured` / `Margin`), leverage slider 1–8,
    IM, MM, effective leverage, max contracts, post-trade health, indicative liquidation price.
 7. **Preview:** premium received/paid, fee, payoff at expiry, breakeven, max profit/loss (short call

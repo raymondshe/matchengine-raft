@@ -65,7 +65,8 @@ k8s_control_plane/
 StatefulSet with per-voter PVCs, API/Raft/status Services, PDB, anti-affinity and NetworkPolicy,
 plus optional ingestor/dispatcher Deployments and a per-target ingestor Lease/HPA. The manager
 exposes `GET/POST /api/v1/ledger-services`, detail/manifests/scale/upgrade endpoints and
-`GET /api/v1/images?ledgerService={name}`, with a **ledger** GUI view. `spec.consoleHost` adds an
+`GET /api/v1/images?ledgerService={name}`, with a **spots** GUI view (`#ledger` remains the stable
+link). `spec.consoleHost` adds an
 Ingress to the embedded ledger console; the operator rolls stale voters followers-first and waits for
 each replacement to become Ready. See [`ledger/README.md`](../ledger/README.md) and
 [`docs/spot/LEDGER_RAFT_IMPLEMENTATION.md`](../docs/spot/LEDGER_RAFT_IMPLEMENTATION.md).
@@ -176,7 +177,11 @@ delete/scale/upgrade/rollback/manifests endpoints and
 `GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
 contracts, workers and phases. [`deploy/options-qqq.yaml`](./deploy/options-qqq.yaml)
 is the QQQ/USD reference cell (82-contract packed `me-qqq-options` supervisor
-shard, QQQ reference data, risk policy and options ledger). `backup --kind option-ledger` selects
+shard, QQQ reference data, risk policy and options ledger).
+[`deploy/options-qqq-pricer.yaml`](./deploy/options-qqq-pricer.yaml) is the
+lab's real-data QQQ feed and pricer (it publishes the replicated risk policy and
+checkpoint); wire it into the order BFF with `optionsPricerAddr` on each options
+target. `backup --kind option-ledger` selects
 the cell's PVCs and catalog objects. The shared order BFF carries the options
 target (the `order_system/README.md` shape); the terminal's **Options** page
 renders the windowed chain, contract/underlying chart, WebSocket book/tape,

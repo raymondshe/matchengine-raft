@@ -356,8 +356,28 @@ impl OptionsEnforcement {
 
     pub async fn user_state(&self, user: u64) -> Result<UserStateView, ApiError> {
         let spec = self.contract().await?;
-        self.client
+        let mut view = self
+            .client
             .user_state(user, spec.settlement_asset, self.contract_id, 128)
+            .await
+            .map_err(ledger_error)?;
+        // The ledger read is account-wide. The BFF state endpoint is addressed
+        // by one contract target, so return only that contract's position;
+        // otherwise every target in a family returns the same position list
+        // and the terminal's per-target merge shows N duplicates.
+        view.positions
+            .retain(|row| row.position.contract == self.contract_id);
+        Ok(view)
+    }
+
+    /// One collateral bridge transfer by id, used by the unified wallet to
+    /// wait for the source -> spot leg before creating the destination leg.
+    pub async fn transfer(
+        &self,
+        transfer_id: u128,
+    ) -> Result<Option<matchengine_options_ledger::types::BridgeTransfer>, ApiError> {
+        self.client
+            .bridge_transfer(transfer_id)
             .await
             .map_err(ledger_error)
     }
@@ -431,7 +451,7 @@ impl OptionsEnforcement {
             .await
             .map_err(ledger_error)?;
         if let Some(code) = value.get("error").and_then(|value| value.as_str())
-            && let Ok(code) = code.parse::<OptionErrorCode>()
+            && let Some(code) = parse_option_error_code(code)
         {
             return Err(option_error(code));
         }
@@ -600,10 +620,10 @@ impl PricerClient {
             ));
         }
         let page = response
-            .json::<ChainPage>()
+            .json::<PricerChainPage>()
             .await
             .map_err(|error| ApiError::decode(format!("decode pricer chain: {error}")))?;
-        Ok(page)
+        Ok(page.chain)
     }
 
     pub async fn mark(&self, underlying: u32) -> Result<PricerMark, ApiError> {
@@ -631,6 +651,11 @@ impl PricerClient {
             .await
             .map_err(|error| ApiError::decode(format!("decode pricer mark: {error}")))
     }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct PricerChainPage {
+    chain: ChainPage,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -676,6 +701,15 @@ pub fn ledger_error(error: matchengine_options_ledger::client::ClientError) -> A
         }
         other => ApiError::decode(format!("options ledger: {other}")),
     }
+}
+
+/// Parse a ledger option error code. Older ledger images serialize the enum
+/// variant name (`StaleRisk`); newer/read-path clients use snake_case
+/// (`stale_risk`). Accept both while the ledger train rolls forward.
+fn parse_option_error_code(value: &str) -> Option<OptionErrorCode> {
+    value.parse().ok().or_else(|| {
+        serde_json::from_value::<OptionErrorCode>(serde_json::Value::String(value.to_string())).ok()
+    })
 }
 
 pub fn option_error(code: OptionErrorCode) -> ApiError {
@@ -1029,5 +1063,41 @@ mod tests {
         assert_eq!("options_unknown_order", unknown.kind);
         let margin = option_error(OptionErrorCode::InsufficientCollateral);
         assert_eq!("options_insufficient_collateral", margin.kind);
+    }
+
+    #[test]
+    fn option_error_codes_accept_variant_and_snake_case() {
+        assert_eq!(
+            Some(OptionErrorCode::StaleRisk),
+            parse_option_error_code("stale_risk")
+        );
+        assert_eq!(
+            Some(OptionErrorCode::StaleRisk),
+            parse_option_error_code("StaleRisk")
+        );
+        assert_eq!(
+            Some(OptionErrorCode::InsufficientCollateral),
+            parse_option_error_code("InsufficientCollateral")
+        );
+        assert_eq!(None, parse_option_error_code("not_an_error"));
+    }
+
+    #[test]
+    fn pricer_wire_shapes_decode() {
+        let chain: PricerChainPage = serde_json::from_value(serde_json::json!({
+            "chain": {"total": 1, "offset": 0, "limit": 1, "contracts": []}
+        }))
+        .unwrap();
+        assert_eq!(1, chain.chain.total);
+        assert_eq!(0, chain.chain.offset);
+        let mark: PricerMark = serde_json::from_value(serde_json::json!({
+            "underlyingPrice": "100",
+            "tsMs": 7,
+            "healthy": true,
+            "marks": []
+        }))
+        .unwrap();
+        assert_eq!(100.0, mark.underlying_price.to_f64());
+        assert_eq!(7, mark.ts_ms);
     }
 }

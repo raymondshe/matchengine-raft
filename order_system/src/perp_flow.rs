@@ -592,6 +592,18 @@ impl PerpEnforcement {
         }
     }
 
+    /// One bridge transfer by id, used by the unified wallet to wait for the
+    /// source -> spot leg before creating the destination leg.
+    pub async fn transfer(
+        &self,
+        transfer_id: u128,
+    ) -> Result<Option<matchengine_perp_ledger::types::BridgeTransfer>, ApiError> {
+        self.client
+            .bridge_transfer(transfer_id)
+            .await
+            .map_err(perp_client_error)
+    }
+
     /// Recent transfers for one user, newest first.
     pub async fn transfers(
         &self,

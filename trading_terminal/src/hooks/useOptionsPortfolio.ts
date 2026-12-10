@@ -49,7 +49,8 @@ export function useOptionsPortfolio(
       );
       if (cancelled) return;
       const next = results.filter(
-        (entry): entry is OptionsPortfolioEntry => entry !== null,
+        (entry): entry is OptionsPortfolioEntry =>
+          entry !== null && Boolean(entry.state?.state),
       );
       setEntries(next);
       setWarning(next.length === 0 ? "no options account state available" : null);

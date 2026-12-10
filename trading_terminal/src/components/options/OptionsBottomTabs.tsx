@@ -41,6 +41,8 @@ interface Props {
   positions: OptionsPositionRow[];
   orders: OptionOrderView[];
   chain: OptionChainRow[];
+  /** Resolve a ledger contract id when the visible chain omits the strike. */
+  symbolFor?: (contract: number) => string;
   settlements: OptionsSettlementRow[];
   transfers: OptionsTransferRow[];
   onSelectPosition: (row: OptionsPositionRow) => void;
@@ -68,8 +70,16 @@ function isOpen(order: OptionOrderView): boolean {
   return !TERMINAL_STATES.has(order.order.state);
 }
 
-function contractSymbol(chain: OptionChainRow[], contract: number): string {
-  return chain.find((row) => row.contract === contract)?.symbol ?? `contract ${contract}`;
+function contractSymbol(
+  chain: OptionChainRow[],
+  contract: number,
+  symbolFor?: (contract: number) => string,
+): string {
+  return (
+    chain.find((row) => row.contract === contract)?.symbol ??
+    symbolFor?.(contract) ??
+    `contract ${contract}`
+  );
 }
 
 function positionPnl(row: OptionsPositionRow): number | null {
@@ -87,6 +97,7 @@ export function OptionsBottomTabs({
   positions,
   orders,
   chain,
+  symbolFor,
   settlements,
   transfers,
   onSelectPosition,
@@ -152,13 +163,19 @@ export function OptionsBottomTabs({
           <OrdersTable
             orders={openOrders}
             chain={chain}
+            symbolFor={symbolFor}
             cancel={cancel}
             cancelling={cancelling}
             empty="No working option orders"
           />
         ) : null}
         {tab === "history" ? (
-          <OrdersTable orders={orders} chain={chain} empty="No option orders yet" />
+          <OrdersTable
+            orders={orders}
+            chain={chain}
+            symbolFor={symbolFor}
+            empty="No option orders yet"
+          />
         ) : null}
         {tab === "exercise" ? <SettlementsTable rows={settlements} /> : null}
         {tab === "transactions" ? <TransfersTable rows={transfers} /> : null}
@@ -261,7 +278,7 @@ function PositionsTable({
                   {onAddMargin ? (
                     <button
                       type="button"
-                      className="ghost"
+                      className="ghost options-row-action options-row-add"
                       onClick={(event) => {
                         event.stopPropagation();
                         onAddMargin(row);
@@ -272,7 +289,7 @@ function PositionsTable({
                   ) : null}
                   <button
                     type="button"
-                    className="ghost"
+                    className="ghost options-row-action options-row-close"
                     onClick={(event) => {
                       event.stopPropagation();
                       onClose(row);
@@ -293,12 +310,14 @@ function PositionsTable({
 function OrdersTable({
   orders,
   chain,
+  symbolFor,
   cancel,
   cancelling,
   empty,
 }: {
   orders: OptionOrderView[];
   chain: OptionChainRow[];
+  symbolFor?: (contract: number) => string;
   cancel?: (order: OptionOrderView) => Promise<void>;
   cancelling?: string | null;
   empty: string;
@@ -327,7 +346,12 @@ function OrdersTable({
             const order = entry.order;
             return (
               <tr key={order.id}>
-                <td className="mono">{contractSymbol(chain, order.contract)}</td>
+                <td
+                  className="mono"
+                  title={`ledger contract ${order.contract}`}
+                >
+                  {contractSymbol(chain, order.contract, symbolFor)}
+                </td>
                 <td className={order.side === "Buy" ? "buy" : "sell"}>{order.side}</td>
                 <td className="num mono">{fixed(order.price, 4)}</td>
                 <td className="num mono">{fixedExact(order.volume)}</td>

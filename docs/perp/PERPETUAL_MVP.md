@@ -139,8 +139,9 @@ The namespace-scoped lab endpoints are:
 | Perp ledger API (in-cluster) | `perp-btcusdt.match-eu-1.svc.cluster.local:7200` |
 | Index/mark API (in-cluster) | `perp-btcusdt-mark.match-eu-1.svc.cluster.local:7300` |
 
-The shared terminal serves both products: use the **Spot / Perpetual**
-switch or the grouped market menu to move between the spot and perp books.
+The shared terminal serves both products: use the **Spots** and **Perpetuals**
+tabs to move between the spot and perp books; the market menu is filtered to
+the active product.
 The dedicated perp-only BFF/terminal are no longer part of this path; the same
 `orders` BFF carries the perp target.
 

@@ -45,7 +45,6 @@ interface Props {
   state: OptionStateView | null;
   mark: OptionMark | null;
   userId: number;
-  onUserId: (id: number) => void;
   seed: TicketSeed | null;
   marginSeed?: { nonce: number } | null;
   sheetOpen?: boolean;
@@ -68,7 +67,6 @@ export function OptionTicket({
   state,
   mark,
   userId,
-  onUserId,
   seed,
   marginSeed,
   sheetOpen,
@@ -91,6 +89,7 @@ export function OptionTicket({
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; title: string; text: string } | null>(null);
   const [showMargin, setShowMargin] = useState(false);
+  const [seedNote, setSeedNote] = useState<string | null>(null);
   const lastContract = useRef<number | null>(null);
   const lastSeed = useRef<number | null>(null);
   const quoteGeneration = useRef(0);
@@ -120,6 +119,7 @@ export function OptionTicket({
       setLeverage(Math.min(5, maxLeverage));
       setReduceOnly(false);
       setResult(null);
+      setSeedNote(null);
     }
   }, [contract, seed, row, minOrder, maxLeverage]);
 
@@ -131,6 +131,11 @@ export function OptionTicket({
     setPrice(seed.price || row?.mark || "");
     if (seed.volume) setVolume(seed.volume);
     if (seed.reduceOnly !== undefined) setReduceOnly(seed.reduceOnly);
+    setSeedNote(
+      seed.reduceOnly
+        ? `Close pre-filled: ${seed.side} ${seed.volume ?? volume} reduce-only. Review and submit below.`
+        : null,
+    );
   }, [seed, contract, row]);
 
   useEffect(() => {
@@ -142,6 +147,44 @@ export function OptionTicket({
     setShowMargin(true);
     setResult(null);
   }, [marginSeed?.nonce]);
+
+  // The ticket sits in a scrollable right column; bring the margin panel into
+  // view after it renders instead of leaving it below the fold.
+  useEffect(() => {
+    if (!showMargin) return;
+    const frame = requestAnimationFrame(() => {
+      const panel = document.querySelector<HTMLElement>(".option-margin-panel");
+      if (!panel) return;
+      // Scroll the actual scroll container. The page column scrolls at
+      // <=1200px; the ticket itself scrolls on wider layouts.
+      let parent = panel.parentElement;
+      let scroller: HTMLElement | null = null;
+      while (parent) {
+        const style = getComputedStyle(parent);
+        if (
+          /(auto|scroll)/.test(style.overflowY) &&
+          parent.scrollHeight > parent.clientHeight
+        ) {
+          scroller = parent;
+          break;
+        }
+        parent = parent.parentElement;
+      }
+      if (scroller) {
+        const top =
+          scroller.scrollTop +
+          panel.getBoundingClientRect().top -
+          scroller.getBoundingClientRect().top -
+          8;
+        scroller.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+      } else {
+        panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      const input = panel.querySelector("input");
+      if (input instanceof HTMLInputElement) input.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [showMargin, marginSeed?.nonce]);
 
   const priceValue = Number(price);
   const volumeValue = Number(volume);
@@ -259,7 +302,9 @@ export function OptionTicket({
         reduce_only: reduceOnly,
         margin_mode: marginMode,
         leverage,
-        expected_risk_epoch: quote?.risk_epoch,
+        // A reduce-only order cannot add risk, so it must not fail just
+        // because the pricer epoch advanced while the ticket was reviewed.
+        expected_risk_epoch: reduceOnly ? 0 : quote?.risk_epoch,
         // The ledger caps only the opening short's initial margin; a buy's
         // initial_margin field is the full notional while required_hold is
         // just premium + fee. Sending required_hold for a buy rejects it as
@@ -295,6 +340,7 @@ export function OptionTicket({
             ? `engine sequence ${engineSequence}`
             : response.message,
       });
+      setSeedNote(null);
       onPlaced();
     } catch (error) {
       setResult({
@@ -384,15 +430,7 @@ export function OptionTicket({
       {stale ? <div className="option-stale">Mark is stale; new risk is disabled until a fresh checkpoint.</div> : null}
 
       <div className="ticket-account">
-        <label>
-          user
-          <input
-            type="number"
-            min={0}
-            value={Number.isNaN(userId) ? 0 : userId}
-            onChange={(event) => onUserId(Math.max(0, Math.floor(Number(event.target.value) || 0)))}
-          />
-        </label>
+        <span className="muted small">user {userId}</span>
         <span className="muted small">Options · USD collateral</span>
       </div>
 
@@ -476,6 +514,8 @@ export function OptionTicket({
             <span className="muted small">USD collateral</span>
           </div>
         </div>
+
+        {seedNote ? <div className="option-seed-note">{seedNote}</div> : null}
 
         {showMargin ? (
           <OptionMarginPanel

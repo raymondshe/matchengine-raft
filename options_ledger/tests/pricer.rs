@@ -105,7 +105,7 @@ fn pricer_checkpoint_matches_the_ledger_margin_quote() {
         time_years: PricingInput::time_years(NOW, spec.expiry_ts),
         right: PricingRight::Call,
     };
-    let premium = Fixed::from(model.price().unwrap().price * 100.0);
+    let premium = Fixed::from(model.price().unwrap().price);
     let quote = OptionQuote {
         contract: 1,
         bid: premium,
@@ -117,6 +117,13 @@ fn pricer_checkpoint_matches_the_ledger_margin_quote() {
     };
     let evaluated = evaluate_contract(&params, risk_contract(&spec), quote, underlying, NOW)
         .expect("evaluate contract");
+    // The quote and mark are per share; the ledger applies the multiplier to
+    // premium/notional and the stress fields are already per contract.
+    assert!(
+        (evaluated.mark.to_f64() - model.price().unwrap().price).abs() < 1e-6,
+        "mark must be per share: {}",
+        evaluated.mark
+    );
     let checkpoint = checkpoint(&params, 1, NOW, underlying, &[evaluated]).unwrap();
     assert!(matches!(
         state

@@ -20,10 +20,19 @@ import { useMarketFeed } from "./hooks/useMarketFeed";
 //   right column  buy/sell ticket
 function initialView(): TerminalView {
   const params = new URLSearchParams(window.location.search);
-  if (params.get("view") === "options" || window.location.pathname === "/options") {
+  const view = params.get("view");
+  if (view === "options" || window.location.pathname === "/options") {
     return "options";
   }
-  return params.get("view") === "wallet" ? "wallet" : "trade";
+  if (view === "wallet") return "wallet";
+  if (view === "perp" || view === "perpetuals") return "perp";
+  if (view === "spot" || view === "spots" || view === "trade") return "spot";
+  // Options deep links carry underlying/expiry/contract instead of `view`.
+  // Treat those as an options address so shared links open the chain.
+  if (params.has("underlying") || params.has("expiry") || params.has("contract")) {
+    return "options";
+  }
+  return "spot";
 }
 
 export function App() {
@@ -44,9 +53,29 @@ export function App() {
   useEffect(() => {
     const url = new URL(window.location.href);
     if (view === "options") url.searchParams.set("view", "options");
-    else url.searchParams.delete("view");
+    else if (view === "wallet") url.searchParams.set("view", "wallet");
+    else if (view === "perp") url.searchParams.set("view", "perp");
+    else url.searchParams.set("view", "spot");
     window.history.replaceState(null, "", url);
   }, [view]);
+
+  // The page tabs own the product. Keep the market feed on a symbol from the
+  // active product, including when a shared link opens spot/perp directly.
+  useEffect(() => {
+    if (!feed.symbol || targets.length === 0) return;
+    const product = targets.find((target) => target.id === feed.symbol)?.product;
+    const firstOf = (wanted: string) =>
+      feed.symbols.find(
+        (entry) => targets.find((target) => target.id === entry.symbol)?.product === wanted,
+      );
+    if (view === "spot" && product === "perpetual") {
+      const next = firstOf("spot");
+      if (next) feed.setSymbol(next.symbol);
+    } else if (view === "perp" && product !== "perpetual") {
+      const next = firstOf("perpetual");
+      if (next) feed.setSymbol(next.symbol);
+    }
+  }, [view, feed.symbol, feed.symbols, feed.setSymbol, targets]);
 
   const onPrice = useCallback((price: string) => setPendingPrice(price), []);
   const consumePrice = useCallback(() => setPendingPrice(null), []);
@@ -65,21 +94,26 @@ export function App() {
   return (
     <>
       <div className="terminal" aria-hidden={starred ? undefined : true}>
-        <Header isPerp={desk.isPerp} targets={targets} view={view} onView={setView} />
+        <Header
+          targets={targets}
+          view={view}
+          onView={setView}
+          userId={userId}
+          onUserId={setUserId}
+        />
         {view !== "options" && desk.warning ? (
           <div className="warning-banner">{desk.warning}</div>
         ) : null}
-        {view === "trade" && desk.isPerp ? (
+        {view === "perp" ? (
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
         ) : null}
         {view === "wallet" ? (
-          <WalletPage backends={desk.backends} userId={userId} onUserId={setUserId} />
+          <WalletPage backends={desk.backends} userId={userId} />
         ) : view === "options" ? (
           <OptionsPage
             targets={targets}
             ready={desk.backends !== null}
             userId={userId}
-            onUserId={setUserId}
           />
         ) : (
           <main className="terminal-grid">
@@ -105,7 +139,6 @@ export function App() {
               <Ticket
                 desk={desk}
                 userId={userId}
-                onUserId={setUserId}
                 pendingPrice={pendingPrice}
                 onConsumePrice={consumePrice}
               />

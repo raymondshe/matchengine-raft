@@ -1235,7 +1235,7 @@ mod tests {
             time_years: PricingInput::time_years(now, expiry),
             right: PricingRight::Call,
         };
-        let premium = Fixed::from(model.price().unwrap().price * 100.0);
+        let premium = Fixed::from(model.price().unwrap().price);
         json!([{
             "contract": 1,
             "bid": premium,

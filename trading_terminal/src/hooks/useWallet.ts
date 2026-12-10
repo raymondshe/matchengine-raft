@@ -1,16 +1,18 @@
-// Wallet page state: spot balances, perp collateral, bridge transfers and open
-// perp positions for one user. The BFF is per target, so the page merges every
-// configured target into one account overview while the transfer card uses the
-// selected perpetual target.
+// Wallet page state: spot balances, perp collateral, options collateral,
+// bridge transfers and open perp positions for one user. The BFF is per
+// target, so the page merges the spot/perp/options accounts into one overview
+// while transfers route through the selected derivative targets.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as desk from "../lib/desk";
 import type {
   DeskAssets,
+  DeskBalance,
   DeskBackends,
   DeskPerpPosition,
   DeskState,
   DeskTarget,
+  DeskTransferAccount,
   DeskWalletTransfer,
   DeskWalletTransferResult,
 } from "../lib/types";
@@ -20,10 +22,16 @@ export interface WalletSnapshot {
   perpTargets: DeskTarget[];
   perpTarget: DeskTarget | null;
   setPerpTarget: (id: string) => void;
+  optionsTargets: DeskTarget[];
+  optionsTarget: DeskTarget | null;
+  setOptionsTarget: (id: string) => void;
   spotTarget: DeskTarget | null;
   assetsByTarget: Record<string, DeskAssets | null>;
   perpAssets: DeskAssets | null;
+  optionsAssets: DeskAssets | null;
   spotAssets: DeskAssets | null;
+  /** Spot balances merged across every spot target (the ledger is shared). */
+  spotBalances: DeskBalance[];
   transfers: DeskWalletTransfer[];
   positions: DeskPerpPosition[];
   perpState: DeskState | null;
@@ -32,13 +40,23 @@ export interface WalletSnapshot {
   error: string | null;
   updatedAt: number | null;
   transfer: (
-    direction: "deposit" | "withdraw",
+    from: DeskTransferAccount,
+    to: DeskTransferAccount,
     amount: string,
   ) => Promise<DeskWalletTransferResult>;
   refresh: () => void;
 }
 
 const POLL_INTERVAL_MS = 3000;
+/// A perp<->options route can return before the source leg reaches spot. The
+/// BFF route is idempotent, so repeat with the same client id until the
+/// destination leg is created.
+const RESUME_ATTEMPTS = 5;
+const RESUME_DELAY_MS = 1000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function useWallet(
   backends: DeskBackends | null,
@@ -49,8 +67,15 @@ export function useWallet(
     () => targets.filter((target) => target.product === "perpetual"),
     [targets],
   );
+  const optionsTargets = useMemo(
+    () =>
+      targets.filter(
+        (target) => target.product === "options" && target.options_ledger,
+      ),
+    [targets],
+  );
   const spotTargets = useMemo(
-    () => targets.filter((target) => target.product !== "perpetual"),
+    () => targets.filter((target) => target.product === "spot"),
     [targets],
   );
 
@@ -60,19 +85,34 @@ export function useWallet(
     return perpTargets.find((target) => target.id === perpId) ?? perpTargets[0];
   }, [perpId, perpTargets]);
 
-  // Keep the selected perp target valid when the target list arrives/changes.
+  const [optionsId, setOptionsId] = useState<string | null>(null);
+  const optionsTarget = useMemo(() => {
+    if (optionsTargets.length === 0) return null;
+    return (
+      optionsTargets.find((target) => target.id === optionsId) ??
+      optionsTargets[0]
+    );
+  }, [optionsId, optionsTargets]);
+
+  // Keep the selected derivative targets valid when the list arrives/changes.
   useEffect(() => {
     if (perpTarget && perpTarget.id !== perpId) setPerpId(perpTarget.id);
   }, [perpId, perpTarget]);
+  useEffect(() => {
+    if (optionsTarget && optionsTarget.id !== optionsId) {
+      setOptionsId(optionsTarget.id);
+    }
+  }, [optionsId, optionsTarget]);
 
   const spotTarget = useMemo(() => {
-    if (!perpTarget) return spotTargets[0] ?? null;
-    const base = perpTarget.id.replace(/-perp$/, "");
+    if (spotTargets.length === 0) return null;
+    const base = perpTarget?.id.replace(/-perp$/, "");
     return (
       spotTargets.find((target) => target.id === base) ??
-      spotTargets.find((target) => perpTarget.id.startsWith(target.id)) ??
-      spotTargets[0] ??
-      null
+      (perpTarget
+        ? spotTargets.find((target) => perpTarget.id.startsWith(target.id))
+        : undefined) ??
+      spotTargets[0]
     );
   }, [perpTarget, spotTargets]);
 
@@ -89,6 +129,13 @@ export function useWallet(
 
   const generation = useRef(0);
   const inFlight = useRef(false);
+  // A perp<->options route whose source leg has not reached spot yet keeps
+  // its client id so a retry completes the same route instead of moving the
+  // source funds twice.
+  const pendingRoute = useRef<{
+    key: string;
+    clientId: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     if (!backends) return;
@@ -97,26 +144,35 @@ export function useWallet(
     inFlight.current = true;
     setRefreshing(true);
     try {
-      const entries = await Promise.all(
-        targets.map(async (target) => {
-          const assets = await desk.getAssets(target.id, userId).catch(() => null);
-          return [target.id, assets] as const;
-        }),
+      // Only the spot pairs plus the selected perp/options accounts are
+      // polled. The options cell can have dozens of contract targets that all
+      // share one ledger account, so querying every target multiplied the
+      // engine/Raft read load.
+      const accounts = [...spotTargets, perpTarget, optionsTarget].filter(
+        (target): target is DeskTarget => Boolean(target),
       );
-      let nextTransfers: DeskWalletTransfer[] = [];
+      const [entries, nextTransfers] = await Promise.all([
+        Promise.all(
+          accounts.map(async (target) => {
+            const assets = await desk
+              .getAssets(target.id, userId)
+              .catch(() => null);
+            return [target.id, assets] as const;
+          }),
+        ),
+        desk.getWalletTransfers(userId, 64).catch(() => []),
+      ]);
       let nextPositions: DeskPerpPosition[] = [];
       let nextState: DeskState | null = null;
       if (perpTarget) {
-        nextState = await desk.getState(perpTarget.id, 1, userId).catch(() => null);
-        nextTransfers = nextState?.perp?.transfers?.slice(0, 64) ?? [];
+        nextState = await desk
+          .getState(perpTarget.id, 1, userId)
+          .catch(() => null);
         nextPositions = nextState?.perp?.positions ?? [];
       }
       if (run !== generation.current) return;
       const nextAssets: Record<string, DeskAssets | null> = {};
       for (const [id, assets] of entries) nextAssets[id] = assets;
-      nextTransfers = [...nextTransfers].sort(
-        (left, right) => right.created_ms - left.created_ms,
-      );
       setAssetsByTarget(nextAssets);
       setTransfers(nextTransfers);
       setPositions(nextPositions);
@@ -134,7 +190,22 @@ export function useWallet(
       }
       inFlight.current = false;
     }
-  }, [backends, targets, perpTarget, userId]);
+  }, [backends, perpTarget, spotTargets, spotTarget, optionsTarget, userId]);
+
+  // The spot ledger is account-wide, so a page that only reads the GBP/USD
+  // target would miss USDT held for the perp. Merge every spot pair and show
+  // each asset once.
+  const spotBalances = useMemo(() => {
+    const merged = new Map<string, DeskBalance>();
+    for (const target of spotTargets) {
+      for (const balance of assetsByTarget[target.id]?.balances ?? []) {
+        if (!merged.has(balance.asset)) merged.set(balance.asset, balance);
+      }
+    }
+    return [...merged.values()].sort((left, right) =>
+      left.asset.localeCompare(right.asset),
+    );
+  }, [assetsByTarget, spotTargets]);
 
   useEffect(() => {
     void load();
@@ -143,21 +214,40 @@ export function useWallet(
   }, [load]);
 
   const transfer = useCallback(
-    async (direction: "deposit" | "withdraw", amount: string) => {
-      if (!perpTarget) {
-        throw new Error("no perpetual target is configured");
-      }
-      const result = await desk.walletTransfer({
+    async (from: DeskTransferAccount, to: DeskTransferAccount, amount: string) => {
+      const key = `${from}:${to}:${amount}`;
+      const clientTransferId =
+        pendingRoute.current?.key === key
+          ? pendingRoute.current.clientId
+          : desk.newClientId();
+      let result = await desk.walletTransfer({
         user_id: userId,
-        target: perpTarget.id,
-        direction,
+        from,
+        to,
         amount,
-        client_transfer_id: desk.newClientId(),
+        client_transfer_id: clientTransferId,
       });
+      for (
+        let attempt = 0;
+        result.resume && attempt < RESUME_ATTEMPTS;
+        attempt += 1
+      ) {
+        await delay(RESUME_DELAY_MS);
+        result = await desk.walletTransfer({
+          user_id: userId,
+          from,
+          to,
+          amount,
+          client_transfer_id: clientTransferId,
+        });
+      }
+      pendingRoute.current = result.resume
+        ? { key, clientId: clientTransferId }
+        : null;
       await load();
       return result;
     },
-    [load, perpTarget, userId],
+    [load, userId],
   );
 
   return {
@@ -165,10 +255,17 @@ export function useWallet(
     perpTargets,
     perpTarget,
     setPerpTarget: setPerpId,
+    optionsTargets,
+    optionsTarget,
+    setOptionsTarget: setOptionsId,
     spotTarget,
     assetsByTarget,
     perpAssets: perpTarget ? assetsByTarget[perpTarget.id] ?? null : null,
+    optionsAssets: optionsTarget
+      ? assetsByTarget[optionsTarget.id] ?? null
+      : null,
     spotAssets: spotTarget ? assetsByTarget[spotTarget.id] ?? null : null,
+    spotBalances,
     transfers,
     positions,
     perpState,

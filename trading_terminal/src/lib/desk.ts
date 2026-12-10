@@ -15,6 +15,7 @@ import type {
   DeskOrderStatus,
   DeskPerpPosition,
   DeskState,
+  DeskTransferAccount,
   DeskWalletTransfer,
   DeskWalletTransferResult,
   DeskWriteResult,
@@ -89,21 +90,22 @@ export function getPerpPositions(target: string, userId: number): Promise<DeskPe
 }
 
 export function getWalletTransfers(
-  target: string,
   userId: number,
   limit = 16,
 ): Promise<DeskWalletTransfer[]> {
   return fetchJSON<DeskWalletTransfer[]>(
-    `/demo/api/wallet/transfers?target=${encodeURIComponent(target)}&user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
+    `/demo/api/wallet/transfers?user_id=${encodeURIComponent(String(userId))}&limit=${limit}`,
   );
 }
 
 export function walletTransfer(body: {
   user_id: number;
-  target: string;
-  direction: "deposit" | "withdraw";
   amount: string;
   client_transfer_id: string;
+  from?: DeskTransferAccount;
+  to?: DeskTransferAccount;
+  target?: string;
+  direction?: "deposit" | "withdraw";
 }): Promise<DeskWalletTransferResult> {
   return postJSON<DeskWalletTransferResult>("/demo/api/wallet/transfer", body);
 }

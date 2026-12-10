@@ -6,18 +6,20 @@ function trim(value: number): string {
   return value.toFixed(6).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export type TerminalView = "trade" | "options" | "wallet";
+export type TerminalView = "spot" | "perp" | "options" | "wallet";
 
 export function Header({
-  isPerp,
   targets,
   view,
   onView,
+  userId,
+  onUserId,
 }: {
-  isPerp: boolean;
   targets: DeskTarget[];
   view: TerminalView;
   onView: (view: TerminalView) => void;
+  userId: number;
+  onUserId: (id: number) => void;
 }) {
   const { symbols, symbol, setSymbol, status, connDetail, bbo, ready, frameCount, statusFrame, trades } =
     useMarketFeed();
@@ -45,6 +47,20 @@ export function Header({
   const connTone = status === "connected" ? "good" : status === "connecting" ? "warn" : "bad";
   const isWallet = view === "wallet";
   const isOptions = view === "options";
+  const isPerp = view === "perp";
+  const tradeView = view === "spot" || view === "perp";
+  const tradeSymbols = isPerp ? perpSymbols : spotSymbols;
+  const selectValue = tradeSymbols.some((entry) => entry.symbol === symbol)
+    ? symbol ?? ""
+    : tradeSymbols[0]?.symbol ?? "";
+  const selectView = (next: TerminalView) => {
+    if (next === "spot" && !spotSymbols.some((entry) => entry.symbol === symbol)) {
+      if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
+    } else if (next === "perp" && !perpSymbols.some((entry) => entry.symbol === symbol)) {
+      if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
+    }
+    onView(next);
+  };
 
   return (
     <header className="terminal-header">
@@ -58,10 +74,19 @@ export function Header({
       <div className="terminal-switch page-switch" role="group" aria-label="Terminal page">
         <button
           type="button"
-          className={view === "trade" ? "active" : ""}
-          onClick={() => onView("trade")}
+          className={view === "spot" ? "active" : ""}
+          disabled={spotSymbols.length === 0}
+          onClick={() => selectView("spot")}
         >
-          Trade
+          Spots
+        </button>
+        <button
+          type="button"
+          className={view === "perp" ? "active" : ""}
+          disabled={perpSymbols.length === 0}
+          onClick={() => selectView("perp")}
+        >
+          Perpetuals
         </button>
         <button
           type="button"
@@ -79,55 +104,21 @@ export function Header({
           Wallet
         </button>
       </div>
-      {!isWallet && !isOptions ? (
+      {tradeView ? (
         <>
-          <div className="terminal-switch" role="group" aria-label="Trading terminal">
-            <button
-              type="button"
-              className={!isPerp ? "active" : ""}
-              disabled={spotSymbols.length === 0}
-              onClick={() => {
-                if (spotSymbols[0]) setSymbol(spotSymbols[0].symbol);
-              }}
-            >
-              Spot
-            </button>
-            <button
-              type="button"
-              className={isPerp ? "active" : ""}
-              disabled={perpSymbols.length === 0}
-              onClick={() => {
-                if (perpSymbols[0]) setSymbol(perpSymbols[0].symbol);
-              }}
-            >
-              Perpetual
-            </button>
-          </div>
           <div className="pair-block">
             <select
               className="pair-select"
-              value={symbol ?? ""}
+              value={selectValue}
               onChange={(event) => setSymbol(event.target.value)}
               aria-label="Market"
             >
-              {spotSymbols.length > 0 ? (
-                <optgroup label="Spot">
-                  {spotSymbols.map((entry) => (
-                    <option key={entry.symbol} value={entry.symbol}>
-                      {entry.base_asset}/{entry.quote_asset}
-                    </option>
-                  ))}
-                </optgroup>
-              ) : null}
-              {perpSymbols.length > 0 ? (
-                <optgroup label="Perpetual">
-                  {perpSymbols.map((entry) => (
-                    <option key={entry.symbol} value={entry.symbol}>
-                      {entry.base_asset}/{entry.quote_asset} · PERP
-                    </option>
-                  ))}
-                </optgroup>
-              ) : null}
+              {tradeSymbols.map((entry) => (
+                <option key={entry.symbol} value={entry.symbol}>
+                  {entry.base_asset}/{entry.quote_asset}
+                  {isPerp ? " · PERP" : ""}
+                </option>
+              ))}
             </select>
             <div className="pair-meta muted">
               {info ? `id ${info.symbol_id}${isPerp ? " · isolated" : ""}` : ""}
@@ -170,10 +161,21 @@ export function Header({
       ) : (
         <div className="wallet-header-context">
           <strong>Collateral wallet</strong>
-          <span className="muted small">spot escrow ↔ perpetual ledger</span>
+          <span className="muted small">spot · perpetual · options</span>
         </div>
       )}
       <div className="header-chips">
+        <label className="header-user" title="Trading user id">
+          <span>user</span>
+          <input
+            type="number"
+            min={0}
+            value={Number.isNaN(userId) ? 0 : userId}
+            onChange={(event) =>
+              onUserId(Math.max(0, Math.floor(Number(event.target.value) || 0)))
+            }
+          />
+        </label>
         {!isWallet && !isOptions ? (
           <>
             <span className={`chip ${connTone}`}>

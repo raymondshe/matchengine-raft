@@ -1,0 +1,679 @@
+# Real-data QQQ options pricer for the OrbStack lab.
+#
+# Feed: Nasdaq's delayed public QQQ option chain plus Nasdaq/Yahoo QQQ spot.
+# The pricer publishes a replicated risk checkpoint (per-share marks, IV and
+# Greeks; stress IM/MM per contract) so the ledger margin/quote paths use live
+# data. It also serves the chain/mark read model through the order BFF.
+#
+# Build the image from the repository root:
+#   docker build -t matchengine-options-ledger:arm64-v7 \
+#     -f options_ledger/docker/k8s.Dockerfile .
+#   kubectl apply -f k8s_control_plane/deploy/options-qqq-pricer.yaml
+#
+# Then set optionsPricerAddr on the options targets of the `orders` OrderSystem.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: options-qqq-pricer-config
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/instance: options-qqq
+    app.kubernetes.io/part-of: matchengine
+data:
+  contracts.json: "[\n  {\n    \"contract\": 1,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"500\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 2,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"450\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 3,\n    \"underlying\": 2782887729,\n    \"strike\": \"550\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 4,\n    \"underlying\": 2782887729,\n    \"strike\": \"\
+    450\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"multiplier\"\
+    : \"100\"\n  },\n  {\n    \"contract\": 5,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"500\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 6,\n    \"underlying\"\
+    : 2782887729,\n    \"strike\": \"550\",\n    \"expiryTs\": 1798156800000,\n  \
+    \  \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 7,\n    \"underlying\": 2782887729,\n    \"strike\": \"400\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 8,\n    \"underlying\": 2782887729,\n    \"strike\": \"\
+    400\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"multiplier\"\
+    : \"100\"\n  },\n  {\n    \"contract\": 9,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"410\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 10,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"410\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 11,\n    \"underlying\": 2782887729,\n    \"strike\": \"420\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 12,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"420\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 13,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"430\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 14,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"430\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 15,\n    \"underlying\": 2782887729,\n    \"strike\": \"440\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 16,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"440\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 17,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"460\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 18,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"460\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 19,\n    \"underlying\": 2782887729,\n    \"strike\": \"470\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 20,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"470\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 21,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"480\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 22,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"480\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 23,\n    \"underlying\": 2782887729,\n    \"strike\": \"490\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 24,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"490\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 25,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"510\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 26,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"510\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 27,\n    \"underlying\": 2782887729,\n    \"strike\": \"520\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 28,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"520\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 29,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"530\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 30,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"530\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 31,\n    \"underlying\": 2782887729,\n    \"strike\": \"540\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 32,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"540\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 33,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"560\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 34,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"560\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 35,\n    \"underlying\": 2782887729,\n    \"strike\": \"570\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 36,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"570\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 37,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"580\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 38,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"580\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 39,\n    \"underlying\": 2782887729,\n    \"strike\": \"590\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 40,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"590\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 41,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"600\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 42,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"600\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 43,\n    \"underlying\": 2782887729,\n    \"strike\": \"610\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 44,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"610\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 45,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"620\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 46,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"620\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 47,\n    \"underlying\": 2782887729,\n    \"strike\": \"630\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 48,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"630\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 49,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"640\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 50,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"640\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 51,\n    \"underlying\": 2782887729,\n    \"strike\": \"650\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 52,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"650\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 53,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"660\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 54,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"660\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 55,\n    \"underlying\": 2782887729,\n    \"strike\": \"670\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 56,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"670\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 57,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"680\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 58,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"680\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 59,\n    \"underlying\": 2782887729,\n    \"strike\": \"690\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 60,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"690\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 61,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"700\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 62,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"700\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 63,\n    \"underlying\": 2782887729,\n    \"strike\": \"710\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 64,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"710\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 65,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"720\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 66,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"720\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 67,\n    \"underlying\": 2782887729,\n    \"strike\": \"730\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 68,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"730\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 69,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"740\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 70,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"740\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 71,\n    \"underlying\": 2782887729,\n    \"strike\": \"750\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 72,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"750\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 73,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"760\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 74,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"760\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 75,\n    \"underlying\": 2782887729,\n    \"strike\": \"770\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 76,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"770\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 77,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"780\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 78,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"780\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\"\
+    : 79,\n    \"underlying\": 2782887729,\n    \"strike\": \"790\",\n    \"expiryTs\"\
+    : 1798156800000,\n    \"right\": \"call\",\n    \"multiplier\": \"100\"\n  },\n\
+    \  {\n    \"contract\": 80,\n    \"underlying\": 2782887729,\n    \"strike\":\
+    \ \"790\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"put\",\n    \"\
+    multiplier\": \"100\"\n  },\n  {\n    \"contract\": 81,\n    \"underlying\": 2782887729,\n\
+    \    \"strike\": \"800\",\n    \"expiryTs\": 1798156800000,\n    \"right\": \"\
+    call\",\n    \"multiplier\": \"100\"\n  },\n  {\n    \"contract\": 82,\n    \"\
+    underlying\": 2782887729,\n    \"strike\": \"800\",\n    \"expiryTs\": 1798156800000,\n\
+    \    \"right\": \"put\",\n    \"multiplier\": \"100\"\n  }\n]"
+  risk-policy.json: "{\n  \"underlying_id\": 2782887729,\n  \"max_leverage_standard\"\
+    : 5,\n  \"max_leverage_market_maker\": 8,\n  \"im_floor_rate\": \"0.05\",\n  \"\
+    mm_floor_rate\": \"0.03\",\n  \"im_buffer\": \"1\",\n  \"mm_buffer\": \"1\",\n\
+    \  \"max_short_notional_per_account\": \"0\",\n  \"max_short_contracts_per_contract\"\
+    : \"0\",\n  \"max_open_interest_per_contract\": \"0\",\n  \"close_only_health\"\
+    : \"1.25\",\n  \"liquidation_health\": \"1.00\",\n  \"liquidation_penalty\": \"\
+    0\",\n  \"max_risk_age_ms\": 5000\n}"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: options-qqq-feed-script
+  namespace: match-eu-1
+  labels:
+    app.kubernetes.io/name: match-options-qqq-feed
+    app.kubernetes.io/instance: options-qqq
+    app.kubernetes.io/part-of: matchengine
+data:
+  feed.py: "#!/usr/bin/env python3\n\"\"\"Real-data QQQ feed for the options pricer.\n\
+    \nServes the two inputs `options-pricer` expects:\n\n* ``GET /underlying`` ->\
+    \ ``{\"price\": \"...\", \"tsMs\": 0}`` from Yahoo's QQQ\n  chart endpoint (Nasdaq's\
+    \ last trade is the fallback).\n* ``GET /quotes`` -> ``[{contract, bid, ask, last,\
+    \ volume, openInterest, tsMs}]``\n  from Nasdaq's public QQQ option chain, mapped\
+    \ onto the synthetic contracts\n  used by the live cell.\n\nPrices are **per share**,\
+    \ matching the engine/ledger price convention. The\npricer applies the contract\
+    \ multiplier only to notional, stress margin and\nper-contract Greeks.\n\nThe\
+    \ Nasdaq chain is delayed public data. Run this as a lab feed only.\n\nLocal example:\n\
+    \n    python3 scripts/options-qqq-feed.py \\\n      --contracts /tmp/risk-contracts.json\
+    \ \\\n      --listen 0.0.0.0:24910\n\nKubernetes example: see ``k8s_control_plane/deploy/options-qqq-pricer.yaml``.\n\
+    \"\"\"\n\nfrom __future__ import annotations\n\nimport argparse\nimport datetime\n\
+    import json\nimport logging\nimport re\nimport threading\nimport time\nimport\
+    \ urllib.error\nimport urllib.request\nfrom decimal import Decimal\nfrom decimal\
+    \ import InvalidOperation\nfrom http.server import BaseHTTPRequestHandler\nfrom\
+    \ http.server import ThreadingHTTPServer\n\nLOG = logging.getLogger(\"options-qqq-feed\"\
+    )\n\nNASDAQ_URL = (\n    \"https://api.nasdaq.com/api/quote/{symbol}/option-chain\"\
+    \n    \"?assetclass=etf&limit=10000\"\n)\nNASDAQ_INFO_URL = (\n    \"https://api.nasdaq.com/api/quote/{symbol}/info?assetclass=etf\"\
+    \n)\nYAHOO_URL = (\n    \"https://query1.finance.yahoo.com/v8/finance/chart/\"\
+    \n    \"{symbol}?interval=1m&range=1d\"\n)\nHEADERS = {\n    \"User-Agent\": (\n\
+    \        \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \"\n        \"AppleWebKit/537.36\
+    \ (KHTML, like Gecko) Chrome/126 Safari/537.36\"\n    ),\n    \"Accept\": \"application/json,text/plain,*/*\"\
+    ,\n}\n\nMONTHS = {\n    \"jan\": 1,\n    \"january\": 1,\n    \"feb\": 2,\n  \
+    \  \"february\": 2,\n    \"mar\": 3,\n    \"march\": 3,\n    \"apr\": 4,\n   \
+    \ \"april\": 4,\n    \"may\": 5,\n    \"jun\": 6,\n    \"june\": 6,\n    \"jul\"\
+    : 7,\n    \"july\": 7,\n    \"aug\": 8,\n    \"august\": 8,\n    \"sep\": 9,\n\
+    \    \"sept\": 9,\n    \"september\": 9,\n    \"oct\": 10,\n    \"october\": 10,\n\
+    \    \"nov\": 11,\n    \"november\": 11,\n    \"dec\": 12,\n    \"december\":\
+    \ 12,\n}\n\n\ndef fmt(value: Decimal) -> str:\n    \"\"\"Format a Decimal without\
+    \ scientific notation.\"\"\"\n    return format(value, \"f\")\n\n\ndef decimal_field(value)\
+    \ -> Decimal:\n    \"\"\"Parse a Nasdaq field such as ``1,234.50``, ``--`` or\
+    \ ``$653.81``.\"\"\"\n    if value is None:\n        return Decimal(0)\n    text\
+    \ = str(value).strip().replace(\",\", \"\").replace(\"$\", \"\")\n    if not text\
+    \ or text in {\"--\", \"-\", \"N/A\", \"n/a\"}:\n        return Decimal(0)\n \
+    \   try:\n        return Decimal(text)\n    except InvalidOperation:\n       \
+    \ return Decimal(0)\n\n\ndef fetch_json(url: str, timeout: float) -> dict:\n \
+    \   request = urllib.request.Request(url, headers=HEADERS)\n    with urllib.request.urlopen(request,\
+    \ timeout=timeout) as response:\n        return json.loads(response.read().decode(\"\
+    utf-8\"))\n\n\ndef days_from_civil(year: int, month: int, day: int) -> int:\n\
+    \    \"\"\"Days since 1970-01-01 (Howard Hinnant's algorithm).\"\"\"\n    year\
+    \ -= month <= 2\n    era = (year if year >= 0 else year - 399) // 400\n    yoe\
+    \ = year - era * 400\n    doy = (153 * (month + (-3 if month > 2 else 9)) + 2)\
+    \ // 5 + day - 1\n    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy\n    return\
+    \ era * 146097 + doe - 719468\n\n\ndef civil_from_days(days: int) -> tuple[int,\
+    \ int, int]:\n    \"\"\"Inverse of :func:`days_from_civil`.\"\"\"\n    z = days\
+    \ + 719468\n    era = (z if z >= 0 else z - 146096) // 146097\n    doe = z - era\
+    \ * 146097\n    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365\n\
+    \    year = yoe + era * 400\n    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)\n\
+    \    mp = (5 * doy + 2) // 153\n    day = doy - (153 * mp + 2) // 5 + 1\n    month\
+    \ = mp + (3 if mp < 10 else -9)\n    return year + (month <= 2), month, day\n\n\
+    \ndef parse_group_date(text: str, default_year: int) -> int | None:\n    \"\"\"\
+    Parse ``December 24, 2026`` (or ``Dec 24``) into a day number.\"\"\"\n    match\
+    \ = re.search(r\"([A-Za-z]+)\\s+(\\d{1,2})(?:,\\s*(\\d{4}))?\", text or \"\")\n\
+    \    if not match:\n        return None\n    month = MONTHS.get(match.group(1).lower())\n\
+    \    if month is None:\n        return None\n    day = int(match.group(2))\n \
+    \   year = int(match.group(3)) if match.group(3) else default_year\n    return\
+    \ days_from_civil(year, month, day)\n\n\ndef load_contracts(path: str) -> list[dict]:\n\
+    \    with open(path, \"r\", encoding=\"utf-8\") as handle:\n        rows = json.load(handle)\n\
+    \    contracts = []\n    for row in rows:\n        contracts.append(\n       \
+    \     {\n                \"contract\": int(row[\"contract\"]),\n             \
+    \   \"strike\": Decimal(str(row[\"strike\"]).replace(\",\", \"\")),\n        \
+    \        \"right\": str(row[\"right\"]).lower(),\n                \"multiplier\"\
+    : Decimal(str(row[\"multiplier\"])),\n                \"expiry_ts\": int(\n  \
+    \                  row.get(\"expiryTs\", row.get(\"expiry_ts\", 0))\n        \
+    \        ),\n            }\n        )\n    return contracts\n\n\ndef select_expiry(rows:\
+    \ list[dict], target_day: int) -> tuple[str, int] | None:\n    \"\"\"Pick the\
+    \ Nasdaq expiry group closest to the contract expiry.\"\"\"\n    groups: dict[str,\
+    \ int] = {}\n    current = None\n    for row in rows:\n        group = (row.get(\"\
+    expirygroup\") or \"\").strip()\n        if group:\n            current = group\n\
+    \            parsed = parse_group_date(group, 1970)\n            if parsed is\
+    \ not None:\n                groups[group] = parsed\n        elif current is None:\n\
+    \            # Some responses put the short label on the data rows.\n        \
+    \    label = (row.get(\"expiryDate\") or \"\").strip()\n            if label:\n\
+    \                parsed = parse_group_date(label, 1970)\n                if parsed\
+    \ is not None:\n                    groups.setdefault(label, parsed)\n       \
+    \             current = label\n    if not groups:\n        return None\n    best\
+    \ = min(groups.items(), key=lambda item: abs(item[1] - target_day))\n    return\
+    \ best[0], best[1]\n\n\ndef quote_rows(\n    rows: list[dict], contracts: list[dict],\
+    \ target_day: int\n) -> list[dict]:\n    selected = select_expiry(rows, target_day)\n\
+    \    if selected is None:\n        raise RuntimeError(\"Nasdaq response has no\
+    \ expiry groups\")\n    group_name, group_day = selected\n    group_rows = []\n\
+    \    current = None\n    for row in rows:\n        header = (row.get(\"expirygroup\"\
+    ) or \"\").strip()\n        if header:\n            current = header\n       \
+    \     continue\n        label = (row.get(\"expiryDate\") or \"\").strip()\n  \
+    \      if label and current is None:\n            current = label\n        if\
+    \ current != group_name:\n            continue\n        strike = decimal_field(row.get(\"\
+    strike\"))\n        if strike <= 0:\n            continue\n        group_rows.append((strike,\
+    \ row))\n\n    by_key: dict[tuple[Decimal, str], dict] = {}\n    for strike, row\
+    \ in group_rows:\n        by_key[(strike, \"call\")] = row\n        by_key[(strike,\
+    \ \"put\")] = row\n\n    quotes = []\n    for contract in contracts:\n       \
+    \ row = by_key.get((contract[\"strike\"], contract[\"right\"]))\n        if row\
+    \ is None:\n            continue\n        prefix = \"c\" if contract[\"right\"\
+    ] == \"call\" else \"p\"\n        bid = decimal_field(row.get(f\"{prefix}_Bid\"\
+    ))\n        ask = decimal_field(row.get(f\"{prefix}_Ask\"))\n        last = decimal_field(row.get(f\"\
+    {prefix}_Last\"))\n        if bid <= 0 and ask <= 0 and last <= 0:\n         \
+    \   continue\n        quotes.append(\n            {\n                \"contract\"\
+    : contract[\"contract\"],\n                \"bid\": fmt(bid),\n              \
+    \  \"ask\": fmt(ask),\n                \"last\": fmt(last),\n                \"\
+    volume\": fmt(decimal_field(row.get(f\"{prefix}_Volume\"))),\n               \
+    \ \"openInterest\": fmt(\n                    decimal_field(row.get(f\"{prefix}_Openinterest\"\
+    ))\n                ),\n                \"tsMs\": 0,\n            }\n        )\n\
+    \    LOG.info(\n        \"mapped %d/%d contracts to Nasdaq expiry %s (%d rows)\"\
+    ,\n        len(quotes),\n        len(contracts),\n        group_name,\n      \
+    \  len(group_rows),\n    )\n    return quotes\n\n\ndef fetch_underlying(symbol:\
+    \ str, timeout: float) -> Decimal:\n    url = YAHOO_URL.format(symbol=symbol)\n\
+    \    try:\n        payload = fetch_json(url, timeout)\n        result = (payload.get(\"\
+    chart\") or {}).get(\"result\") or []\n        if result:\n            price =\
+    \ (result[0].get(\"meta\") or {}).get(\"regularMarketPrice\")\n            if\
+    \ price is not None and float(price) > 0:\n                return Decimal(str(price))\n\
+    \    except Exception as error:  # noqa: BLE001 - fall through to Nasdaq\n   \
+    \     LOG.warning(\"Yahoo underlying fetch failed: %s\", error)\n    url = NASDAQ_INFO_URL.format(symbol=symbol)\n\
+    \    payload = fetch_json(url, timeout)\n    data = payload.get(\"data\") or {}\n\
+    \    primary = data.get(\"primaryData\") or {}\n    for candidate in (primary.get(\"\
+    lastSalePrice\"), data.get(\"lastTrade\")):\n        text = str(candidate or \"\
+    \")\n        match = re.search(r\"\\$?([0-9][0-9,]*(?:\\.[0-9]+)?)\", text)\n\
+    \        if match and decimal_field(match.group(1)) > 0:\n            return decimal_field(match.group(1))\n\
+    \    raise RuntimeError(\"no underlying price from Yahoo or Nasdaq\")\n\n\nclass\
+    \ Feed:\n    def __init__(self, args: argparse.Namespace) -> None:\n        self.args\
+    \ = args\n        self.lock = threading.Lock()\n        self.quotes: list[dict]\
+    \ = []\n        self.quotes_ts = 0.0\n        self.underlying = \"\"\n       \
+    \ self.underlying_ts = 0.0\n        self.options_error: str | None = None\n  \
+    \      self.underlying_error: str | None = None\n        self.contracts = load_contracts(args.contracts)\n\
+    \        expiry_ms = int(self.contracts[0].get(\"expiry_ts\", 0))\n        if\
+    \ expiry_ms <= 0:\n            expiry_ms = int(time.time() * 1000)\n        target_day\
+    \ = expiry_ms // 86_400_000\n        self.target_day = target_day\n        year,\
+    \ month, day = civil_from_days(target_day)\n        LOG.info(\n            \"\
+    target expiry %04d-%02d-%02d; %d contracts\",\n            year,\n           \
+    \ month,\n            day,\n            len(self.contracts),\n        )\n\n  \
+    \  def refresh_options(self) -> None:\n        try:\n            payload = fetch_json(\n\
+    \                NASDAQ_URL.format(symbol=self.args.underlying_symbol),\n    \
+    \            self.args.timeout,\n            )\n            rows = ((payload.get(\"\
+    data\") or {}).get(\"table\") or {}).get(\"rows\") or []\n            quotes =\
+    \ quote_rows(rows, self.contracts, self.target_day)\n            if not quotes:\n\
+    \                raise RuntimeError(\"no option quotes matched the contracts\"\
+    )\n            with self.lock:\n                self.quotes = quotes\n       \
+    \         self.quotes_ts = time.time()\n                self.options_error = None\n\
+    \        except Exception as error:  # noqa: BLE001 - keep the last cache\n  \
+    \          LOG.warning(\"option refresh failed: %s\", error)\n            with\
+    \ self.lock:\n                self.options_error = str(error)\n\n    def refresh_underlying(self)\
+    \ -> None:\n        try:\n            price = fetch_underlying(\n            \
+    \    self.args.underlying_symbol, self.args.timeout\n            )\n         \
+    \   if price <= 0:\n                raise RuntimeError(\"non-positive underlying\
+    \ price\")\n            with self.lock:\n                self.underlying = fmt(price)\n\
+    \                self.underlying_ts = time.time()\n                self.underlying_error\
+    \ = None\n        except Exception as error:  # noqa: BLE001 - keep the last cache\n\
+    \            LOG.warning(\"underlying refresh failed: %s\", error)\n         \
+    \   with self.lock:\n                self.underlying_error = str(error)\n\n  \
+    \  def options_loop(self) -> None:\n        while True:\n            self.refresh_options()\n\
+    \            time.sleep(max(0.5, self.args.refresh_options))\n\n    def underlying_loop(self)\
+    \ -> None:\n        while True:\n            self.refresh_underlying()\n     \
+    \       time.sleep(max(0.5, self.args.refresh_underlying))\n\n    def snapshot(self)\
+    \ -> dict:\n        now = time.time()\n        with self.lock:\n            quotes\
+    \ = list(self.quotes)\n            quote_age = (now - self.quotes_ts) * 1000 if\
+    \ self.quotes_ts else None\n            underlying = self.underlying\n       \
+    \     underlying_age = (\n                (now - self.underlying_ts) * 1000\n\
+    \                if self.underlying_ts\n                else None\n          \
+    \  )\n            return {\n                \"quotes\": quotes,\n            \
+    \    \"quote_age_ms\": quote_age,\n                \"underlying\": underlying,\n\
+    \                \"underlying_age_ms\": underlying_age,\n                \"options_error\"\
+    : self.options_error,\n                \"underlying_error\": self.underlying_error,\n\
+    \            }\n\n\nclass Handler(BaseHTTPRequestHandler):\n    server_version\
+    \ = \"options-qqq-feed/1\"\n\n    def log_message(self, fmt_str, *args):  # noqa:\
+    \ A003 - stdlib signature\n        LOG.debug(\"%s - %s\", self.address_string(),\
+    \ fmt_str % args)\n\n    def send_json(self, status: int, body) -> None:\n   \
+    \     data = json.dumps(body).encode(\"utf-8\")\n        self.send_response(status)\n\
+    \        self.send_header(\"Content-Type\", \"application/json\")\n        self.send_header(\"\
+    Content-Length\", str(len(data)))\n        self.send_header(\"Cache-Control\"\
+    , \"no-store\")\n        self.end_headers()\n        self.wfile.write(data)\n\n\
+    \    def do_GET(self) -> None:  # noqa: N802 - stdlib signature\n        feed:\
+    \ Feed = self.server.feed  # type: ignore[attr-defined]\n        path = self.path.split(\"\
+    ?\", 1)[0]\n        snap = feed.snapshot()\n        if path == \"/underlying\"\
+    :\n            if not snap[\"underlying\"]:\n                self.send_json(\n\
+    \                    503,\n                    {\n                        \"error\"\
+    : \"no underlying price\",\n                        \"sourceError\": snap[\"underlying_error\"\
+    ],\n                    },\n                )\n                return\n      \
+    \      self.send_json(\n                200, {\"price\": snap[\"underlying\"],\
+    \ \"tsMs\": 0}\n            )\n            return\n        if path == \"/quotes\"\
+    :\n            if not snap[\"quotes\"]:\n                self.send_json(\n   \
+    \                 503,\n                    {\n                        \"error\"\
+    : \"no option quotes\",\n                        \"sourceError\": snap[\"options_error\"\
+    ],\n                    },\n                )\n                return\n      \
+    \      self.send_json(200, snap[\"quotes\"])\n            return\n        if path\
+    \ in (\"/health\", \"/ready\"):\n            stale_ms = feed.args.stale_ms\n \
+    \           quote_stale = (\n                snap[\"quote_age_ms\"] is None\n\
+    \                or snap[\"quote_age_ms\"] > stale_ms\n            )\n       \
+    \     underlying_stale = (\n                snap[\"underlying_age_ms\"] is None\n\
+    \                or snap[\"underlying_age_ms\"] > stale_ms\n            )\n  \
+    \          healthy = (\n                bool(snap[\"quotes\"])\n             \
+    \   and bool(snap[\"underlying\"])\n                and not quote_stale\n    \
+    \            and not underlying_stale\n            )\n            status = 200\
+    \ if healthy else 503\n            self.send_json(\n                status,\n\
+    \                {\n                    \"ready\": healthy,\n                \
+    \    \"quotes\": len(snap[\"quotes\"]),\n                    \"quote_age_ms\"\
+    : snap[\"quote_age_ms\"],\n                    \"underlying\": snap[\"underlying\"\
+    ],\n                    \"underlying_age_ms\": snap[\"underlying_age_ms\"],\n\
+    \                    \"options_error\": snap[\"options_error\"],\n           \
+    \         \"underlying_error\": snap[\"underlying_error\"],\n                },\n\
+    \            )\n            return\n        if path == \"/metrics\":\n       \
+    \     self.send_json(\n                200,\n                {\n             \
+    \       \"quotes\": len(snap[\"quotes\"]),\n                    \"quote_age_ms\"\
+    : snap[\"quote_age_ms\"],\n                    \"underlying_age_ms\": snap[\"\
+    underlying_age_ms\"],\n                    \"options_error\": snap[\"options_error\"\
+    ],\n                    \"underlying_error\": snap[\"underlying_error\"],\n  \
+    \              },\n            )\n            return\n        self.send_json(404,\
+    \ {\"error\": \"not found\"})\n\n\ndef run_once(feed: Feed) -> None:\n    feed.refresh_underlying()\n\
+    \    feed.refresh_options()\n    snap = feed.snapshot()\n    print(\n        json.dumps(\n\
+    \            {\n                \"underlying\": snap[\"underlying\"],\n      \
+    \          \"quotes\": snap[\"quotes\"],\n                \"quote_age_ms\": snap[\"\
+    quote_age_ms\"],\n                \"options_error\": snap[\"options_error\"],\n\
+    \                \"underlying_error\": snap[\"underlying_error\"],\n         \
+    \   },\n            indent=2,\n        )\n    )\n\n\ndef main() -> None:\n   \
+    \ parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\"\
+    --contracts\", required=True)\n    parser.add_argument(\"--listen\", default=\"\
+    0.0.0.0:24910\")\n    parser.add_argument(\"--underlying-symbol\", default=\"\
+    QQQ\")\n    parser.add_argument(\"--refresh-options\", type=float, default=10.0)\n\
+    \    parser.add_argument(\"--refresh-underlying\", type=float, default=2.0)\n\
+    \    parser.add_argument(\"--stale-ms\", type=float, default=60_000)\n    parser.add_argument(\"\
+    --timeout\", type=float, default=12.0)\n    parser.add_argument(\"--once\", action=\"\
+    store_true\")\n    parser.add_argument(\"--log-level\", default=\"INFO\")\n  \
+    \  args = parser.parse_args()\n\n    logging.basicConfig(\n        level=getattr(logging,\
+    \ args.log_level.upper(), logging.INFO),\n        format=\"%(asctime)s %(levelname)s\
+    \ %(name)s: %(message)s\",\n    )\n    feed = Feed(args)\n    if args.once:\n\
+    \        run_once(feed)\n        return\n\n    threading.Thread(target=feed.options_loop,\
+    \ daemon=True).start()\n    threading.Thread(target=feed.underlying_loop, daemon=True).start()\n\
+    \n    host, _, port = args.listen.rpartition(\":\")\n    server = ThreadingHTTPServer((host\
+    \ or \"0.0.0.0\", int(port)), Handler)\n    server.feed = feed  # type: ignore[attr-defined]\n\
+    \    LOG.info(\"serving options-qqq feed on %s\", args.listen)\n    server.serve_forever()\n\
+    \n\nif __name__ == \"__main__\":\n    main()\n"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: options-qqq-feed
+  namespace: match-eu-1
+  labels: &id001
+    app.kubernetes.io/name: match-options-qqq-feed
+    app.kubernetes.io/instance: options-qqq
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: feed
+        image: python:3.12-slim
+        imagePullPolicy: IfNotPresent
+        command:
+        - python
+        - /app/feed.py
+        args:
+        - --contracts
+        - /etc/options/contracts.json
+        - --listen
+        - 0.0.0.0:24910
+        - --refresh-options
+        - '10'
+        - --refresh-underlying
+        - '10'
+        env:
+        - name: PYTHONUNBUFFERED
+          value: '1'
+        ports:
+        - name: http
+          containerPort: 24910
+        resources:
+          requests:
+            cpu: 20m
+            memory: 48Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: script
+          mountPath: /app
+          readOnly: true
+        - name: config
+          mountPath: /etc/options
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 15
+          failureThreshold: 4
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          failureThreshold: 6
+      volumes:
+      - name: script
+        configMap:
+          name: options-qqq-feed-script
+      - name: config
+        configMap:
+          name: options-qqq-pricer-config
+      - name: tmp
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: options-qqq-feed
+  namespace: match-eu-1
+  labels: &id001
+    app.kubernetes.io/name: match-options-qqq-feed
+    app.kubernetes.io/instance: options-qqq
+spec:
+  selector: *id001
+  ports:
+  - name: http
+    port: 24910
+    targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: options-pricer
+  namespace: match-eu-1
+  labels: &id001
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/instance: options-qqq
+    app.kubernetes.io/part-of: matchengine
+spec:
+  replicas: 1
+  selector:
+    matchLabels: *id001
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: pricer
+        image: matchengine-options-ledger:arm64-v7
+        imagePullPolicy: IfNotPresent
+        command:
+        - /usr/local/bin/options-pricer
+        args:
+        - --addr
+        - 0.0.0.0:24810
+        - --underlying-id
+        - '2782887729'
+        - --underlying-url
+        - http://options-qqq-feed.match-eu-1.svc.cluster.local:24910/underlying
+        - --contracts-file
+        - /etc/options/contracts.json
+        - --quotes-url
+        - http://options-qqq-feed.match-eu-1.svc.cluster.local:24910/quotes
+        - --quote-max-age-ms
+        - '15000'
+        - --risk-max-age-ms
+        - '5000'
+        - --refresh-ms
+        - '1000'
+        - --checkpoint-refresh-ms
+        - '2000'
+        - --nats-url
+        - nats://nats.match-eu-1.svc.cluster.local:4222
+        - --nats-prefix
+        - options.match-eu-1
+        - --ledger-addr
+        - options-qqq.match-eu-1.svc.cluster.local:7400
+        - --risk-policy-file
+        - /etc/options/risk-policy.json
+        env:
+        - name: RUST_LOG
+          value: warn
+        ports:
+        - name: http
+          containerPort: 24810
+        resources:
+          requests:
+            cpu: 50m
+            memory: 96Mi
+          limits:
+            cpu: '1'
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: config
+          mountPath: /etc/options
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 15
+          failureThreshold: 4
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          failureThreshold: 6
+      volumes:
+      - name: config
+        configMap:
+          name: options-qqq-pricer-config
+      - name: tmp
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: options-pricer
+  namespace: match-eu-1
+  labels: &id001
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/instance: options-qqq
+    app.kubernetes.io/part-of: matchengine
+spec:
+  selector: *id001
+  ports:
+  - name: http
+    port: 24810
+    targetPort: http

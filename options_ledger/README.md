@@ -223,12 +223,22 @@ curl 'http://127.0.0.1:24810/v1/surface?expiry_ts=1798761600000'
 `{"contract":1,"underlying":1,"strike":"500","expiryTs":1798761600000,"right":"call","multiplier":"100"}`;
 `quotes.json` is an array of
 `{"contract":1,"bid":"10.2","ask":"10.4","last":"10.3","volume":"5","openInterest":"100","tsMs":0}`
-(`tsMs: 0` uses the fetch time). Production replaces the file/static inputs with
+(`tsMs: 0` uses the fetch time). Quotes and `mark`/IV are **per share** (the
+engine/ledger price convention); `stress_im_per_contract`/`stress_mm_per_contract`
+are per contract. Production replaces the file/static inputs with
 `--underlying-url` and `--quotes-url`; the pricer verifies every contract against the ledger before
 publishing a checkpoint. A rewritten contract file is reloaded at the next tick (and re-verified
 against the ledger), so a new strike can be added without a pricer restart. `--risk-policy-file`
 optionally publishes the replicated `OptionRiskPolicy` (5× standard / 8× market maker, stress and
 freshness fields) before the first checkpoint; `--risk-max-age-ms` controls the refresh half-life.
+
+For the lab, `scripts/options-qqq-feed.py` serves real (delayed) Nasdaq QQQ
+option quotes and the QQQ spot price on `/quotes` and `/underlying`, and
+`k8s_control_plane/deploy/options-qqq-pricer.yaml` deploys that feed plus the
+pricer. The pricer publishes the replicated risk policy and checkpoint (per-share
+marks/IV, per-contract stress), so ledger margin quotes use live data; omit
+`--ledger-addr`/`--risk-policy-file` for a read-only chain viewer. The pricer is
+wired into the order BFF through each options target's `optionsPricerAddr`.
 
 Run the expiry and risk-close workers (the expiry worker takes one or more settlement sources; the
 risk worker uses the replicated policy/checkpoint and never invents a mark):

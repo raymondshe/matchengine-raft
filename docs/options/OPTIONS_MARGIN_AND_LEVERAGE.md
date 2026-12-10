@@ -411,7 +411,9 @@ The positions panel shows per position: margin mode, contracts, entry/mark, uPnL
 effective leverage, health and an indicative liquidation price (single-position accounts) or account
 health (multi-position). A **Reduce leverage / Add margin** action transfers the quote asset (USD
 for QQQ/USD) from the spot wallet through the existing collateral bridge; it does not place an
-option order.
+option order. The terminal **Wallet** page exposes the same options ledger collateral as a third
+account and supports `spot`/`perp`/`options` from/to transfers; perp↔options routes through spot
+and requires matching quote assets.
 
 The BFF's `QuoteOptionMargin` read is advisory. The ledger revalidates at apply; a stale
 `risk_epoch` returns a typed `risk_stale` error and the ticket refreshes the quote.

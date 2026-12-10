@@ -382,6 +382,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             user_id: 7,
             target: "btcusdt".to_string(),
             direction: "deposit".to_string(),
+            from: None,
+            to: None,
             amount: Fixed::from_units(25),
             client_transfer_id: Some("bff-wallet-test".to_string()),
         })
@@ -404,6 +406,8 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
             user_id: 7,
             target: "btcusdt".to_string(),
             direction: "deposit".to_string(),
+            from: None,
+            to: None,
             amount: Fixed::from_units(5),
             client_transfer_id: Some("bff-wallet-test-2".to_string()),
         })

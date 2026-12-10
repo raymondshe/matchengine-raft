@@ -1,8 +1,8 @@
 //! Off-ledger options risk: stress surface, checkpoints and chain models.
 //!
 //! The ledger applies the policy floors/caps and buffers; this module computes
-//! the raw per-contract worst stress loss (`stress_im`/`stress_mm`), the mark
-//! and IV, and the display/supervisor chain view.
+//! the raw per-contract worst stress loss (`stress_im`/`stress_mm`), the
+//! per-share mark and IV, and the display/supervisor chain view.
 
 use std::collections::BTreeMap;
 
@@ -53,8 +53,9 @@ impl RiskContract {
     }
 }
 
-/// A current option quote. Prices are per contract (the engine/ledger price
-/// convention); the pricing module works per base unit.
+/// A current option quote. Prices are per share (the engine/ledger price
+/// convention); the multiplier is applied for contract notional and
+/// per-contract stress fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionQuote {
@@ -154,9 +155,9 @@ pub struct ContractGreeks {
 pub struct EvaluatedOption {
     pub contract: RiskContract,
     pub quote: OptionQuote,
-    /// Mid premium per contract.
+    /// Mid premium per share.
     pub mid: Fixed,
-    /// Fair/mark premium per contract.
+    /// Fair/mark premium per share.
     pub mark: Fixed,
     pub iv: Fixed,
     pub bid_iv: Option<Fixed>,
@@ -215,7 +216,7 @@ pub fn evaluate_contract(
         return Err(RiskError::InvalidQuote);
     }
     let multiplier = contract.multiplier.to_f64();
-    let per_share = mid.to_f64() / multiplier;
+    let per_share = mid.to_f64();
     let time_years = PricingInput::time_years(now_ms, contract.expiry_ts);
     let base = PricingInput {
         spot: underlying_price.to_f64(),
@@ -237,12 +238,12 @@ pub fn evaluate_contract(
         .with_vol(iv)
         .price()
         .map_err(|_| RiskError::InvalidQuote)?;
-    let mark = priced.price * multiplier;
+    let mark = priced.price;
     let side_iv = |price: Fixed| -> Option<Fixed> {
         if price <= Fixed::ZERO {
             return None;
         }
-        implied_vol(price.to_f64() / multiplier, &base, 1e-8)
+        implied_vol(price.to_f64(), &base, 1e-8)
             .ok()
             .map(Fixed::from)
     };
@@ -611,11 +612,11 @@ mod tests {
             time_years: time,
             right: PricingRight::Call,
         };
-        let per_contract = model.price().unwrap().price * 100.0;
+        let per_share = model.price().unwrap().price;
         let evaluated = evaluate_contract(
             &params,
             contract,
-            quote(&format!("{per_contract:.12}")),
+            quote(&format!("{per_share:.12}")),
             Fixed::from_units(100),
             now,
         )

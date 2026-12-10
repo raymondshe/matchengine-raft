@@ -1,26 +1,28 @@
-// Full wallet page: spot account, perp collateral, the spot↔perp bridge form
-// and the durable transfer history. All amounts are exact ledger decimal
-// strings; only validation and the position uPnL estimate use Number.
+// Full wallet page: spot, perpetual and options accounts, the unified
+// collateral-transfer form and durable transfer history. All amounts are
+// exact ledger decimal strings; only validation and the position uPnL
+// estimate use Number.
 
 import { useEffect, useMemo, useState } from "react";
 import { useWallet } from "../hooks/useWallet";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type {
   DeskBackends,
-  DeskBalance,
   DeskPerpPosition,
   DeskState,
+  DeskTransferAccount,
+  DeskWalletTransfer,
 } from "../lib/types";
-import { addAmounts, formatAmount, formatAmountCompact } from "../lib/format";
+import { formatAmount, formatAmountCompact } from "../lib/format";
 
 interface Props {
   backends: DeskBackends | null;
   userId: number;
-  onUserId: (id: number) => void;
 }
 
-type Direction = "deposit" | "withdraw";
-type DirectionFilter = "all" | Direction;
+type DirectionFilter = "all" | "deposit" | "withdraw";
+
+const ACCOUNTS: DeskTransferAccount[] = ["spot", "perp", "options"];
 
 function stateTone(state: string): string {
   if (state === "complete") return "good";
@@ -28,12 +30,25 @@ function stateTone(state: string): string {
   return "warn";
 }
 
-function directionLabel(direction: string): string {
-  return direction === "withdraw" ? "Perp → Spot" : "Spot → Perp";
+function accountShort(account: DeskTransferAccount): string {
+  if (account === "perp") return "Perp";
+  if (account === "options") return "Options";
+  return "Spot";
 }
 
-function directionShort(direction: string): string {
-  return direction === "withdraw" ? "To Spot" : "To Perp";
+function accountTitle(account: DeskTransferAccount): string {
+  if (account === "perp") return "Perpetual collateral";
+  if (account === "options") return "Options collateral";
+  return "Spot account";
+}
+
+function routeLabel(entry: DeskWalletTransfer): string {
+  const derivative = (entry.account ?? "perp") as DeskTransferAccount;
+  const from =
+    entry.from ?? (entry.direction === "withdraw" ? derivative : "spot");
+  const to =
+    entry.to ?? (entry.direction === "withdraw" ? "spot" : derivative);
+  return `${accountShort(from)} → ${accountShort(to)}`;
 }
 
 function shortId(id: string): string {
@@ -47,13 +62,6 @@ function timeOf(ms: number): string {
   } catch {
     return String(ms);
   }
-}
-
-function balanceRow(
-  balances: DeskBalance[],
-  asset: string,
-): DeskBalance | null {
-  return balances.find((balance) => balance.asset === asset) ?? balances[0] ?? null;
 }
 
 function positionUpnl(entry: DeskPerpPosition): number | null {
@@ -161,7 +169,7 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
           </strong>
           <span>Maintenance</span>
           <strong className="mono">
-            {positionRisk ? `${formatAmountCompact(positionRisk.maintenance_margin, 2)} ${quote}` : "—"}
+            {positionRisk ? formatAmountCompact(positionRisk.maintenance_margin, 2) : "—"}
           </strong>
           <span>Liq. price</span>
           <strong className="mono">
@@ -196,27 +204,96 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
   );
 }
 
-export function WalletPage({ backends, userId, onUserId }: Props) {
+export function WalletPage({ backends, userId }: Props) {
   const wallet = useWallet(backends, userId);
-  const [direction, setDirection] = useState<Direction>("deposit");
+  const [from, setFrom] = useState<DeskTransferAccount>("spot");
+  const [to, setTo] = useState<DeskTransferAccount>("perp");
   const [amount, setAmount] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ tone: string; text: string } | null>(null);
   const [filter, setFilter] = useState<DirectionFilter>("all");
 
-  const quote = wallet.perpAssets?.balances[0]?.asset ?? "USDT";
-  const spotQuote = wallet.spotAssets
-    ? balanceRow(wallet.spotAssets.balances, quote)
-    : null;
-  const perpQuote = wallet.perpAssets
-    ? balanceRow(wallet.perpAssets.balances, quote)
-    : null;
-  const source = direction === "deposit" ? spotQuote : perpQuote;
-  const destination = direction === "deposit" ? perpQuote : spotQuote;
-  const sourceFree = Number(source?.free ?? "0");
-  const maxAmount = source?.free ?? "0";
-  const ledgerReady =
-    wallet.perpAssets?.enforced === true && wallet.perpAssets?.ledger === true;
+  const perpQuote = wallet.perpAssets?.balances[0] ?? null;
+  const optionsQuote = wallet.optionsAssets?.balances[0] ?? null;
+  const perpAsset = perpQuote?.asset ?? "USDT";
+  const optionsAsset = optionsQuote?.asset ?? "USD";
+
+  // Fall back to the configured derivative account when the default target
+  // is absent.
+  useEffect(() => {
+    if (to === "perp" && !wallet.perpTarget && wallet.optionsTarget) {
+      setTo("options");
+    }
+    if (to === "options" && !wallet.optionsTarget && wallet.perpTarget) {
+      setTo("perp");
+    }
+  }, [to, wallet.perpTarget, wallet.optionsTarget]);
+
+  const accountPresent = (account: DeskTransferAccount): boolean => {
+    if (account === "spot") return Boolean(wallet.spotTarget);
+    if (account === "perp") return Boolean(wallet.perpTarget);
+    return Boolean(wallet.optionsTarget);
+  };
+  const accountReady = (account: DeskTransferAccount): boolean => {
+    if (account === "spot") return wallet.spotAssets?.ledger === true;
+    if (account === "perp") return wallet.perpAssets?.ledger === true;
+    return wallet.optionsAssets?.ledger === true;
+  };
+
+  const derivativeAsset = (account: DeskTransferAccount): string | null => {
+    if (account === "perp") return perpQuote?.asset ?? null;
+    if (account === "options") return optionsQuote?.asset ?? null;
+    return null;
+  };
+  // The asset follows the derivative account. Spot is the source/destination
+  // for that same asset (USDT for the perp, USD for options).
+  const moveAsset =
+    from === "spot"
+      ? derivativeAsset(to) ?? optionsAsset
+      : derivativeAsset(from) ?? perpAsset;
+  const sourceBalance =
+    from === "spot"
+      ? wallet.spotBalances.find((balance) => balance.asset === moveAsset) ?? null
+      : from === "perp"
+        ? perpQuote
+        : optionsQuote;
+  const destinationBalance =
+    to === "spot"
+      ? wallet.spotBalances.find((balance) => balance.asset === moveAsset) ?? null
+      : to === "perp"
+        ? perpQuote
+        : optionsQuote;
+  // Each side keeps its own asset label. They match for a valid route; a
+  // perp<->options mismatch shows USDT vs USD instead of mislabeling one side.
+  const sourceAsset =
+    from === "spot" ? moveAsset : from === "perp" ? perpAsset : optionsAsset;
+  const destinationAsset =
+    to === "spot" ? moveAsset : to === "perp" ? perpAsset : optionsAsset;
+  const sourceFree = Number(sourceBalance?.free ?? "0");
+  const maxAmount = sourceBalance?.free ?? "0";
+
+  const crossDerivative =
+    (from === "perp" && to === "options") ||
+    (from === "options" && to === "perp");
+  const assetMismatch =
+    crossDerivative &&
+    Boolean(perpQuote && optionsQuote) &&
+    perpQuote?.asset !== optionsQuote?.asset;
+  const ready = accountReady(from) && accountReady(to);
+  const blocked =
+    from === to || !accountPresent(from) || !accountPresent(to) || assetMismatch;
+
+  // Every contract target in an options cell shares one ledger account. Show
+  // a picker only when several underlyings (separate ledgers) are configured.
+  const optionsAccounts = useMemo(() => {
+    const byUnderlying = new Map<string, (typeof wallet.optionsTargets)[number]>();
+    for (const target of wallet.optionsTargets) {
+      const key = target.options_underlying || target.id;
+      if (!byUnderlying.has(key)) byUnderlying.set(key, target);
+    }
+    return [...byUnderlying.values()];
+  }, [wallet.optionsTargets]);
+
   const filteredTransfers = useMemo(
     () =>
       filter === "all"
@@ -227,39 +304,45 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
   const openPositions = wallet.positions.filter(
     (entry) => Number(entry.position.size) !== 0,
   );
-  const totalCollateral = addAmounts(
-    spotQuote?.free ?? "0",
-    perpQuote?.free ?? "0",
-  );
 
-  // Ledger accounts are shared across markets: the same USDT account is
-  // returned by every spot target. Deduplicate by (account type, asset) so the
-  // overview shows each balance once instead of one row per trading symbol.
   const accountRows = useMemo(() => {
-    const rows = new Map<
-      string,
-      { account: "Spot" | "Perpetual"; asset: string; free: string; locked: string }
-    >();
-    for (const target of wallet.targets) {
-      const assets = wallet.assetsByTarget[target.id];
-      if (!assets?.balances.length) continue;
-      const account = target.product === "perpetual" ? "Perpetual" : "Spot";
-      for (const balance of assets.balances) {
-        const key = `${account}:${balance.asset}`;
-        if (rows.has(key)) continue;
-        rows.set(key, {
-          account,
-          asset: balance.asset,
-          free: balance.free,
-          locked: balance.locked,
-        });
-      }
+    const rows: {
+      account: "Spot" | "Perpetual" | "Options";
+      asset: string;
+      free: string;
+      locked: string;
+    }[] = [];
+    for (const balance of wallet.spotBalances) {
+      rows.push({
+        account: "Spot",
+        asset: balance.asset,
+        free: balance.free,
+        locked: balance.locked,
+      });
     }
-    return [...rows.values()].sort((left, right) => {
-      if (left.account !== right.account) return left.account === "Spot" ? -1 : 1;
-      return left.asset.localeCompare(right.asset);
-    });
-  }, [wallet.assetsByTarget, wallet.targets]);
+    for (const balance of wallet.perpAssets?.balances ?? []) {
+      rows.push({
+        account: "Perpetual",
+        asset: balance.asset,
+        free: balance.free,
+        locked: balance.locked,
+      });
+    }
+    for (const balance of wallet.optionsAssets?.balances ?? []) {
+      rows.push({
+        account: "Options",
+        asset: balance.asset,
+        free: balance.free,
+        locked: balance.locked,
+      });
+    }
+    return rows;
+  }, [wallet.spotBalances, wallet.perpAssets, wallet.optionsAssets]);
+
+  const swap = () => {
+    setFrom(to);
+    setTo(from);
+  };
 
   const submit = async () => {
     const value = amount.trim();
@@ -270,17 +353,26 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
     if (Number.isFinite(sourceFree) && Number(value) > sourceFree) {
       setNotice({
         tone: "bad",
-        text: `Amount exceeds the available ${source?.asset ?? quote} balance.`,
+        text: `Amount exceeds the available ${sourceBalance?.asset ?? moveAsset} balance.`,
       });
+      return;
+    }
+    if (blocked) {
+      setNotice({ tone: "warn", text: "Choose two available accounts with the same quote asset." });
       return;
     }
     setBusy(true);
     setNotice(null);
     try {
-      const result = await wallet.transfer(direction, value);
+      const result = await wallet.transfer(from, to, value);
+      const legs = result.legs?.length ?? 1;
+      const tone =
+        result.state === "failed" ? "bad" : result.state === "pending" ? "warn" : "good";
       setNotice({
-        tone: "good",
-        text: `Transfer ${shortId(result.transfer_id)} submitted (${result.state}); the state updates below.`,
+        tone,
+        text:
+          result.message ||
+          `${accountShort(from)} → ${accountShort(to)} ${result.state}; ${legs} leg${legs === 1 ? "" : "s"} submitted. The state updates below.`,
       });
       setAmount("");
     } catch (error) {
@@ -298,20 +390,10 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
       <div className="wallet-page-head">
         <div>
           <h1>Wallet</h1>
-          <p>Collateral, spot balances and spot ↔ perp transfers.</p>
+          <p>Spot, perpetual and options collateral with transfers across all three.</p>
         </div>
-        <label className="wallet-user">
-          user
-          <input
-            type="number"
-            min={0}
-            value={Number.isNaN(userId) ? 0 : userId}
-            onChange={(event) =>
-              onUserId(Math.max(0, Math.floor(Number(event.target.value) || 0)))
-            }
-          />
-        </label>
         <div className="wallet-updated muted small">
+          <span>user {userId}</span>
           {wallet.updatedAt
             ? `updated ${new Date(wallet.updatedAt).toLocaleTimeString()}`
             : wallet.loading
@@ -344,15 +426,34 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
           </select>
         </div>
       ) : null}
+      {optionsAccounts.length > 1 ? (
+        <div className="wallet-target-row">
+          <span className="muted small">Options account</span>
+          <select
+            value={wallet.optionsTarget?.id ?? ""}
+            onChange={(event) => wallet.setOptionsTarget(event.target.value)}
+          >
+            {optionsAccounts.map((target) => (
+              <option key={target.id} value={target.id}>
+                {target.options_underlying
+                  ? `${target.options_underlying} · ${target.label ?? target.id}`
+                  : target.label ?? target.id}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
 
       <div className="wallet-summary-grid">
         <section className="wallet-card">
           <div className="wallet-card-head">
             <h3>Spot account</h3>
-            <span className="badge">{wallet.spotTarget?.label ?? wallet.spotTarget?.id ?? "spot"}</span>
+            <span className="badge neutral">
+              {wallet.spotBalances.length} asset{wallet.spotBalances.length === 1 ? "" : "s"}
+            </span>
           </div>
-          {wallet.spotAssets?.balances.length ? (
-            wallet.spotAssets.balances.map((balance) => (
+          {wallet.spotBalances.length ? (
+            wallet.spotBalances.map((balance) => (
               <div className="wallet-balance-row" key={balance.asset}>
                 <span className="wallet-asset">{balance.asset}</span>
                 <span className="mono" title={formatAmount(balance.free)}>
@@ -364,15 +465,15 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
             <div className="empty small">No spot balance view.</div>
           )}
           <div className="wallet-card-foot muted small">
-            free · {wallet.spotAssets?.source_target ?? "ledger"}
+            free · shared spot ledger
           </div>
         </section>
 
         <section className="wallet-card">
           <div className="wallet-card-head">
             <h3>Perp collateral</h3>
-            <span className={`badge ${ledgerReady ? "good" : "warn"}`}>
-              {ledgerReady ? "enforced" : "ledger off"}
+            <span className={`badge ${wallet.perpAssets?.ledger ? "good" : "warn"}`}>
+              {wallet.perpAssets?.ledger ? "enforced" : "ledger off"}
             </span>
           </div>
           {wallet.perpAssets?.balances.length ? (
@@ -397,135 +498,153 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
           </div>
         </section>
 
-        <section className="wallet-card wallet-total-card">
+        <section className="wallet-card">
           <div className="wallet-card-head">
-            <h3>Bridge available</h3>
-            <span className="badge neutral">{quote}</span>
-          </div>
-          <div className="wallet-total" title={formatAmount(totalCollateral)}>
-            {formatAmountCompact(totalCollateral, 2)}
-          </div>
-          <div className="wallet-split">
-            <span>
-              spot{" "}
-              <strong className="mono" title={formatAmount(spotQuote?.free ?? "0")}>
-                {formatAmountCompact(spotQuote?.free ?? "0")}
-              </strong>
-            </span>
-            <span>
-              perp{" "}
-              <strong className="mono" title={formatAmount(perpQuote?.free ?? "0")}>
-                {formatAmountCompact(perpQuote?.free ?? "0")}
-              </strong>
+            <h3>Options collateral</h3>
+            <span className={`badge ${wallet.optionsAssets?.ledger ? "good" : "warn"}`}>
+              {wallet.optionsAssets?.ledger ? "enforced" : "ledger off"}
             </span>
           </div>
+          {wallet.optionsAssets?.balances.length ? (
+            wallet.optionsAssets.balances.map((balance) => (
+              <div className="wallet-balance-row" key={balance.asset}>
+                <span className="wallet-asset">{balance.asset}</span>
+                <span className="mono" title={formatAmount(balance.free)}>
+                  {formatAmountCompact(balance.free)}
+                </span>
+              </div>
+            ))
+          ) : (
+            <div className="empty small">No options collateral for this user.</div>
+          )}
           <div className="wallet-card-foot muted small">
-            {wallet.spotTarget && wallet.perpTarget
-              ? `${wallet.spotTarget.id} ↔ ${wallet.perpTarget.id}`
-              : "configure a spot and perpetual target"}
+            {wallet.optionsTarget
+              ? `${wallet.optionsTarget.options_underlying ?? wallet.optionsTarget.id} · premiums and stress margin`
+              : "configure an options target"}
           </div>
         </section>
       </div>
 
-      <RiskPanel state={wallet.perpState} quote={quote} />
+      <RiskPanel state={wallet.perpState} quote={perpAsset} />
 
       <section className="panel wallet-transfer-panel">
         <div className="panel-head">
           <h2>Fund transfer</h2>
-          <span className="muted small">spot escrow ↔ perp ledger</span>
+          <span className="muted small">
+            spot · perp · options{crossDerivative ? " · routed through spot" : ""}
+          </span>
         </div>
-        {wallet.perpTarget ? (
-          <div className="wallet-transfer-body">
-            <div className="wallet-direction" role="group" aria-label="Transfer direction">
-              <button
-                type="button"
-                className={direction === "deposit" ? "active" : ""}
-                onClick={() => setDirection("deposit")}
+        <div className="wallet-transfer-body">
+          <div className="wallet-transfer-columns">
+            <div className="wallet-transfer-side">
+              <span className="muted small">From</span>
+              <select
+                value={from}
+                aria-label="Transfer source account"
+                onChange={(event) =>
+                  setFrom(event.target.value as DeskTransferAccount)
+                }
               >
-                To Perp <span>Spot → Perp</span>
-              </button>
-              <button
-                type="button"
-                className={direction === "withdraw" ? "active" : ""}
-                onClick={() => setDirection("withdraw")}
-              >
-                To Spot <span>Perp → Spot</span>
-              </button>
-            </div>
-
-            <div className="wallet-transfer-columns">
-              <div className="wallet-transfer-side">
-                <span className="muted small">From</span>
-                <strong>{direction === "deposit" ? "Spot account" : "Perp collateral"}</strong>
-                <span className="mono small">
-                  {formatAmountCompact(source?.free ?? "0")} {quote} free
-                </span>
-              </div>
-              <div className="wallet-transfer-arrow">→</div>
-              <div className="wallet-transfer-side">
-                <span className="muted small">To</span>
-                <strong>{direction === "deposit" ? "Perp collateral" : "Spot account"}</strong>
-                <span className="mono small">
-                  {formatAmountCompact(destination?.free ?? "0")} {quote} free
-                </span>
-              </div>
-            </div>
-
-            <label className="wallet-amount">
-              <span className="muted small">Amount</span>
-              <div>
-                <input
-                  value={amount}
-                  inputMode="decimal"
-                  placeholder={`${quote} amount`}
-                  disabled={!ledgerReady || busy}
-                  onChange={(event) => setAmount(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") void submit();
-                  }}
-                />
-                <span className="muted small">{quote}</span>
-                <button
-                  type="button"
-                  className="ghost"
-                  disabled={!ledgerReady || busy || !(sourceFree > 0)}
-                  onClick={() => setAmount(maxAmount)}
-                >
-                  Max
-                </button>
-              </div>
-            </label>
-
-            <div className="wallet-submit-row">
-              <button
-                type="button"
-                className="wallet-submit"
-                disabled={!ledgerReady || busy}
-                onClick={() => void submit()}
-              >
-                {busy
-                  ? "Submitting…"
-                  : direction === "deposit"
-                    ? `Transfer to Perp`
-                    : `Transfer to Spot`}
-              </button>
-              <span className="muted small">
-                No fee · the transfer worker applies it asynchronously
+                {ACCOUNTS.filter(accountPresent).map((account) => (
+                  <option key={account} value={account}>
+                    {accountTitle(account)}
+                  </option>
+                ))}
+              </select>
+              <span className="mono small">
+                {formatAmountCompact(sourceBalance?.free ?? "0")} {sourceAsset} free
               </span>
             </div>
-
-            {notice ? (
-              <div className={`wallet-notice ${notice.tone}`}>{notice.text}</div>
-            ) : null}
-            {!ledgerReady ? (
-              <div className="wallet-notice warn">
-                Ledger enforcement is off for this target; transfers are disabled.
-              </div>
-            ) : null}
+            <button
+              type="button"
+              className="wallet-transfer-arrow wallet-swap"
+              title="Swap source and destination"
+              onClick={swap}
+            >
+              ⇄
+            </button>
+            <div className="wallet-transfer-side">
+              <span className="muted small">To</span>
+              <select
+                value={to}
+                aria-label="Transfer destination account"
+                onChange={(event) => setTo(event.target.value as DeskTransferAccount)}
+              >
+                {ACCOUNTS.filter(accountPresent).map((account) => (
+                  <option key={account} value={account}>
+                    {accountTitle(account)}
+                  </option>
+                ))}
+              </select>
+              <span className="mono small">
+                {formatAmountCompact(destinationBalance?.free ?? "0")} {destinationAsset} free
+              </span>
+            </div>
           </div>
-        ) : (
-          <div className="empty small">No perpetual target is configured.</div>
-        )}
+
+          <label className="wallet-amount">
+            <span className="muted small">Amount</span>
+            <div>
+              <input
+                value={amount}
+                inputMode="decimal"
+                placeholder={`${moveAsset} amount`}
+                disabled={!ready || blocked || busy}
+                onChange={(event) => setAmount(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void submit();
+                }}
+              />
+              <span className="muted small">{moveAsset}</span>
+              <button
+                type="button"
+                className="ghost"
+                disabled={!ready || blocked || busy || !(sourceFree > 0)}
+                onClick={() => setAmount(maxAmount)}
+              >
+                Max
+              </button>
+            </div>
+          </label>
+
+          <div className="wallet-submit-row">
+            <button
+              type="button"
+              className="wallet-submit"
+              disabled={!ready || blocked || busy}
+              onClick={() => void submit()}
+            >
+              {busy
+                ? "Submitting…"
+                : `Transfer to ${accountShort(to)}`}
+            </button>
+            <span className="muted small">
+              No fee · the bridge worker applies each leg asynchronously
+            </span>
+          </div>
+
+          {notice ? (
+            <div className={`wallet-notice ${notice.tone}`}>{notice.text}</div>
+          ) : null}
+          {assetMismatch ? (
+            <div className="wallet-notice warn">
+              Perp collateral is {perpAsset} but options collateral is{" "}
+              {optionsAsset}; a direct transfer cannot change assets. Transfer
+              through spot or convert first.
+            </div>
+          ) : crossDerivative ? (
+            <div className="wallet-notice">
+              Perp ↔ Options is two legs through spot: the source leg settles
+              before the destination leg is created.
+            </div>
+          ) : null}
+          {!ready ? (
+            <div className="wallet-notice warn">
+              Ledger enforcement is off for one of the selected accounts;
+              transfers are disabled.
+            </div>
+          ) : null}
+        </div>
       </section>
 
       <div className="wallet-lower-grid">
@@ -540,7 +659,11 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                   className={filter === value ? "active" : ""}
                   onClick={() => setFilter(value)}
                 >
-                  {value === "all" ? "All" : directionShort(value)}
+                  {value === "all"
+                    ? "All"
+                    : value === "deposit"
+                      ? "In"
+                      : "Out"}
                 </button>
               ))}
             </div>
@@ -551,7 +674,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                 <tr>
                   <th>Time</th>
                   <th>Transfer</th>
-                  <th>Direction</th>
+                  <th>Route</th>
                   <th className="num">Amount</th>
                   <th>State</th>
                   <th>Updated</th>
@@ -576,11 +699,12 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                       </td>
                       <td>
                         <span className={`wallet-direction-tag ${entry.direction}`}>
-                          {directionLabel(entry.direction)}
+                          {routeLabel(entry)}
                         </span>
                       </td>
                       <td className="num mono" title={formatAmount(entry.amount)}>
-                        {formatAmountCompact(entry.amount)} {quote}
+                        {formatAmountCompact(entry.amount)}{" "}
+                        {entry.account === "options" ? optionsAsset : perpAsset}
                       </td>
                       <td>
                         <span className={`badge ${stateTone(entry.state)}`}>
@@ -685,7 +809,7 @@ export function WalletPage({ backends, userId, onUserId }: Props) {
                         <td>
                           {row.account}
                           <span className="muted small">
-                            {" "}· {row.account === "Perpetual" ? "collateral" : "cash"}
+                            {" "}· {row.account === "Spot" ? "cash" : "collateral"}
                           </span>
                         </td>
                         <td className="wallet-asset">{row.asset}</td>

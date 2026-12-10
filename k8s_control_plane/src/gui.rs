@@ -343,6 +343,9 @@ mod tests {
         assert!(INDEX.contains("function upgradePerpLedgerService"));
         assert!(INDEX.contains("spotLedger"));
         assert!(INDEX.contains("bridges"));
+        // The market list needs the wide per-table column layout.
+        assert!(INDEX.contains("perp-ledger-table"));
+        assert!(INDEX.contains("ledger-market-row"));
     }
 
     #[test]
@@ -357,12 +360,23 @@ mod tests {
         assert!(INDEX.contains("function rollbackOptionLedgerService"));
         assert!(INDEX.contains("expiry"));
         assert!(INDEX.contains("risk"));
+        // The section router must select the options view and its hash. A
+        // missing branch silently falls back to the matching-engine view.
+        assert!(INDEX.contains("view === \"options\""));
+        assert!(INDEX.contains("currentView === \"options\""));
+        assert!(INDEX.contains("#options"));
+        // The options contract list needs its own wide column.
+        assert!(INDEX.contains("option-ledger-table"));
+        assert!(INDEX.contains("option-contract-row"));
     }
 
     #[test]
     fn ledger_view_lists_voters_targets_and_actions() {
         assert!(INDEX.contains("data-view=\"ledger\""));
-        assert!(INDEX.contains(">ledger</button>"));
+        // The view id stays `ledger` for `#ledger` links; the label names the
+        // spot ledger because the perp and options ledgers have their own tabs.
+        assert!(INDEX.contains(">spots</button>"));
+        assert!(INDEX.contains("Spot ledger services"));
         assert!(INDEX.contains("id=\"ledgerView\""));
         assert!(INDEX.contains("id=\"ledgerRefresh\""));
         assert!(INDEX.contains("id=\"ledgerRows\""));
@@ -370,6 +384,9 @@ mod tests {
         assert!(!INDEX.contains("scaleLedgerService"));
         assert!(INDEX.contains("upgradeLedgerService"));
         assert!(INDEX.contains("/api/v1/ledger-services/"));
+        // Engine targets get a wide, block-per-target cell.
+        assert!(INDEX.contains("ledger-table"));
+        assert!(INDEX.contains("ledger-target-row"));
     }
 
     #[test]

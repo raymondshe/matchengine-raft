@@ -1,6 +1,6 @@
 # 🖥️ Trading terminal
 
-> **Shared UI:** one SPA with **Spot / Perpetual / Options** modes for the
+> **Shared UI:** one SPA with **Spots / Perpetuals / Options / Wallet** pages for the
 > [services](../README.md#two-services-one-platform).
 
 A Binance-style spot, perpetual **and options** trading terminal for the

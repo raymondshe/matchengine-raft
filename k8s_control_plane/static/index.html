@@ -115,6 +115,52 @@
   .market-table th:nth-child(4), .market-table td:nth-child(4) { width: 25%; }
   .market-table th:nth-child(5), .market-table td:nth-child(5) { width: 24%; }
   .market-table th:nth-child(6), .market-table td:nth-child(6) { width: 10%; }
+  /* Options cells carry a long contract list; give it the space instead of
+     wrapping every series/metadata pair into a tall narrow column. */
+  .option-ledger-table { min-width: 900px; }
+  .option-ledger-table th:nth-child(1), .option-ledger-table td:nth-child(1) { width: 18%; }
+  .option-ledger-table th:nth-child(2), .option-ledger-table td:nth-child(2) { width: 9%; }
+  .option-ledger-table th:nth-child(3), .option-ledger-table td:nth-child(3) { width: 43%; }
+  .option-ledger-table th:nth-child(4), .option-ledger-table td:nth-child(4) { width: 18%; }
+  .option-ledger-table th:nth-child(5), .option-ledger-table td:nth-child(5) { width: 12%; }
+  .option-contract-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 3px 8px;
+    padding: 2px 0;
+  }
+  .option-contract-symbol { font-family: var(--mono); white-space: nowrap; }
+  .option-contract-meta { font-size: 10px; white-space: nowrap; }
+  /* The spot ledger's engine-target list and the perp market list are the
+     long columns; the shared market-table widths were sized for other views. */
+  .ledger-table { min-width: 900px; }
+  .ledger-table th:nth-child(1), .ledger-table td:nth-child(1) { width: 20%; }
+  .ledger-table th:nth-child(2), .ledger-table td:nth-child(2) { width: 9%; }
+  .ledger-table th:nth-child(3), .ledger-table td:nth-child(3) { width: 36%; }
+  .ledger-table th:nth-child(4), .ledger-table td:nth-child(4) { width: 15%; }
+  .ledger-table th:nth-child(5), .ledger-table td:nth-child(5) { width: 20%; }
+  .perp-ledger-table { min-width: 900px; }
+  .perp-ledger-table th:nth-child(1), .perp-ledger-table td:nth-child(1) { width: 20%; }
+  .perp-ledger-table th:nth-child(2), .perp-ledger-table td:nth-child(2) { width: 9%; }
+  .perp-ledger-table th:nth-child(3), .perp-ledger-table td:nth-child(3) { width: 31%; }
+  .perp-ledger-table th:nth-child(4), .perp-ledger-table td:nth-child(4) { width: 19%; }
+  .perp-ledger-table th:nth-child(5), .perp-ledger-table td:nth-child(5) { width: 21%; }
+  .ledger-target-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 2px 0;
+  }
+  .ledger-target-row .mono { font-size: 10px; overflow-wrap: anywhere; }
+  .ledger-market-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 3px 8px;
+    padding: 2px 0;
+  }
+  .ledger-market-row .mono { font-size: 10px; }
   .market-table .service-name { font: 600 13px/1.35 var(--mono); }
   .market-table details { margin-top: 6px; }
   .market-table details summary {
@@ -238,7 +284,7 @@
     <button class="view active" type="button" data-view="engine" aria-selected="true">matching engine</button>
     <button class="view" type="button" data-view="marketdata" aria-selected="false" title="Terminal and fast WebSocket fan-out tiers">market data</button>
     <button class="view" type="button" data-view="ordersystem" aria-selected="false" title="User-ID sharded order-entry services">order systems</button>
-    <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated ledger cells and workers">ledger</button>
+    <button class="view" type="button" data-view="ledger" aria-selected="false" title="Raft-replicated spot ledger cells and workers">spots</button>
     <button class="view" type="button" data-view="perp" aria-selected="false" title="Raft-replicated perpetual ledger cells, bridge and workers">perpetual</button>
     <button class="view" type="button" data-view="options" aria-selected="false" title="Options ledger cells, expiry and risk-close workers">options</button>
     <button class="view" type="button" data-view="tradingterminal" aria-selected="false" title="Stateless React trading terminal behind nginx">trading terminal</button>
@@ -509,17 +555,17 @@
 <main id="ledgerView" class="workspace market-view" hidden>
   <section class="content">
     <div class="headline">
-      <h2>Ledger services</h2>
-      <span class="sub">Raft-replicated asset cells and clearing workers</span>
-      <button id="ledgerRefresh" title="Reload the ledger-service list" style="margin-left:auto">refresh</button>
+      <h2>Spot ledger services</h2>
+      <span class="sub">Raft-replicated spot asset cells and clearing workers</span>
+      <button id="ledgerRefresh" title="Reload the spot-ledger list" style="margin-left:auto">refresh</button>
     </div>
     <div class="grid" id="ledgerCards" style="margin-bottom:14px"></div>
     <div class="card">
       <div class="aside-head">
         <div>
-          <h3>Ledger cells</h3>
-          <p class="muted" style="margin:0">Each <span class="mono">LedgerService</span> renders a
-            StatefulSet with one PVC per voter, an API/headless Service, a PDB and a NetworkPolicy.
+          <h3>Spot ledger cells</h3>
+          <p class="muted" style="margin:0">Each <span class="mono">LedgerService</span> (the spot ledger)
+            renders a StatefulSet with one PVC per voter, an API/headless Service, a PDB and a NetworkPolicy.
             Ingestor and dispatcher Deployments are rendered from <span class="mono">spec.targets</span>.
             The API is gRPC-only; open a cell's manifests to inspect the objects.</p>
         </div>
@@ -1061,10 +1107,12 @@ function setView(view) {
     currentView = "marketdata";
   } else if (view === "ordersystem") {
     currentView = "ordersystem";
-  } else if (view === "ledger") {
+  } else if (view === "ledger" || view === "spots") {
     currentView = "ledger";
   } else if (view === "perp") {
     currentView = "perp";
+  } else if (view === "options") {
+    currentView = "options";
   } else if (view === "tradingterminal") {
     currentView = "tradingterminal";
   } else {
@@ -1095,6 +1143,9 @@ function setView(view) {
   } else if (currentView === "perp") {
     history.replaceState(null, "", "#perp");
     loadPerpLedgerServices();
+  } else if (currentView === "options") {
+    history.replaceState(null, "", "#options");
+    loadOptionLedgerServices();
   } else if (currentView === "tradingterminal") {
     history.replaceState(null, "", "#tradingterminal");
     loadTradingTerminals();
@@ -1728,7 +1779,7 @@ async function loadLedgerServices() {
     ledgerItems = result.items || [];
     renderLedgerServices();
   } catch (error) {
-    $("ledgerRows").innerHTML = `<div class="issue warning">cannot load ledger services: ${esc(error.message)}</div>`;
+    $("ledgerRows").innerHTML = `<div class="issue warning">cannot load spot ledger services: ${esc(error.message)}</div>`;
   } finally {
     ledgerLoading = false;
   }
@@ -1754,7 +1805,7 @@ function renderLedgerServices() {
     const phase = status.phase || (spec.paused ? "Paused" : "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const targetRows = (spec.targets || []).map((target) =>
-      `${esc(target.target)} <span class="muted mono">${esc(target.engineAddr)}</span>`).join("<br>");
+      `<div class="ledger-target-row"><span class="badge neutral">${esc(target.target)}</span><span class="mono">${esc(target.engineAddr)}</span></div>`).join("");
     const leader = status.leaderPod
       ? `${esc(status.leaderPod)} <span class="muted mono">term ${esc(status.term ?? "—")} · seq ${esc(status.seq ?? "—")}</span>`
       : `<span class="muted">no leader</span>`;
@@ -1776,7 +1827,7 @@ function renderLedgerServices() {
     </tr>`;
   }).join("");
   $("ledgerRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Engine targets</th><th>Leader</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">LedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/ledger-services</span>.</div>`;
   document.querySelectorAll("[data-ledger-upgrade]").forEach((button) => {
@@ -1796,7 +1847,7 @@ async function upgradeLedgerService(name) {
     const choices = (inventory.items || []).map((item) => item.reference).filter(Boolean);
     if (choices.length) current = choices.slice(0, 3).join("\n");
   } catch (_) {}
-  const image = window.prompt(`Target ledger image for ${name}`, current);
+  const image = window.prompt(`Target spot-ledger image for ${name}`, current);
   if (!image || image.trim() === "") return;
   try {
     const result = await api(`/api/v1/ledger-services/${encodeURIComponent(name)}/upgrade`, {
@@ -1845,7 +1896,7 @@ function renderPerpLedgerServices() {
     const phase = status.phase || (spec.paused ? "Paused" : "Pending");
     const phaseClass = phase === "Ready" ? "ok" : phase === "Failed" || phase === "Degraded" ? "err" : "warn";
     const marketRows = (spec.markets || []).map((market) =>
-      `${esc(market.symbol)} <span class="muted mono">target ${esc(market.target ?? "—")} · instrument ${esc(market.instrument ?? "—")}</span>`).join("<br>");
+      `<div class="ledger-market-row"><span class="mono">${esc(market.symbol)}</span><span class="muted mono">target ${esc(market.target ?? "—")} · instrument ${esc(market.instrument ?? "—")}</span></div>`).join("");
     const workers = [
       spec.workers?.dispatcher !== false ? "dispatcher" : null,
       spec.workers?.ingestor !== false ? "ingestor" : null,
@@ -1867,7 +1918,7 @@ function renderPerpLedgerServices() {
     </tr>`;
   }).join("");
   $("perpRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table perp-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Markets</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">PerpLedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/perp-ledger-services</span>.</div>`;
   document.querySelectorAll("[data-perp-upgrade]").forEach((button) => {
@@ -1935,9 +1986,9 @@ function renderOptionLedgerServices() {
     const listings = new Map((status.listings || []).map((listing) => [listing.series, listing]));
     const contractRows = (spec.contracts || []).map((contract) => {
       const listing = listings.get(contract.series);
-      const phase = listing?.phase ? `<span class="badge ${listing.phase === "Trading" ? "ok" : listing.phase === "CloseOnly" ? "warn" : listing.phase === "Settled" ? "" : "warn"}">${esc(listing.phase)}</span> ` : "";
-      return `${phase}${esc(contract.series)} <span class="muted mono">contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</span>`;
-    }).join("<br>");
+      const phase = listing?.phase ? `<span class="badge ${listing.phase === "Trading" ? "ok" : listing.phase === "CloseOnly" ? "warn" : listing.phase === "Settled" ? "" : "warn"}">${esc(listing.phase)}</span>` : "";
+      return `<div class="option-contract-row">${phase}<span class="option-contract-symbol">${esc(contract.series)}</span><span class="muted mono option-contract-meta">contract ${esc(contract.contract ?? "—")} · target ${esc(contract.target ?? "—")} · engine ${esc(contract.engineId ?? "—")}</span></div>`;
+    }).join("");
     const workers = [
       spec.workers?.dispatcher !== false ? "dispatcher" : null,
       spec.workers?.ingestor !== false ? "ingestor" : null,
@@ -1964,7 +2015,7 @@ function renderOptionLedgerServices() {
     </tr>`;
   }).join("");
   $("optionsRows").innerHTML = rows
-    ? `<div class="table-scroll"><table class="market-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="market-table option-ledger-table"><thead><tr><th>Service</th><th>Voters</th><th>Contracts</th><th>Workers</th><th>Phase</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : `<div class="muted" style="padding:18px 0">No <span class="mono">OptionLedgerService</span> objects yet. Create one with
        <span class="mono">POST /api/v1/option-ledger-services</span>.</div>`;
   document.querySelectorAll("[data-option-upgrade]").forEach((button) => {
@@ -3436,16 +3487,17 @@ async function boot() {
     await loadShard();
     const requestedView = new URLSearchParams(location.search).get("view");
     const initialView = requestedView === "ordersystem" || requestedView === "tradingterminal"
-      || requestedView === "ledger" || requestedView === "perp"
+      || requestedView === "ledger" || requestedView === "spots" || requestedView === "perp" || requestedView === "options"
       || requestedView === "marketdata-fast" || requestedView === "marketdata-terminal" || requestedView === "engine"
-      ? requestedView
+      ? (requestedView === "spots" ? "ledger" : requestedView)
       : location.hash === "#marketdata-fast" ? "marketdata-fast"
         : location.hash === "#marketdata-terminal" || location.hash === "#marketdata" ? "marketdata-terminal"
           : location.hash === "#ordersystem" ? "ordersystem"
-            : location.hash === "#ledger" ? "ledger"
+            : location.hash === "#ledger" || location.hash === "#spots" ? "ledger"
               : location.hash === "#perp" ? "perp"
-                : location.hash === "#tradingterminal" ? "tradingterminal"
-                  : "engine";
+                : location.hash === "#options" ? "options"
+                  : location.hash === "#tradingterminal" ? "tradingterminal"
+                    : "engine";
     setView(initialView);
     loadAudit();
   } catch (error) {

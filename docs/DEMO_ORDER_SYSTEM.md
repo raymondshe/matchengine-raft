@@ -444,7 +444,9 @@ no reference either, the preview shows a reason instead of a number. A limit tic
 reference price. Changing side, type, unit, price, volume, stop, iceberg, expiry or the fee inputs
 refreshes the preview.
 
-**Wallet and ticket balance.** The terminal polls `GET /demo/api/assets?target=&user_id=` alongside
+**Wallet and ticket balance.** The user id is selected once in the header's **USER** control; the
+trade/options tickets and the wallet page show it read-only and every view follows the same value.
+The terminal polls `GET /demo/api/assets?target=&user_id=` alongside
 the state snapshot. `free` is the ledger available bucket and `locked` is held for orders; both are
 exact decimal strings. A target without `ledgerAddr` returns `ledger: false`, and the wallet strip
 says `ledger off` rather than showing the demo estimate as a balance. The ticket's `Avbl` line uses
@@ -565,9 +567,9 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/app.css` | Shared theme + demo CSS |
 | `GET` | `/demo/api/backends` | Both product backends, with `perpetual: null` for Spot-only |
 | `GET` | `/demo/api/state?product=` | Active product's symbol, book, orders, stops, event window, node/leader |
-| `GET` | `/demo/api/assets?target=&user_id=` | Ledger-backed `{asset, free, locked}` balances; falls back to the first ledger-enabled target (`source_target`) while `enforced` reports the selected symbol |
-| `POST` | `/demo/api/wallet/transfer` | Create a durable spot↔perp collateral transfer (`deposit`/`withdraw`, perp target); requires `X-Demo-Action` |
-| `GET` | `/demo/api/wallet/transfers?target=&user_id=&limit=` | Recent bridge transfers for one user, newest first |
+| `GET` | `/demo/api/assets?target=&user_id=` | Ledger-backed `{asset, free, locked}` balances; options targets read the options ledger collateral, other non-ledger targets fall back to the first ledger-enabled target (`source_target`) while `enforced` reports the selected symbol |
+| `POST` | `/demo/api/wallet/transfer` | Create durable collateral transfers across spot/perp/options accounts (`from`/`to`, or legacy `target` + `direction`); perp↔options is two spot-hub legs; requires `X-Demo-Action` |
+| `GET` | `/demo/api/wallet/transfers?user_id=&limit=` | Recent perp and options bridge transfers for one user, newest first |
 | `GET` | `/demo/api/perp/positions?target=&user_id=` | Current perp positions for one user |
 | `GET` | `/demo/api/book?product=` | Active product's complete resting book and full depth (debug, manual) |
 | `GET` | `/demo/api/events?product=` | Active product's leader-aware event page (`after_log_index`, `after_ordinal`, `limit`) |
@@ -585,9 +587,13 @@ demo listener independently of the engine HTTP API.
 validated/typed requests and remain behind the write header; it is useful for demos of
 `ConfigureSymbol`, `Batch` and `PurgeExpired`.
 
-The Trade tab's **Collateral wallet** panel uses the three wallet/position routes above. A
-transfer returns immediately as `pending`; the `perp-bridge` worker completes it asynchronously and
-the panel polls until `complete` or `failed`. The V1 stack is launched by
+The terminal **Wallet** page uses the wallet/position routes above and shows one card per account:
+spot (merged across the shared spot ledger), perpetual collateral and options collateral. A
+transfer returns immediately as `pending`; the `perp-bridge`/`options-bridge` worker completes it
+asynchronously and the page polls until `complete` or `failed`. A perp↔options transfer is two
+durable legs through spot and is rejected with `transfer_asset_mismatch` when the derivative
+ledgers use different quote assets (the lab perp is USDT-margined while the QQQ options cell is
+USD-margined). The V1 stack is launched by
 [`scripts/demo-perp-mvp.sh`](../scripts/demo-perp-mvp.sh); see
 [`docs/perp/PERPETUAL_MVP.md`](perp/PERPETUAL_MVP.md).
 

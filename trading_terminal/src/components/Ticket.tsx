@@ -15,7 +15,6 @@ import type { OrderType, PlaceBody, Side, Tif, TicketForm, VolumeUnit } from "..
 interface Props {
   desk: DeskSnapshot;
   userId: number;
-  onUserId: (id: number) => void;
   pendingPrice: string | null;
   onConsumePrice: () => void;
 }
@@ -133,7 +132,7 @@ function formatStep(value: number, decimals: number): string {
   return value.toFixed(decimals).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 
-export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }: Props) {
+export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
   const { bbo, symbol } = useMarketFeed();
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
 
@@ -353,15 +352,7 @@ export function Ticket({ desk, userId, onUserId, pendingPrice, onConsumePrice }:
   return (
     <div className="panel ticket-panel">
       <div className="ticket-account">
-        <label>
-          user
-          <input
-            type="number"
-            min={0}
-            value={Number.isNaN(userId) ? 0 : userId}
-            onChange={(event) => onUserId(Math.max(0, Math.floor(Number(event.target.value) || 0)))}
-          />
-        </label>
+        <span className="muted small">user {userId}</span>
         <span className="muted small">{isPerp ? "Isolated · perpetual" : "Spot"}</span>
       </div>
 

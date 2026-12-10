@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -83,6 +84,15 @@ const PERPETUAL_POLICY_HINT: &str =
 /// Full desk-state snapshot TTL. Client polls at ~1 Hz should all read the
 /// same cached snapshot; a successful write invalidates it immediately.
 const STATE_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// Shared full-book snapshot TTL. One engine read serves every user/depth
+/// view for this window; the BFF filters by owner locally.
+const FULL_BOOK_CACHE_TTL: Duration = Duration::from_millis(1_000);
+/// A perp<->options transfer is two durable spot-hub bridge legs. Wait for
+/// the first (source -> spot) leg before creating the second, bounded so an
+/// HTTP request still returns promptly; a retry with the same client id
+/// resumes the route because both legs are idempotent.
+const HUB_LEG_WAIT: Duration = Duration::from_millis(3_000);
+const HUB_LEG_POLL: Duration = Duration::from_millis(100);
 
 /// One Raft member used by the order system for leader discovery/failover.
 #[derive(Debug, Clone, Deserialize)]
@@ -242,6 +252,20 @@ struct CachedState {
     state: EngineState,
 }
 
+/// One shared full-book snapshot per engine target. All user views filter
+/// this snapshot instead of issuing an engine read per user.
+struct FullBookCache {
+    fetched_at: Instant,
+    orders: Arc<Vec<Order>>,
+    stops: Arc<Vec<Order>>,
+}
+
+#[derive(Clone, Copy)]
+enum StateBook {
+    Orders,
+    Stops,
+}
+
 fn default_wallet_transfer_ref() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -264,6 +288,133 @@ fn wallet_transfer_id(user: u64, target: &str, client_ref: &str) -> u128 {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest.as_bytes()[..16]);
     (u128::from_le_bytes(bytes) & !BRIDGE_REF_NAMESPACE).max(1)
+}
+
+/// One collateral account in the unified wallet. The perp and options ledgers
+/// both bridge against the spot ledger's escrow, so spot is the hub for a
+/// perp<->options route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferAccount {
+    Spot,
+    Perp,
+    Options,
+}
+
+impl TransferAccount {
+    pub fn parse(value: &str) -> Result<Self, ApiError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "spot" => Ok(Self::Spot),
+            "perp" | "perpetual" => Ok(Self::Perp),
+            "options" | "option" => Ok(Self::Options),
+            other => Err(ApiError::bad_request(format!(
+                "unknown transfer account {other:?}; expected spot, perp or options"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perp => "perp",
+            Self::Options => "options",
+        }
+    }
+}
+
+fn wallet_transfer_result(
+    user_id: u64,
+    client_transfer_id: String,
+    from: TransferAccount,
+    to: TransferAccount,
+    legs: Vec<WalletTransferLeg>,
+    message: String,
+    resume: bool,
+) -> WalletTransferResult {
+    let state = if legs.iter().any(|leg| leg.state == "failed") {
+        "failed"
+    } else if !legs.is_empty() && legs.iter().all(|leg| leg.state == "complete") {
+        "complete"
+    } else {
+        "pending"
+    };
+    let first = legs.first();
+    let route = if matches!(
+        (from, to),
+        (TransferAccount::Perp, TransferAccount::Options)
+            | (TransferAccount::Options, TransferAccount::Perp)
+    ) {
+        vec![
+            from.as_str().to_string(),
+            TransferAccount::Spot.as_str().to_string(),
+            to.as_str().to_string(),
+        ]
+    } else {
+        vec![from.as_str().to_string(), to.as_str().to_string()]
+    };
+    WalletTransferResult {
+        schema_version: SCHEMA_VERSION,
+        target: first.map(|leg| leg.target.clone()).unwrap_or_default(),
+        user_id,
+        transfer_id: first.map(|leg| leg.transfer_id.clone()).unwrap_or_default(),
+        client_transfer_id,
+        direction: first.map(|leg| leg.direction.clone()).unwrap_or_default(),
+        asset: first.map(|leg| leg.asset).unwrap_or(0),
+        state: state.to_string(),
+        from: from.as_str().to_string(),
+        to: to.as_str().to_string(),
+        route,
+        legs,
+        message,
+        resume,
+    }
+}
+
+async fn wait_for_perp_state(
+    perp: &PerpEnforcement,
+    transfer_id: u128,
+    initial: String,
+) -> Result<String, ApiError> {
+    let mut state = initial;
+    if state == "complete" || state == "failed" {
+        return Ok(state);
+    }
+    let deadline = Instant::now() + HUB_LEG_WAIT;
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(state);
+        }
+        tokio::time::sleep(HUB_LEG_POLL).await;
+        if let Some(view) = perp.transfer(transfer_id).await? {
+            state = view.state.as_str().to_string();
+            if state == "complete" || state == "failed" {
+                return Ok(state);
+            }
+        }
+    }
+}
+
+async fn wait_for_options_state(
+    options: &OptionsEnforcement,
+    transfer_id: u128,
+    initial: String,
+) -> Result<String, ApiError> {
+    let mut state = initial;
+    if state == "complete" || state == "failed" {
+        return Ok(state);
+    }
+    let deadline = Instant::now() + HUB_LEG_WAIT;
+    loop {
+        if Instant::now() >= deadline {
+            return Ok(state);
+        }
+        tokio::time::sleep(HUB_LEG_POLL).await;
+        if let Some(view) = options.transfer(transfer_id).await? {
+            state = view.state.as_str().to_string();
+            if state == "complete" || state == "failed" {
+                return Ok(state);
+            }
+        }
+    }
 }
 
 fn default_ledger_target(id: &str) -> u64 {
@@ -309,6 +460,9 @@ pub struct EngineBackend {
     /// Per-user (or legacy all-user) snapshot per depth, shared by every client
     /// of this engine. Each entry is already bounded to the display page.
     state_cache: AsyncMutex<HashMap<(usize, Option<u64>), CachedState>>,
+    /// One shared full-book snapshot per target. Refreshed at most once per
+    /// [`FULL_BOOK_CACHE_TTL`], regardless of client count.
+    full_book_cache: AsyncMutex<Option<FullBookCache>>,
     /// Highest write log index this BFF observed. Reads from a follower wait
     /// for this index so the post-write refresh is not served from stale state.
     min_applied: AtomicU64,
@@ -422,6 +576,7 @@ impl EngineBackend {
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
             state_cache: AsyncMutex::new(HashMap::new()),
+            full_book_cache: AsyncMutex::new(None),
             min_applied: AtomicU64::new(0),
         }
     }
@@ -562,6 +717,7 @@ impl EngineBackend {
     /// order for longer than the engine's own read-after-write visibility.
     async fn invalidate_caches(&self) {
         self.state_cache.lock().await.clear();
+        *self.full_book_cache.lock().await = None;
         if let Some(perp) = &self.perp {
             perp.clear_user_state_cache().await;
         }
@@ -656,6 +812,26 @@ impl EngineBackend {
                 }],
             });
         }
+        // Options collateral lives in the options ledger, not the spot ledger.
+        // The wallet reads it through the same `/demo/api/assets` surface so
+        // spot, perp and options accounts share one balance shape.
+        if let Some(options) = &self.options {
+            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            let view = options.user_state(user_id).await?;
+            return Ok(AssetsState {
+                schema_version: SCHEMA_VERSION,
+                target: self.id.clone(),
+                user_id,
+                enforced: true,
+                ledger: true,
+                source_target: self.id.clone(),
+                balances: vec![AssetBalance {
+                    asset: symbol.quote_asset.code.clone(),
+                    free: view.account.available,
+                    locked: view.account.held,
+                }],
+            });
+        }
         let Some(ledger) = &self.ledger else {
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
@@ -702,6 +878,13 @@ impl EngineBackend {
         }))
     }
 
+    /// Quote asset code from the applied symbol configuration (for example
+    /// `USDT` on a perp target and `USD` on an options target).
+    async fn quote_code(&self) -> Result<String, ApiError> {
+        let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+        Ok(symbol.quote_asset.code)
+    }
+
     /// Reads ledger balances for an arbitrary symbol through this backend's
     /// ledger client. The ledger is account-wide, so a non-enforced target can
     /// still show its base/quote balances when another target owns the client.
@@ -716,28 +899,45 @@ impl EngineBackend {
         }
     }
 
+    /// Return the shared full-book snapshot, refreshing it at most once per
+    /// TTL. The async lock coalesces concurrent callers behind one engine read.
+    async fn full_book(&self) -> Result<(Arc<Vec<Order>>, Arc<Vec<Order>>), ApiError> {
+        let mut cache = self.full_book_cache.lock().await;
+        if let Some(snapshot) = cache.as_ref()
+            && snapshot.fetched_at.elapsed() < FULL_BOOK_CACHE_TTL
+        {
+            return Ok((snapshot.orders.clone(), snapshot.stops.clone()));
+        }
+        let orders: Arc<Vec<Order>> = Arc::new(self.read_json("orderbook_orders").await?);
+        let stops: Arc<Vec<Order>> = Arc::new(self.read_json("orderbook_stops").await?);
+        *cache = Some(FullBookCache {
+            fetched_at: Instant::now(),
+            orders: orders.clone(),
+            stops: stops.clone(),
+        });
+        Ok((orders, stops))
+    }
+
+    /// Build one bounded, newest-first page from the shared full-book cache.
+    /// Owner filtering happens in the BFF, never as an engine query.
+    async fn state_page(&self, book: StateBook, owner: Option<u64>) -> Result<OrderPage, ApiError> {
+        let (orders, stops) = self.full_book().await?;
+        Ok(page_from_book(
+            orders.as_slice(),
+            stops.as_slice(),
+            book,
+            owner,
+        ))
+    }
+
     async fn fetch_state(
         &self,
         depth: usize,
         user_id: Option<u64>,
     ) -> Result<EngineState, ApiError> {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let orders_key = match user_id {
-            Some(owner) => format!(
-                "orderbook_orders_by_owner:{owner}:{}:{MAX_STATE_ORDERS}",
-                u64::MAX
-            ),
-            None => format!("orderbook_orders_page:{}:{MAX_STATE_ORDERS}", u64::MAX),
-        };
-        let stops_key = match user_id {
-            Some(owner) => format!(
-                "orderbook_stops_by_owner:{owner}:{}:{MAX_STATE_ORDERS}",
-                u64::MAX
-            ),
-            None => format!("orderbook_stops_page:{}:{MAX_STATE_ORDERS}", u64::MAX),
-        };
-        let order_page: OrderPage = self.read_json(&orders_key).await?;
-        let stop_page: OrderPage = self.read_json(&stops_key).await?;
+        let order_page = self.state_page(StateBook::Orders, user_id).await?;
+        let stop_page = self.state_page(StateBook::Stops, user_id).await?;
         let depth_state: BookDepth = self.read_json(&format!("orderbook_depth:{depth}")).await?;
         let sequence: u64 = self
             .read_text("orderbook_sequence")
@@ -827,17 +1027,40 @@ impl EngineBackend {
             .parse()
             .map_err(|error| ApiError::decode(format!("orderbook_sequence: {error}")))?;
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
-        let bids_page: Vec<Order> = self.read_json(&format!("orderbook_bids:{limit}")).await?;
-        let asks_page: Vec<Order> = self.read_json(&format!("orderbook_asks:{limit}")).await?;
-        let stops_page: OrderPage = self
-            .read_json(&format!("orderbook_stops_page:{}:{limit}", u64::MAX))
-            .await?;
-        let counts: OrderCounts = self.read_json("orderbook_counts").await?;
+        let (orders, stops) = self.full_book().await?;
+        let mut bids_page: Vec<Order> = orders
+            .iter()
+            .copied()
+            .filter(|order| matches!(order.side, OrderSide::Buy))
+            .collect();
+        bids_page.sort_by(|a, b| b.price.cmp(&a.price).then(a.sequence.cmp(&b.sequence)));
+        bids_page.truncate(limit);
+        let mut asks_page: Vec<Order> = orders
+            .iter()
+            .copied()
+            .filter(|order| matches!(order.side, OrderSide::Sell))
+            .collect();
+        asks_page.sort_by(|a, b| a.price.cmp(&b.price).then(a.sequence.cmp(&b.sequence)));
+        asks_page.truncate(limit);
+        let mut stops_page: Vec<Order> = stops.iter().copied().collect();
+        stops_page.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+        stops_page.truncate(limit);
+        let counts = OrderCounts {
+            bids: orders
+                .iter()
+                .filter(|order| matches!(order.side, OrderSide::Buy))
+                .count() as u64,
+            asks: orders
+                .iter()
+                .filter(|order| matches!(order.side, OrderSide::Sell))
+                .count() as u64,
+            stops: stops.len() as u64,
+        };
         let depth_state: BookDepth = self.read_json("orderbook_depth:200").await?;
 
         let all_orders = self.desk_orders(bids_page.as_slice(), &symbol);
         let all_asks = self.desk_orders(asks_page.as_slice(), &symbol);
-        let all_stops = self.desk_orders(stops_page.orders.as_slice(), &symbol);
+        let all_stops = self.desk_orders(stops_page.as_slice(), &symbol);
         let freeze = freeze_state(
             &{
                 let mut combined = all_orders.clone();
@@ -2696,78 +2919,373 @@ impl DemoApp {
         self.backend(target)?.book(limit).await
     }
 
-    /// Create a durable collateral transfer through the perp or options
-    /// ledger. The bridge worker processes it asynchronously; this call only
-    /// creates the replicated record and returns its id/state.
+    /// Create a durable collateral transfer between the spot, perp and options
+    /// accounts. The bridge workers process it asynchronously; this call only
+    /// creates the replicated record(s) and returns their ids/states. A
+    /// perp<->options route is two spot-hub legs and waits for the source leg
+    /// before creating the destination leg.
     pub async fn wallet_transfer(
         &self,
         ticket: WalletTransferTicket,
     ) -> Result<WalletTransferResult, ApiError> {
-        let backend = self.backend(&ticket.target)?;
-        let direction = match ticket.direction.as_str() {
-            "deposit" => BridgeDirection::Deposit,
-            "withdraw" => BridgeDirection::Withdraw,
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "invalid wallet direction {other:?}; expected deposit or withdraw"
-                )));
-            }
-        };
         if ticket.amount <= Fixed::ZERO {
             return Err(ApiError::bad_request(
                 "wallet transfer amount must be positive",
             ));
         }
+        let (from, to) = self.transfer_accounts(&ticket)?;
+        if from == to {
+            return Err(ApiError::bad_request(
+                "wallet transfer source and destination must differ",
+            ));
+        }
         let client_transfer_id = ticket
             .client_transfer_id
+            .clone()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(default_wallet_transfer_ref);
 
-        // Options collateral uses the same spot escrow/bridge worker, but the
-        // transfer record lives in the options ledger. The worker owns both
-        // spot legs, so the BFF needs no spot-ledger client.
-        if let Some(options) = backend.options() {
-            let option_direction = match direction {
-                BridgeDirection::Deposit => OptionBridgeDirection::Deposit,
-                BridgeDirection::Withdraw => OptionBridgeDirection::Withdraw,
+        match (from, to) {
+            (TransferAccount::Spot, TransferAccount::Perp)
+            | (TransferAccount::Perp, TransferAccount::Spot) => {
+                let perp = self.transfer_backend(TransferAccount::Perp, &ticket.target)?;
+                self.single_perp_transfer(&ticket, perp, from, to, &client_transfer_id)
+                    .await
+            }
+            (TransferAccount::Spot, TransferAccount::Options)
+            | (TransferAccount::Options, TransferAccount::Spot) => {
+                let options = self.transfer_backend(TransferAccount::Options, &ticket.target)?;
+                self.single_options_transfer(&ticket, options, from, to, &client_transfer_id)
+                    .await
+            }
+            (TransferAccount::Perp, TransferAccount::Options)
+            | (TransferAccount::Options, TransferAccount::Perp) => {
+                let perp = self.transfer_backend(TransferAccount::Perp, &ticket.target)?;
+                let options = self.transfer_backend(TransferAccount::Options, &ticket.target)?;
+                self.hub_transfer(&ticket, perp, options, from, to, &client_transfer_id)
+                    .await
+            }
+            _ => Err(ApiError::bad_request("unsupported wallet transfer route")),
+        }
+    }
+
+    /// Resolve a ticket to a source/destination pair. Without `from`/`to`,
+    /// keep the original `target` + `direction` contract: deposit moves spot
+    /// into the derivative account, withdraw returns it to spot.
+    fn transfer_accounts(
+        &self,
+        ticket: &WalletTransferTicket,
+    ) -> Result<(TransferAccount, TransferAccount), ApiError> {
+        match (ticket.from.as_deref(), ticket.to.as_deref()) {
+            (Some(from), Some(to)) => {
+                Ok((TransferAccount::parse(from)?, TransferAccount::parse(to)?))
+            }
+            (None, None) => {
+                let direction = match ticket.direction.as_str() {
+                    "deposit" => BridgeDirection::Deposit,
+                    "withdraw" => BridgeDirection::Withdraw,
+                    other => {
+                        return Err(ApiError::bad_request(format!(
+                            "invalid wallet direction {other:?}; expected deposit or withdraw"
+                        )));
+                    }
+                };
+                let backend = self.backend(&ticket.target)?;
+                let account = match backend.product {
+                    Product::Perpetual if backend.perp.is_some() => TransferAccount::Perp,
+                    Product::Options if backend.options.is_some() => TransferAccount::Options,
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "wallet transfers with direction require a perpetual or options target",
+                        ));
+                    }
+                };
+                Ok(match direction {
+                    BridgeDirection::Deposit => (TransferAccount::Spot, account),
+                    BridgeDirection::Withdraw => (account, TransferAccount::Spot),
+                })
+            }
+            _ => Err(ApiError::bad_request(
+                "wallet transfer needs both from and to, or neither",
+            )),
+        }
+    }
+
+    /// Pick the configured backend for one account. `preferred` is an optional
+    /// explicit target id from the ticket.
+    fn transfer_backend(
+        &self,
+        account: TransferAccount,
+        preferred: &str,
+    ) -> Result<&EngineBackend, ApiError> {
+        if !preferred.is_empty()
+            && let Some(backend) = self
+                .targets
+                .iter()
+                .find(|backend| backend.id == preferred && Self::matches_account(backend, account))
+        {
+            return Ok(backend);
+        }
+        self.targets
+            .iter()
+            .find(|backend| Self::matches_account(backend, account))
+            .ok_or_else(|| {
+                ApiError::bad_request(format!(
+                    "wallet transfer needs a configured {} account",
+                    account.as_str()
+                ))
+            })
+    }
+
+    fn matches_account(backend: &EngineBackend, account: TransferAccount) -> bool {
+        match account {
+            TransferAccount::Spot => backend.product == Product::Spot,
+            TransferAccount::Perp => {
+                backend.product == Product::Perpetual && backend.perp.is_some()
+            }
+            TransferAccount::Options => {
+                backend.product == Product::Options && backend.options.is_some()
+            }
+        }
+    }
+
+    async fn single_perp_transfer(
+        &self,
+        ticket: &WalletTransferTicket,
+        backend: &EngineBackend,
+        from: TransferAccount,
+        to: TransferAccount,
+        client_ref: &str,
+    ) -> Result<WalletTransferResult, ApiError> {
+        let perp = backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perp ledger is not configured"))?;
+        let direction = if from == TransferAccount::Spot {
+            BridgeDirection::Deposit
+        } else {
+            BridgeDirection::Withdraw
+        };
+        let transfer_id = wallet_transfer_id(ticket.user_id, &backend.id, client_ref);
+        let transfer = perp
+            .begin_transfer(transfer_id, ticket.user_id, ticket.amount, direction)
+            .await?;
+        let leg = WalletTransferLeg {
+            account: TransferAccount::Perp.as_str().to_string(),
+            target: backend.id.clone(),
+            direction: direction.as_str().to_string(),
+            transfer_id: transfer.transfer_id.to_string(),
+            state: transfer.state.as_str().to_string(),
+            amount: ticket.amount,
+            asset: transfer.asset,
+        };
+        Ok(wallet_transfer_result(
+            ticket.user_id,
+            client_ref.to_string(),
+            from,
+            to,
+            vec![leg],
+            String::new(),
+            false,
+        ))
+    }
+
+    async fn single_options_transfer(
+        &self,
+        ticket: &WalletTransferTicket,
+        backend: &EngineBackend,
+        from: TransferAccount,
+        to: TransferAccount,
+        client_ref: &str,
+    ) -> Result<WalletTransferResult, ApiError> {
+        let options = backend
+            .options
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("options ledger is not configured"))?;
+        let direction = if from == TransferAccount::Spot {
+            OptionBridgeDirection::Deposit
+        } else {
+            OptionBridgeDirection::Withdraw
+        };
+        let (transfer_id, state, asset) = options
+            .begin_collateral_transfer(ticket.user_id, ticket.amount, direction, client_ref)
+            .await?;
+        let leg = WalletTransferLeg {
+            account: TransferAccount::Options.as_str().to_string(),
+            target: backend.id.clone(),
+            direction: direction.as_str().to_string(),
+            transfer_id: transfer_id.to_string(),
+            state: state.as_str().to_string(),
+            amount: ticket.amount,
+            asset,
+        };
+        Ok(wallet_transfer_result(
+            ticket.user_id,
+            client_ref.to_string(),
+            from,
+            to,
+            vec![leg],
+            String::new(),
+            false,
+        ))
+    }
+
+    /// Route perp<->options through spot: source -> spot escrow -> spot user,
+    /// then spot user -> spot escrow -> destination. Both legs are durable and
+    /// idempotent, so a retry with the same client id resumes the route.
+    async fn hub_transfer(
+        &self,
+        ticket: &WalletTransferTicket,
+        perp_backend: &EngineBackend,
+        options_backend: &EngineBackend,
+        from: TransferAccount,
+        to: TransferAccount,
+        client_ref: &str,
+    ) -> Result<WalletTransferResult, ApiError> {
+        let perp = perp_backend
+            .perp
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("perp ledger is not configured"))?;
+        let options = options_backend
+            .options
+            .as_ref()
+            .ok_or_else(|| ApiError::bad_request("options ledger is not configured"))?;
+        let instrument = perp
+            .instrument()
+            .await?
+            .ok_or_else(|| ApiError::bad_request("perp instrument is not configured"))?;
+        let contract = options.contract().await?;
+        if instrument.quote_asset != contract.settlement_asset {
+            let perp_code = perp_backend.quote_code().await?;
+            let options_code = options_backend.quote_code().await?;
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "transfer_asset_mismatch",
+                format!(
+                    "perp collateral is {perp_code} but options collateral is {options_code}; transfer through spot or convert the asset first"
+                ),
+            ));
+        }
+        let asset = instrument.quote_asset;
+        let mut legs = Vec::with_capacity(2);
+
+        let source_ref = format!("{client_ref}:spot-hub-out");
+        let (source_leg, source_state) = if from == TransferAccount::Perp {
+            let transfer_id = wallet_transfer_id(ticket.user_id, &perp_backend.id, &source_ref);
+            let transfer = perp
+                .begin_transfer(
+                    transfer_id,
+                    ticket.user_id,
+                    ticket.amount,
+                    BridgeDirection::Withdraw,
+                )
+                .await?;
+            let leg = WalletTransferLeg {
+                account: TransferAccount::Perp.as_str().to_string(),
+                target: perp_backend.id.clone(),
+                direction: BridgeDirection::Withdraw.as_str().to_string(),
+                transfer_id: transfer.transfer_id.to_string(),
+                state: transfer.state.as_str().to_string(),
+                amount: ticket.amount,
+                asset,
             };
+            let state = wait_for_perp_state(perp, transfer_id, leg.state.clone()).await?;
+            (leg, state)
+        } else {
             let (transfer_id, state, asset) = options
                 .begin_collateral_transfer(
                     ticket.user_id,
                     ticket.amount,
-                    option_direction,
-                    &client_transfer_id,
+                    OptionBridgeDirection::Withdraw,
+                    &source_ref,
                 )
                 .await?;
-            return Ok(WalletTransferResult {
-                schema_version: SCHEMA_VERSION,
-                target: backend.id.clone(),
-                user_id: ticket.user_id,
+            let leg = WalletTransferLeg {
+                account: TransferAccount::Options.as_str().to_string(),
+                target: options_backend.id.clone(),
+                direction: OptionBridgeDirection::Withdraw.as_str().to_string(),
                 transfer_id: transfer_id.to_string(),
-                client_transfer_id,
-                direction: option_direction.as_str().to_string(),
-                asset,
                 state: state.as_str().to_string(),
-            });
+                amount: ticket.amount,
+                asset,
+            };
+            let state = wait_for_options_state(options, transfer_id, leg.state.clone()).await?;
+            (leg, state)
+        };
+        legs.push(source_leg);
+        if source_state == "failed" {
+            return Ok(wallet_transfer_result(
+                ticket.user_id,
+                client_ref.to_string(),
+                from,
+                to,
+                legs,
+                "the source leg failed; no destination leg was created".to_string(),
+                false,
+            ));
+        }
+        if source_state != "complete" {
+            return Ok(wallet_transfer_result(
+                ticket.user_id,
+                client_ref.to_string(),
+                from,
+                to,
+                legs,
+                "the source leg is still settling; retry with the same client_transfer_id to continue through spot".to_string(),
+                true,
+            ));
         }
 
-        let perp = backend.perp.as_ref().ok_or_else(|| {
-            ApiError::bad_request("wallet transfers require a perpetual or options target")
-        })?;
-        let transfer_id = wallet_transfer_id(ticket.user_id, &backend.id, &client_transfer_id);
-        let transfer = perp
-            .begin_transfer(transfer_id, ticket.user_id, ticket.amount, direction)
-            .await?;
-        Ok(WalletTransferResult {
-            schema_version: SCHEMA_VERSION,
-            target: backend.id.clone(),
-            user_id: ticket.user_id,
-            transfer_id: transfer.transfer_id.to_string(),
-            client_transfer_id,
-            direction: direction.as_str().to_string(),
-            asset: transfer.asset,
-            state: transfer.state.as_str().to_string(),
-        })
+        let destination_ref = format!("{client_ref}:spot-hub-in");
+        let destination_leg = if to == TransferAccount::Options {
+            let (transfer_id, state, asset) = options
+                .begin_collateral_transfer(
+                    ticket.user_id,
+                    ticket.amount,
+                    OptionBridgeDirection::Deposit,
+                    &destination_ref,
+                )
+                .await?;
+            WalletTransferLeg {
+                account: TransferAccount::Options.as_str().to_string(),
+                target: options_backend.id.clone(),
+                direction: OptionBridgeDirection::Deposit.as_str().to_string(),
+                transfer_id: transfer_id.to_string(),
+                state: state.as_str().to_string(),
+                amount: ticket.amount,
+                asset,
+            }
+        } else {
+            let transfer_id =
+                wallet_transfer_id(ticket.user_id, &perp_backend.id, &destination_ref);
+            let transfer = perp
+                .begin_transfer(
+                    transfer_id,
+                    ticket.user_id,
+                    ticket.amount,
+                    BridgeDirection::Deposit,
+                )
+                .await?;
+            WalletTransferLeg {
+                account: TransferAccount::Perp.as_str().to_string(),
+                target: perp_backend.id.clone(),
+                direction: BridgeDirection::Deposit.as_str().to_string(),
+                transfer_id: transfer.transfer_id.to_string(),
+                state: transfer.state.as_str().to_string(),
+                amount: ticket.amount,
+                asset: transfer.asset,
+            }
+        };
+        legs.push(destination_leg);
+        Ok(wallet_transfer_result(
+            ticket.user_id,
+            client_ref.to_string(),
+            from,
+            to,
+            legs,
+            String::new(),
+            false,
+        ))
     }
 
     pub async fn place_conditional(
@@ -2850,19 +3368,83 @@ impl DemoApp {
         perp.positions(user_id).await
     }
 
-    /// Recent transfers for one user on the selected perpetual target.
+    /// Recent collateral transfers for one user across the perp and options
+    /// ledgers, newest first. Both products share the spot escrow, so the
+    /// unified wallet shows one history instead of one list per target.
     pub async fn wallet_transfers(
         &self,
-        target: &str,
+        _target: &str,
         user_id: u64,
         limit: usize,
-    ) -> Result<Vec<BridgeTransferView>, ApiError> {
-        let backend = self.backend(target)?;
-        let perp = backend
-            .perp
-            .as_ref()
-            .ok_or_else(|| ApiError::bad_request("wallet transfers require a perpetual target"))?;
-        perp.transfers(user_id, limit).await
+    ) -> Result<Vec<WalletTransferRow>, ApiError> {
+        let mut rows = Vec::new();
+        if let Some(backend) = self
+            .targets
+            .iter()
+            .find(|backend| backend.product == Product::Perpetual && backend.perp.is_some())
+            && let Some(perp) = backend.perp.as_ref()
+        {
+            for view in perp.transfers(user_id, 256).await? {
+                let (from, to) = match view.direction {
+                    BridgeDirection::Deposit => ("spot", "perp"),
+                    BridgeDirection::Withdraw => ("perp", "spot"),
+                };
+                rows.push(WalletTransferRow {
+                    transfer_id: view.transfer_id,
+                    user: view.user,
+                    asset: view.asset,
+                    amount: view.amount,
+                    direction: view.direction.as_str().to_string(),
+                    state: view.state.as_str().to_string(),
+                    reason: view.reason,
+                    created_ms: view.created_ms,
+                    updated_ms: view.updated_ms,
+                    updated_seq: view.updated_seq,
+                    account: TransferAccount::Perp.as_str().to_string(),
+                    target: backend.id.clone(),
+                    from: from.to_string(),
+                    to: to.to_string(),
+                });
+            }
+        }
+        if let Some(backend) = self
+            .targets
+            .iter()
+            .find(|backend| backend.product == Product::Options && backend.options.is_some())
+            && let Some(options) = backend.options.as_ref()
+        {
+            for view in options.user_state(user_id).await?.transfers {
+                let (from, to) = if view.direction == "withdraw" {
+                    ("options", "spot")
+                } else {
+                    ("spot", "options")
+                };
+                rows.push(WalletTransferRow {
+                    transfer_id: view.transfer_id,
+                    user: view.user,
+                    asset: view.asset,
+                    amount: view.amount,
+                    direction: view.direction,
+                    state: view.state,
+                    reason: view.reason,
+                    created_ms: view.created_ms,
+                    updated_ms: view.updated_ms,
+                    updated_seq: view.updated_seq,
+                    account: TransferAccount::Options.as_str().to_string(),
+                    target: backend.id.clone(),
+                    from: from.to_string(),
+                    to: to.to_string(),
+                });
+            }
+        }
+        rows.sort_by(|left, right| {
+            right
+                .created_ms
+                .cmp(&left.created_ms)
+                .then(right.updated_seq.cmp(&left.updated_seq))
+        });
+        rows.truncate(limit.clamp(1, 256));
+        Ok(rows)
     }
 
     pub async fn assets(&self, target: &str, user_id: u64) -> Result<AssetsState, ApiError> {
@@ -3188,6 +3770,35 @@ fn depth_from_orders(orders: &[Order], side: OrderSide, levels: usize) -> Vec<De
     depth
 }
 
+/// Filter and bound one cached full-book side for a user/depth view.
+fn page_from_book(
+    orders: &[Order],
+    stops: &[Order],
+    book: StateBook,
+    owner: Option<u64>,
+) -> OrderPage {
+    let source = match book {
+        StateBook::Orders => orders,
+        StateBook::Stops => stops,
+    };
+    let mut rows: Vec<Order> = source
+        .iter()
+        .copied()
+        .filter(|order| owner.is_none_or(|owner| order.owner_id == Some(owner)))
+        .collect();
+    rows.sort_by(|a, b| b.sequence.cmp(&a.sequence));
+    let total = rows.len() as u64;
+    let has_more = rows.len() > MAX_STATE_ORDERS;
+    rows.truncate(MAX_STATE_ORDERS);
+    let next_before = rows.last().map(|order| order.sequence);
+    OrderPage {
+        orders: rows,
+        next_before,
+        has_more,
+        total,
+    }
+}
+
 fn order_result(response: EngineWriteResult, target: &str, product: Product) -> OrderResult {
     OrderResult {
         schema_version: SCHEMA_VERSION,
@@ -3377,10 +3988,31 @@ pub struct WalletTransferTicket {
     pub user_id: u64,
     #[serde(default)]
     pub target: String,
+    /// Legacy direction (`deposit`/`withdraw`). Optional when `from`/`to`
+    /// name the accounts explicitly.
+    #[serde(default)]
     pub direction: String,
+    /// Unified-wallet route endpoints: `spot`, `perp` or `options`.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
     pub amount: Fixed,
     #[serde(default)]
     pub client_transfer_id: Option<String>,
+}
+
+/// One durable bridge leg of a wallet transfer.
+#[derive(Serialize)]
+pub struct WalletTransferLeg {
+    pub account: String,
+    pub target: String,
+    pub direction: String,
+    /// Decimal string: browsers lose precision above 2^53.
+    pub transfer_id: String,
+    pub state: String,
+    pub amount: Fixed,
+    pub asset: u32,
 }
 
 #[derive(Serialize)]
@@ -3394,6 +4026,35 @@ pub struct WalletTransferResult {
     pub direction: String,
     pub asset: u32,
     pub state: String,
+    pub from: String,
+    pub to: String,
+    /// Account path, e.g. `["perp","spot","options"]`.
+    pub route: Vec<String>,
+    pub legs: Vec<WalletTransferLeg>,
+    pub message: String,
+    /// True when the source leg has not reached spot yet; repeat the request
+    /// with the same `client_transfer_id` to continue.
+    pub resume: bool,
+}
+
+/// One row of the unified wallet history. `account` identifies the derivative
+/// ledger (`perp` or `options`); `from`/`to` label the spot-hub route.
+#[derive(Serialize)]
+pub struct WalletTransferRow {
+    pub transfer_id: String,
+    pub user: u64,
+    pub asset: u32,
+    pub amount: Fixed,
+    pub direction: String,
+    pub state: String,
+    pub reason: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub updated_seq: u64,
+    pub account: String,
+    pub target: String,
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Serialize)]
@@ -3866,6 +4527,93 @@ mod tests {
         }
     }
 
+    fn account_ticket(from: Option<&str>, to: Option<&str>) -> WalletTransferTicket {
+        WalletTransferTicket {
+            user_id: 1,
+            target: String::new(),
+            direction: String::new(),
+            from: from.map(str::to_string),
+            to: to.map(str::to_string),
+            amount: Fixed::from_units(1),
+            client_transfer_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_ticket_resolves_explicit_and_legacy_accounts() {
+        let mut spot = target("gbpusd", Product::Spot, 1, "127.0.0.1:21001");
+        spot.ledger_addr = Some("http://127.0.0.1:27000".to_string());
+        let mut perp = target("btcusdt-perp", Product::Perpetual, 2, "127.0.0.1:21002");
+        perp.perp_ledger_addr = Some("http://127.0.0.1:27200".to_string());
+        perp.perp_instrument = Some(1);
+        perp.perp_target = Some(1);
+        let mut options = target("qqq-600c", Product::Options, 3, "127.0.0.1:21003");
+        options.options_ledger_addr = Some("http://127.0.0.1:27400".to_string());
+        options.options_contract = Some(41);
+        options.options_target = Some(71);
+        let app = DemoApp::new(vec![spot, perp, options]);
+
+        assert_eq!(
+            (TransferAccount::Spot, TransferAccount::Options),
+            app.transfer_accounts(&WalletTransferTicket {
+                target: "qqq-600c".to_string(),
+                direction: "deposit".to_string(),
+                ..account_ticket(None, None)
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            (TransferAccount::Perp, TransferAccount::Spot),
+            app.transfer_accounts(&WalletTransferTicket {
+                target: "btcusdt-perp".to_string(),
+                direction: "withdraw".to_string(),
+                ..account_ticket(None, None)
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            (TransferAccount::Perp, TransferAccount::Options),
+            app.transfer_accounts(&account_ticket(Some("perp"), Some("options")))
+                .unwrap()
+        );
+        assert_eq!(
+            (TransferAccount::Options, TransferAccount::Perp),
+            app.transfer_accounts(&account_ticket(Some("options"), Some("perpetual")))
+                .unwrap()
+        );
+        assert!(
+            app.transfer_accounts(&account_ticket(Some("spot"), None))
+                .is_err()
+        );
+        assert!(TransferAccount::parse("futures").is_err());
+    }
+
+    #[test]
+    fn hub_result_marks_the_spot_route_and_completion() {
+        let leg = WalletTransferLeg {
+            account: "perp".to_string(),
+            target: "btcusdt-perp".to_string(),
+            direction: "withdraw".to_string(),
+            transfer_id: "7".to_string(),
+            state: "complete".to_string(),
+            amount: Fixed::from_units(5),
+            asset: 9,
+        };
+        let result = wallet_transfer_result(
+            1,
+            "ref".to_string(),
+            TransferAccount::Perp,
+            TransferAccount::Options,
+            vec![leg],
+            String::new(),
+            false,
+        );
+        assert_eq!(result.route, vec!["perp", "spot", "options"]);
+        assert_eq!(result.state, "complete");
+        assert_eq!(result.from, "perp");
+        assert_eq!(result.to, "options");
+    }
+
     #[tokio::test]
     async fn pending_place_response_points_at_the_durable_intent() {
         let mut spec = target("btcusdt", Product::Spot, 1, "127.0.0.1:21001");
@@ -3925,6 +4673,35 @@ mod tests {
 
     fn spot_economics(order: &Order, symbol: &SymbolConfig) -> Option<OrderEconomics> {
         estimate_order_economics(order, symbol, Product::Spot, 1)
+    }
+
+    #[test]
+    fn cached_pages_filter_by_owner_and_keep_newest_first() {
+        let mut first = order(OrderSide::Buy, 100, 1, 1);
+        first.owner_id = Some(1);
+        let mut second = order(OrderSide::Buy, 100, 1, 2);
+        second.owner_id = Some(2);
+        let mut third = order(OrderSide::Sell, 101, 1, 3);
+        third.owner_id = Some(1);
+        let mut stop = order(OrderSide::Sell, 99, 1, 4);
+        stop.owner_id = Some(1);
+
+        let page = page_from_book(&[first, second, third], &[stop], StateBook::Orders, Some(1));
+        assert_eq!(2, page.total);
+        assert_eq!(
+            vec![3, 1],
+            page.orders
+                .iter()
+                .map(|order| order.sequence)
+                .collect::<Vec<_>>()
+        );
+
+        let all = page_from_book(&[first, second, third], &[stop], StateBook::Orders, None);
+        assert_eq!(3, all.total);
+
+        let stops = page_from_book(&[first, second, third], &[stop], StateBook::Stops, Some(1));
+        assert_eq!(1, stops.total);
+        assert_eq!(4, stops.orders[0].sequence);
     }
 
     #[test]

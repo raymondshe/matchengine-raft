@@ -110,6 +110,29 @@ body {
 .stat-value.sell { color: var(--sell); }
 
 .header-chips { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+.header-user {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+.header-user input {
+  width: 64px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 3px 7px;
+  font: 600 11px/1.2 var(--mono);
+  outline: none;
+}
+.header-user input:focus { border-color: var(--accent); }
 
 .chip {
   display: inline-flex;
@@ -766,28 +789,7 @@ body {
 .wallet-page-head { display: flex; align-items: flex-end; gap: 18px; }
 .wallet-page-head h1 { margin: 0; font: 700 20px/1.1 var(--sans); }
 .wallet-page-head p { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
-.wallet-user {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--muted);
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-}
-.wallet-user input {
-  width: 80px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  color: var(--text);
-  padding: 4px 7px;
-  font: 600 11px/1.2 var(--mono);
-  outline: none;
-}
-.wallet-user input:focus { border-color: var(--accent); }
-.wallet-updated { display: flex; align-items: center; gap: 8px; }
+.wallet-updated { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 .wallet-refresh {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -884,7 +886,26 @@ body {
 .wallet-transfer-columns { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; }
 .wallet-transfer-side { display: flex; flex-direction: column; gap: 2px; }
 .wallet-transfer-side strong { font-size: 13px; }
+.wallet-transfer-side select {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  padding: 6px 8px;
+  font: 600 13px/1.2 var(--sans);
+  outline: none;
+}
+.wallet-transfer-side select:focus { border-color: var(--accent); }
 .wallet-transfer-arrow { color: var(--accent); font: 700 18px/1 var(--mono); }
+.wallet-swap {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+.wallet-swap:hover { border-color: var(--accent); }
+.wallet-swap:disabled { opacity: 0.5; cursor: default; }
 .wallet-amount { display: flex; flex-direction: column; gap: 4px; }
 .wallet-amount > div { display: flex; align-items: center; gap: 7px; }
 .wallet-amount input {
@@ -1694,6 +1715,41 @@ body {
 }
 .options-row-actions { display: flex; gap: 4px; justify-content: flex-end; }
 .options-row-actions button { white-space: nowrap; }
+.options-row-actions .options-row-action {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font: 600 11px/1.2 var(--sans);
+  letter-spacing: 0.2px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.options-row-actions .options-row-add {
+  color: var(--accent);
+  border-color: rgba(240, 185, 11, 0.45);
+}
+.options-row-actions .options-row-add:hover {
+  background: rgba(240, 185, 11, 0.12);
+  color: #fff;
+}
+.options-row-actions .options-row-close {
+  color: var(--sell);
+  border-color: rgba(246, 70, 93, 0.45);
+}
+.options-row-actions .options-row-close:hover {
+  background: rgba(246, 70, 93, 0.12);
+  color: #fff;
+}
+.option-seed-note {
+  margin: 0 12px 6px;
+  padding: 6px 9px;
+  border: 1px solid rgba(240, 185, 11, 0.35);
+  border-radius: 4px;
+  background: rgba(240, 185, 11, 0.08);
+  color: var(--accent);
+  font: 600 10.5px/1.35 var(--sans);
+}
 .options-sheet-close { display: none; }
 .options-sheet-trigger,
 .options-sheet-backdrop { display: none; }

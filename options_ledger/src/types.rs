@@ -437,8 +437,9 @@ impl Default for OptionRiskPolicy {
     }
 }
 
-/// One contract's stress values, computed off-ledger. Values are per contract
-/// before the leverage cap and percentage floors are applied.
+/// One contract's off-ledger mark/IV and stress values. `mark` and `iv` are per
+/// share; `stress_*` are per contract before the leverage cap and percentage
+/// floors are applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionMark {
     pub contract: ContractId,
