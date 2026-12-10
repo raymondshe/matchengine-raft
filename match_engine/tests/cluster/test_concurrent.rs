@@ -231,8 +231,13 @@ fn concurrent_writes_across_failover_have_no_loss_or_duplicates() {
                             };
                             task_timed_out.lock().unwrap().push(key.clone());
                             attempt += 1;
+                            // Bound the retries by the deadline, not a fixed
+                            // attempt count: an election on a slow CI runner can
+                            // outlast 20 fast connection-refused attempts even
+                            // though the client recovers as soon as a new leader
+                            // exists. `attempt` is kept only for the message.
                             anyhow::ensure!(
-                                attempt <= 20 && Instant::now() <= deadline,
+                                Instant::now() <= deadline,
                                 "key {key} still failing after {attempt} attempts: {detail}"
                             );
                             C::sleep(Duration::from_millis(50)).await;
