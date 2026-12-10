@@ -10,20 +10,28 @@ Example (live OrbStack services):
 
     python3 scripts/options-sim.py \
       --bff http://orders.match-eu-1.example \
-      --target qqq-630c \
+      --target QQQ-261225-630-C \
       --maker-user 1 --taker-user 2 \
       --levels 2 --size 1 --spread 0.20 --step 0.10 \
       --trade-every 4 --requote 6
 
+`--target` accepts a configured BFF target id (`qqq-630c`, `qqq-options`), a
+contract symbol (`QQQ-261225-630-C`), or a strike alias (`qqq-500c`). The
+symbol and alias forms are resolved through `/demo/api/backends` and the chain,
+so an operator does not need to know the lab's ad-hoc target ids.
+
 Run it with `--dry-run --once` first to inspect the mark and the planned
 ladder. The taker needs option premium; when its options collateral is low the
 script deposits USD from the user's spot balance through the BFF's wallet
-transfer endpoint. Pass `--fund 0` to disable that.
+transfer endpoint. Pass `--fund 0` to disable that. Pass `--maker-only` to
+quote liquidity without taker trades, for example to give a manual reduce-only
+close a counterparty.
 """
 
 import argparse
 import json
 import logging
+import re
 import signal
 import sys
 import time
@@ -105,6 +113,83 @@ class Bff:
     def contract(self) -> dict:
         query = urllib.parse.urlencode({"target": self.target})
         return self.get(f"/options/v1/contract?{query}")
+
+    def backends(self) -> dict:
+        return self.get("/demo/api/backends")
+
+    def chain(self, target: str) -> List[dict]:
+        query = urllib.parse.urlencode({"target": target, "limit": 500})
+        data = self.get(f"/options/v1/chain?{query}")
+        return data.get("contracts") or []
+
+    def resolve_target(self, requested: str) -> str:
+        """Resolve a BFF target id, a contract symbol, or a strike alias.
+
+        The lab assigns ad-hoc ids such as `qqq-630c` or `qqq-options`, so an
+        operator naturally types the contract name (`QQQ-261225-630-C`) or
+        `qqq-500c` instead. The target catalog carries `options_contract` per
+        id and the chain carries each symbol, which is enough to map either
+        form onto the configured target.
+        """
+        requested = requested.strip()
+        try:
+            targets = [
+                row
+                for row in self.backends().get("targets") or []
+                if str(row.get("product", "")).lower() == "options"
+            ]
+        except BffError:
+            # An older BFF without the catalog still accepts a literal id.
+            return requested
+        if not targets:
+            raise BffError("the BFF has no options targets")
+        by_id = {str(row.get("id", "")): row for row in targets}
+        if requested in by_id:
+            return requested
+        chain_target = next(
+            (str(row["id"]) for row in targets if row.get("options_pricer")),
+            str(targets[0]["id"]),
+        )
+        rows = self.chain(chain_target)
+        wanted = requested.upper()
+        row = next(
+            (entry for entry in rows if str(entry.get("symbol", "")).upper() == wanted),
+            None,
+        )
+        if row is None:
+            match = re.fullmatch(r"([A-Z0-9]+)-(\d+(?:\.\d+)?)([CP])", wanted)
+            if match:
+                underlying, strike, right = match.groups()
+                side = "CALL" if right == "C" else "PUT"
+                matches = [
+                    entry
+                    for entry in rows
+                    if str(entry.get("option_side", "")).upper() == side
+                    and str(entry.get("symbol", "")).upper().startswith(underlying + "-")
+                    and Decimal(str(entry.get("strike", "0"))) == Decimal(strike)
+                ]
+                if matches:
+                    row = min(matches, key=lambda entry: int(entry.get("expiryTs") or 0))
+        if row is None:
+            examples = ", ".join(sorted(by_id)[:6])
+            raise BffError(
+                f"unknown options target or contract {requested!r}; pass a BFF target id "
+                f"({examples}, ...) or a contract symbol such as QQQ-261225-630-C"
+            )
+        contract_id = int(row["contract"])
+        target = next(
+            (
+                entry
+                for entry in targets
+                if int(entry.get("options_contract") or 0) == contract_id
+            ),
+            None,
+        )
+        if target is None:
+            raise BffError(
+                f"contract {contract_id} ({row.get('symbol')}) has no configured BFF target"
+            )
+        return str(target["id"])
 
     def mark(self) -> dict:
         query = urllib.parse.urlencode({"target": self.target})
@@ -262,6 +347,11 @@ class Simulator:
 
     # ---- lifecycle -----------------------------------------------------
     def load_contract(self) -> None:
+        resolved = self.bff.resolve_target(self.args.target)
+        if resolved != self.args.target:
+            LOG.info("resolved %s -> options target %s", self.args.target, resolved)
+            self.args.target = resolved
+            self.bff.target = resolved
         self.contract = self.bff.contract()
         self.contract_id = int(self.contract.get("contractId", 0))
         self.tick = Decimal(str(self.contract.get("priceTick", "0.01")))
@@ -605,6 +695,8 @@ class Simulator:
         if mark is None:
             return
         self.place_ladder(mark)
+        if self.args.maker_only:
+            return
         time.sleep(0.4)
         self.taker_trade()
         time.sleep(0.5)
@@ -613,25 +705,29 @@ class Simulator:
             self.place_ladder(mark)
 
     def cleanup(self) -> None:
-        LOG.info("stopping: flattening taker and cancelling maker orders")
-        try:
-            position = self.bff.position_size(self.args.taker_user, self.contract_id)
-            if position > 0:
-                best_bid = self.best("Buy")
-                if best_bid is not None:
-                    self.place(
-                        self.args.taker_user,
-                        "Sell",
-                        best_bid.price,
-                        max(1, min(int(abs(position)), int(self.args.size))),
-                        tif="IOC",
-                        post_only=False,
-                        reduce_only=True,
-                        expected_risk_epoch=0,
-                        kind="cleanup",
-                    )
-        except BffError as error:
-            LOG.warning("flatten failed: %s", error)
+        LOG.info(
+            "stopping: cancelling maker orders%s",
+            "" if self.args.maker_only else " and flattening taker",
+        )
+        if not self.args.maker_only:
+            try:
+                position = self.bff.position_size(self.args.taker_user, self.contract_id)
+                if position > 0:
+                    best_bid = self.best("Buy")
+                    if best_bid is not None:
+                        self.place(
+                            self.args.taker_user,
+                            "Sell",
+                            best_bid.price,
+                            max(1, min(int(abs(position)), int(self.args.size))),
+                            tif="IOC",
+                            post_only=False,
+                            reduce_only=True,
+                            expected_risk_epoch=0,
+                            kind="cleanup",
+                        )
+            except BffError as error:
+                LOG.warning("flatten failed: %s", error)
         self.cancel_maker_orders()
         try:
             maker = self.bff.position_size(self.args.maker_user, self.contract_id)
@@ -687,7 +783,9 @@ class Simulator:
                 )
             LOG.info("dry-run: no orders placed")
             return 0
-        if not self.ensure_funded(self.args.taker_user, self.args.min_collateral):
+        if not self.args.maker_only and not self.ensure_funded(
+            self.args.taker_user, self.args.min_collateral
+        ):
             LOG.warning("taker collateral is low; buying will top up when possible")
         if self.args.once:
             try:
@@ -717,7 +815,7 @@ class Simulator:
                         if mark is not None:
                             self.place_ladder(mark)
                     next_requote = now + self.args.requote
-                if now >= next_trade:
+                if now >= next_trade and not self.args.maker_only:
                     self.taker_trade()
                     time.sleep(0.3)
                     mark = self.refresh_mark()
@@ -736,11 +834,20 @@ class Simulator:
 def parse_args(argv: List[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bff", default="http://orders.match-eu-1.example")
-    parser.add_argument("--target", default="qqq-630c")
+    parser.add_argument(
+        "--target",
+        default="qqq-630c",
+        help="BFF options target id, contract symbol (QQQ-261225-630-C), or alias (qqq-500c)",
+    )
     parser.add_argument("--spot-target", default="gbpusd")
     parser.add_argument("--asset", default="USD", help="spot collateral asset code")
     parser.add_argument("--maker-user", type=int, default=1)
     parser.add_argument("--taker-user", type=int, default=2)
+    parser.add_argument(
+        "--maker-only",
+        action="store_true",
+        help="quote the ladder without taker trades (liquidity for a manual close)",
+    )
     parser.add_argument("--levels", type=int, default=2)
     parser.add_argument("--size", type=int, default=1, help="contracts per level")
     parser.add_argument("--spread", default="0.20", help="distance from mark, per share")

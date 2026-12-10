@@ -160,13 +160,16 @@ buy with a reduce-only close):
 ```sh
 python3 scripts/options-sim.py \
   --bff http://orders.match-eu-1.example \
-  --target qqq-630c \
+  --target QQQ-261225-630-C \
   --maker-user 1 --taker-user 2 \
   --levels 2 --size 1 --spread 0.20 --step 0.10 \
   --trade-every 4 --requote 6
 ```
 
-Open <http://terminal.match-eu-1.example/?underlying=QQQ&expiry=1798156800000&view=options&contract=47&tab=chart>
+`--target` accepts a configured BFF target id (`qqq-630c`), the contract symbol
+(`QQQ-261225-630-C`), or a strike alias such as `qqq-500c`; the symbol and
+alias forms are resolved through `/demo/api/backends` and the chain. Open
+<http://terminal.match-eu-1.example/?underlying=QQQ&expiry=1798156800000&view=options&contract=47&tab=chart>
 and select **Chart & book** to see the live ladder and tape. The options simulator tops up option
 collateral from the user's spot USD through the BFF wallet transfer when `--min-collateral` or the
 next buy premium is not covered; `--fund 0` disables that. It cancels its maker ladder and flattens
