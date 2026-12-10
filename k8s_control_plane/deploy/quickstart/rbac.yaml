@@ -1,0 +1,250 @@
+# Namespace-scoped identities for the quickstart control plane.
+#
+# The manager and operator normally run with cluster-wide ClusterRoles. The
+# quickstart keeps every workload permission inside match-quickstart so it can
+# coexist with a full lab on the same OrbStack cluster; only read-only node
+# access is cluster-scoped.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: quickstart-manager
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: quickstart-operator
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: quickstart-node-reader
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+# The manager rebuilds its CRD cache with cluster-scoped list/watch and the
+# operator's capacity preflight lists pods cell-wide. Writes stay in
+# match-quickstart through the namespaced Roles below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: quickstart-cluster-reader
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+rules:
+  - apiGroups: ["matching.io"]
+    resources:
+      - cells
+      - symbolshards
+      - tradingsymbols
+      - symboldeployments
+      - symbolroutes
+      - marketdataservices
+      - ordersystems
+      - ledgerservices
+      - perp-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
+      - tradingterminals
+      - marketdataregistrations
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: quickstart-cluster-reader
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: quickstart-cluster-reader
+subjects:
+  - kind: ServiceAccount
+    name: quickstart-manager
+    namespace: match-quickstart
+  - kind: ServiceAccount
+    name: quickstart-operator
+    namespace: match-quickstart
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: quickstart-node-reader
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: quickstart-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: quickstart-manager
+    namespace: match-quickstart
+  - kind: ServiceAccount
+    name: quickstart-operator
+    namespace: match-quickstart
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: quickstart-manager
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+rules:
+  - apiGroups: ["matching.io"]
+    resources:
+      - cells
+      - symbolshards
+      - tradingsymbols
+      - symboldeployments
+      - symbolroutes
+      - marketdataservices
+      - ordersystems
+      - ledgerservices
+      - perp-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
+      - tradingterminals
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["matching.io"]
+    resources:
+      - cells/status
+      - symbolshards/status
+      - tradingsymbols/status
+      - symboldeployments/status
+      - symbolroutes/status
+      - marketdataservices/status
+      - ordersystems/status
+      - ledgerservices/status
+      - perp-ledgerservices/status
+      - optionunderlyings/status
+      - optionexpiries/status
+      - optionseries/status
+      - optionsriskpolicies/status
+      - option-ledgerservices/status
+      - tradingterminals/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: quickstart-manager
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: quickstart-manager
+subjects:
+  - kind: ServiceAccount
+    name: quickstart-manager
+    namespace: match-quickstart
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: quickstart-operator
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+rules:
+  - apiGroups: ["matching.io"]
+    resources:
+      - cells
+      - symbolshards
+      - tradingsymbols
+      - symboldeployments
+      - symbolroutes
+      - marketdataservices
+      - ordersystems
+      - ledgerservices
+      - perp-ledgerservices
+      - optionunderlyings
+      - optionexpiries
+      - optionseries
+      - optionsriskpolicies
+      - option-ledgerservices
+      - tradingterminals
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["matching.io"]
+    resources: ["marketdataregistrations"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["matching.io"]
+    resources:
+      - cells/status
+      - symbolshards/status
+      - tradingsymbols/status
+      - symboldeployments/status
+      - symbolroutes/status
+      - marketdataservices/status
+      - ordersystems/status
+      - ledgerservices/status
+      - perp-ledgerservices/status
+      - optionunderlyings/status
+      - optionexpiries/status
+      - optionseries/status
+      - optionsriskpolicies/status
+      - option-ledgerservices/status
+      - tradingterminals/status
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "persistentvolumeclaims", "services", "configmaps", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "deployments"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies", "ingresses"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: quickstart-operator
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: quickstart-operator
+subjects:
+  - kind: ServiceAccount
+    name: quickstart-operator
+    namespace: match-quickstart

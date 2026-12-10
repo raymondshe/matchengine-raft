@@ -208,6 +208,40 @@ with OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
 
 ## 🚀 Quick start
 
+### Minimal OrbStack lab
+
+`deploy/quickstart/` is a self-contained single-node profile for trying spot, perpetual and
+options together. `scripts/quickstart-orbstack.sh` installs the shared CRDs, adds a
+`10.96.0.0/24` ServiceCIDR (Kubernetes 1.33+) so it does not depend on the default `/25` having
+free addresses, applies the `match-quickstart` namespace, waits for the three engine shards and
+the ledgers, and starts port-forwards to the **terminal at
+[http://127.0.0.1:8080](http://127.0.0.1:8080)** and the **control plane at
+[http://127.0.0.1:8099](http://127.0.0.1:8099)**. The spot, perpetual and options ledger
+tabs link each service to its embedded `/console/` Web UI through the manager; no extra
+port-forward is needed.
+
+The profile runs one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract QQQ
+chain (10 calls + 10 puts, strikes 600-690), with
+single-voter ledgers, three small voters per engine shard, one NATS-fed market-data service,
+live external mark/pricer inputs (Binance/Bybit/Gate perp mark and a Yahoo/Nasdaq QQQ index)
+and perp funding/liquidation workers. A single-node TDengine stores
+historical bars; there is no Prometheus/Grafana/Loki stack. The manager and operator are
+namespace-scoped, so they do not reconcile a full lab in another namespace.
+
+```bash
+./scripts/publish-images.sh --build   # once, or after a source change
+./scripts/quickstart-orbstack.sh
+./scripts/quickstart-orbstack.sh status
+./scripts/quickstart-orbstack.sh down
+```
+
+Pass `--no-forward` to deploy and exit without starting the two port-forwards.
+
+`deploy/quickstart/platform.yaml` is covered by `tests/quickstart.rs`, which validates the CR
+combination and renders every managed object in CI.
+
+### Full operator and GUI from source
+
 From the repository root:
 
 ```bash

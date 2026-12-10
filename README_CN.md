@@ -488,12 +488,50 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 |---|---|
 | **⭐ 体验永续交易** | [`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md) 或 `./scripts/demo-perp-mvp.sh` |
 | **⭐ 现货 + 永续 + 终端** | [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack) 或 `./scripts/demo-local-mvp.sh --terminal` |
+| **⭐ 在 OrbStack 体验现货、永续和期权** | [最小 OrbStack 实验室](#quickstart-orbstack) 或 `./scripts/quickstart-orbstack.sh` |
 | 查看单引擎和 HTTP API | [运行引擎](#运行引擎) |
 | 演练复制、成员变更和恢复 | [启动本地集群](#启动本地集群) |
 | 运行现货账本及其 Raft 测试 | [`ledger/README.md`](./ledger/README.md) |
 | 运行永续账本、dispatcher、ingestor 和 worker | [`perp_ledger/README.md`](./perp_ledger/README.md) |
 | 运维多 symbol 集群 | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | 先理解设计再运行 | [架构](#架构) 和 [文档](#文档与测试) |
+
+<a name="quickstart-orbstack"></a>
+### 最小 OrbStack 实验室：现货 + 永续 + 期权
+
+`./scripts/quickstart-orbstack.sh` 在 `match-quickstart` 命名空间部署一套最小栈：
+
+- 一个现货市场（GBP/USD）、一个永续（BTC/USDT）和一个 20 合约的 QQQ 期权链
+  （10 个 call + 10 个 put，行权价 600-690）；
+- 现货、永续和期权账本各一个投票者，每个引擎 shard 三个小投票者；
+- 一个 NATS 行情服务、一个下单 BFF 和一个交易终端；
+- 实时外部永续 mark（Binance + Bybit + Gate）和 QQQ/USD 指数（Yahoo，Nasdaq 兜底），以及永续 funding/liquidation worker；
+- 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
+- 只管理该命名空间的 manager/operator 控制平面。
+
+20 合约链为 600-690，围绕约 650 的实时 QQQ 指数。
+完整实验室使用更宽的 400-800 行权价链。
+
+需要 OrbStack Kubernetes，建议至少 8 GiB 空闲内存（调度请求约 4 GiB）。首次或源码变更后先构建
+八个本地镜像，再启动：
+
+```shell
+./scripts/publish-images.sh --build
+./scripts/quickstart-orbstack.sh
+```
+
+**在浏览器中打开：**
+- **终端：** **[http://127.0.0.1:8080](http://127.0.0.1:8080)**
+- **控制平面：** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
+
+现货、永续和期权账本的每一行都通过 manager 代理链接到内嵌 **Web UI**，无需额外端口转发。
+
+用户 0-9 已在现货账本入金；在终端 **Wallet** 把 USDT 转到永续、把 USD 转到期权。期权链显示
+行权价 600-690 的 10 个 call 和 10 个 put，带 mark、IV、Greeks 和压力保证金。
+
+`./scripts/quickstart-orbstack.sh status` 查看 pod 和 CR 状态；`down` 删除命名空间和 demo 数据，
+保留共享 CRD 和已构建镜像。单节点 TDengine 保存历史 K 线，不含 Prometheus/Grafana/Loki 可观测性栈；
+适合首次体验，不是持久化生产 cell。
 
 ### 运行引擎
 

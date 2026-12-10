@@ -1227,6 +1227,7 @@ body {
   flex-direction: column;
   gap: 6px;
   padding: 6px;
+  overflow-y: auto;
 }
 
 .options-warning { margin: 0; }
@@ -1307,10 +1308,22 @@ body {
 
 .options-main {
   flex: 1 1 auto;
-  min-height: 240px;
+  min-height: 520px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 356px;
+  align-items: stretch;
   gap: 6px;
+}
+
+/* The ticket owns the full right column; the chain/chart and the positions
+   panel stack in the left column, so the bottom panel is exactly as wide as
+   the chain instead of running under the ticket. */
+.options-left-column {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
 }
 
 .options-chain-panel { min-width: 0; min-height: 0; }
@@ -1442,9 +1455,27 @@ body {
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
 }
-.option-contract-head > div { flex: 1; min-width: 0; }
-.option-contract-title { display: flex; align-items: center; gap: 7px; }
-.option-contract-title strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.option-contract-head > div:first-child { flex: 1; min-width: 0; }
+.option-contract-title { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.option-contract-title strong {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.option-contract-actions {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+.option-contract-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 2px;
+}
 .option-mark-strip {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1543,8 +1574,9 @@ body {
 .option-payoff-stats strong { font-size: 10px; }
 
 .options-bottom {
-  flex: 0 0 218px;
+  flex: 0 0 190px;
   min-height: 150px;
+  min-width: 0;
 }
 .options-bottom-head { flex: none; }
 .options-bottom-body { flex: 1; min-height: 0; overflow: auto; }
@@ -1586,6 +1618,8 @@ body {
     flex-direction: column;
     min-height: 0;
   }
+  .options-left-column { flex: none; }
+  .options-workspace { flex: none; }
   .options-chain-panel { flex: none; height: auto; }
   .options-chain-scroll { max-height: 420px; }
   .options-ticket { flex: none; overflow: visible; }
@@ -1603,6 +1637,7 @@ body {
 /* ---------- options workspace: chain / chart tabs, virtualized chain ---------- */
 
 .options-workspace {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 6px;

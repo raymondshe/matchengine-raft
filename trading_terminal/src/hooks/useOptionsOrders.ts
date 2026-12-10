@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getOptionOrders, type OptionOrderView } from "../lib/options";
+import { isTransientFeedError } from "../lib/feedErrors";
 import type { DeskTarget } from "../lib/types";
 
 const ORDERS_INTERVAL_MS = 1200;
@@ -39,7 +40,9 @@ export function useOptionsOrders(
           setWarning(null);
         }
       } catch (error) {
-        if (!cancelled) setWarning(error instanceof Error ? error.message : String(error));
+        if (!cancelled && !isTransientFeedError(error)) {
+          setWarning(error instanceof Error ? error.message : String(error));
+        }
       } finally {
         busy.current = false;
       }

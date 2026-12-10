@@ -115,9 +115,12 @@ export function OptionsChart({
   useEffect(() => {
     if (mode !== "contract" || !candleRef.current) return;
     const series = candleRef.current;
+    const chart = chartRef.current;
+    let active = true;
     let lastWindow: number | null = null;
     let painted = false;
-    return market.subscribeBars(interval, (bars) => {
+    const unsubscribe = market.subscribeBars(interval, (bars) => {
+      if (!active || chartRef.current !== chart) return;
       series.setData(
         bars.map((bar) => ({
           time: bar.time as UTCTimestamp,
@@ -140,6 +143,10 @@ export function OptionsChart({
       }
       lastWindow = newest;
     });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [mode, interval, chartVersion, market.subscribeBars]);
 
   // ---- underlying samples ----

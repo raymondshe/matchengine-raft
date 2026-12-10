@@ -3676,6 +3676,12 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                         "ports": [{ "port": api, "protocol": "TCP" }],
                     },
                     {
+                        // The manager's ledger-console proxy reaches the status
+                        // port from the control-plane namespace.
+                        "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                        "ports": [{ "port": status, "protocol": "TCP" }],
+                    },
+                    {
                         "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
                         "ports": [{ "port": status, "protocol": "TCP" }],
                     },
@@ -4498,6 +4504,12 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                 {
                     "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-perp-risk" } } }],
                     "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    // The manager's ledger-console proxy reaches the status
+                    // port from the control-plane namespace.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
                 },
                 {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
@@ -5493,6 +5505,12 @@ fn option_ledger_network_policy(ctx: &OptionLedgerCtx<'_>) -> Value {
                         }
                     }],
                     "ports": [{ "port": api, "protocol": "TCP" }],
+                },
+                {
+                    // The manager's ledger-console proxy reaches the status
+                    // port from the control-plane namespace.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                    "ports": [{ "port": status, "protocol": "TCP" }],
                 },
                 {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
@@ -9890,6 +9908,10 @@ mod tests {
             policy.to_string().contains("ingress-nginx"),
             "console ingress namespace is admitted: {policy}"
         );
+        assert!(
+            policy.to_string().contains("control-plane"),
+            "manager console proxy namespace is admitted: {policy}"
+        );
 
         let deployments: Vec<&Value> = objects
             .iter()
@@ -10543,6 +10565,16 @@ mod tests {
                     && rule["ports"][0]["port"] == 7402
             });
         assert!(console_admitted, "{policy}");
+        let manager_admitted = policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["namespaceSelector"]["matchLabels"]["matching.io/role"]
+                    == "control-plane"
+                    && rule["ports"][0]["port"] == 7402
+            });
+        assert!(manager_admitted, "{policy}");
     }
 
     #[test]
@@ -10665,5 +10697,15 @@ mod tests {
                     && rule["ports"][0]["port"] == 7202
             });
         assert!(console_admitted, "{policy}");
+        let manager_admitted = policy["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["from"][0]["namespaceSelector"]["matchLabels"]["matching.io/role"]
+                    == "control-plane"
+                    && rule["ports"][0]["port"] == 7202
+            });
+        assert!(manager_admitted, "{policy}");
     }
 }

@@ -78,6 +78,7 @@ jobs:
       - name: Build control-plane manifests
         run: |
           kubectl kustomize --load-restrictor=LoadRestrictionsNone k8s_control_plane/deploy > /dev/null
+          kubectl kustomize --load-restrictor=LoadRestrictionsNone k8s_control_plane/deploy/quickstart > /dev/null
           kubectl kustomize --load-restrictor=LoadRestrictionsNone k8s_control_plane/overlays/lab > /dev/null
       - name: Build production overlay with template digests
         run: |

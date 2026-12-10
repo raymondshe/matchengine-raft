@@ -217,6 +217,7 @@ mod tests {
         assert!(INDEX.contains("/api/v1/backup-status?shard="));
         assert!(INDEX.contains("function renderBackupStatus"));
         assert!(INDEX.contains("not-configured"));
+        assert!(INDEX.contains("status.status === \"not-configured\" ? \"\" : \"bad\""));
         assert!(INDEX.contains("Newest signed drill"));
         assert!(INDEX.contains("deploy/backup.yaml"));
         assert!(INDEX.contains("backupTabVisible"));
@@ -348,6 +349,12 @@ mod tests {
         assert!(INDEX.contains("function upgradePerpLedgerService"));
         assert!(INDEX.contains("spotLedger"));
         assert!(INDEX.contains("bridges"));
+        assert!(
+            INDEX.contains(
+                "/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/console/"
+            )
+        );
+        assert!(INDEX.contains(">web ui</a>"));
         // The market list needs the wide per-table column layout.
         assert!(INDEX.contains("perp-ledger-table"));
         assert!(INDEX.contains("ledger-market-row"));
@@ -365,6 +372,10 @@ mod tests {
         assert!(INDEX.contains("function rollbackOptionLedgerService"));
         assert!(INDEX.contains("expiry"));
         assert!(INDEX.contains("risk"));
+        assert!(INDEX.contains(
+            "/api/v1/option-ledger-services/${encodeURIComponent(service.name)}/console/"
+        ));
+        assert!(INDEX.contains(">web ui</a>"));
         // The section router must select the options view and its hash. A
         // missing branch silently falls back to the matching-engine view.
         assert!(INDEX.contains("view === \"options\""));
@@ -403,6 +414,10 @@ mod tests {
         assert!(!INDEX.contains("scaleLedgerService"));
         assert!(INDEX.contains("upgradeLedgerService"));
         assert!(INDEX.contains("/api/v1/ledger-services/"));
+        assert!(
+            INDEX.contains("/api/v1/ledger-services/${encodeURIComponent(service.name)}/console/")
+        );
+        assert!(INDEX.contains(">web ui</a>"));
         // Engine targets get a wide, block-per-target cell.
         assert!(INDEX.contains("ledger-table"));
         assert!(INDEX.contains("ledger-target-row"));

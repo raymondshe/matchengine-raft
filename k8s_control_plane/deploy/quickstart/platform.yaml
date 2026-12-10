@@ -1,0 +1,3546 @@
+# The quickstart catalog: one spot symbol, one perpetual market and one option
+# contract, all on the same single-node NATS feed.
+#
+# Resource requests are deliberately small. The profile is a demo, not a
+# durable production cell: one voter per ledger, one engine pod per shard and
+# no TDengine/Prometheus stack.
+apiVersion: matching.io/v1
+kind: Cell
+metadata:
+  name: quickstart
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  clusterId: match-quickstart
+  region: local
+  kubeContext: orbstack
+  namespaces:
+    - match-quickstart
+  storageClasses:
+    - local-path
+  capacity:
+    maxShards: 12
+    maxProcesses: 64
+---
+# ---------------------------------------------------------------------------
+# Spot: GBP/USD
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: gbpusd
+  namespace: match-quickstart
+spec:
+  symbolId: 1
+  base:
+    code: GBP
+    class: fiat
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 5
+  priceTick: "0.00001"
+  baseLot: "0.01"
+  feeAssetPolicy: received
+  stp: off
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-spot
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:0.0.33
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  network:
+    httpBasePort: 21001
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: gbpusd-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: gbpusd
+  generation: 1
+  shardRef: quick-spot
+  placement:
+    slot: 0
+    httpPort: 21001
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: gbpusd
+  namespace: match-quickstart
+spec:
+  symbolRef: gbpusd
+  cellRef: quickstart
+  activeDeploymentRef: gbpusd-q1
+  state: Active
+---
+# ---------------------------------------------------------------------------
+# Perpetual: BTC/USDT
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: btcusdt-perp
+  namespace: match-quickstart
+spec:
+  symbolId: 2
+  base:
+    code: BTC
+    class: crypto
+    decimals: 8
+  quote:
+    code: USDT
+    class: stablecoin
+    decimals: 6
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "0.0001"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-perp
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Dedicated
+  image: matchengine-raft:0.0.33
+  replicas: 3
+  httpWrites: false
+  defaultProcessResources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  network:
+    httpBasePort: 21101
+  packing:
+    mode: containers
+    maxProcessesPerPod: 1
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 1Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: btcusdt-perp-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusdt-perp
+  generation: 1
+  shardRef: quick-perp
+  placement:
+    slot: 0
+    httpPort: 21101
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: btcusdt-perp
+  namespace: match-quickstart
+spec:
+  symbolRef: btcusdt-perp
+  cellRef: quickstart
+  activeDeploymentRef: btcusdt-perp-q1
+  state: Active
+---
+# ---------------------------------------------------------------------------
+# Options: a 20-contract QQQ chain (10 calls + 10 puts)
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: OptionUnderlying
+metadata:
+  name: qqq
+  namespace: match-quickstart
+spec:
+  code: QQQ
+  quote: USD
+  settlement: USD
+  description: QQQ/USD quickstart underlying
+---
+apiVersion: matching.io/v1
+kind: OptionExpiry
+metadata:
+  name: qqq-261225
+  namespace: match-quickstart
+spec:
+  expiryTs: 1798156800000
+  lastTradeTs: 1798070400000
+  settlementTs: 1798243200000
+  cutoffMs: 300000
+  settlementDelayMs: 0
+  delistAfterMs: 0
+  settlementPrice: "650"
+  minSources: 1
+  quorumBps: 50
+  maxSourceAgeMs: 5000
+  autoExercise: true
+---
+apiVersion: matching.io/v1
+kind: OptionsRiskPolicy
+metadata:
+  name: qqq-policy
+  namespace: match-quickstart
+spec:
+  underlying: QQQ
+  maxLeverageStandard: 5
+  maxLeverageMarketMaker: 8
+  imFloorRate: "0.05"
+  mmFloorRate: "0.03"
+  imBuffer: "1"
+  mmBuffer: "1"
+  maxShortNotionalPerAccount: "0"
+  maxShortContractsPerContract: "0"
+  maxOpenInterestPerContract: "0"
+  closeOnlyHealth: "1.25"
+  liquidationHealth: "1.00"
+  liquidationPenalty: "0"
+  maxRiskAgeMs: 5000
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-600-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-600c
+  strike: "600"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-600-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-600p
+  strike: "600"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-610-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-610c
+  strike: "610"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-610-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-610p
+  strike: "610"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-620-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-620c
+  strike: "620"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-620-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-620p
+  strike: "620"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-630-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-630c
+  strike: "630"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-630-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-630p
+  strike: "630"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-640-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-640c
+  strike: "640"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-640-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-640p
+  strike: "640"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-650-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-650c
+  strike: "650"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-650-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-650p
+  strike: "650"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-660-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-660c
+  strike: "660"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-660-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-660p
+  strike: "660"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-670-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-670c
+  strike: "670"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-670-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-670p
+  strike: "670"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-680-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-680c
+  strike: "680"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-680-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-680p
+  strike: "680"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-690-c
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-690c
+  strike: "690"
+  right: call
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: OptionSeries
+metadata:
+  name: qqq-261225-690-p
+  namespace: match-quickstart
+spec:
+  underlying: qqq
+  expiry: qqq-261225
+  symbol: qqq-690p
+  strike: "690"
+  right: put
+  multiplier: "100"
+  priceTick: "0.01"
+  qtyStep: "1"
+  minOrder: "1"
+  maxOrder: "1000"
+  maxPosition: "10000"
+  maxExercise: "1000"
+  makerFee: "0"
+  takerFee: "0"
+  exerciseFee: "0"
+  settlementFee: "0"
+  priceBandBps: 500
+  maxLeverage: 5
+  insurancePool: 1
+  exerciseStyle: european
+  settlementStyle: cash
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-600c
+  namespace: match-quickstart
+spec:
+  symbolId: 3
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-600p
+  namespace: match-quickstart
+spec:
+  symbolId: 4
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-610c
+  namespace: match-quickstart
+spec:
+  symbolId: 5
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-610p
+  namespace: match-quickstart
+spec:
+  symbolId: 6
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-620c
+  namespace: match-quickstart
+spec:
+  symbolId: 7
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-620p
+  namespace: match-quickstart
+spec:
+  symbolId: 8
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-630c
+  namespace: match-quickstart
+spec:
+  symbolId: 9
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-630p
+  namespace: match-quickstart
+spec:
+  symbolId: 10
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-640c
+  namespace: match-quickstart
+spec:
+  symbolId: 11
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-640p
+  namespace: match-quickstart
+spec:
+  symbolId: 12
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-650c
+  namespace: match-quickstart
+spec:
+  symbolId: 13
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-650p
+  namespace: match-quickstart
+spec:
+  symbolId: 14
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-660c
+  namespace: match-quickstart
+spec:
+  symbolId: 15
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-660p
+  namespace: match-quickstart
+spec:
+  symbolId: 16
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-670c
+  namespace: match-quickstart
+spec:
+  symbolId: 17
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-670p
+  namespace: match-quickstart
+spec:
+  symbolId: 18
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-680c
+  namespace: match-quickstart
+spec:
+  symbolId: 19
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-680p
+  namespace: match-quickstart
+spec:
+  symbolId: 20
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-690c
+  namespace: match-quickstart
+spec:
+  symbolId: 21
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: TradingSymbol
+metadata:
+  name: qqq-690p
+  namespace: match-quickstart
+spec:
+  symbolId: 22
+  base:
+    code: QQQ
+    class: etf
+    decimals: 2
+  quote:
+    code: USD
+    class: fiat
+    decimals: 2
+  priceDecimals: 2
+  priceTick: "0.01"
+  baseLot: "1"
+  feeAssetPolicy: quote
+  stp: cancel_resting
+  owner: quickstart
+  generation: 1
+---
+apiVersion: matching.io/v1
+kind: SymbolShard
+metadata:
+  name: quick-options
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  environment: lab
+  class: Packed
+  image: matchengine-raft:0.0.33
+  replicas: 3
+  httpWrites: false
+  # Every contract is registered through MarketDataRegistration; the
+  # supervisor appends the slot to the publisher prefix.
+  marketDataNatsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
+  marketDataNatsSubjectPrefix: md.quickstart.quickstart-marketdata
+  marketDataStreamBase: 2001
+  defaultProcessResources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  network:
+    httpBasePort: 21201
+  packing:
+    mode: supervisor
+    maxProcessesPerPod: 20
+    resourcesSizedForAggregate: true
+  raft:
+    readPolicy: local_lease
+    walFsync:
+      mode: every
+    snapshot:
+      everyMinutes: 30
+  quotas:
+    perProcess:
+      maxEvents: 32768
+      maxInflightWrites: 256
+  storage:
+    className: local-path
+    size: 2Gi
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-600c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-600c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 0
+    httpPort: 21201
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-600c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-600c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-600c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-600p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-600p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 1
+    httpPort: 21202
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-600p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-600p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-600p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-610c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-610c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 2
+    httpPort: 21203
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-610c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-610c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-610c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-610p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-610p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 3
+    httpPort: 21204
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-610p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-610p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-610p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-620c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-620c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 4
+    httpPort: 21205
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-620c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-620c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-620c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-620p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-620p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 5
+    httpPort: 21206
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-620p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-620p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-620p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-630c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-630c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 6
+    httpPort: 21207
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-630c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-630c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-630c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-630p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-630p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 7
+    httpPort: 21208
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-630p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-630p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-630p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-640c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-640c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 8
+    httpPort: 21209
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-640c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-640c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-640c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-640p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-640p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 9
+    httpPort: 21210
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-640p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-640p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-640p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-650c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-650c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 10
+    httpPort: 21211
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-650c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-650c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-650c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-650p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-650p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 11
+    httpPort: 21212
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-650p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-650p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-650p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-660c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-660c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 12
+    httpPort: 21213
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-660c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-660c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-660c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-660p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-660p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 13
+    httpPort: 21214
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-660p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-660p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-660p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-670c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-670c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 14
+    httpPort: 21215
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-670c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-670c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-670c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-670p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-670p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 15
+    httpPort: 21216
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-670p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-670p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-670p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-680c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-680c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 16
+    httpPort: 21217
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-680c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-680c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-680c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-680p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-680p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 17
+    httpPort: 21218
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-680p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-680p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-680p-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-690c-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-690c
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 18
+    httpPort: 21219
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-690c
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-690c
+  cellRef: quickstart
+  activeDeploymentRef: qqq-690c-q1
+  state: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolDeployment
+metadata:
+  name: qqq-690p-q1
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-690p
+  generation: 1
+  shardRef: quick-options
+  placement:
+    slot: 19
+    httpPort: 21220
+  desiredState: Active
+---
+apiVersion: matching.io/v1
+kind: SymbolRoute
+metadata:
+  name: qqq-690p
+  namespace: match-quickstart
+spec:
+  symbolRef: qqq-690p
+  cellRef: quickstart
+  activeDeploymentRef: qqq-690p-q1
+  state: Active
+---
+# ---------------------------------------------------------------------------
+# Market data: one NATS-fed service for all three products
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nats-config
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+data:
+  nats.conf: |
+    server_name: nats
+    port: 4222
+    http_port: 8222
+    max_payload: 8388608
+    write_deadline: "10s"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nats
+        app.kubernetes.io/part-of: matchengine
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nats
+          image: nats:2.11-alpine
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/nats/nats.conf"]
+          ports:
+            - name: client
+              containerPort: 4222
+            - name: monitor
+              containerPort: 8222
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: monitor
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: monitor
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nats
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: nats-config
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+spec:
+  selector:
+    app.kubernetes.io/name: nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+    - name: monitor
+      port: 8222
+      targetPort: monitor
+---
+apiVersion: matching.io/v1
+kind: MarketDataService
+metadata:
+  name: quickstart-marketdata
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-marketdata:0.0.33
+  history:
+    url: http://tdengine.match-quickstart.svc.cluster.local:6041
+    database: market_bars
+    readOnly: false
+    vgroups: 1
+    replica: 1
+    keepDays: 3650
+    autoCreate: true
+    sealLagMs: 1500
+  feedGroups:
+    - name: spot
+      streamBase: 2001
+      symbols:
+        - gbpusd
+    - name: perp
+      streamBase: 2001
+      symbols:
+        - btcusdt-perp
+  discovery:
+    k8s: true
+    namespace: match-quickstart
+  transport:
+    mode: nats
+    natsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
+  markSources:
+    - symbol: btcusdt-perp
+      instrument: 1
+      url: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+      natsSubject: md.quickstart.perp.mark.1
+      pollMs: 1000
+  release:
+    wireVersion: 7
+    snapshotVersion: 11
+    mixedVersionSafe: false
+  replicas: 1
+  websocket:
+    port: 24804
+    fastOnly: false
+    maxConnections: 1024
+    maxStreamsPerConnection: 512
+    queue: 256
+    heartbeatTimeoutSecs: 30
+    terminalConflationMs: 100
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 1
+    targetCpuUtilization: 70
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+---
+# ---------------------------------------------------------------------------
+# Ledgers: one voter each, with their dispatcher/ingestor/bridge workers
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: LedgerService
+metadata:
+  name: quick-spot-ledger
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-ledger:0.0.33
+  release:
+    wireVersion: 6
+    snapshotVersion: 7
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7100
+  instancePrefix: ledger
+  targets:
+    - target: 1
+      engineAddr: quick-spot-leader.match-quickstart.svc.cluster.local:21001
+      engineId: 0
+      startAtTail: true
+  workers:
+    ingestor: true
+    dispatcher: true
+    dispatcherBatchMax: 128
+    ingestorMaxReplicas: 1
+    ingestorCpuPercent: 70
+  walFsyncMs: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: PerpLedgerService
+metadata:
+  name: quick-perp-ledger
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-perp-ledger:0.0.33
+  release:
+    wireVersion: 8
+    snapshotVersion: 8
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7200
+  instancePrefix: perp
+  spotLedger: quick-spot-ledger
+  escrowUser: 4294967295
+  asset: USDT
+  walSync: false
+  markets:
+    - symbol: btcusdt-perp
+      target: 1
+      instrument: 1
+      maxLeverage: 20
+      makerFee: "0"
+      takerFee: "0"
+      maxPosition: "1000000"
+      maxOrder: "100000"
+      maintenanceMargin: "0.01"
+      priceBandBps: 500
+      insurancePool: 1
+      fundingIntervalMs: 28800000
+      fundingRateCap: "0.01"
+      interestRate: "0"
+      liquidationFeeRate: "0"
+      maxMarkAgeMs: 5000
+      maxMarkDeviationBps: 500
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    pollMs: 100
+    pageLimit: 128
+    startAtOldest: false
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  paused: false
+---
+apiVersion: matching.io/v1
+kind: OptionLedgerService
+metadata:
+  name: quick-options-ledger
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-options-ledger:0.0.33
+  replicas: 1
+  storage:
+    className: local-path
+    size: 1Gi
+  apiPort: 7400
+  instancePrefix: options
+  spotLedger: quick-spot-ledger
+  escrowUser: "18446744073709551615"
+  asset: USD
+  walSync: false
+  riskPolicy: qqq-policy
+  contracts:
+    - contract: 1
+      target: 1
+      series: qqq-261225-600-c
+      engineId: 1
+    - contract: 2
+      target: 2
+      series: qqq-261225-600-p
+      engineId: 2
+    - contract: 3
+      target: 3
+      series: qqq-261225-610-c
+      engineId: 3
+    - contract: 4
+      target: 4
+      series: qqq-261225-610-p
+      engineId: 4
+    - contract: 5
+      target: 5
+      series: qqq-261225-620-c
+      engineId: 5
+    - contract: 6
+      target: 6
+      series: qqq-261225-620-p
+      engineId: 6
+    - contract: 7
+      target: 7
+      series: qqq-261225-630-c
+      engineId: 7
+    - contract: 8
+      target: 8
+      series: qqq-261225-630-p
+      engineId: 8
+    - contract: 9
+      target: 9
+      series: qqq-261225-640-c
+      engineId: 9
+    - contract: 10
+      target: 10
+      series: qqq-261225-640-p
+      engineId: 10
+    - contract: 11
+      target: 11
+      series: qqq-261225-650-c
+      engineId: 11
+    - contract: 12
+      target: 12
+      series: qqq-261225-650-p
+      engineId: 12
+    - contract: 13
+      target: 13
+      series: qqq-261225-660-c
+      engineId: 13
+    - contract: 14
+      target: 14
+      series: qqq-261225-660-p
+      engineId: 14
+    - contract: 15
+      target: 15
+      series: qqq-261225-670-c
+      engineId: 15
+    - contract: 16
+      target: 16
+      series: qqq-261225-670-p
+      engineId: 16
+    - contract: 17
+      target: 17
+      series: qqq-261225-680-c
+      engineId: 17
+    - contract: 18
+      target: 18
+      series: qqq-261225-680-p
+      engineId: 18
+    - contract: 19
+      target: 19
+      series: qqq-261225-690-c
+      engineId: 19
+    - contract: 20
+      target: 20
+      series: qqq-261225-690-p
+      engineId: 20
+  workers:
+    dispatcher: true
+    ingestor: true
+    bridge: true
+    expiry: true
+    risk: true
+    mode: supervisor
+    pollMs: 250
+    pageLimit: 128
+    riskIntervalMs: 1000
+    supervisorResources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  paused: false
+---
+# ---------------------------------------------------------------------------
+# Order entry and terminal
+# ---------------------------------------------------------------------------
+apiVersion: matching.io/v1
+kind: OrderSystem
+metadata:
+  name: quick-orders
+  namespace: match-quickstart
+spec:
+  cell: quickstart
+  image: matchengine-order-system:0.0.33
+  port: 24300
+  replicas: 1
+  requireLedger: true
+  shards:
+    - name: users-0
+      userIdMin: 0
+      userIdMax: 999
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 1
+    targetCpuUtilization: 70
+  targets:
+    - product: spot
+      label: GBP/USD
+      symbol: gbpusd
+      ledgerAddr: quick-spot-ledger.match-quickstart.svc.cluster.local:7100
+      ledgerTarget: 1
+    - product: perpetual
+      label: BTC/USDT Perp
+      symbol: btcusdt-perp
+      perpLedgerAddr: quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+      perpTarget: 1
+      perpInstrument: 1
+      perpMarkAddr: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+    - product: options
+      label: QQQ 600 Call
+      symbol: qqq-600c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 1
+      optionsTarget: 1
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-600c
+    - product: options
+      label: QQQ 600 Put
+      symbol: qqq-600p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 2
+      optionsTarget: 2
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-600p
+    - product: options
+      label: QQQ 610 Call
+      symbol: qqq-610c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 3
+      optionsTarget: 3
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-610c
+    - product: options
+      label: QQQ 610 Put
+      symbol: qqq-610p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 4
+      optionsTarget: 4
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-610p
+    - product: options
+      label: QQQ 620 Call
+      symbol: qqq-620c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 5
+      optionsTarget: 5
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-620c
+    - product: options
+      label: QQQ 620 Put
+      symbol: qqq-620p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 6
+      optionsTarget: 6
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-620p
+    - product: options
+      label: QQQ 630 Call
+      symbol: qqq-630c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 7
+      optionsTarget: 7
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-630c
+    - product: options
+      label: QQQ 630 Put
+      symbol: qqq-630p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 8
+      optionsTarget: 8
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-630p
+    - product: options
+      label: QQQ 640 Call
+      symbol: qqq-640c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 9
+      optionsTarget: 9
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-640c
+    - product: options
+      label: QQQ 640 Put
+      symbol: qqq-640p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 10
+      optionsTarget: 10
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-640p
+    - product: options
+      label: QQQ 650 Call
+      symbol: qqq-650c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 11
+      optionsTarget: 11
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-650c
+    - product: options
+      label: QQQ 650 Put
+      symbol: qqq-650p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 12
+      optionsTarget: 12
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-650p
+    - product: options
+      label: QQQ 660 Call
+      symbol: qqq-660c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 13
+      optionsTarget: 13
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-660c
+    - product: options
+      label: QQQ 660 Put
+      symbol: qqq-660p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 14
+      optionsTarget: 14
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-660p
+    - product: options
+      label: QQQ 670 Call
+      symbol: qqq-670c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 15
+      optionsTarget: 15
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-670c
+    - product: options
+      label: QQQ 670 Put
+      symbol: qqq-670p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 16
+      optionsTarget: 16
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-670p
+    - product: options
+      label: QQQ 680 Call
+      symbol: qqq-680c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 17
+      optionsTarget: 17
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-680c
+    - product: options
+      label: QQQ 680 Put
+      symbol: qqq-680p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 18
+      optionsTarget: 18
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-680p
+    - product: options
+      label: QQQ 690 Call
+      symbol: qqq-690c
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 19
+      optionsTarget: 19
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-690c
+    - product: options
+      label: QQQ 690 Put
+      symbol: qqq-690p
+      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
+      optionsContract: 20
+      optionsTarget: 20
+      optionsUnderlying: QQQ
+      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+      marketDataSymbol: qqq-690p
+  paused: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-terminal
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quick-terminal
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quick-terminal
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quick-terminal
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: terminal
+          image: matchengine-trading-terminal:0.0.33
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: MD_UPSTREAM
+              value: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+            - name: MD_OPTIONS_UPSTREAM
+              value: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
+            - name: DESK_UPSTREAM
+              value: http://quick-orders.match-quickstart.svc.cluster.local:24300
+            - name: DNS_UPSTREAM
+              value: ""
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              if [ -z "${DNS_UPSTREAM:-}" ]; then
+                DNS_UPSTREAM="$(awk '/^nameserver /{print $2; exit}' /etc/resolv.conf)"
+                export DNS_UPSTREAM
+              fi
+              exec /docker-entrypoint.sh nginx -g 'daemon off;'
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quick-terminal
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quick-terminal
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  selector:
+    app.kubernetes.io/name: quick-terminal
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+# ---------------------------------------------------------------------------
+# Live external perp mark source (Binance + Bybit + Gate)
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-mark
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-mark
+    app.kubernetes.io/instance: quick-perp
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-mark
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-mark
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mark
+          image: matchengine-perp-ledger:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-mark"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --instrument
+            - "1"
+            - --listen
+            - 0.0.0.0:7300
+            - --live
+            - --venues
+            - binance,bybit,gate
+            - --min-sources
+            - "2"
+            - --checkpoint-ms
+            - "2000"
+            - --risk-ms
+            - "2000"
+            - --trigger
+            - --nats-url
+            - nats://nats.match-quickstart.svc.cluster.local:4222
+            - --nats-subject-prefix
+            - md.quickstart.perp
+          ports:
+            - name: http
+              containerPort: 7300
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quick-perp-mark
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-mark
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  selector:
+    app.kubernetes.io/name: match-perp-mark
+  ports:
+    - name: http
+      port: 7300
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-funding
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-risk
+    app.kubernetes.io/instance: quick-perp-funding
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-risk
+      app.kubernetes.io/instance: quick-perp-funding
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-risk
+        app.kubernetes.io/instance: quick-perp-funding
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: funding
+          image: matchengine-perp-ledger:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-funding"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --mark-addr
+            - http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+            - --instrument
+            - "1"
+            - --tick-ms
+            - "1000"
+            - --chunk
+            - "1000"
+            - --rate
+            - "0.0001"
+            - --settle-on-start
+          env:
+            - name: RUST_LOG
+              value: warn
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-perp-liquidator
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-perp-risk
+    app.kubernetes.io/instance: quick-perp-liquidator
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-perp-risk
+      app.kubernetes.io/instance: quick-perp-liquidator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-perp-risk
+        app.kubernetes.io/instance: quick-perp-liquidator
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: liquidator
+          image: matchengine-perp-ledger:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/perp-liquidator"]
+          args:
+            - --ledger-addr
+            - quick-perp-ledger.match-quickstart.svc.cluster.local:7200
+            - --mark-addr
+            - http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
+            - --instrument
+            - "1"
+            - --interval-ms
+            - "1000"
+            - --limit
+            - "128"
+            - --budget
+            - "32"
+          env:
+            - name: RUST_LOG
+              value: warn
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quick-options-index
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/part-of: matchengine-quickstart
+data:
+  feed.py: |
+    #!/usr/bin/env python3
+    """External QQQ/USD index feed for the quickstart pricer.
+
+    Polls Yahoo's QQQ 1-minute chart with extended hours and takes the last
+    non-null close, which tracks pre-market and after-hours prints. Yahoo's
+    regularMarketPrice is the fallback, then Nasdaq's last sale. The writer
+    publishes the atomic JSON file options-pricer reads with
+    --underlying-file.
+
+    Public delayed data; lab use only.
+    """
+
+    import argparse
+    import json
+    import os
+    import re
+    import time
+    import urllib.request
+    from decimal import Decimal
+    from decimal import InvalidOperation
+
+    YAHOO_URL = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/QQQ"
+        "?interval=1m&range=1d&includePrePost=true"
+    )
+    NASDAQ_URL = (
+        "https://api.nasdaq.com/api/quote/QQQ/info?assetclass=etf"
+    )
+    HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+    }
+
+
+    def fetch_json(url: str, timeout: float) -> dict:
+        request = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+
+    def decimal_price(value) -> Decimal | None:
+        if value is None:
+            return None
+        text = str(value).strip().replace(",", "").replace("$", "")
+        if not text or text in {"--", "-", "N/A", "n/a"}:
+            return None
+        try:
+            price = Decimal(text)
+        except InvalidOperation:
+            return None
+        return price if price > 0 else None
+
+
+    def yahoo_price(payload: dict) -> Decimal | None:
+        result = ((payload.get("chart") or {}).get("result") or [{}])[0]
+        quote = ((result.get("indicators") or {}).get("quote") or [{}])[0]
+        for value in reversed(quote.get("close") or []):
+            price = decimal_price(value)
+            if price is not None:
+                return price
+        meta = result.get("meta") or {}
+        return decimal_price(meta.get("regularMarketPrice"))
+
+
+    def nasdaq_price(payload: dict) -> Decimal | None:
+        data = payload.get("data") or {}
+        primary = data.get("primaryData") or {}
+        for candidate in (primary.get("lastSalePrice"), data.get("lastTrade")):
+            match = re.search(
+                r"\$?([0-9][0-9,]*(?:\.[0-9]+)?)", str(candidate or "")
+            )
+            if match:
+                price = decimal_price(match.group(1))
+                if price is not None:
+                    return price
+        return None
+
+
+    def main() -> None:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--output", default="/tmp/underlying.json")
+        parser.add_argument("--interval", type=float, default=5.0)
+        parser.add_argument("--timeout", type=float, default=8.0)
+        args = parser.parse_args()
+        os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+        last = None
+        while True:
+            price = None
+            try:
+                price = yahoo_price(fetch_json(YAHOO_URL, args.timeout))
+            except Exception:
+                price = None
+            if price is None:
+                try:
+                    price = nasdaq_price(fetch_json(NASDAQ_URL, args.timeout))
+                except Exception:
+                    price = None
+            if price is not None:
+                last = price
+            if last is not None:
+                payload = {
+                    "price": f"{last:.2f}",
+                    "tsMs": int(time.time() * 1000),
+                }
+                tmp = f"{args.output}.tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp, args.output)
+            time.sleep(max(0.5, args.interval))
+
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quick-options-pricer
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/part-of: matchengine-quickstart
+data:
+  contracts.json: |
+    [
+      {
+        "contract": 1,
+        "underlying": 2782887729,
+        "strike": "600",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 2,
+        "underlying": 2782887729,
+        "strike": "600",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 3,
+        "underlying": 2782887729,
+        "strike": "610",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 4,
+        "underlying": 2782887729,
+        "strike": "610",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 5,
+        "underlying": 2782887729,
+        "strike": "620",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 6,
+        "underlying": 2782887729,
+        "strike": "620",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 7,
+        "underlying": 2782887729,
+        "strike": "630",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 8,
+        "underlying": 2782887729,
+        "strike": "630",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 9,
+        "underlying": 2782887729,
+        "strike": "640",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 10,
+        "underlying": 2782887729,
+        "strike": "640",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 11,
+        "underlying": 2782887729,
+        "strike": "650",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 12,
+        "underlying": 2782887729,
+        "strike": "650",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 13,
+        "underlying": 2782887729,
+        "strike": "660",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 14,
+        "underlying": 2782887729,
+        "strike": "660",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 15,
+        "underlying": 2782887729,
+        "strike": "670",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 16,
+        "underlying": 2782887729,
+        "strike": "670",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 17,
+        "underlying": 2782887729,
+        "strike": "680",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 18,
+        "underlying": 2782887729,
+        "strike": "680",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      },
+      {
+        "contract": 19,
+        "underlying": 2782887729,
+        "strike": "690",
+        "expiryTs": 1798156800000,
+        "right": "call",
+        "multiplier": "100"
+      },
+      {
+        "contract": 20,
+        "underlying": 2782887729,
+        "strike": "690",
+        "expiryTs": 1798156800000,
+        "right": "put",
+        "multiplier": "100"
+      }
+    ]
+  quotes.json: |
+    [
+      {
+        "contract": 1,
+        "bid": "49.75",
+        "ask": "51.75",
+        "last": "50.75",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 2,
+        "bid": "0.30",
+        "ask": "1.30",
+        "last": "0.80",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 3,
+        "bid": "40.60",
+        "ask": "42.60",
+        "last": "41.60",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 4,
+        "bid": "1.10",
+        "ask": "2.10",
+        "last": "1.60",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 5,
+        "bid": "32.00",
+        "ask": "34.00",
+        "last": "33.00",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 6,
+        "bid": "2.50",
+        "ask": "3.50",
+        "last": "3.00",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 7,
+        "bid": "24.30",
+        "ask": "26.30",
+        "last": "25.30",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 8,
+        "bid": "4.80",
+        "ask": "5.80",
+        "last": "5.30",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 9,
+        "bid": "17.60",
+        "ask": "19.60",
+        "last": "18.60",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 10,
+        "bid": "8.10",
+        "ask": "9.10",
+        "last": "8.60",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 11,
+        "bid": "12.10",
+        "ask": "14.10",
+        "last": "13.10",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 12,
+        "bid": "12.60",
+        "ask": "13.60",
+        "last": "13.10",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 13,
+        "bid": "7.80",
+        "ask": "9.80",
+        "last": "8.80",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 14,
+        "bid": "18.30",
+        "ask": "19.30",
+        "last": "18.80",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 15,
+        "bid": "4.70",
+        "ask": "6.70",
+        "last": "5.70",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 16,
+        "bid": "25.20",
+        "ask": "26.20",
+        "last": "25.70",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 17,
+        "bid": "2.50",
+        "ask": "4.40",
+        "last": "3.45",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 18,
+        "bid": "35.00",
+        "ask": "36.00",
+        "last": "35.50",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 19,
+        "bid": "1.00",
+        "ask": "3.00",
+        "last": "2.00",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      },
+      {
+        "contract": 20,
+        "bid": "45.00",
+        "ask": "46.00",
+        "last": "45.50",
+        "volume": "0",
+        "openInterest": "0",
+        "tsMs": 0
+      }
+    ]
+  risk-policy.json: |
+    {
+      "underlying_id": 2782887729,
+      "max_leverage_standard": 5,
+      "max_leverage_market_maker": 8,
+      "im_floor_rate": "0.05",
+      "mm_floor_rate": "0.03",
+      "im_buffer": "1",
+      "mm_buffer": "1",
+      "max_short_notional_per_account": "0",
+      "max_short_contracts_per_contract": "0",
+      "max_open_interest_per_contract": "0",
+      "close_only_health": "1.25",
+      "liquidation_health": "1.00",
+      "liquidation_penalty": "0",
+      "max_risk_age_ms": 5000
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quick-options-pricer
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/instance: quick-options
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: match-options-pricer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: match-options-pricer
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pricer
+          image: matchengine-options-ledger:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/options-pricer"]
+          args:
+            - --addr
+            - 0.0.0.0:24810
+            - --underlying-id
+            - "2782887729"
+            - --underlying-file
+            - /tmp/underlying.json
+            - --underlying-max-age-ms
+            - "15000"
+            - --contracts-file
+            - /etc/options/contracts.json
+            - --quotes-file
+            - /etc/options/quotes.json
+            - --risk-policy-file
+            - /etc/options/risk-policy.json
+            - --quote-max-age-ms
+            - "15000"
+            - --risk-max-age-ms
+            - "5000"
+            - --refresh-ms
+            - "1000"
+            - --checkpoint-refresh-ms
+            - "1000"
+            - --nats-url
+            - nats://nats.match-quickstart.svc.cluster.local:4222
+            - --nats-prefix
+            - options.quickstart
+            - --ledger-addr
+            - quick-options-ledger.match-quickstart.svc.cluster.local:7400
+          env:
+            - name: RUST_LOG
+              value: warn
+          ports:
+            - name: http
+              containerPort: 24810
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/options
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+        - name: index-feed
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/feed.py"]
+          args:
+            - --output
+            - /tmp/underlying.json
+            - --interval
+            - "5"
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import os,sys,time; p='/tmp/underlying.json'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p) < 15 else 1)"
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          volumeMounts:
+            - name: index-feed
+              mountPath: /app
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: quick-options-pricer
+        - name: index-feed
+          configMap:
+            name: quick-options-index
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quick-options-pricer
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: match-options-pricer
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  selector:
+    app.kubernetes.io/name: match-options-pricer
+  ports:
+    - name: http
+      port: 24810
+      targetPort: http
+---
+# ---------------------------------------------------------------------------
+# Demo balances: users 0-9 get USD, GBP and USDT on the spot ledger.
+# Perp/options collateral is moved through the terminal wallet bridge.
+# ---------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: quick-seed
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quick-seed
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  backoffLimit: 20
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quick-seed
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seed
+          image: matchengine-ledger:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              until /usr/local/bin/ledger-cli \
+                --addr quick-spot-ledger.match-quickstart.svc.cluster.local:7100 \
+                seed --users 0-9 \
+                --fund USD=1000000 --fund GBP=1000000 --fund USDT=1000000; do
+                echo "spot ledger not ready; retrying in 2s" >&2
+                sleep 2
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

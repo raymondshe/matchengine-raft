@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import { MarketFeed, type FeedStatus } from "../lib/feed";
+import { isTransientFeedError } from "../lib/feedErrors";
 import type { OptionChainRow } from "../lib/options";
 import {
   getOptionDepth,
@@ -417,8 +418,13 @@ export function useOptionsMarket(
         if (!cancelled) {
           const message = error instanceof Error ? error.message : String(error);
           // Kline history is an enhancement; a cell without a market-data
-          // address returns 503 and still has a live tape-derived chart.
-          setHistoryError(/503|unavailable/i.test(message) ? null : message);
+          // address returns 503 and still has a live tape-derived chart. A
+          // rolling BFF is likewise retried on the next mount.
+          setHistoryError(
+            /503|unavailable/i.test(message) || isTransientFeedError(error)
+              ? null
+              : message,
+          );
         }
       }
     })();

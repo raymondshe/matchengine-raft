@@ -157,6 +157,18 @@ impl HistoryStore {
     /// Runs one SQL statement and returns its rows.
     pub async fn sql(&self, statement: &str) -> io::Result<Vec<Vec<Value>>> {
         let url = format!("{}/rest/sql/{}", self.base, self.database);
+        self.sql_url(url, statement).await
+    }
+
+    /// Runs one SQL statement against the server root, without a database
+    /// path segment. `CREATE DATABASE` needs this on a fresh TDengine; the
+    /// database-specific endpoint fails before the database exists.
+    async fn sql_root(&self, statement: &str) -> io::Result<Vec<Vec<Value>>> {
+        let url = format!("{}/rest/sql", self.base);
+        self.sql_url(url, statement).await
+    }
+
+    async fn sql_url(&self, url: String, statement: &str) -> io::Result<Vec<Vec<Value>>> {
         let response = self
             .http
             .post(url)
@@ -277,7 +289,7 @@ impl HistoryStore {
         let db_name = history_table_name(&self.database);
         let db = valid_identifier(&db_name)?;
         if config.auto_create {
-            self.sql(&format!(
+            self.sql_root(&format!(
                 "CREATE DATABASE IF NOT EXISTS {db} PRECISION 'us' KEEP {} DURATION 10d \
                  VGROUPS {} REPLICA {} CACHEMODEL 'last_row'",
                 config.keep_days, config.vgroups, config.replica

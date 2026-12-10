@@ -67,6 +67,9 @@ enum Command {
         /// `127.0.0.1` when the demo manager and a local engine share a machine.
         #[arg(long, env = "ENGINE_CONSOLE_HOST")]
         engine_console_host: Option<String>,
+        /// Namespace of the manager-readable `match-backup-status` ConfigMap.
+        #[arg(long, default_value = "match-control", env = "BACKUP_STATUS_NAMESPACE")]
+        backup_status_namespace: String,
     },
     /// Print the fifteen catalog CustomResourceDefinitions as YAML.
     Crds {
@@ -338,6 +341,7 @@ async fn main() -> Result<()> {
             crd,
             crd_namespace,
             engine_console_host,
+            backup_status_namespace,
         } => {
             serve(
                 addr,
@@ -346,6 +350,7 @@ async fn main() -> Result<()> {
                 crd,
                 crd_namespace,
                 engine_console_host,
+                backup_status_namespace,
             )
             .await
         }
@@ -974,11 +979,16 @@ async fn serve(
     crd: bool,
     crd_namespace: String,
     engine_console_host: Option<String>,
+    backup_status_namespace: String,
 ) -> Result<()> {
     let store = if crd {
-        Store::crd(crd_namespace.clone(), !no_seed)
-            .await
-            .map_err(|error| anyhow::anyhow!("open CRD catalog: {error}"))?
+        Store::crd_with_backup_status(
+            crd_namespace.clone(),
+            backup_status_namespace.clone(),
+            !no_seed,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("open CRD catalog: {error}"))?
     } else {
         Store::open(state.clone(), !no_seed)
             .map_err(|error| anyhow::anyhow!("open catalog: {error}"))?
@@ -988,7 +998,7 @@ async fn serve(
         .await
         .with_context(|| format!("bind {addr}"))?;
     let local = listener.local_addr()?;
-    tracing::info!(%local, state = ?state, crd, crd_namespace, mode = store.mode(), "control plane listening");
+    tracing::info!(%local, state = ?state, crd, crd_namespace, backup_status_namespace, mode = store.mode(), "control plane listening");
     println!("control plane GUI: http://{local}/");
     let console = api::ConsoleOptions {
         host: engine_console_host,

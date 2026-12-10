@@ -265,6 +265,11 @@ pub trait CatalogStore: Send + Sync {
     /// Stable name shown by diagnostics.
     fn mode(&self) -> &'static str;
 
+    /// Namespace of the manager-readable backup-status ConfigMap.
+    fn backup_status_namespace(&self) -> &str {
+        crate::backup::BACKUP_STATUS_NAMESPACE
+    }
+
     /// Persist `after`, given the cache state in `before`.
     async fn persist(&self, before: &Catalog, after: &Catalog) -> Result<(), ApiError>;
 
@@ -393,6 +398,20 @@ impl Store {
     /// The cache is bootstrapped by listing the CRDs and then kept fresh by one watcher per kind.
     /// This uses the normal kubeconfig/in-cluster configuration; there is no direct etcd client.
     pub async fn crd(default_namespace: String, seed_demo: bool) -> Result<Self, ApiError> {
+        Self::crd_with_backup_status(
+            default_namespace,
+            crate::backup::BACKUP_STATUS_NAMESPACE.to_string(),
+            seed_demo,
+        )
+        .await
+    }
+
+    /// Build a CRD-backed store with an explicit backup-status ConfigMap namespace.
+    pub async fn crd_with_backup_status(
+        default_namespace: String,
+        backup_status_namespace: String,
+        seed_demo: bool,
+    ) -> Result<Self, ApiError> {
         let client = kube::Client::try_default()
             .await
             .map_err(|error| ApiError::internal(format!("load Kubernetes client: {error}")))?;
@@ -401,6 +420,7 @@ impl Store {
             client,
             state.clone(),
             default_namespace,
+            backup_status_namespace,
             std::time::Duration::from_secs(1),
         )
         .await?;
@@ -431,6 +451,11 @@ impl Store {
 
     pub fn mode(&self) -> &'static str {
         self.backend.mode()
+    }
+
+    /// Namespace of the manager-readable backup-status ConfigMap.
+    pub fn backup_status_namespace(&self) -> &str {
+        self.backend.backup_status_namespace()
     }
 
     /// Read the backup status published by the backup/status Jobs.

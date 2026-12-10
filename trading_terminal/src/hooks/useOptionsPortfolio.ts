@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { getOptionState, type OptionStateResponse } from "../lib/options";
+import { isTransientFeedError } from "../lib/feedErrors";
 import type { DeskTarget } from "../lib/types";
 
 const PORTFOLIO_INTERVAL_MS = 2000;
@@ -41,19 +42,30 @@ export function useOptionsPortfolio(
         targets.slice(0, 64).map(async (target) => {
           try {
             const state = await getOptionState(target.id, userId);
-            return { target, state } satisfies OptionsPortfolioEntry;
-          } catch {
-            return null;
+            return { target, state, error: null as unknown };
+          } catch (error) {
+            return { target, state: null, error };
           }
         }),
       );
       if (cancelled) return;
-      const next = results.filter(
-        (entry): entry is OptionsPortfolioEntry =>
-          entry !== null && Boolean(entry.state?.state),
-      );
-      setEntries(next);
-      setWarning(next.length === 0 ? "no options account state available" : null);
+      const next = results
+        .filter(
+          (entry): entry is { target: DeskTarget; state: OptionStateResponse; error: null } =>
+            entry.state !== null && Boolean(entry.state.state),
+        )
+        .map(({ target, state }) => ({ target, state }));
+      if (next.length > 0) {
+        setEntries(next);
+        setWarning(null);
+        return;
+      }
+      // A BFF roll can fail every request for a second or two. Keep the last
+      // good portfolio and stay quiet; only a real empty/API result warns.
+      const errors = results.map((entry) => entry.error).filter((error) => error !== null);
+      if (errors.length === results.length && errors.every(isTransientFeedError)) return;
+      setEntries([]);
+      setWarning("no options account state available");
     };
 
     void tick();

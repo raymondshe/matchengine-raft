@@ -1,0 +1,161 @@
+# Lease-elected quickstart control plane. It watches only match-quickstart, so
+# it does not disturb a full lab running in another namespace.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quickstart-manager
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quickstart-manager
+    app.kubernetes.io/component: manager
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quickstart-manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quickstart-manager
+        app.kubernetes.io/component: manager
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      serviceAccountName: quickstart-manager
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: matchengine-k8s-control-plane:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/k8s-control-plane"]
+          args:
+            - serve
+            - --addr
+            - 0.0.0.0:8099
+            - --crd
+            - --no-seed
+            - --crd-namespace
+            - match-quickstart
+            - --backup-status-namespace
+            - match-quickstart
+          ports:
+            - name: http
+              containerPort: 8099
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quickstart-manager
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quickstart-manager
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  selector:
+    app.kubernetes.io/name: quickstart-manager
+  ports:
+    - name: http
+      port: 8099
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quickstart-operator
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: quickstart-operator
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quickstart-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quickstart-operator
+        app.kubernetes.io/part-of: matchengine-quickstart
+    spec:
+      serviceAccountName: quickstart-operator
+      automountServiceAccountToken: true
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: matchengine-k8s-control-plane:0.0.33
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/match-operator"]
+          args:
+            - --lease-namespace
+            - match-quickstart
+            - --lease-name
+            - quickstart-operator
+            - --namespace
+            - match-quickstart
+            - --profile
+            - local
+            - --resync-seconds
+            - "5"
+            - --retention-seconds
+            - "0"
+          ports:
+            - name: metrics
+              containerPort: 9091
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

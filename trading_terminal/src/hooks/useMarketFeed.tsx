@@ -71,6 +71,17 @@ const MarketFeedContext = createContext<MarketFeedState | null>(null);
 const MAX_TRADES = 60;
 const DEPTH_ROWS = 12;
 const FLUSH_MS = 100;
+const INFO_TIMEOUT_MS = 3000;
+
+async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const feedRef = useRef<MarketFeed | null>(null);
@@ -106,23 +117,32 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const [statusFrame, setStatusFrame] = useState<StatusFrame | null>(null);
   const [markPrice, setMarkPrice] = useState<MarkPriceFrame | null>(null);
 
-  // ---- load /info once, then keep /ready fresh ----
+  // ---- seed /info (retry through a service roll), then keep /ready fresh ----
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const loadInfo = async () => {
       try {
-        const response = await fetch("/md/info");
+        const response = await fetchWithTimeout("/md/info", INFO_TIMEOUT_MS);
+        if (!response.ok) throw new Error(`/md/info ${response.status}`);
         const parsed = (await response.json()) as MdInfo;
-        if (!cancelled) {
+        if (cancelled) return;
+        if (parsed.symbols.length > 0) {
           setInfo(parsed);
-          if (parsed.symbols.length) setSymbolState(parsed.symbols[0].symbol);
+          setSymbolState((current) => current ?? parsed.symbols[0].symbol);
+          setConnDetail("");
+        } else {
+          retry = setTimeout(loadInfo, 1000);
         }
       } catch {
-        if (!cancelled) setConnDetail("could not load /md/info");
+        if (cancelled) return;
+        setConnDetail("could not load /md/info; retrying");
+        retry = setTimeout(loadInfo, 1000);
       }
-    })();
+    };
+    void loadInfo();
     const pollReady = () => {
-      fetch("/md/ready")
+      fetchWithTimeout("/md/ready", INFO_TIMEOUT_MS)
         .then((response) => (response.ok ? response.json() : null))
         .then((parsed: MdReady | null) => {
           if (!cancelled) setReady(parsed);
@@ -135,6 +155,7 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     const timer = setInterval(pollReady, 2000);
     return () => {
       cancelled = true;
+      if (retry !== undefined) clearTimeout(retry);
       clearInterval(timer);
     };
   }, []);

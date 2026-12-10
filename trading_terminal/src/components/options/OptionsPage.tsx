@@ -558,78 +558,92 @@ export function OptionsPage({ targets, ready, userId }: Props) {
       />
       {warning ? <div className="warning-banner options-warning">{warning}</div> : null}
       <div className="options-main">
-        <div className="options-workspace">
-          <div className="options-workspace-tabs" role="tablist" aria-label="Options workspace">
-            <button
-              type="button"
-              className={workspace === "chain" ? "active" : ""}
-              onClick={() => setWorkspace("chain")}
-            >
-              Chain
-            </button>
-            <button
-              type="button"
-              className={workspace === "chart" ? "active" : ""}
-              onClick={() => setWorkspace("chart")}
-            >
-              Chart & book
-            </button>
-            <span className="muted small options-workspace-meta">
-              {market.source === "ws"
-                ? "contract WebSocket"
-                : market.source === "rest"
-                  ? "REST book · 700ms"
-                  : "select a contract for its book"}
-            </span>
-          </div>
-          <div className="options-workspace-body">
-            {workspace === "chain" ? (
-              <OptionsChain
-                rows={chain.rows}
-                expiry={activeExpiry}
-                window={windowSize}
-                minStrike={minStrike}
-                maxStrike={maxStrike}
-                underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
-                selectedContract={selection?.contract ?? null}
-                liveRow={liveRow}
-                side={selection?.side ?? "Buy"}
-                positions={positionByContract}
-                onSelect={select}
-                onReveal={revealSelected}
-              />
-            ) : (
-              <div className="options-chart-view">
-                <OptionsChart
-                  market={market}
-                  underlyingSamples={underlyingSamples}
-                  markHealthy={markHealthy}
-                  indexAvailable={underlyingMarkNum > 0}
-                  symbol={liveRow?.symbol ?? null}
+        <div className="options-left-column">
+          <div className="options-workspace">
+            <div className="options-workspace-tabs" role="tablist" aria-label="Options workspace">
+              <button
+                type="button"
+                className={workspace === "chain" ? "active" : ""}
+                onClick={() => setWorkspace("chain")}
+              >
+                Chain
+              </button>
+              <button
+                type="button"
+                className={workspace === "chart" ? "active" : ""}
+                onClick={() => setWorkspace("chart")}
+              >
+                Chart & book
+              </button>
+              <span className="muted small options-workspace-meta">
+                {market.source === "ws"
+                  ? "contract WebSocket"
+                  : market.source === "rest"
+                    ? "REST book · 700ms"
+                    : "select a contract for its book"}
+              </span>
+            </div>
+            <div className="options-workspace-body">
+              {workspace === "chain" ? (
+                <OptionsChain
+                  rows={chain.rows}
+                  expiry={activeExpiry}
+                  window={windowSize}
+                  minStrike={minStrike}
+                  maxStrike={maxStrike}
+                  underlyingPrice={underlyingPriceNum > 0 ? underlyingPriceNum : null}
+                  selectedContract={selection?.contract ?? null}
+                  liveRow={liveRow}
+                  side={selection?.side ?? "Buy"}
+                  positions={positionByContract}
+                  onSelect={select}
+                  onReveal={revealSelected}
                 />
-                <div className="options-book-col">
-                  <OrderBook
-                    book={market.book}
-                    bbo={market.bbo}
-                    note={market.note}
-                    quoteAsset={account.contract?.quoteAsset ?? "USD"}
-                    baseAsset="contracts"
-                    tick={account.contract?.priceTick}
-                    lastTrade={
-                      market.trades[0]
-                        ? {
-                            price: market.trades[0].price,
-                            side: market.trades[0].side,
-                          }
-                        : null
-                    }
-                    onPrice={onBookPrice}
+              ) : (
+                <div className="options-chart-view">
+                  <OptionsChart
+                    market={market}
+                    underlyingSamples={underlyingSamples}
+                    markHealthy={markHealthy}
+                    indexAvailable={underlyingMarkNum > 0}
+                    symbol={liveRow?.symbol ?? null}
                   />
-                  <Trades trades={market.trades} />
+                  <div className="options-book-col">
+                    <OrderBook
+                      book={market.book}
+                      bbo={market.bbo}
+                      note={market.note}
+                      quoteAsset={account.contract?.quoteAsset ?? "USD"}
+                      baseAsset="contracts"
+                      tick={account.contract?.priceTick}
+                      lastTrade={
+                        market.trades[0]
+                          ? {
+                              price: market.trades[0].price,
+                              side: market.trades[0].side,
+                            }
+                          : null
+                      }
+                      onPrice={onBookPrice}
+                    />
+                    <Trades trades={market.trades} />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
+          <OptionsBottomTabs
+            positions={positions}
+            orders={relevantOrders}
+            chain={chain.rows}
+            symbolFor={contractLabel}
+            settlements={settlements}
+            transfers={transfers}
+            onSelectPosition={selectPosition}
+            onClosePosition={closePosition}
+            onCancel={cancel}
+            onAddMargin={openMargin}
+          />
         </div>
         <OptionTicket
           target={selectedTarget}
@@ -655,18 +669,6 @@ export function OptionsPage({ targets, ready, userId }: Props) {
           Trade
         </button>
       ) : null}
-      <OptionsBottomTabs
-        positions={positions}
-        orders={relevantOrders}
-        chain={chain.rows}
-        symbolFor={contractLabel}
-        settlements={settlements}
-        transfers={transfers}
-        onSelectPosition={selectPosition}
-        onClosePosition={closePosition}
-        onCancel={cancel}
-        onAddMargin={openMargin}
-      />
       <div className="options-foot muted small">
         <span>
           {chain.rows.length} contract{chain.rows.length === 1 ? "" : "s"} ·{" "}

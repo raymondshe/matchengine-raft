@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getOptionChain, type OptionChainRow } from "../lib/options";
+import { isTransientFeedError } from "../lib/feedErrors";
 import { stressChainRows } from "../lib/optionsStress";
 import type { DeskTarget } from "../lib/types";
 
@@ -110,7 +111,11 @@ export function useOptionsChain(
         setRows(merged);
         setWarning(null);
       } catch (error) {
-        if (!cancelled && request === generation.current) {
+        if (
+          !cancelled &&
+          request === generation.current &&
+          !isTransientFeedError(error)
+        ) {
           setWarning(error instanceof Error ? error.message : String(error));
         }
       } finally {

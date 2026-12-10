@@ -545,12 +545,54 @@ BFF, market data and terminal, and the simulators keep both books moving.
 |---|---|
 | **⭐ Try perpetual trading** | [`docs/perp/PERPETUAL_MVP.md`](./docs/perp/PERPETUAL_MVP.md) or `./scripts/demo-perp-mvp.sh` |
 | **⭐ Try spot + perpetual with the terminal** | [`docs/RUNBOOK.md`](./docs/RUNBOOK.md#bare-metal-single-node-demo-no-orbstack) or `./scripts/demo-local-mvp.sh --terminal` |
+| **⭐ Try spot, perpetual and options on OrbStack** | [Minimal OrbStack lab](#quickstart-orbstack) or `./scripts/quickstart-orbstack.sh` |
 | Inspect a single engine and its HTTP API | [Run the engine](#run-the-engine) below |
 | Exercise replication, membership and recovery | [Start a local cluster](#start-a-local-cluster) below |
 | Run the spot ledger and its Raft tests | [`ledger/README.md`](./ledger/README.md) |
 | Run the perp ledger, dispatcher, ingestor and workers | [`perp_ledger/README.md`](./perp_ledger/README.md) |
 | Operate a multi-symbol fleet | [`k8s_control_plane/README.md`](./k8s_control_plane/README.md) |
 | Understand the design before running anything | [Architecture](#architecture) and [Documentation](#documentation-and-testing) |
+
+<a name="quickstart-orbstack"></a>
+### Minimal OrbStack lab: spot + perpetual + options
+
+`./scripts/quickstart-orbstack.sh` deploys one small stack into the `match-quickstart` namespace:
+
+- one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract QQQ chain
+  (10 calls + 10 puts, strikes 600-690);
+- one-voter spot, perpetual and options ledgers, with three small voters per engine shard;
+- one NATS-fed market-data service, one order BFF and one terminal;
+- a live external perp mark (Binance + Bybit + Gate) and QQQ/USD index (Yahoo with a Nasdaq fallback)
+  plus perp funding/liquidation workers;
+- a single-node TDengine history store so the terminal can load historical bars;
+- the manager and operator console, scoped to that namespace.
+
+The 20-contract ladder is 600-690, centred on the live QQQ index around 650.
+The full lab uses the wider 400-800 ladder.
+
+It needs OrbStack with Kubernetes and roughly 4 GiB of scheduled memory (8 GiB free recommended).
+Build the eight local images once, or after a source change, then start the stack:
+
+```shell
+./scripts/publish-images.sh --build
+./scripts/quickstart-orbstack.sh
+```
+
+**Open in your browser:**
+- **Terminal:** **[http://127.0.0.1:8080](http://127.0.0.1:8080)**
+- **Control plane:** **[http://127.0.0.1:8099](http://127.0.0.1:8099)**
+
+The spot, perpetual and options ledger tabs link every service to its embedded **Web UI**
+through the manager proxy, so no extra port-forward is needed.
+
+Users 0-9 are funded on the spot ledger; use the terminal **Wallet** to bridge USDT to perpetual
+and USD to options. The option chain shows 10 calls and 10 puts across strikes 600-690, with
+marks, IV, Greeks and stress margin.
+
+`./scripts/quickstart-orbstack.sh status` shows the pods and CR phases; `down` deletes the namespace
+and demo data while keeping the shared CRDs and built images. The single-node TDengine stores
+historical bars; there is no Prometheus/Grafana/Loki stack. This is a first-look lab, not a
+durable production cell.
 
 ### Run the engine
 

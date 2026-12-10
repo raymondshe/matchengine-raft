@@ -150,9 +150,11 @@ export function App() {
           <span>
             {view === "options"
               ? "options chain · ledger-only entry · pricer marks"
-              : desk.state?.node
-                ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
-                : "connecting to the order desk…"}
+              : desk.reconnecting
+                ? "order desk reconnecting…"
+                : desk.state?.node
+                  ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
+                  : "connecting to the order desk…"}
           </span>
         </footer>
       </div>

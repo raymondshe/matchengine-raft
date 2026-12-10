@@ -1097,10 +1097,24 @@ impl StatusWriteThrottle {
     }
 }
 
+/// One catalog kind scoped to the manager's cell namespace.
+///
+/// `--crd-namespace` is the cell boundary: a manager configured for
+/// `match-quickstart` must not cache every other cell's CRs. An empty
+/// namespace keeps the old cell-wide behavior for callers that need it.
+fn catalog_api(client: &Client, kind: CrdKind, namespace: &str) -> Api<DynamicObject> {
+    if namespace.is_empty() {
+        Api::all_with(client.clone(), &kind.api_resource())
+    } else {
+        Api::namespaced_with(client.clone(), namespace, &kind.api_resource())
+    }
+}
+
 /// CRD-backed catalog store.
 pub struct CrdCatalogStore {
     client: Client,
     default_namespace: String,
+    backup_status_namespace: String,
     state: Arc<RwLock<Catalog>>,
     resource_versions: Arc<RwLock<BTreeMap<ObjectKey, String>>>,
     status_throttle: StatusWriteThrottle,
@@ -1110,6 +1124,7 @@ impl std::fmt::Debug for CrdCatalogStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CrdCatalogStore")
             .field("default_namespace", &self.default_namespace)
+            .field("backup_status_namespace", &self.backup_status_namespace)
             .finish_non_exhaustive()
     }
 }
@@ -1120,11 +1135,13 @@ impl CrdCatalogStore {
         client: Client,
         state: Arc<RwLock<Catalog>>,
         default_namespace: String,
+        backup_status_namespace: String,
         status_interval: Duration,
     ) -> Result<Self, ApiError> {
         let store = Self {
             client,
             default_namespace,
+            backup_status_namespace,
             state,
             resource_versions: Arc::new(RwLock::new(BTreeMap::new())),
             status_throttle: StatusWriteThrottle::new(status_interval),
@@ -1137,7 +1154,7 @@ impl CrdCatalogStore {
     async fn bootstrap(&self) -> Result<(), ApiError> {
         let mut catalog = Catalog::default();
         for kind in CrdKind::ALL {
-            let api = Api::<DynamicObject>::all_with(self.client.clone(), &kind.api_resource());
+            let api = catalog_api(&self.client, kind, &self.default_namespace);
             let list = api
                 .list(&ListParams::default())
                 .await
@@ -1169,7 +1186,7 @@ impl CrdCatalogStore {
             let default_namespace = self.default_namespace.clone();
             tokio::spawn(async move {
                 loop {
-                    let api = Api::<DynamicObject>::all_with(client.clone(), &kind.api_resource());
+                    let api = catalog_api(&client, kind, &default_namespace);
                     let mut stream =
                         std::pin::pin!(watcher::watcher(api, watcher::Config::default()));
                     let mut init: Option<BTreeMap<String, DynamicObject>> = None;
@@ -1235,7 +1252,7 @@ impl CrdCatalogStore {
     }
 
     fn api_for(&self, kind: CrdKind, namespace: &str) -> Api<DynamicObject> {
-        Api::namespaced_with(self.client.clone(), namespace, &kind.api_resource())
+        catalog_api(&self.client, kind, namespace)
     }
 
     async fn resource_version(&self, key: &ObjectKey) -> Result<String, ApiError> {
@@ -1357,6 +1374,10 @@ impl CatalogStore for CrdCatalogStore {
         "crd"
     }
 
+    fn backup_status_namespace(&self) -> &str {
+        &self.backup_status_namespace
+    }
+
     async fn persist(&self, before: &Catalog, after: &Catalog) -> Result<(), ApiError> {
         for change in diff_catalog(before, after, &self.default_namespace) {
             match change {
@@ -1380,13 +1401,9 @@ impl CatalogStore for CrdCatalogStore {
         &self,
         shard: &str,
     ) -> Result<Option<crate::backup::PublishedBackupStatus>, ApiError> {
-        crate::backup::read_backup_status(
-            &self.client,
-            crate::backup::BACKUP_STATUS_NAMESPACE,
-            shard,
-        )
-        .await
-        .map_err(|error| ApiError::internal(format!("read backup status: {error:#}")))
+        crate::backup::read_backup_status(&self.client, &self.backup_status_namespace, shard)
+            .await
+            .map_err(|error| ApiError::internal(format!("read backup status: {error:#}")))
     }
 }
 

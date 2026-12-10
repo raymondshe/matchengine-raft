@@ -18,9 +18,7 @@ use async_nats::ConnectOptions;
 use async_nats::Event;
 use futures_util::StreamExt;
 use matchengine_raft::market_data::MarketMessage;
-use matchengine_raft::market_data::MessageBody;
 use matchengine_raft::market_data::STREAM_TRADE;
-use matchengine_raft::market_data::flags;
 use matchengine_raft::market_data::request::SnapshotRequest;
 use matchengine_raft::market_data::wire;
 use tokio::sync::mpsc;
@@ -147,11 +145,12 @@ async fn run(
                         continue;
                     }
                     match decode_nats_frame(stream, spec.stream_base, symbol_id, &message.payload) {
-                        Ok(message) => {
+                        Ok(Some(message)) => {
                             if tx.send(Ok(message)).await.is_err() {
                                 return;
                             }
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             tracing::warn!(%stream, %error, "discarding malformed NATS market-data frame");
                             if tx.send(Err(error.into_io_error())).await.is_err() {
@@ -251,7 +250,7 @@ fn decode_nats_frame(
     stream_base: u16,
     symbol_id: u32,
     payload: &[u8],
-) -> Result<MarketMessage, SourceError> {
+) -> Result<Option<MarketMessage>, SourceError> {
     let message = wire::decode(payload).map_err(|error| {
         SourceError::decode("nats", format!("stream {stream}: {error}"))
             .with_symbol_id(symbol_id)
@@ -276,26 +275,24 @@ fn decode_nats_frame(
         .with_stream_id(stream));
     }
     if message.symbol_id != symbol_id {
-        // The engine can publish its empty start-up reset before
-        // ConfigureSymbol assigns the configured id. It is not a misrouted
-        // instrument frame; the feed ignores it and waits for the configured
-        // reset.
-        let pre_config_reset = message.symbol_id == 0
-            && message.flags & flags::RESET != 0
-            && matches!(message.body, MessageBody::DepthSnapshot(_));
-        if !pre_config_reset {
-            return Err(SourceError::semantic(
-                "nats",
-                format!(
-                    "frame symbol_id {} does not match configured symbol_id {symbol_id}",
-                    message.symbol_id
-                ),
-            )
-            .with_symbol_id(symbol_id)
-            .with_stream_id(stream));
+        // The engine starts its feed before ConfigureSymbol assigns the
+        // configured id, so the startup reset, status heartbeat and any early
+        // BBO carry symbol_id 0. Drop every pre-config frame instead of
+        // quarantining the symbol; the configured reset and deltas follow.
+        if message.symbol_id == 0 {
+            return Ok(None);
         }
+        return Err(SourceError::semantic(
+            "nats",
+            format!(
+                "frame symbol_id {} does not match configured symbol_id {symbol_id}",
+                message.symbol_id
+            ),
+        )
+        .with_symbol_id(symbol_id)
+        .with_stream_id(stream));
     }
-    Ok(message)
+    Ok(Some(message))
 }
 
 /// Returns true when the feed has stopped and the task should exit.
@@ -307,6 +304,8 @@ async fn send_error(tx: &mpsc::Sender<Item>, error: SourceError) -> bool {
 mod tests {
     use super::*;
     use crate::source::SourceErrorKind;
+    use matchengine_raft::market_data::MessageBody;
+    use matchengine_raft::market_data::flags;
 
     #[test]
     fn reconnect_callbacks_emit_loss_and_recovery_signals() {
@@ -352,12 +351,15 @@ mod tests {
 
         // A feed with a non-2001 base maps the canonical stream onto its
         // subject range: a trade on base 2011 travels as subject 2011.
-        assert!(decode_nats_frame(2011, 2011, 7, &bytes).is_ok());
+        assert!(matches!(
+            decode_nats_frame(2011, 2011, 7, &bytes),
+            Ok(Some(_))
+        ));
     }
 
     #[test]
-    fn pre_configuration_reset_with_symbol_zero_is_not_a_mismatch() {
-        let message = MarketMessage {
+    fn pre_configuration_frames_with_symbol_zero_are_dropped() {
+        let mut message = MarketMessage {
             stream: matchengine_raft::market_data::STREAM_DEPTH_SNAPSHOT,
             flags: flags::RESET,
             market_seq: 0,
@@ -374,7 +376,22 @@ mod tests {
             }),
         };
         let bytes = wire::encode(&message);
-        assert!(decode_nats_frame(2003, 2001, 9, &bytes).is_ok());
+        assert!(matches!(decode_nats_frame(2003, 2001, 9, &bytes), Ok(None)));
+
+        // The startup status heartbeat also precedes ConfigureSymbol.
+        message.stream = matchengine_raft::market_data::STREAM_STATUS;
+        message.flags = 0;
+        message.body = MessageBody::Status(matchengine_raft::market_data::StatusRecord {
+            last_log_index: 0,
+            last_ordinal: 0,
+            last_market_seq: 0,
+            last_sub_seq: 0,
+            applied_index: 0,
+            book_sequence: 0,
+            pending_stops: 0,
+        });
+        let bytes = wire::encode(&message);
+        assert!(matches!(decode_nats_frame(2006, 2001, 9, &bytes), Ok(None)));
     }
 
     #[test]

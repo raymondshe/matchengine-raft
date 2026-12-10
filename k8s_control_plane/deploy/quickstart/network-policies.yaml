@@ -1,0 +1,54 @@
+# The rendered spot-ledger policy admits the order BFF, spot workers and the
+# perp bridge to the ledger API, but not the demo seed or the options bridge.
+# NetworkPolicies are additive, so this policy grants exactly those two
+# identities access to the spot ledger API without widening the rendered one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quick-spot-ledger-extra-clients
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: quick-spot-ledger
+      app.kubernetes.io/name: match-ledger
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: quick-seed
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: match-options-ledger
+              matching.io/option-role: bridge
+      ports:
+        - protocol: TCP
+          port: 7100
+---
+# OrbStack DNATs the Kubernetes API ClusterIP to a host port before the
+# NetworkPolicy is evaluated, so the rendered :443 discovery rule does not
+# match. This additive policy mirrors the full lab's broad discovery egress;
+# the rendered NATS/TDengine/mark rules still constrain normal traffic.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-marketdata-discovery
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/part-of: matchengine-quickstart
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: match-marketdata
+      matching.io/market-data: quickstart-marketdata
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+

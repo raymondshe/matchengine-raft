@@ -155,6 +155,18 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         )
         .route("/api/v1/ledger-services/{name}", get(ledger_service_detail))
         .route(
+            "/api/v1/ledger-services/{name}/console",
+            get(ledger_console_index),
+        )
+        .route(
+            "/api/v1/ledger-services/{name}/console/",
+            get(ledger_console_index),
+        )
+        .route(
+            "/api/v1/ledger-services/{name}/console/{*path}",
+            any(ledger_console_proxy),
+        )
+        .route(
             "/api/v1/ledger-services/{name}/manifests",
             get(ledger_service_manifests),
         )
@@ -175,6 +187,18 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             get(perp_ledger_service_detail),
         )
         .route(
+            "/api/v1/perp-ledger-services/{name}/console",
+            get(perp_ledger_console_index),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}/console/",
+            get(perp_ledger_console_index),
+        )
+        .route(
+            "/api/v1/perp-ledger-services/{name}/console/{*path}",
+            any(perp_ledger_console_proxy),
+        )
+        .route(
             "/api/v1/perp-ledger-services/{name}/manifests",
             get(perp_ledger_service_manifests),
         )
@@ -191,6 +215,18 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
             get(option_ledger_service_detail)
                 .put(update_option_ledger_service)
                 .delete(delete_option_ledger_service),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/console",
+            get(option_ledger_console_index),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/console/",
+            get(option_ledger_console_index),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/console/{*path}",
+            any(option_ledger_console_proxy),
         )
         .route(
             "/api/v1/option-ledger-services/{name}/manifests",
@@ -354,11 +390,14 @@ async fn backup_status(
         ));
     }
     let record = store.backup_status(&shard).await?;
-    Ok(Json(backup::view_backup_status(
-        &shard,
-        record.as_ref(),
-        now_epoch(),
-    )))
+    let mut view = backup::view_backup_status(&shard, record.as_ref(), now_epoch());
+    view.source = format!(
+        "{}/{}#{}",
+        store.backup_status_namespace(),
+        backup::BACKUP_STATUS_CONFIGMAP,
+        shard
+    );
+    Ok(Json(view))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1260,6 +1299,254 @@ fn console_upstream_path(path: &str) -> Result<String, ApiError> {
         Err(ApiError::not_found(
             "console_path",
             format!("unknown engine console path {path}"),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ledger consoles
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum LedgerConsoleKind {
+    Spot,
+    Perp,
+    Options,
+}
+
+impl LedgerConsoleKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perp => "perpetual",
+            Self::Options => "options",
+        }
+    }
+
+    fn proxy_base(self, name: &str) -> String {
+        let family = match self {
+            Self::Spot => "ledger-services",
+            Self::Perp => "perp-ledger-services",
+            Self::Options => "option-ledger-services",
+        };
+        format!("/api/v1/{family}/{name}/console")
+    }
+
+    fn missing(self, name: &str) -> ApiError {
+        ApiError::not_found(
+            "ledger_service_not_found",
+            format!("unknown {} ledger service {name}", self.label()),
+        )
+    }
+}
+
+async fn ledger_console_index(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Spot, &name, "", request).await
+}
+
+async fn ledger_console_proxy(
+    State(store): State<Arc<Store>>,
+    Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Spot, &name, &path, request).await
+}
+
+async fn perp_ledger_console_index(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Perp, &name, "", request).await
+}
+
+async fn perp_ledger_console_proxy(
+    State(store): State<Arc<Store>>,
+    Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Perp, &name, &path, request).await
+}
+
+async fn option_ledger_console_index(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Options, &name, "", request).await
+}
+
+async fn option_ledger_console_proxy(
+    State(store): State<Arc<Store>>,
+    Path((name, path)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    proxy_ledger_console(&store, LedgerConsoleKind::Options, &name, &path, request).await
+}
+
+/// Reverse-proxy one ledger's embedded console through the manager origin.
+///
+/// The console Service pins the browser UI to voter 0; leader-only actions are
+/// forwarded by the console itself. Only console assets, their JSON APIs and
+/// the guarded action paths are reachable here.
+async fn proxy_ledger_console(
+    store: &Store,
+    kind: LedgerConsoleKind,
+    name: &str,
+    path: &str,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let catalog = store.snapshot();
+    let (namespace, api_port, paused) = match kind {
+        LedgerConsoleKind::Spot => catalog.ledger_services.get(name).map(|service| {
+            (
+                service.namespace.clone(),
+                service.spec.api_port,
+                service.spec.paused,
+            )
+        }),
+        LedgerConsoleKind::Perp => catalog.perp_ledger_services.get(name).map(|service| {
+            (
+                service.namespace.clone(),
+                service.spec.api_port,
+                service.spec.paused,
+            )
+        }),
+        LedgerConsoleKind::Options => catalog.option_ledger_services.get(name).map(|service| {
+            (
+                service.namespace.clone(),
+                service.spec.api_port,
+                service.spec.paused,
+            )
+        }),
+    }
+    .ok_or_else(|| kind.missing(name))?;
+    if paused {
+        return Err(ApiError::conflict(
+            "ledger_paused",
+            format!("{} ledger {name} is paused", kind.label()),
+        ));
+    }
+    let upstream_path = ledger_console_upstream_path(path)?;
+    let host = format!("{}-console.{namespace}.svc.cluster.local", dns_label(name));
+    let port = api_port.saturating_add(2);
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let url = format!("http://{host}:{port}{upstream_path}{query}");
+    let uri: axum::http::Uri = url
+        .parse()
+        .map_err(|error| ApiError::internal(format!("ledger console URL {url}: {error}")))?;
+
+    let (parts, body) = request.into_parts();
+    const MAX_PROXY_BODY_BYTES: usize = 1024 * 1024;
+    let body = axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES)
+        .await
+        .map_err(|error| ApiError::bad_request("body", format!("read request body: {error}")))?;
+    let mut upstream = axum::http::Request::builder().method(parts.method).uri(uri);
+    for (header_name, value) in &parts.headers {
+        if header_name.as_str() == "host"
+            || header_name.as_str() == "content-length"
+            || header_name.as_str() == "accept-encoding"
+            || is_hop_by_hop(header_name)
+        {
+            continue;
+        }
+        upstream = upstream.header(header_name.clone(), value.clone());
+    }
+    let upstream = upstream
+        .body(Full::new(body))
+        .map_err(|error| ApiError::internal(format!("build ledger console request: {error}")))?;
+    let response = console_client().request(upstream).await.map_err(|error| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "ledger_console_unreachable",
+            format!(
+                "cannot reach the {} ledger console at http://{host}:{port}: {error}",
+                kind.label()
+            ),
+        )
+    })?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "ledger_console_body",
+                format!("read ledger console response: {error}"),
+            )
+        })?
+        .to_bytes();
+    let base = kind.proxy_base(name);
+    let body = if should_rewrite(&headers) {
+        rewrite_console_body(&body, &base)
+    } else {
+        body.to_vec()
+    };
+    let mut out = Response::new(Body::from(body));
+    *out.status_mut() = status;
+    for (header_name, value) in &headers {
+        if matches!(
+            header_name.as_str(),
+            "content-length" | "transfer-encoding" | "connection" | "content-encoding"
+        ) {
+            continue;
+        }
+        out.headers_mut().insert(header_name.clone(), value.clone());
+    }
+    Ok(out)
+}
+
+/// Map a ledger console subpath onto the embedded UI and reject everything else.
+fn ledger_console_upstream_path(path: &str) -> Result<String, ApiError> {
+    if path.is_empty() {
+        return Ok("/console/".to_string());
+    }
+    if path == "health" {
+        return Ok("/health".to_string());
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("..") || lower.contains("%2e") || lower.contains('\\') {
+        return Err(ApiError::bad_request(
+            "ledger_console_path",
+            "ledger console paths may not contain dot segments",
+        ));
+    }
+    let allowed = matches!(
+        path,
+        // shared assets and the read-only lite consoles
+        "app.css" | "app.js" | "api/summary" | "api/lookup"
+        // spot ledger console reads
+            | "api/node"
+            | "api/cluster"
+            | "api/ledger"
+            | "api/ledger/order"
+            | "api/actions"
+        // spot ledger console guarded actions
+            | "api/actions/transfer-leader"
+            | "api/actions/snapshot"
+            | "api/actions/purge-log"
+            | "api/ledger/rebind"
+            | "api/ledger/cancel-intent"
+            | "api/ledger/target-status"
+            | "api/ledger/prune-quarantined"
+    );
+    if allowed {
+        Ok(format!("/console/{path}"))
+    } else {
+        Err(ApiError::not_found(
+            "ledger_console_path",
+            format!("unknown ledger console path {path}"),
         ))
     }
 }
@@ -2482,6 +2769,7 @@ async fn ledger_service_detail(
             "api": api,
             "raft": raft,
             "status": status,
+            "console": format!("/api/v1/ledger-services/{name}/console/"),
         },
         "validation": report.scoped(&scope),
     })))
@@ -2801,6 +3089,7 @@ async fn perp_ledger_service_detail(
             "api": api,
             "raft": raft,
             "spotLedger": spot,
+            "console": format!("/api/v1/perp-ledger-services/{name}/console/"),
         },
         "validation": report.scoped(&scope),
     })))
@@ -3157,6 +3446,7 @@ async fn option_ledger_service_detail(
             "raft": raft,
             "status": status,
             "spotLedger": spot,
+            "console": format!("/api/v1/option-ledger-services/{name}/console/"),
         },
         "contracts": contracts,
         "validation": report.scoped(&scope),
@@ -5049,6 +5339,71 @@ mod tests {
     }
 
     #[test]
+    fn ledger_console_paths_are_allowlisted() {
+        assert_eq!(ledger_console_upstream_path("").unwrap(), "/console/");
+        for path in [
+            "app.css",
+            "app.js",
+            "api/summary",
+            "api/lookup",
+            "api/node",
+            "api/cluster",
+            "api/ledger",
+            "api/ledger/order",
+            "api/actions",
+            "api/actions/transfer-leader",
+            "api/actions/snapshot",
+            "api/actions/purge-log",
+            "api/ledger/rebind",
+            "api/ledger/cancel-intent",
+            "api/ledger/target-status",
+            "api/ledger/prune-quarantined",
+        ] {
+            assert_eq!(
+                ledger_console_upstream_path(path).unwrap(),
+                format!("/console/{path}")
+            );
+        }
+        for rejected in [
+            "metrics",
+            "api/unknown",
+            "api/actions/elect",
+            "../console",
+            "api/../../console",
+            "api/%2e%2e/console",
+            "api\\..\\console",
+        ] {
+            assert!(
+                ledger_console_upstream_path(rejected).is_err(),
+                "{rejected} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ledger_console_proxy_rejects_unknown_services() {
+        let app = app();
+        for (path, family) in [
+            (
+                "/api/v1/ledger-services/nope/console/",
+                "ledger_service_not_found",
+            ),
+            (
+                "/api/v1/perp-ledger-services/nope/console/",
+                "ledger_service_not_found",
+            ),
+            (
+                "/api/v1/option-ledger-services/nope/console/",
+                "ledger_service_not_found",
+            ),
+        ] {
+            let (status, body) = get_json_from(app.clone(), path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{family}: {body}");
+            assert_eq!(body["error"], family);
+        }
+    }
+
+    #[test]
     fn console_assets_are_rewritten_onto_the_proxy_prefix() {
         let base = "/api/v1/shards/fx-eu-01/processes/eurusd/pods/2/console";
         let html = br#"<link href="/console/app.css"><script src="/console/app.js"></script><a href="/health">health</a>"#;
@@ -5709,6 +6064,10 @@ mod tests {
             detail["urls"]["api"],
             "ledger-ha.match-eu-1.svc.cluster.local:7100"
         );
+        assert_eq!(
+            detail["urls"]["console"],
+            "/api/v1/ledger-services/ledger-ha/console/"
+        );
 
         let (status, manifests) =
             get_json_from(app.clone(), "/api/v1/ledger-services/ledger-ha/manifests").await;
@@ -5896,6 +6255,10 @@ mod tests {
             detail["urls"]["spotLedger"],
             "ledger-ha.match-eu-1.svc.cluster.local:7100"
         );
+        assert_eq!(
+            detail["urls"]["console"],
+            "/api/v1/option-ledger-services/options-qqq/console/"
+        );
         assert_eq!(detail["contracts"][0]["series"], "qqq-261225-500-c");
 
         let (status, manifests) = get_json_from(
@@ -6038,6 +6401,10 @@ mod tests {
         assert_eq!(
             detail["urls"]["spotLedger"],
             "ledger-ha.match-eu-1.svc.cluster.local:7100"
+        );
+        assert_eq!(
+            detail["urls"]["console"],
+            "/api/v1/perp-ledger-services/perp-btcusdt/console/"
         );
 
         let (status, manifests) = get_json_from(

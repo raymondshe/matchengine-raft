@@ -377,17 +377,19 @@ export function OptionTicket({
               {right.toUpperCase()}
             </span>
           </div>
-          <div className="muted small">
-            {contract
-              ? `strike ${fixed(contract.strike, 2)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
-              : "click a chain row to select"}
+          <div className="muted small option-contract-meta">
+            <span>
+              {contract
+                ? `strike ${fixed(contract.strike, 2)} · ${new Date(contract.expiryTs).toISOString().slice(0, 10)} · ×${contract.multiplier}`
+                : "click a chain row to select"}
+            </span>
+            <span className={`badge ${status === "trading" ? "good" : "warn"}`}>
+              {status ?? "—"}
+            </span>
           </div>
         </div>
-        <div className="option-contract-actions">
-          <span className={`badge ${status === "trading" ? "good" : "warn"}`}>
-            {status ?? "—"}
-          </span>
-          {onSheetClose ? (
+        {onSheetClose ? (
+          <div className="option-contract-actions">
             <button
               type="button"
               className={`options-sheet-close ${sheetOpen ? "visible" : ""}`}
@@ -396,8 +398,8 @@ export function OptionTicket({
             >
               ✕
             </button>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="option-mark-strip">

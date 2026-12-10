@@ -1838,7 +1838,8 @@ function renderLedgerServices() {
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
-        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
+        <a class="mono" href="/api/v1/ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the spot ledger Web UI">web ui</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank" rel="noopener" title="Open the ingress console">ingress</a>` : ""}
         <div style="margin-top:6px">
           <button type="button" data-ledger-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
         </div></td>
@@ -1931,7 +1932,8 @@ function renderPerpLedgerServices() {
         <div class="muted mono">${esc(service.namespace || "")} · ${esc(spec.cell || "—")} · api ${esc(spec.apiPort ?? "—")}</div>
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
-        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
+        <a class="mono" href="/api/v1/perp-ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the perpetual ledger Web UI">web ui</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank" rel="noopener" title="Open the ingress console">ingress</a>` : ""}
         <div style="margin-top:6px">
           <button type="button" data-perp-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
         </div></td>
@@ -2028,7 +2030,8 @@ function renderOptionLedgerServices() {
         <div class="muted mono service-image">${esc(spec.image || "")}</div>
         <div class="muted mono">wire/snapshot ${esc(spec.release?.wireVersion ?? "—")}/${esc(spec.release?.snapshotVersion ?? "—")}</div>
         <a class="mono" href="/api/v1/option-ledger-services/${encodeURIComponent(service.name)}/manifests" target="_blank">manifests</a>
-        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank">console</a>` : ""}
+        <a class="mono" href="/api/v1/option-ledger-services/${encodeURIComponent(service.name)}/console/" target="_blank" rel="noopener" title="Open the options ledger Web UI">web ui</a>
+        ${spec.consoleHost ? `<a class="mono" href="http://${esc(spec.consoleHost)}/console/" target="_blank" rel="noopener" title="Open the ingress console">ingress</a>` : ""}
         <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap">
           <button type="button" data-option-upgrade="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">upgrade</button>
           <button type="button" data-option-scale="${esc(service.name)}" style="padding:4px 8px;font:11px/1.2 var(--mono)">scale</button>
@@ -2539,7 +2542,7 @@ function renderBackupStatus() {
     hint.textContent = "The hourly match-backup-status Job publishes this record.";
     return;
   }
-  const tone = status.status === "ok" ? "good" : status.status === "stale" ? "warn" : "bad";
+  const tone = status.status === "ok" ? "good" : status.status === "stale" ? "warn" : status.status === "not-configured" ? "" : "bad";
   const label = status.status === "ok" ? "verified" : status.status === "stale" ? "stale" : status.status === "not-configured" ? "not configured" : "error";
   const cards = [
     `<div class="card"><h3>Status</h3><dl class="kv">

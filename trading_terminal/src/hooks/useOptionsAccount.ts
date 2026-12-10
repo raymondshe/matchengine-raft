@@ -11,6 +11,7 @@ import {
   type OptionMark,
   type OptionStateView,
 } from "../lib/options";
+import { isTransientFeedError } from "../lib/feedErrors";
 import type { DeskTarget } from "../lib/types";
 
 const ACCOUNT_INTERVAL_MS = 1000;
@@ -53,7 +54,11 @@ export function useOptionsAccount(
         if (!cancelled && request === generation.current) setContract(next);
       })
       .catch((error) => {
-        if (!cancelled && request === generation.current) {
+        if (
+          !cancelled &&
+          request === generation.current &&
+          !isTransientFeedError(error)
+        ) {
           setWarning(error instanceof Error ? error.message : String(error));
         }
       });
@@ -71,7 +76,11 @@ export function useOptionsAccount(
         if (nextMark) setMark(nextMark);
         setWarning(null);
       } catch (error) {
-        if (!cancelled && request === generation.current) {
+        if (
+          !cancelled &&
+          request === generation.current &&
+          !isTransientFeedError(error)
+        ) {
           setWarning(error instanceof Error ? error.message : String(error));
         }
       } finally {

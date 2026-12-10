@@ -32,6 +32,8 @@ export interface DeskSnapshot {
   events: DeskEvent[];
   cursor: { log_index: number; ordinal: number } | null;
   paused: boolean;
+  /** True after repeated state-poll failures; surfaced quietly in the footer. */
+  reconnecting: boolean;
   warning: string | null;
   togglePause: () => void;
   resetEvents: () => void;
@@ -79,6 +81,8 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const [cursor, setCursor] = useState<{ log_index: number; ordinal: number } | null>(null);
   const [paused, setPaused] = useState(false);
   const [warning, setWarning] = useState<string | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
+  const stateFailures = useRef(0);
 
   const eventsRef = useRef(new Map<string, DeskEvent>());
   const cursorRef = useRef<{ log_index: number; ordinal: number } | null>(null);
@@ -102,6 +106,8 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   const applyState = useCallback((next: DeskState) => {
     setState(next);
     if (next.backends) setBackends(next.backends);
+    stateFailures.current = 0;
+    setReconnecting((current) => (current ? false : current));
     setWarning(null);
   }, []);
 
@@ -123,6 +129,8 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
   useEffect(() => {
     if (!symbol) return;
     let cancelled = false;
+    stateFailures.current = 0;
+    setReconnecting(false);
     const tick = async () => {
       if (document.hidden || loadingRef.current.state) return;
       loadingRef.current.state = true;
@@ -138,8 +146,13 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
           setTransfers(next.perp?.transfers ?? []);
           setConditionals(next.perp?.conditionals ?? []);
         }
-      } catch (error) {
-        if (!cancelled) setWarning(`${symbol}: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        // A roll, navigation or paused laptop can miss one poll. Feed health
+        // is shown by the header/footer, never as an error banner: retry on
+        // the next tick. Only repeated failures flip the quiet footer status.
+        if (cancelled) return;
+        stateFailures.current += 1;
+        if (stateFailures.current >= 3) setReconnecting(true);
       } finally {
         loadingRef.current.state = false;
       }
@@ -197,9 +210,10 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
             (a, b) => compareId(a.event_id, b.event_id),
           ),
         );
-        setWarning(null);
-      } catch (error) {
-        setWarning(`events: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        // The event cursor is durable; a failed page is simply retried on the
+        // next tick. Do not turn a rolling pod or a sleeping laptop into a
+        // persistent error banner.
       } finally {
         loadingRef.current.events = false;
       }
@@ -223,6 +237,17 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     const timer = setInterval(() => void pullEvents(false), EVENT_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [symbol, pullEvents, resetEvents]);
+
+  useEffect(() => {
+    // Polling is suspended while the tab is hidden. Resume immediately on
+    // return so a transient warning from before the tab was hidden clears
+    // without waiting for the next interval.
+    const onVisible = () => {
+      if (!document.hidden) void pullEvents(false);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [pullEvents]);
 
   const afterWrite = useCallback(() => {
     void (async () => {
@@ -363,6 +388,7 @@ export function useDesk(symbol: string | null, userId: number): DeskSnapshot {
     events,
     cursor,
     paused,
+    reconnecting,
     warning,
     togglePause,
     resetEvents,
