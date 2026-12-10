@@ -204,10 +204,15 @@ async fn start_supervisor(
     command.spawn().expect("start supervisor")
 }
 
-async fn wait_for_file(path: &std::path::Path, timeout: Duration) -> bool {
+/// Wait until `path` holds a readable pid.
+///
+/// The dummy child writes its pid with `echo > file`, which creates and
+/// truncates the file before the digits land. Waiting for mere existence races
+/// a reader on a loaded runner, so require the content to parse.
+async fn wait_for_pid(path: &std::path::Path, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if path.exists() {
+        if read_pid(path).is_some() {
             return true;
         }
         sleep(Duration::from_millis(50)).await;
@@ -241,11 +246,11 @@ async fn changing_market_data_restarts_only_the_affected_child() {
         supervisor_logs(&dir)
     );
     assert!(
-        wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
         "alpha did not write its pid"
     );
     assert!(
-        wait_for_file(&dir.join("beta.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("beta.pid"), crate::common::wait_secs(5)).await,
         "beta did not write its pid"
     );
     let alpha_before = read_pid(&dir.join("alpha.pid")).expect("alpha pid");
@@ -325,7 +330,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
         supervisor_logs(&dir)
     );
     assert!(
-        wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
         "alpha did not write its pid"
     );
     let alpha_pid = std::fs::read_to_string(dir.join("alpha.pid")).expect("alpha pid");
@@ -343,7 +348,7 @@ async fn adding_a_process_does_not_restart_existing_children() {
         "beta did not start"
     );
     assert!(
-        wait_for_file(&dir.join("beta.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("beta.pid"), crate::common::wait_secs(5)).await,
         "beta did not write its pid"
     );
     let alpha_after = std::fs::read_to_string(dir.join("alpha.pid"))
@@ -520,7 +525,7 @@ async fn crashed_child_restarts_with_a_backoff_count() {
         supervisor_logs(&dir)
     );
     assert!(
-        wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
         "alpha did not write its pid"
     );
     let old_pid = read_pid(&dir.join("alpha.pid")).expect("alpha pid");
@@ -575,7 +580,7 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
         supervisor_logs(&dir)
     );
     assert!(
-        wait_for_file(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
+        wait_for_pid(&dir.join("alpha.pid"), crate::common::wait_secs(5)).await,
         "alpha did not write its pid"
     );
     let orphan_pid = read_pid(&dir.join("alpha.pid")).expect("alpha pid");
