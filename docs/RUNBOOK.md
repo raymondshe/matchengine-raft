@@ -118,12 +118,13 @@ market carries the live mock mark. This bare-metal stack has no TDengine, so `/m
 returns 404; the terminal labels the chart `history 404` and derives bars from live trades
 instead, which is expected.
 
-### Spot and perpetual simulators
+### Spot, perpetual and options simulators
 
-Two lab clients keep both books and tapes moving without manual order entry. They use the same
-BFF → ledger → dispatcher → engine → ingestor path as the UI. Start the stack with
-`./scripts/demo-local-mvp.sh --terminal` if it is not already running, then run the simulators in
-separate terminals.
+Three lab clients keep the books and tapes moving without manual order entry. They use the same
+BFF → ledger → dispatcher → engine → ingestor path as the UI. The spot and perpetual examples run
+against the bare-metal stack (`./scripts/demo-local-mvp.sh --terminal`); the options example runs
+against the OrbStack QQQ cell. Start the target stack if it is not already running, then run the
+simulators in separate terminals.
 
 Spot (fixed reference price; spot has no mark feed):
 
@@ -152,6 +153,25 @@ long/short position and deposits collateral from spot when `--min-collateral` is
 cancel the maker user's existing orders on their target at startup, so a restart resets the
 ladder. Preview either with `--dry-run --once`, or run a single trade with `--once`. Ctrl-C stops
 the simulator; the exchange keeps running.
+
+Options (live OrbStack QQQ cell; the ladder follows the pricer mark and the taker alternates a
+buy with a reduce-only close):
+
+```sh
+python3 scripts/options-sim.py \
+  --bff http://orders.match-eu-1.example \
+  --target qqq-630c \
+  --maker-user 1 --taker-user 2 \
+  --levels 2 --size 1 --spread 0.20 --step 0.10 \
+  --trade-every 4 --requote 6
+```
+
+Open <http://terminal.match-eu-1.example/?underlying=QQQ&expiry=1798156800000&view=options&contract=47&tab=chart>
+and select **Chart & book** to see the live ladder and tape. The options simulator tops up option
+collateral from the user's spot USD through the BFF wallet transfer when `--min-collateral` or the
+next buy premium is not covered; `--fund 0` disables that. It cancels its maker ladder and flattens
+the taker on Ctrl-C. Preview with `--dry-run --once`, or run one complete buy/sell cycle with
+`--once`.
 
 ### Resource footprint on a laptop
 
