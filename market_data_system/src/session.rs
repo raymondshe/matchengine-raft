@@ -50,6 +50,8 @@ pub enum Outbound {
 pub(crate) enum ForwardCommand {
     Add {
         key: String,
+        /// Client-facing stream name for the combined wrapper.
+        display: String,
         receiver: broadcast::Receiver<Bytes>,
         guard: SubscriptionGuard,
         latest_value: bool,
@@ -556,9 +558,10 @@ async fn handle_control(
         }
         ControlMessage::Unsubscribe { params, id } => {
             for name in &params {
-                let key = protocol::parse_stream(ctx.config.as_ref(), name)
+                let normalized = protocol::normalize_stream_name(name);
+                let key = protocol::parse_stream(ctx.config.as_ref(), &normalized)
                     .map(|spec| spec.key)
-                    .unwrap_or_else(|_| name.clone());
+                    .unwrap_or(normalized);
                 remove_subscription(ctx, &key, subscriptions).await;
             }
             send_control(ctx, out_tx, protocol::control_result(&id));
@@ -595,7 +598,29 @@ async fn remove_subscription(ctx: &SessionCtx, key: &str, subscriptions: &mut Ha
 
 /// Parses and validates one stream name without mutating any subscription.
 fn validate_stream(ctx: &SessionCtx, name: &str) -> Result<ValidatedStream, ProtocolError> {
-    let (raw_symbol, _) = name
+    if name.eq_ignore_ascii_case("!optionSymbol") {
+        let runtime = ctx
+            .symbols
+            .read()
+            .expect("symbol map lock")
+            .get("!optionsymbol")
+            .cloned()
+            .ok_or_else(|| ProtocolError {
+                code: 0,
+                message: "option symbol stream is not enabled".to_string(),
+            })?;
+        return Ok(ValidatedStream {
+            spec: protocol::StreamSpec {
+                key: "!optionSymbol".to_string(),
+                display: "!optionSymbol".to_string(),
+                symbol: "!optionSymbol".to_string(),
+                kind: protocol::StreamKind::OptionSymbol,
+            },
+            runtime,
+        });
+    }
+    let normalized = protocol::normalize_stream_name(name);
+    let (raw_symbol, _) = normalized
         .split_once('@')
         .ok_or_else(ProtocolError::unknown_stream)?;
     // The live map includes discovered symbols, which are not in the static
@@ -604,13 +629,17 @@ fn validate_stream(ctx: &SessionCtx, name: &str) -> Result<ValidatedStream, Prot
         .symbols
         .read()
         .expect("symbol map lock")
-        .get(&raw_symbol.to_ascii_lowercase())
+        .get(raw_symbol)
         .cloned()
         .ok_or_else(|| ProtocolError {
             code: 0,
             message: "unknown symbol".to_string(),
         })?;
-    let spec = protocol::parse_stream_with_symbol(&ctx.config, &runtime.spec.symbol, name)?;
+    let mut spec =
+        protocol::parse_stream_with_symbol(&ctx.config, &runtime.spec.symbol, &normalized)?;
+    if let Some((_, original)) = name.split_once('@') {
+        spec.display = format!("{}@{original}", spec.symbol);
+    }
     if let Some(restrict) = &ctx.restrict_symbol
         && &spec.symbol != restrict
     {
@@ -696,7 +725,7 @@ fn subscribe(
         // Best-effort: a long history never fails the subscription, it just
         // stops seeding once the session queue/byte budget is full and live
         // frames follow.
-        let frame = frame_vec(ctx.combined, &spec.key, payload);
+        let frame = frame_vec(ctx.combined, &spec.display, payload);
         let bytes = frame.len() as u64;
         if !ctx.queue_budget.try_reserve(bytes) {
             break;
@@ -720,6 +749,7 @@ fn subscribe(
     if forward_tx
         .try_send(ForwardCommand::Add {
             key: spec.key.clone(),
+            display: spec.display.clone(),
             receiver,
             guard,
             latest_value,
@@ -767,6 +797,8 @@ struct PendingValue {
 }
 
 struct SubMeta {
+    /// Client-facing stream name used by the combined wrapper.
+    display: String,
     _guard: SubscriptionGuard,
     latest_value: bool,
     conflation: Option<Duration>,
@@ -863,6 +895,7 @@ async fn forward_mux(
             command = commands.recv() => match command {
                 Some(ForwardCommand::Add {
                     key,
+                    display,
                     receiver,
                     guard,
                     latest_value,
@@ -875,6 +908,7 @@ async fn forward_mux(
                     meta.insert(
                         key,
                         SubMeta {
+                            display,
                             _guard: guard,
                             latest_value,
                             conflation,
@@ -931,7 +965,7 @@ async fn forward_mux(
                     if !emit_frame(
                         &out,
                         combined,
-                        &key,
+                        &entry.display,
                         payload,
                         0,
                         &stats,
@@ -1000,7 +1034,7 @@ async fn forward_mux(
                     if !emit_frame(
                         &out,
                         combined,
-                        &key,
+                        &entry.display,
                         pending.payload,
                         pending.reserved,
                         &stats,
@@ -1022,7 +1056,7 @@ async fn forward_mux(
 async fn emit_frame(
     out: &mpsc::Sender<Outbound>,
     combined: bool,
-    key: &str,
+    stream: &str,
     payload: Bytes,
     held: u64,
     stats: &Stats,
@@ -1030,7 +1064,7 @@ async fn emit_frame(
     queue_capacity: usize,
 ) -> bool {
     let framed_at = Instant::now();
-    let frame = frame_bytes(combined, key, payload);
+    let frame = frame_bytes(combined, stream, payload);
     stats
         .encode_ns_total
         .fetch_add(framed_at.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1058,17 +1092,17 @@ async fn emit_frame(
     true
 }
 
-fn frame_bytes(combined: bool, key: &str, payload: Bytes) -> Bytes {
+fn frame_bytes(combined: bool, stream: &str, payload: Bytes) -> Bytes {
     if combined {
-        wrap(key, &payload)
+        wrap(stream, &payload)
     } else {
         payload
     }
 }
 
-fn frame_vec(combined: bool, key: &str, payload: Vec<u8>) -> Bytes {
+fn frame_vec(combined: bool, stream: &str, payload: Vec<u8>) -> Bytes {
     if combined {
-        wrap(key, &payload)
+        wrap(stream, &payload)
     } else {
         Bytes::from(payload)
     }
@@ -1109,6 +1143,10 @@ enum SnapshotBatch {
     },
     Klines(Vec<KlineSnapshot>),
     Trades(Vec<TradeRecord>),
+    OptionTicker {
+        stats: protocol::RollingTradeStats,
+        bbo: Option<BboRecord>,
+    },
     Empty,
 }
 
@@ -1129,7 +1167,18 @@ fn snapshot_input(
     history_snapshot_bars: usize,
     include_trades: bool,
 ) -> SnapshotBatch {
-    if state.depth_stale && !matches!(kind, StreamKind::BookTicker | StreamKind::MarkPrice) {
+    if state.depth_stale
+        && !matches!(
+            kind,
+            StreamKind::BookTicker
+                | StreamKind::MarkPrice
+                | StreamKind::OptionMark
+                | StreamKind::IndexArray
+                | StreamKind::OptionSymbol
+                | StreamKind::OptionTicker
+                | StreamKind::OptionOpenInterest
+        )
+    {
         if matches!(kind, StreamKind::Trade) && include_trades {
             return SnapshotBatch::ResyncTrades(state.recent_trades.iter().cloned().collect());
         }
@@ -1190,12 +1239,21 @@ fn snapshot_input(
                 )
             })
             .unwrap_or(SnapshotBatch::Empty),
+        StreamKind::OptionTicker => SnapshotBatch::OptionTicker {
+            stats: state.rolling,
+            bbo: state.bbo.clone(),
+        },
         StreamKind::Trade if include_trades => {
             SnapshotBatch::Trades(state.recent_trades.iter().cloned().collect())
         }
-        StreamKind::Trade | StreamKind::Sweep | StreamKind::Status | StreamKind::Lifecycle => {
-            SnapshotBatch::Empty
-        }
+        StreamKind::Trade
+        | StreamKind::Sweep
+        | StreamKind::Status
+        | StreamKind::Lifecycle
+        | StreamKind::OptionMark
+        | StreamKind::IndexArray
+        | StreamKind::OptionSymbol
+        | StreamKind::OptionOpenInterest => SnapshotBatch::Empty,
     }
 }
 
@@ -1262,6 +1320,14 @@ fn render_snapshot(symbol: &SymbolSpec, batch: SnapshotBatch) -> Vec<Vec<u8>> {
             .iter()
             .map(|trade| protocol::trade_snapshot_payload(symbol, trade))
             .collect(),
+        SnapshotBatch::OptionTicker { stats, bbo } => {
+            vec![protocol::option_ticker_payload(
+                symbol,
+                &stats,
+                bbo.as_ref(),
+                stats.window_start_ms.max(1),
+            )]
+        }
         SnapshotBatch::Empty => Vec::new(),
     }
 }
@@ -1364,6 +1430,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let budget = Arc::new(QueueBudget::new(64, 128, stats.clone()));
         let mut meta = SubMeta {
+            display: "eurusd@bookTicker".to_string(),
             _guard: SubscriptionGuard {
                 key: "eurusd@bookTicker".to_string(),
                 registry: Arc::new(Mutex::new(Registry::default())),

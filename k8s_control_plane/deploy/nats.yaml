@@ -19,6 +19,11 @@ data:
     http_port: 8222
     max_payload: 8388608
     write_deadline: "10s"
+    jetstream {
+      store_dir: "/tmp/jetstream"
+      max_mem: 64M
+      max_file: 256M
+    }
 ---
 apiVersion: apps/v1
 kind: Deployment

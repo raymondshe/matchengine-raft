@@ -18,6 +18,13 @@ service LedgerApi {
   // One coherent per-user read for the BFF poll path: collateral, positions,
   // bridge transfers and the contract risk snapshot.
   rpc GetUserState(UserStateRequest) returns (UserStateResponse);
+  // One atomic per-user read across every contract. The private WebSocket hub
+  // uses it for its connect snapshot and coalesced account updates.
+  rpc GetUserOverview(UserOverviewRequest) returns (UserOverviewResponse);
+  // Ordered applied user changes for the private WebSocket projector. The
+  // server starts live at `after_seq`; a mismatch or a lagged broadcast
+  // returns `resync` because the ledger keeps no event ring.
+  rpc StreamUserEvents(StreamUserEventsRequest) returns (stream UserEventBatch);
   rpc GetOrder(OrderRequest) returns (OrderResponse);
   rpc GetOrderBySequence(SequenceRequest) returns (OrderResponse);
   rpc GetCursor(CursorRequest) returns (CursorResponse);
@@ -89,6 +96,41 @@ message UserStateResponse {
   bytes payload = 1;
   // Applied ledger sequence at the time of the response.
   uint64 seq = 2;
+}
+
+message UserOverviewRequest {
+  uint64 user = 1;
+  // 0 derives the settlement asset from the user's positions/first contract.
+  uint32 asset = 2;
+  uint32 order_limit = 3;
+  uint32 transfer_limit = 4;
+  // Optional read-your-writes barrier.
+  uint64 min_seq = 5;
+  // Bypass a follower for a status/console read.
+  bool leader_only = 6;
+}
+
+message UserOverviewResponse {
+  // Versioned postcard `UserOverviewView`.
+  bytes payload = 1;
+  uint64 seq = 2;
+}
+
+message StreamUserEventsRequest {
+  // Last applied sequence the caller has processed. 0 starts live.
+  uint64 after_seq = 1;
+  // Optional user-range filter for a sharded BFF. 0/0 means all users.
+  uint64 min_user = 2;
+  uint64 max_user = 3;
+}
+
+message UserEventBatch {
+  uint64 seq = 1;
+  // Versioned postcard `Vec<OptionUserEvent>`.
+  bytes payload = 2;
+  // The caller missed history (mismatch or a lagged local broadcast). It must
+  // re-read `GetUserOverview` for its connected users and reconnect.
+  bool resync = 3;
 }
 
 message OrderRequest {

@@ -186,9 +186,15 @@ hot contract or expiry.
 render one `options-worker-supervisor` pod per component per cell instead of one Deployment per
 contract: the pod mounts a ConfigMap listing one child per contract, starts/stops children as the
 list changes, and restarts failed children with bounded backoff. The supervisor exposes
-`/health`, `/ready` and `/processes`; adding a new strike updates only the ConfigMap. The live QQQ
-chain runs 82 risk and 82 expiry children under two supervisor pods (not 164 pods). The
-per-contract Deployment mode remains the compatibility fallback.
+`/health`, `/ready` and `/processes`; adding a new strike updates only the ConfigMap. The production
+QQQ reference runs 82 risk and 82 expiry children under two supervisor pods (not 164 pods); the
+quickstart lab runs 146 each. The per-contract Deployment mode remains the compatibility fallback.
+Each expiry child caches the
+replicated contract spec for 30 s and invalidates it on every status write, so a 250 ms poll does
+not turn into one ledger read per contract per tick; it logs a line on phase changes and while
+cancelling/settling rather than on every poll. On the 146-contract quickstart this moved the expiry
+supervisor from ~115m to ~34m and the options ledger from ~131m to ~36m (60 s averages), and a
+settled contract is returned without submitting another settlement page.
 
 #### Failure and upgrade
 

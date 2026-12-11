@@ -142,6 +142,10 @@ pub struct ContractRegistration {
     pub multiplier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_style: Option<String>,
+    /// `listed`, `trading`, `close_only`, `expired`, `settling`, `settled` or
+    /// `delisted`. Additive; older registrations omit it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
 }
 
 /// The immutable registration document. The same shape is used by the NATS
@@ -1744,6 +1748,7 @@ mod tests {
                 right: Some("call".to_string()),
                 multiplier: Some("1".to_string()),
                 settlement_style: Some("cash".to_string()),
+                phase: "trading".to_string(),
             }),
             heartbeat_ms: 1_000,
             started_at_ms: 0,

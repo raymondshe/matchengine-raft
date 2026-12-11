@@ -23,6 +23,7 @@ export interface OptionsPortfolioState {
 export function useOptionsPortfolio(
   targets: DeskTarget[],
   userId: number,
+  externalRevision = 0,
 ): OptionsPortfolioState {
   const [entries, setEntries] = useState<OptionsPortfolioEntry[]>([]);
   const [warning, setWarning] = useState<string | null>(null);
@@ -74,7 +75,7 @@ export function useOptionsPortfolio(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [targetKey, userId, revision, targets]);
+  }, [targetKey, userId, revision, externalRevision, targets]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 

@@ -1875,6 +1875,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -1908,6 +1909,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -1937,6 +1939,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 paused: true,
@@ -1954,6 +1957,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 symbols: vec!["gbpusd".to_string()],
                 feed_groups: Vec::new(),
@@ -2512,6 +2516,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),

@@ -1716,6 +1716,7 @@ mod tests {
                 paused: false,
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
             },
             status: Default::default(),

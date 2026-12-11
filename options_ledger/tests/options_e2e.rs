@@ -22,7 +22,9 @@ use matchengine_options_ledger::OptionStateMachine;
 use matchengine_options_ledger::api;
 use matchengine_options_ledger::api::pb::OutboxClaimRequest;
 use matchengine_options_ledger::api::pb::ReadRequest;
+use matchengine_options_ledger::api::pb::StreamUserEventsRequest;
 use matchengine_options_ledger::api::pb::SubmitRequest;
+use matchengine_options_ledger::api::pb::UserOverviewRequest;
 use matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::dispatch::OptionDispatcher;
@@ -3667,4 +3669,84 @@ async fn full_close_removes_execution_state_and_survives_a_snapshot() {
 
     harness.api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_feed_and_overview_expose_user_changes() {
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    submit(
+        &mut client,
+        OptionCommand::ConfigureContract { spec: spec() },
+    )
+    .await;
+    submit(
+        &mut client,
+        OptionCommand::SetRiskPolicy { policy: policy() },
+    )
+    .await;
+    submit(
+        &mut client,
+        OptionCommand::SetRiskCheckpoint {
+            checkpoint: checkpoint(),
+        },
+    )
+    .await;
+    submit(
+        &mut client,
+        OptionCommand::CreditCollateral {
+            transfer_id: 1,
+            user: 7,
+            asset: asset_id("USD"),
+            amount: Fixed::from_units(10_000),
+        },
+    )
+    .await;
+
+    let after = harness.state_machine.seq().await;
+    let mut events = client
+        .stream_user_events(StreamUserEventsRequest {
+            after_seq: after,
+            min_user: 0,
+            max_user: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    submit(&mut client, place(2, 7, OrderSide::Buy, 2, 10, 1)).await;
+    let batch = tokio::time::timeout(Duration::from_secs(5), events.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("user event batch");
+    assert!(!batch.resync);
+    let decoded: Vec<matchengine_options_ledger::types::OptionUserEvent> =
+        wire::decode_value(&batch.payload).unwrap();
+    assert!(
+        decoded.iter().any(|event| event.user == 7
+            && event.order_id == Some(2)
+            && event.kind == matchengine_options_ledger::types::OptionUserEventKind::OrderChanged),
+        "{decoded:?}"
+    );
+
+    let overview = client
+        .get_user_overview(UserOverviewRequest {
+            user: 7,
+            asset: 0,
+            order_limit: 64,
+            transfer_limit: 8,
+            min_seq: 0,
+            leader_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let view: matchengine_options_ledger::types::UserOverviewView =
+        wire::decode_value(&overview.payload).unwrap();
+    assert_eq!(7, view.user);
+    assert!(view.account.held > Fixed::ZERO);
+    assert_eq!(1, view.orders.len());
 }

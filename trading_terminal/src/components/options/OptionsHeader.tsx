@@ -23,6 +23,7 @@ interface Props {
   onMaxStrike: (value: string) => void;
   markHealthy: boolean;
   markAgeMs: number | null;
+  privateLive: boolean;
   now: number;
 }
 
@@ -44,6 +45,7 @@ export function OptionsHeader({
   onMaxStrike,
   markHealthy,
   markAgeMs,
+  privateLive,
   now,
 }: Props) {
   const activeExpiry = expiry === "all" ? null : expiry;
@@ -97,6 +99,10 @@ export function OptionsHeader({
               ? `mark ${Math.round(markAgeMs / 1000)}s old`
               : "mark live"
             : "mark unavailable"}
+        </span>
+        <span className={`chip ${privateLive ? "good" : "warn"} options-mark-chip`}>
+          <span className={`dot ${privateLive ? "good" : "warn"}`} />
+          {privateLive ? "private live" : "polling"}
         </span>
       </div>
 

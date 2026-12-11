@@ -109,6 +109,15 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
     let mut keeper = LeaseKeeper::acquire(client.clone(), &options).await?;
     metrics.set_leader(true);
     info!("leader lease acquired; starting CRD watches");
+    let mut apply_cache = ApplyCache::default();
+    // One keep-alive pool for every engine/market-data probe. Creating a new
+    // reqwest client each reconcile reconnected to all 400+ option endpoints
+    // every 5 seconds and was the dominant idle CPU cost.
+    let http = reqwest::Client::builder()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .context("build operator HTTP probe client")?;
 
     let (tx, mut rx) = mpsc::channel(1);
     spawn_watchers(client.clone(), tx, options.namespace.clone());
@@ -125,7 +134,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
             }
         }
         let started = Instant::now();
-        match reconcile_once(&client, &options).await {
+        match reconcile_once(&client, &options, &mut apply_cache, &http).await {
             Ok(stats) => {
                 metrics.observe_reconcile(
                     stats.applied,
@@ -551,6 +560,41 @@ fn workload_key(value: &Value) -> Result<WorkloadKey> {
         namespace: namespace.to_string(),
         name: name.to_string(),
     })
+}
+
+/// A periodic full apply corrects external drift; between full passes only
+/// rendered objects whose content changed are sent to the API server. Without
+/// this, every 5-second resync re-applied all 384 quickstart objects and the
+/// operator paid the full server-side-apply cost while the chain was idle.
+const FULL_APPLY_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+struct ApplyCache {
+    hashes: BTreeMap<WorkloadKey, [u8; 32]>,
+    last_full: Option<Instant>,
+}
+
+impl ApplyCache {
+    fn full_due(&self) -> bool {
+        self.last_full
+            .is_none_or(|last| last.elapsed() >= FULL_APPLY_INTERVAL)
+    }
+
+    fn matches(&self, key: &WorkloadKey, hash: &[u8; 32]) -> bool {
+        self.hashes.get(key) == Some(hash)
+    }
+
+    fn record(&mut self, key: &WorkloadKey, hash: [u8; 32]) {
+        self.hashes.insert(key.clone(), hash);
+    }
+
+    fn retain_desired(&mut self, desired: &BTreeMap<WorkloadKey, Value>) {
+        self.hashes.retain(|key, _| desired.contains_key(key));
+    }
+}
+
+fn object_hash(value: &Value) -> [u8; 32] {
+    blake3::hash(&serde_json::to_vec(value).unwrap_or_default()).into()
 }
 
 #[derive(Debug, Default)]
@@ -1297,7 +1341,12 @@ async fn materialize_option_chains(
     (changed, failed, creates)
 }
 
-async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<ReconcileStats> {
+async fn reconcile_once(
+    client: &Client,
+    options: &OperatorOptions,
+    apply_cache: &mut ApplyCache,
+    http: &reqwest::Client,
+) -> Result<ReconcileStats> {
     let mut view = load_view(client, options.namespace.as_deref()).await?;
     let mut stats = ReconcileStats {
         shards: view.catalog.shards.len(),
@@ -1465,12 +1514,21 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
     stats.capacity_blocks = capacity_blocks.len();
 
     if !options.dry_run {
+        let full_apply = apply_cache.full_due();
         for (key, object) in &desired {
             if key.kind == WorkloadKind::StatefulSet && capacity_blocks.contains_key(&key.name) {
                 continue;
             }
+            let hash = object_hash(object);
+            if !full_apply && apply_cache.matches(key, &hash) {
+                continue;
+            }
             apply_object(client, key, object).await?;
+            apply_cache.record(key, hash);
             stats.applied += 1;
+        }
+        if full_apply {
+            apply_cache.last_full = Some(Instant::now());
         }
         stats.pruned = prune_objects(
             client,
@@ -1485,6 +1543,7 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
             options.namespace.as_deref(),
         )
         .await?;
+        apply_cache.retain_desired(&desired);
         stats.pvc_labels = label_shard_pvcs(client, &view).await?;
         let (marks, deletes) = reconcile_retention(client, &view, options).await?;
         stats.retention_marks = marks;
@@ -1496,8 +1555,8 @@ async fn reconcile_once(client: &Client, options: &OperatorOptions) -> Result<Re
         );
     }
 
-    let observations = observe_catalog(&view.catalog, options).await;
-    let market_data_observations = observe_market_data(client, &view.catalog, options).await;
+    let observations = observe_catalog(&view.catalog, options, http).await;
+    let market_data_observations = observe_market_data(client, &view.catalog, options, http).await;
     let order_system_statuses = observe_order_systems(client, &view.catalog).await;
     let ledger_observations = observe_ledger_services(client, &view.catalog).await;
     let perp_ledger_observations = observe_perp_ledger_services(client, &view.catalog).await;
@@ -1868,8 +1927,11 @@ struct LogIdProbe {
     index: u64,
 }
 
-async fn observe_catalog(catalog: &Catalog, options: &OperatorOptions) -> Observations {
-    let http = reqwest::Client::new();
+async fn observe_catalog(
+    catalog: &Catalog,
+    options: &OperatorOptions,
+    http: &reqwest::Client,
+) -> Observations {
     let mut observations = BTreeMap::new();
     for shard in catalog.shards.values() {
         for deployment in catalog.shard_deployments(&shard.name) {
@@ -1930,8 +1992,8 @@ async fn observe_market_data(
     client: &Client,
     catalog: &Catalog,
     options: &OperatorOptions,
+    http: &reqwest::Client,
 ) -> BTreeMap<String, MarketDataObservation> {
-    let http = reqwest::Client::new();
     let mut observations = BTreeMap::new();
     for service in catalog.market_data_services.values() {
         let namespace = namespace_or_default(&service.namespace);
@@ -2053,13 +2115,13 @@ async fn observe_market_data(
         };
         let port = service.spec.websocket.port;
         let ready = fetch_json(
-            &http,
+            http,
             &format!("http://{ip}:{port}/ready"),
             options.observe_timeout,
         )
         .await;
         let metrics = fetch_json(
-            &http,
+            http,
             &format!("http://{ip}:{port}/metrics"),
             options.observe_timeout,
         )
@@ -6492,6 +6554,40 @@ mod tests {
     }
 
     #[test]
+    fn apply_cache_skips_unchanged_objects_and_prunes_removed_keys() {
+        let key = WorkloadKey {
+            kind: WorkloadKind::ConfigMap,
+            namespace: "match-quickstart".to_string(),
+            name: "quick-options".to_string(),
+        };
+        let first = json!({
+            "kind": "ConfigMap",
+            "metadata": { "name": "quick-options", "namespace": "match-quickstart" },
+            "data": { "processes.json": "{\"processes\":[]}" }
+        });
+        let changed = json!({
+            "kind": "ConfigMap",
+            "metadata": { "name": "quick-options", "namespace": "match-quickstart" },
+            "data": { "processes.json": "{\"processes\":[1]}" }
+        });
+        let mut cache = ApplyCache::default();
+        assert!(cache.full_due());
+        cache.record(&key, object_hash(&first));
+        cache.last_full = Some(Instant::now());
+        assert!(!cache.full_due());
+        assert!(cache.matches(&key, &object_hash(&first)));
+        assert!(!cache.matches(&key, &object_hash(&changed)));
+
+        let mut desired = BTreeMap::new();
+        desired.insert(key.clone(), first);
+        cache.retain_desired(&desired);
+        assert!(cache.matches(&key, &object_hash(&desired[&key])));
+        desired.remove(&key);
+        cache.retain_desired(&desired);
+        assert!(!cache.hashes.contains_key(&key));
+    }
+
+    #[test]
     fn watcher_generations_ignore_status_updates() {
         let mut shard: DynamicObject = serde_json::from_value(json!({
             "apiVersion": "matching.io/v1",
@@ -7787,6 +7883,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),

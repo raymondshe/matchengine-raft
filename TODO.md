@@ -1,6 +1,6 @@
 # TODO
 
-Last reviewed: 2026-12-11. Working roadmap only; completed detail lives in the History section and
+Last reviewed: 2026-12-12. Working roadmap only; completed detail lives in the History section and
 git history — check out an earlier `TODO.md` from git for the full record
 (`git log -- TODO.md`, then `git show <commit>:TODO.md`). Measurements remain in
 [`docs/PERFORMANCE.md`](./docs/PERFORMANCE.md). See `AGENTS.md` for commands and the current branch
@@ -20,12 +20,15 @@ options ledger, #47 dynamic market-data discovery, #48 the off-ledger pricer/ris
 the options BFF/Binance-compatible REST surface, #50 the expiry/risk-close workers, #51a–#51c the
 options control plane/family discovery/listing lifecycle, #52a–#52c the chain-first terminal and
 #54's supervisor family shard plus risk/expiry worker supervisors are landed. The remaining options
-work is the private/public user-data WebSocket (#49c, design complete), the #53 live-contract
-billboard implementation (design complete), #54 S3–S5 (dynamic target catalog and rotation/rollout
-drills) and the #50c liquidation-penalty accounting gap; #56 daily options expiry/rotation is
+work is the #53 live-contract billboard implementation (design
+complete), #54 S3–S5 (dynamic target catalog and rotation/rollout drills) and the #50c
+liquidation-penalty accounting gap; #56 daily options expiry/rotation is
 complete (History), and multi-book remains deferred. The checked-in quickstart experience profile
 runs 146 contracts/4 expiries (three 21-strike daily chains in per-date supervisor shards plus the
-20 static contracts) at 146/146 ready with zero engine-child restarts.
+20 static contracts) at 146/146 ready with zero engine-child restarts. Expiry children cache the
+replicated contract spec for 30 s (invalidated on every status write) and short-circuit once the
+contract is settled, so the supervisor's 250 ms per-contract cadence is a local timer check rather
+than a ledger read per contract per tick.
 
 All 20 Raft edge cases E01–E20 are implemented; the remaining matrix work is acceptance evidence,
 not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02/I18 and
@@ -125,13 +128,16 @@ stress-IM reservation, the submit/cancel/amend outbox with replicated leases, th
 `bridge_not_backed` gate, signed positions and margin accounting, margin quotes/account risk and
 paged deterministic expiry settlement with insurance/shortfall accounting, plus the
 `options-expiry`/`options-risk` phase and risk-close workers. The workers run per contract or under
-one `options-worker-supervisor` pod per component (82 children each for the live QQQ chain). The
+one `options-worker-supervisor` pod per component (up to 146 children each on the quickstart chain;
+82 in the production QQQ reference). Each expiry child caches the contract spec for 30 s and stops
+polling a settled contract, so the 250 ms cadence does not issue one ledger read per child per tick. The
 `options_e2e`, `options_pipeline` (real engine), `options_ha`, `options_bridge`, `workers` and
 `status` tests pass. #51a/#51b/#51c (the control plane, family discovery/ready gate and listing
 lifecycle) and #52a–#52c (the chain-first terminal, live book/tape, virtualization, margin and
 mobile sheet) are complete. #47 dynamic market-data discovery (D0–D3; D4 is a P2 follow-up), #48 the
 off-ledger pricer/risk service, #49a/#49b the options BFF/Binance-compatible REST surface and #50
-the expiry/risk workers are also complete; #49c (WebSocket streams, design complete), the #53
+the expiry/risk workers are also complete, and the #49c WebSocket surface (public aliases,
+private user-data stream, marks/index/lifecycle/ticker/OI and Greeks/risk) is complete; the #53
 billboard implementation and #54 S3–S5 remain.
 
 **Perpetual baseline (2026-12-06).** The perpetual V1 layer is landed, and options V1 is also
@@ -165,7 +171,7 @@ billboard design is complete and #54 S3–S5 remain. The round order is:
 2. land the `LiveContract` read model (#53a), the dynamic target catalog (#54 S3) and spot/perp
    feed registration (#53b);
 3. land the PostgreSQL projection (#38a) and ledger service auth (#40a), then #38b–#38e/#40c/#39c;
-4. close multi-node NATS (#8), options streams (#49c), HPA/soak evidence (#39b/#18a) and perp
+4. close multi-node NATS (#8), HPA/soak evidence (#39b/#18a) and perp
    product depth (#46g);
 5. complete the P2 evidence/product-depth queue (#23, #33, #2, #42, #41c, #15, #17, #24–#26,
    #31, #13b, #18c, #47 D4, #54 S4/S5, #46a);
@@ -291,13 +297,13 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 7 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 8 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
 | 9 | #53a | #53 | P1 | Functional/Ops | B1 `LiveContract` read-model projection | open | yes | One operator-written object per contract; terms, engine, feed, ledger, risk, grouping, phase and settlement, with a monotonic revision. Unblocks #53b–#53d and #54-S3. Design [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). |
-| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | blocked on B1 | yes | The 82-contract chain is live with 82 risk and 82 expiry children under two worker supervisors. A new strike still needs a BFF target-file reconcile/restart; consume the `LiveContract` revision so the BFF/dispatcher/ingestor hot-add a contract. S4/S5 follow. |
+| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | blocked on B1 | yes | The 146-contract quickstart chain is live with 146 risk and 146 expiry children under two worker supervisors (the production QQQ reference is 82). A new strike still needs a BFF target-file reconcile/restart; consume the `LiveContract` revision so the BFF/dispatcher/ingestor hot-add a contract. S4/S5 follow. |
 | 11 | #53b | #53 | P1 | Functional/Ops | B2 spot/perp `MarketDataRegistration` | blocked on B1 | yes | Extend the existing options-only per-contract registration to spot/perp; remove the static-feed restart. |
 | 12 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
 | 13 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
 | 14 | #8 | — | P1 | Func/Perf | Multi-node NATS | lab-ready | partial | Remaining: 3-pod Core NATS cluster/failover and optional JetStream retention acceptance; service identity/mTLS is #1a. A 3-pod lab is feasible; the current cell is single-node. |
 | 15 | #50c | #50 | P1 | Functional/Accounting | Options liquidation penalty | open | yes | `OptionRiskPolicy.liquidation_penalty` is validated/documented but not charged. Implement the documented base, credit paid penalty to insurance, add a frozen penalty field and bump wire/snapshot v3; cover the waterfall. |
-| 16 | #49c | #49 | P2 | Functional | Options private/public WebSocket streams | design complete; 49c-1 next | yes | Private `/private/stream` order/position updates and public `/market`/`/public` aliases; the REST path is complete. Design [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md): one ledger event stream, a NATS JetStream KV listen key, a BFF hub and market-data aliases, with no new pod/CRD. |
+| 16 | #49c | #49 | P2 | Functional | Options private/public WebSocket streams | complete (5k-connection lab soak) | no | `/private/stream` order/fill/account/position pushes, `/market`/`/public` aliases and the combined wrapper are live; the ledger `StreamUserEvents`/`GetUserOverview` feed and BFF hub are implemented. `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest` and the private `GREEK_UPDATE`/`RISK_LEVEL_CHANGE` are implemented; NATS JetStream KV keys are live; the leader restart/resync, BFF-roll key persistence, cross-replica revocation and 5k-connection burst passed. A 10k capacity run and terminal mark adoption are optional. Design [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md). |
 | 17 | #39b | #39 | P2 | Ops | Clearing-tier HPA live scale/soak drill | open | yes | HPA is rendered; prove CPU-driven scale keeps settlement semantics unchanged. |
 | 18 | #18a | #18 | P2 | Capacity | Load generator, local soak source/read-deadline fix and #18b frame follow-ups | open | yes | Re-scope the residual after the shipped soak harness; a local soak must run without source-lifetime errors, including the #18b large-frame/slow-consumer `1013` stress. |
 | 19 | #46g | #46 | P2 | Functional/Scale | Perp product-depth residual | partial | partial | HA/three-voter work is done; the remaining P2 item is per-cell read budgets. D19 portfolio margin is the P3 later policy slice; user-range routing is deferred with #43e and compliance is postponed. |
@@ -365,7 +371,7 @@ Every row carries the same P0–P3 priority used in the ranked queue.
 
 Large parents are split into pieces that can close in one working round. The ranked table remains
 the portfolio and priority view; these pieces are the execution units, and a parent closes when
-every piece closes. Completed parents (#45, #47–#52 except #49c, #55) are in History; the #37c
+every piece closes. Completed parents (#45, #47–#52, #55) are in History; the #37c
 live 202-handoff/zero-sum probe is also in History. Pieces
 whose completion needs
 evidence the single-host lab cannot fully produce are production gates even though they remain
@@ -407,31 +413,51 @@ later policy slice, and compliance/KYC residuals are postponed with user managem
   deferred with #43e, and compliance is postponed with user management. The spot ledger remains
   independently rollable.
 
-**Options V1 vertical slices (completed #47–#52 except #49c, plus #55, are in History)**
+**Options V1 vertical slices (completed #47–#52, plus #55 and #56, are in History)**
 The ledger, discovery, BFF, control plane, workers and terminal are landed. The active options
-items are #47 D4, #49c, #50c, #53 and #54 S3–S5; #56 daily expiry/rotation is complete (History).
+items are #47 D4, #50c, #53 and #54 S3–S5; #56 daily expiry/rotation and #49c are complete (History).
 The design, API, margin and UI documents are in [`docs/options/`](./docs/options/README.md).
 
 **#47 D4 — discovery registry HA (P2; open)** — durable/HA registry, multi-replica ready quorum
 and soak; D0–D3 are in History.
 
-**#49 — options WebSocket streams (#49c design complete; 49c-1 next — 2026-12-11)**
-Completed #49a (options target/native reads) and #49b (`/eapi/v1` REST) are in History.
+**#49 — options WebSocket streams (complete; 5k-connection lab soak — 2026-12-11)**
+The completed #49a (options target/native reads), #49b (`/eapi/v1` REST) and #49c (public/private
+WebSocket streams) entries are in History.
 
-- **#49c (P2; design complete; 49c-1 next)** — Binance WebSocket streams. Design:
+- **#49c (P2; complete)** — Binance WebSocket streams. Design:
   [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md). **Impact:** no new pod, CRD,
-  controller or database. The options ledger gains an additive server-streaming
-  `StreamUserEvents` (affected users derived from the existing apply loop) and a one-call
-  `GetUserOverview`; the BFF gains an `OptionsWsHub`, a NATS JetStream KV listen key (process-local fallback) and the
-  Binance event projector; market-data gains `/market/stream`/`/public/stream` aliases plus an
-  options mark/lifecycle projection; the terminal gains a private-stream hook with the existing
-  1 s polls as fallback. A JetStream KV bucket on the existing NATS deployment (JetStream
-  enabled, emptyDir/PVC store) and the existing ingress/nginx WebSocket routes are the only new
-  infrastructure pieces. Slices: **49c-1** public aliases
-  (trade/depth/bookTicker/kline), **49c-2** private MVP (ledger stream + overview + hub +
-  listen key + terminal), **49c-3** option mark/symbol/index streams, **49c-4** Greeks/risk/OI/
-  ticker, **49c-5** HA/soak. Done when an order/fill/cancel/amend reaches the terminal without a
-  poll, a reconnect resyncs exactly, and no new workload appears.
+  controller or database. **Implemented:** market-data `/market/stream` and `/public/stream`
+  (bare control or `?streams=` combined), with `optionTrade`/`optionBookTicker`/`optionDepth…`
+  aliases normalized onto the engine feed while the combined wrapper preserves the subscribed
+  spelling; options-ledger `StreamUserEvents` (ordered per-user order/fill/risk/transfer events
+  derived from the apply loop) and `GetUserOverview` (one atomic all-contract user read); BFF
+  `OptionsWsHub`, a 60-minute process-local `ListenKeyStore` shared by `/eapi/v1/listenKey` and
+  the native `/options/v1/private/listen-key` routes, `/private/stream` plus `/ws/<listenKey>`,
+  and the `SNAPSHOT`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` projector;
+  terminal `useOptionsPrivateStream` with the existing 1 s polls as reconnect fallback; nginx
+  `/private/stream` upgrade route. A ledger resync closes local sockets with `1012`; a slow
+  socket is dropped without blocking the feed. **49c-3 mark/index:** `MarketDataService.spec.
+  optionsMark` (`underlying`, `underlyingId`, `pricerUrl`, `natsSubject`, `pollMs`) starts an
+  options mark source; the pricer `MarkView` carries each contract's public `symbol`, and
+  market-data maps it to the discovered runtime, merges the live BBO and publishes
+  `<underlying>@optionMarkPrice` (one frame per contract, latest value, `h:false` when stale) and
+  `!index@arr`. **49c-3 lifecycle and 49c-4:** `!optionSymbol` publishes the time-derived
+  `listed`/`trading`/`close_only`/`expired` phase from the registration's additive `phase`;
+  `optionTicker` maintains a per-symbol 24 h rolling trade window; `optionOpenInterest` polls the
+  BFF `/eapi/v1/openInterest` once per minute and publishes per-expiry rows; the private BFF emits
+  aggregate `GREEK_UPDATE` for held contracts and transition-only `RISK_LEVEL_CHANGE` from
+  `GetUserOverview.risk`. **HA:** listen keys now use a shared NATS JetStream KV bucket
+  (`max_age` 60 min) with a process-local fallback, cross-replica `revoked` notifications, a
+  per-replica 8,192-connection admission cap and the existing bounded queue/drop behavior.
+  **49c-5 evidence:** a graceful options-ledger restart closed the private socket with `1012`
+  (`ledger resync`), the client reconnected and a new order pushed `ORDER_TRADE_UPDATE`; a BFF
+  replica restart kept the NATS-KV key valid; a 5,000-connection burst produced 5,000 `SNAPSHOT`
+  frames with zero errors in 9.9 s; cross-replica `DELETE` closed the socket on the other replica.
+  A 10k-connection capacity run and terminal adoption of the public mark stream are optional
+  capacity/UI follow-ups, not protocol gaps. Done when a reconnect resyncs exactly and no new
+  workload appears; order/amend/cancel, GREEK/RISK, mark/index, ticker, OI and `!optionSymbol`
+  are verified live.
 
 **#50 — options liquidation penalty (#50c open — 2026-12-11)**
 Design: [`OPTIONS_MARGIN_AND_LEVERAGE.md`](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) and
@@ -496,7 +522,8 @@ hot-adds each contract so a new strike does not restart those processes. `maxPro
 lab full-chain profile (validator ceiling 128). The live QQQ `qqq-261225` chain runs all 82
 contracts (400..800, 10-point strikes, calls and puts) in one 3-pod shard with 82 child processes
 per pod. Risk and expiry run as one `options-worker-supervisor` pod per component with 82 children
-each, so the chain uses two worker pods instead of 164. A larger chain splits by expiry/strike
+each in the production QQQ reference (146 each on the quickstart lab chain), so the chain uses two
+worker pods instead of 164. A larger chain splits by expiry/strike
 bucket above the measured cap. One pod loss removes one voter from every hosted contract but leaves
 quorum 2/3; upgrades roll one pod at a time. **S1/S2 and the worker supervisors are implemented and
 live:** the control plane accepts a packed supervisor shard, renders per-contract slot Services,
@@ -589,7 +616,7 @@ are recorded in History.
    remain P0 production gates and cannot be fully verified on one host. The #54 supervisor family
    shard and risk/expiry worker supervisors are already live; its S3 dynamic catalog follows #53a.
 2. **Options close-out and billboard** — #53a `LiveContract` read model, then #54 S3 dynamic target
-   catalog and #53b spot/perp registrations; #49c private/public WebSocket streams. The read model
+   catalog and #53b spot/perp registrations. The read model
    is the next cross-product automation step.
 3. **Projection and service auth** — #38a PostgreSQL schema/projector, #40a ledger service auth,
    then #38b–#38e and #40c. #39c follows #38.
@@ -607,15 +634,15 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## Caveats and deferral decisions
 
-- **Options priority (#47–#54; #49c design complete, #53/#54 S3–S5 open):** options remains the top product
+- **Options priority (#47–#54; #49c complete, #53/#54 S3–S5 open):** options remains the top product
   track. The ledger, discovery, pricer, BFF/REST, expiry/risk workers, control plane, terminal,
   supervisor family shard and risk/expiry worker supervisors are live. The P0/P1 security,
   feed-correctness and rollout gates in the ranked queue run first; within product work, do not
   start the deferred ledger-scale implementation (#43c/#43e), user management or optional
   perp-depth work ahead of the remaining options slices. A P0 correctness/security defect
   preempts everything. The remaining pieces are the `LiveContract` billboard (#53a–#53d), the
-  dynamic target catalog (#54 S3), the readiness/rotation drills (#54 S4/S5), #49c streams and
-  #47 D4 (durable/HA registry).
+  dynamic target catalog (#54 S3), the readiness/rotation drills (#54 S4/S5) and #47 D4
+  (durable/HA registry).
 - **Gateway (#12):** no public gateway is built until a secured public edge (service TLS and, when
   user management exists, user authentication), packaging, a second non-Rust client or automated
   cutover requires it. The design stays in `docs/GATEWAY_ROUTING.md`; user auth is postponed.
@@ -652,6 +679,81 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-12 — expiry supervisor idle CPU (contract-spec cache and settled short-circuit).**
+  The quickstart expiry supervisor ran 146 children at a 250 ms cadence, and each child read the
+  full replicated `OptionContractSpec` on every tick (~584 ledger reads/s) even when its contract
+  was days from the cutoff. The measured pod CPU was ~115m, with the options ledger at ~131m.
+  `options-expiry` now caches the spec for 30 s with an `Arc`, invalidates it on every local status
+  write, returns immediately for a `Settled` contract (so it no longer submits an empty
+  `SettleExpiryBatch` every poll when delisting is disabled), and logs only phase
+  changes/cancels/settles instead of every tick. After the
+  `matchengine-options-ledger:options-expiry-cache` rollout, the expiry supervisor measured ~34m
+  and the options ledger ~36m averaged over 60 s, with `Ready 146/146` and all children running;
+  the risk supervisor is now the largest worker at ~74m and is the next CPU target. Tests:
+  `options_ledger` fmt/clippy/full suite; the settled-worker case now asserts no extra settlement
+  page while still adopting the replicated price.
+- **2026-12-11 — options lifecycle/ticker/OI, private Greeks/risk and NATS-KV listen keys (#49c-3/49c-4/49c-5).**
+  Public market-data now serves `!optionSymbol` (time-derived registration phase, full refresh
+  every 30 s), a 24 h rolling `<symbol>@optionTicker` emitted on BBO/trade updates, and
+  `<underlying>@optionOpenInterest@<exp>` from a once-per-minute BFF `/eapi/v1/openInterest` poll
+  on a separate task. The BFF reads the ledger's new bulk `contracts`/`contract_risks` keys and one
+  pricer mark per underlying, so a chain-wide OI read no longer makes 146 per-contract reads. The
+  private hub emits aggregate `GREEK_UPDATE` for held contracts and transition-only
+  `RISK_LEVEL_CHANGE` from the new `UserOverviewView.risk`; the terminal keeps its REST mark poll.
+  Listen keys moved to a shared NATS JetStream KV bucket (`quickstart-options-listenkeys`,
+  60-minute max age) with a process-local fallback, `<bucket>.revoked` cross-replica close and an
+  8,192-connection per-replica admission cap. The quickstart NATS config enables JetStream and the
+  control plane renders the bucket/URL, the OI URL and the pricer/BFF NetworkPolicy egress.
+  Lab evidence: `!optionSymbol` returned a `LISTED` contract; `qqq-261211-635-c@optionTicker`
+  reported `o/h/l/c=1`, `v=2`, `n=2`; a `GREEK_UPDATE` carried delta/gamma/theta/vega and a
+  `RISK_LEVEL_CHANGE` carried `health=1000`, `level=NORMAL`; OI returned
+  `QQQ-261211-580-C`/`261211`; a key created on one BFF replica opened a socket on another; the
+  `optionsMark`/`!index@arr` mark frames, private order pushes and `Ready 146/146` chain stayed
+  live. 49c-5 evidence: a graceful ledger restart sent `1012` and the client reconnected; a BFF
+  replica restart kept the NATS-KV key; a 5,000-connection burst returned 5,000 snapshots with zero
+  errors in 9.9 s; cross-replica `DELETE` closed the socket on the other replica. A 10k capacity
+  run and terminal mark adoption are optional follow-ups.
+- **2026-12-11 — options mark/index public streams (#49c-3 mark/index).** The pricer `MarkView`
+  entries now carry the canonical public contract `symbol` (rendered from the options control
+  plane's `contracts.json`), and `MarketDataService.spec.optionsMark`
+  (`underlying`/`underlyingId`/`pricerUrl`/`natsSubject`/`pollMs`) starts a market-data options
+  mark source. The source subscribes to the pricer NATS subject (HTTP `/v1/mark/<id>` fallback),
+  maps each mark to its discovered runtime symbol, merges the live BBO and publishes
+  `<underlying>@optionMarkPrice` as one latest-value frame per contract (mark, IV, bid/ask IV,
+  Greeks, stress IM/MM, `bo/ao/bq/aq`, `h`, epoch) plus `!index@arr` as the Binance index array.
+  A quiet source republishes the last view with `h:false`. Synthetic stream owners (`qqq`,
+  `!index`) are excluded from `/ready` so they cannot block the cell. The quickstart renders
+  `optionsMark` for QQQ and the control-plane network policy admits the pricer port. Lab evidence
+  on OrbStack: the pricer served 146 marks with `symbol`, and a `/market/stream` subscription to
+  `qqq@optionMarkPrice`/`!index@arr` returned the contract mark frame and the index array. Tests:
+  pricer symbol propagation, options mark decode/stale/payload, option stream parsing, the
+  combined alias, and the control-plane render/validation. The lifecycle/ticker/OI,
+  Greeks/risk and NATS-KV listen-key follow-up is the entry above.
+- **2026-12-11 — options public aliases and private user-data WebSocket (#49c-1/#49c-2).**
+  Market-data added `/market/stream` and `/public/stream` as bare control sockets or `?streams=`
+  combined streams. `optionTrade`, `optionBookTicker` and `optionDepth…` normalize onto the
+  engine feed names (`trade`/`bookTicker`/`depth…`); the combined wrapper keeps the client's
+  subscribed spelling while the registry uses one canonical key. The options ledger added the
+  additive server-streaming `StreamUserEvents` RPC (ordered per-user `OrderChanged`/`Fill`/
+  `RiskChanged`/`TransferChanged` events derived from the existing apply loop, with a local
+  bounded broadcast and a `resync` marker after lag) and `GetUserOverview` (one atomic all-contract
+  account/positions/orders/transfers/settlements read). The BFF added `options_private.rs`
+  (`OptionsWsHub`, a 60-minute process-local `ListenKeyStore`, one ledger feed per replica, and
+  the Binance `SNAPSHOT`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`
+  projector), `/private/stream`, a native `/ws/<listenKey>` alias, and
+  `POST/PUT/DELETE /options/v1/private/listen-key`; `/eapi/v1/listenKey` shares the same store.
+  The terminal added `useOptionsPrivateStream`: it creates/keepalives a key, opens the same-origin
+  socket, refreshes the account/orders/portfolio hooks on pushes, shows `private live` vs
+  `polling`, and keeps the 1 s REST polls as the reconnect fallback. nginx proxies
+  `/private/stream` with the WebSocket upgrade. Lab evidence (OrbStack quickstart, 146 options
+  contracts): a native `SNAPSHOT` arrived immediately, a 1-lot QQQ buy pushed
+  `ORDER_TRADE_UPDATE x=NEW`, amend pushed `x=AMENDMENT` with the new price, and cancel pushed
+  `x=CANCELED` on the same socket with no poll in between; a combined
+  `/market/stream?streams=…@optionBookTicker` subscription returned the wrapper with the alias
+  name. Tests: ledger user-event/overview e2e, listen-key lifecycle/hub fan-out, combined alias
+  and option-name normalization, and the existing 101 order-system tests. The follow-up lifecycle/
+  ticker/OI, Greeks/risk and NATS-KV work is the entry above. No new pod, CRD or controller was
+  added.
 - **2026-12-11 — live-index 21-strike ladders and one supervisor per expiry chain.** The listing
   policy now runs `strike.anchor: live_index`, wants at least 20 strikes (`minStrikes`, default 20;
   `eachSide` default 10) and freezes a date's ladder once it has a consistent binding, so a moving
@@ -674,8 +776,15 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   the initial sync; status-only updates no longer self-trigger. `OptionChainStatus.lastReconcileMs`
   was removed because it changed on every pass, making the operator's own status write a wake-up
   source. On the 26-contract lab the operator went from ~189m CPU and 27 reconciles/10s to ~1m and
-  the 5s resync cadence; after the 146-contract/384-workload expansion it is ~61m and 2
-  reconciles/10s. Tests: generation-filter status update and stable chain-status projection.
+  the 5s resync cadence. The 146-contract/384-workload expansion briefly raised idle CPU to ~61m
+  because every resync applied all objects and reconnected to all 438 engine probe endpoints. An
+  apply cache (only changed objects; periodic full apply every 5 min), one shared keep-alive HTTP
+  probe pool and a 60s quickstart resync brought the measured idle average from ~41m (30s resync)
+  to ~15.5m with 2 reconciles/120s, while `status.chain` stayed 146/146 and idle resyncs reported
+  `desired_objects=384 applied=0`. Spec changes still wake the operator immediately through the CRD
+  watches. Tests: apply-cache skip/eviction, generation-filter status update and stable
+  chain-status projection. Deployed as `matchengine-k8s-control-plane:operator-cache3` with
+  `--resync-seconds 60` in the quickstart manifest.
 - **2026-12-11 — quickstart daily-chain experience profile (26 contracts/4 expiries).** The
   checked-in `quickstart/platform.yaml` now enables three daily dates at one 650 strike each
   (`openTime: "00:00"`, `liveExpiries: 3`, `eachSide: 0`, `firstContractId: 500000000`) under
@@ -716,7 +825,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 - **2026-12-11 — TODO cleanup.** Removed the completed active sections for #45, #47 D0–D3, #48,
   #49a/#49b, #50a/#50b, #51/#52, #55 and #56 R0/D0/D1a, plus the finished perp performance audit;
   their detailed entries remain in the 2026-12-03 through 2026-12-11 History entries and git
-  history. The active roadmap now keeps only open follow-ups: #47 D4, #49c, #50c, #53, #54 S3–S5,
+  history. The active roadmap now keeps only open follow-ups: #47 D4, #50c, #53, #54 S3–S5,
   #56 D1b–D4/R1–R4 (completed later on 2026-12-11) and the platform/backlog items. No code
   changes.
 - **2026-12-11 — #56 D1a daily-chain materialization.** Added deterministic supervisor slot/HTTP
@@ -741,7 +850,7 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
   deployment (JetStream enabled) and WebSocket ingress/nginx routes are the only new infrastructure
   pieces. Slices
   49c-1 (public aliases) through 49c-5 (HA/soak); public OI/ticker and one-active-key semantics are
-  explicit later decisions. No code or deployment changed.
+  explicit later decisions. The 49c-1/49c-2 implementation is recorded in the entry above.
 - **2026-12-11 — #56 R0/D0 deployed to the OrbStack quickstart.** Built the control-plane and
   options-ledger `0.0.34` images (unchanged quickstart images re-tagged to the same version) and
   rolled the `match-quickstart` manager/operator and options cell only, leaving the other products

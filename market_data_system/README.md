@@ -256,10 +256,12 @@ The [Binance Options API design](../docs/options/OPTIONS_BINANCE_API.md) specifi
 read model. The WebSocket surface is `/market/stream` and `/public/stream` with the current
 Binance stream names (`optionTrade`, `depth`, `bookTicker`, `kline`, `optionMarkPrice`,
 `!index@arr`, `!optionSymbol`, `optionOpenInterest`, `optionTicker`), plus the existing `/ws` and
-`/stream` aliases. The service maps the engine `TRADE`/`BBO`/depth/bar feed and the pricer mark view
-to Binance payloads; the native hub protocol stays unchanged. The signed `/eapi/v1` REST subset is
-implemented by the order BFF (`order_system/src/eapi.rs`). The market-data service's public
-`/eapi/v1` endpoint set and options WebSocket aliases are not implemented yet.
+`/stream` aliases. The service maps the engine `TRADE`/`BBO`/depth/bar feed and the pricer mark
+view to Binance payloads; `/market/stream`, `/public/stream`, the option aliases,
+`optionMarkPrice`, `!index@arr`, `!optionSymbol`, `optionTicker` and `optionOpenInterest` are
+implemented. The
+native hub protocol stays unchanged. The signed `/eapi/v1` REST subset is implemented by the order
+BFF (`order_system/src/eapi.rs`).
 
 ## 📼 Archive and replay
 
@@ -458,14 +460,25 @@ restarts.
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | partial book depth (`lastUpdateId`, `bids`, `asks`, plus `s` for raw multi-symbol connections) |
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
 | `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
+| `<underlying>@optionMarkPrice` | one latest-value frame per option contract: `e`, `E`, `s` (contract symbol), `mp`/`mark`, `i` (underlying index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm` (stress margin), `bo`/`ao`/`bq`/`aq` (live BBO), `epoch`, `h` |
+| `!index@arr` | options underlying index array: `[{"e":"indexPriceUpdate","E", "s", "i", "p"}]` |
+| `!optionSymbol` | options contract phase event: `e`, `E`, `s`, `ps` (`LISTED`/`TRADING`/`CLOSE_ONLY`/`EXPIRED`/…) |
+| `<symbol>@optionTicker` | options 24 h rolling ticker: `b/B/a/A`, `o/h/l/c`, `v/q`, `n`, `w` |
+| `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd` |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
 | `<symbol>@status` | engine watermark, epoch, leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle, no fees/errors (engine extension; `--no-lifecycle` hides it) |
 | `resync` notice | sent on a gap/reset before a fresh snapshot (engine extension) |
 | `depthSnapshot` | subscribe-time full book (engine extension; Binance clients would fetch REST depth) |
 
-The `markPrice` stream is the public projection of the private `perp-mark`
-service. The primary path is NATS:
+Options marks use `--options-mark-underlying <code> --options-mark-underlying-id <id>
+[--options-mark-url <base>] [--options-mark-nats-subject <subject>]` (or
+`MarketDataService.spec.optionsMark`). The service subscribes to the pricer `MarkView` (HTTP
+`/v1/mark/<id>` is the fallback), matches each entry to its discovered contract by the public
+`symbol`, merges the live BBO and publishes one `<underlying>@optionMarkPrice` frame per contract
+plus `!index@arr`. A quiet source republishes the last view with `h:false`; the synthetic
+`<underlying>`/`!index` owners never gate `/ready`. The perpetual `markPrice` stream is the public
+projection of the private `perp-mark` service. The primary path is NATS:
 `--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or
 `--mark-nats-url`), which subscribes to the subject the publisher writes the
 latest `MarkView` to. `--mark-url <symbol>:<instrument>:<base-url>`

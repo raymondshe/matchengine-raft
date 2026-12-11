@@ -1029,6 +1029,10 @@ pub struct MarketDataServiceSpec {
     /// Optional perpetual index/mark sources served as `<symbol>@markPrice`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mark_sources: Vec<MarketDataMarkSource>,
+    /// Optional options mark/index projection served as
+    /// `<underlying>@optionMarkPrice` and `!index@arr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options_mark: Option<MarketDataOptionsMark>,
     /// Optional runtime symbol discovery (`MarketDataRegistration` CRs in etcd).
     #[serde(default)]
     pub discovery: MarketDataDiscovery,
@@ -1080,6 +1084,30 @@ pub struct MarketDataMarkSource {
 
 fn default_mark_poll_ms() -> u64 {
     1_000
+}
+
+/// One options mark/index source. The pricer publishes a per-underlying
+/// `MarkView`; the market-data service maps each entry to its discovered
+/// contract symbol and merges the live BBO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketDataOptionsMark {
+    /// Underlying display code, e.g. `QQQ`.
+    pub underlying: String,
+    /// Options-ledger underlying id used by `/v1/mark/<id>`.
+    pub underlying_id: u32,
+    /// Pricer base URL, e.g. `http://quick-options-pricer:24810`.
+    #[serde(default)]
+    pub pricer_url: String,
+    /// Exact NATS subject carrying the pricer `MarkView`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_subject: Option<String>,
+    /// Optional BFF `/eapi/v1/openInterest` URL for the public OI stream.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oi_url: String,
+    /// Poll/watchdog cadence in milliseconds.
+    #[serde(default = "default_mark_poll_ms")]
+    pub poll_ms: u64,
 }
 
 /// Historical bar writer/query configuration shared by market-data replicas.
@@ -1477,6 +1505,13 @@ pub struct OrderSystem {
 #[serde(rename_all = "camelCase")]
 pub struct OrderSystemSpec {
     pub cell: String,
+    /// Shared NATS URL for the options listen-key KV bucket and revocation
+    /// notifications. Empty keeps the process-local single-replica store.
+    #[serde(default)]
+    pub nats_url: String,
+    /// JetStream KV bucket for options listen keys.
+    #[serde(default)]
+    pub options_listen_key_bucket: String,
     pub image: String,
     /// Replica baseline per user shard. HPA defaults to this as its maximum and
     /// always enforces a minimum of one.

@@ -14,6 +14,7 @@
 //! price wins in the ledger; another replica adopts the replicated record.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use matchengine_raft::order_book::Fixed;
@@ -176,12 +177,21 @@ fn parse_settlement_quote(value: &serde_json::Value) -> Result<SettlementQuote, 
     Ok(SettlementQuote { price, ts_ms })
 }
 
+/// A contract spec is small but read-only between phase transitions. Each
+/// supervisor hosts one worker process per contract, so polling every tick
+/// would otherwise turn into one ledger read per contract per cadence. Refresh
+/// at a bounded interval instead; every local status write invalidates the
+/// cache so the next tick sees the transition immediately.
+const SPEC_REFRESH_MS: u64 = 30_000;
+
 pub struct ExpiryWorker {
     client: OptionLedgerClient,
     config: ExpiryConfig,
     sources: Vec<SettlementSource>,
     http: reqwest::Client,
     settlement_started: Option<u64>,
+    settled_price: Option<Fixed>,
+    spec_cache: Option<(Arc<OptionContractSpec>, u64)>,
 }
 
 impl ExpiryWorker {
@@ -208,6 +218,8 @@ impl ExpiryWorker {
             sources,
             http,
             settlement_started: None,
+            settled_price: None,
+            spec_cache: None,
         })
     }
 
@@ -222,18 +234,25 @@ impl ExpiryWorker {
             .ok_or_else(|| ExpiryError::Config("contract is not configured".into()))
     }
 
+    /// Read the contract through the short-lived cache. Phase decisions only
+    /// depend on the static expiry timestamps and the status this worker
+    /// writes, so a periodic refresh is enough to notice an administrative
+    /// status change.
+    async fn cached_spec(&mut self, now_ms: u64) -> Result<Arc<OptionContractSpec>, ExpiryError> {
+        if let Some((spec, fetched_ms)) = &self.spec_cache
+            && now_ms.saturating_sub(*fetched_ms) < SPEC_REFRESH_MS
+        {
+            return Ok(spec.clone());
+        }
+        let spec = Arc::new(self.contract_spec().await?);
+        self.spec_cache = Some((spec.clone(), now_ms));
+        Ok(spec)
+    }
+
     /// Advance one phase. The caller supplies `now_ms` so tests and controlled
     /// replay use the same deterministic clock as the replicated commands.
     pub async fn tick(&mut self, now_ms: u64) -> Result<ExpiryStats, ExpiryError> {
-        let spec = match self.client.contract(self.config.contract).await? {
-            Some(spec) => spec,
-            None => {
-                return Err(ExpiryError::Config(format!(
-                    "contract {} is not configured",
-                    self.config.contract
-                )));
-            }
-        };
+        let spec = self.cached_spec(now_ms).await?;
         let mut stats = ExpiryStats {
             contract: self.config.contract,
             phase: spec.status.as_str().to_string(),
@@ -246,6 +265,23 @@ impl ExpiryWorker {
             stats.phase = "delisted".into();
             stats.done = true;
             return Ok(stats);
+        }
+        if spec.status == ContractStatus::Settled {
+            // Settlement is complete: there is nothing left to page. Returning
+            // here keeps a settled contract from re-submitting an empty
+            // settlement batch on every poll (relevant when delisting is
+            // disabled and the contract stays settled).
+            if self.settled_price.is_none() {
+                self.settled_price = self
+                    .client
+                    .settlement(self.config.contract)
+                    .await?
+                    .map(|settlement| settlement.settlement_price);
+            }
+            stats.settlement_price = self.settled_price;
+            stats.phase = "settled".into();
+            stats.done = true;
+            return self.maybe_delist(now_ms, stats).await;
         }
         if spec.status == ContractStatus::Listed {
             if now_ms < self.config.open_ts {
@@ -316,6 +352,7 @@ impl ExpiryWorker {
 
         // A replicated settlement from another replica is authoritative.
         if let Some(existing) = self.client.settlement(self.config.contract).await? {
+            self.settled_price = Some(existing.settlement_price);
             stats.settlement_price = Some(existing.settlement_price);
             self.settle_pages(
                 existing.epoch,
@@ -363,6 +400,7 @@ impl ExpiryWorker {
             .outcome
         {
             OptionOutcome::ExpirySettled { done, .. } => {
+                self.settled_price = Some(price);
                 stats.pages_settled += 1;
                 if done {
                     stats.phase = "settled".into();
@@ -397,6 +435,7 @@ impl ExpiryWorker {
                 )));
             }
         }
+        self.spec_cache = None;
         self.maybe_delist(now_ms, stats).await
     }
 
@@ -407,8 +446,9 @@ impl ExpiryWorker {
         now_ms: u64,
         stats: &mut ExpiryStats,
     ) -> Result<(), ExpiryError> {
+        self.settled_price = Some(price);
         loop {
-            let settlement_ts = self.contract_spec().await?.settlement_ts.max(now_ms);
+            let settlement_ts = self.cached_spec(now_ms).await?.settlement_ts.max(now_ms);
             match self
                 .client
                 .submit(&OptionCommand::SettleExpiryBatch {
@@ -423,6 +463,7 @@ impl ExpiryWorker {
                 .outcome
             {
                 OptionOutcome::ExpirySettled { done, .. } => {
+                    self.spec_cache = None;
                     stats.pages_settled += 1;
                     if done {
                         return Ok(());
@@ -455,7 +496,7 @@ impl ExpiryWorker {
         if now_ms.saturating_sub(started) < self.config.delist_after_ms {
             return Ok(stats);
         }
-        let spec = self.contract_spec().await?;
+        let spec = self.cached_spec(now_ms).await?;
         if spec.status == ContractStatus::Settled {
             self.set_status(ContractStatus::Delisted).await?;
         }
@@ -464,17 +505,20 @@ impl ExpiryWorker {
         Ok(stats)
     }
 
-    async fn set_status(&self, status: ContractStatus) -> Result<(), ExpiryError> {
-        match self
+    async fn set_status(&mut self, status: ContractStatus) -> Result<(), ExpiryError> {
+        let outcome = self
             .client
             .submit(&OptionCommand::SetContractStatus {
                 contract: self.config.contract,
                 status,
             })
             .await?
-            .outcome
-        {
-            OptionOutcome::ContractStatus { .. } => Ok(()),
+            .outcome;
+        match outcome {
+            OptionOutcome::ContractStatus { .. } => {
+                self.spec_cache = None;
+                Ok(())
+            }
             OptionOutcome::Rejected { code } => Err(ExpiryError::Source(format!(
                 "status {} rejected: {}",
                 status.as_str(),

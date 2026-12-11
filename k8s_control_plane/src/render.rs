@@ -1648,6 +1648,7 @@ fn market_data_config(ctx: &MarketDataCtx<'_>) -> Value {
         "transport": ctx.service.spec.transport,
         "websocket": ctx.service.spec.websocket,
         "markSources": ctx.service.spec.mark_sources,
+        "optionsMark": ctx.service.spec.options_mark,
         "paused": ctx.service.spec.paused,
     })
 }
@@ -1740,6 +1741,31 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
     if let Some(mark) = ctx.service.spec.mark_sources.first() {
         args.push(json!("--mark-poll-ms"));
         args.push(json!(mark.poll_ms.to_string()));
+    }
+    if let Some(options) = &ctx.service.spec.options_mark {
+        args.push(json!("--options-mark-underlying"));
+        args.push(json!(options.underlying));
+        args.push(json!("--options-mark-underlying-id"));
+        args.push(json!(options.underlying_id.to_string()));
+        args.push(json!("--options-mark-poll-ms"));
+        args.push(json!(options.poll_ms.to_string()));
+        if !options.pricer_url.trim().is_empty() {
+            args.push(json!("--options-mark-url"));
+            args.push(json!(options.pricer_url.trim_end_matches('/')));
+        }
+        if let Some(subject) = options
+            .nats_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|subject| !subject.is_empty())
+        {
+            args.push(json!("--options-mark-nats-subject"));
+            args.push(json!(subject));
+        }
+        if !options.oi_url.trim().is_empty() {
+            args.push(json!("--options-mark-oi-url"));
+            args.push(json!(options.oi_url.trim()));
+        }
     }
     match ctx.service.spec.transport.mode {
         MarketDataTransportMode::Multicast => {
@@ -2172,7 +2198,7 @@ fn market_data_hpa(ctx: &MarketDataCtx<'_>) -> Value {
     })
 }
 
-fn validate_mark_nats_subject(subject: &str) -> Result<(), String> {
+pub(crate) fn validate_mark_nats_subject(subject: &str) -> Result<(), String> {
     if subject.len() > 512 {
         return Err("subject is too long".to_string());
     }
@@ -2286,6 +2312,48 @@ fn market_data_network_policy(ctx: &MarketDataCtx<'_>) -> Value {
             }));
         }
         MarketDataTransportMode::Bridge => {}
+    }
+    if let Some(options) = &ctx.service.spec.options_mark
+        && !options.pricer_url.trim().is_empty()
+    {
+        let ports = mark_source_ports(&[crate::model::MarketDataMarkSource {
+            symbol: options.underlying.clone(),
+            instrument: options.underlying_id,
+            url: options.pricer_url.clone(),
+            nats_subject: None,
+            poll_ms: options.poll_ms,
+        }]);
+        let ports: Vec<Value> = ports
+            .into_iter()
+            .map(|port| json!({ "protocol": "TCP", "port": port }))
+            .collect();
+        if !ports.is_empty() {
+            egress.push(json!({
+                "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-options-pricer" } } }],
+                "ports": ports,
+            }));
+        }
+    }
+    if let Some(options) = &ctx.service.spec.options_mark
+        && !options.oi_url.trim().is_empty()
+    {
+        let ports = mark_source_ports(&[crate::model::MarketDataMarkSource {
+            symbol: options.underlying.clone(),
+            instrument: options.underlying_id,
+            url: options.oi_url.clone(),
+            nats_subject: None,
+            poll_ms: options.poll_ms,
+        }]);
+        let ports: Vec<Value> = ports
+            .into_iter()
+            .map(|port| json!({ "protocol": "TCP", "port": port }))
+            .collect();
+        if !ports.is_empty() {
+            egress.push(json!({
+                "to": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-order-system" } } }],
+                "ports": ports,
+            }));
+        }
     }
     if !ctx.service.spec.mark_sources.is_empty() {
         // The mark service is internal; scope egress to its pod label and the
@@ -3127,12 +3195,20 @@ fn order_system_deployment(
     let labels = order_system_labels(ctx, None);
     let meta_labels = order_system_meta_labels(ctx, None);
     let resources = order_system_resources(ctx);
-    let args = vec![
+    let mut args = vec![
         json!("--addr"),
         json!(format!("0.0.0.0:{}", spec.port)),
         json!("--targets"),
         json!("/etc/order-system/targets.json"),
     ];
+    if !spec.nats_url.trim().is_empty() {
+        args.push(json!("--nats-url"));
+        args.push(json!(spec.nats_url.trim()));
+    }
+    if !spec.options_listen_key_bucket.trim().is_empty() {
+        args.push(json!("--options-listen-key-bucket"));
+        args.push(json!(spec.options_listen_key_bucket.trim()));
+    }
     let mut deployment = json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -5528,6 +5604,24 @@ struct OptionRegistrationFeed {
     stream_base: u16,
 }
 
+/// Time-derived listing phase for one contract registration. The
+/// authoritative transition lifecycle is the options ledger/worker; this
+/// projection lets the public `!optionSymbol` stream emit a useful state
+/// without adding a ledger client to market-data.
+fn option_contract_phase(expiry: &OptionExpiry) -> &'static str {
+    let (phase, _) = option_expiry_phase(&expiry.spec, crate::store::now_epoch() * 1_000);
+    match phase {
+        crate::model::Phase::Listed => "listed",
+        crate::model::Phase::Trading => "trading",
+        crate::model::Phase::CloseOnly => "close_only",
+        crate::model::Phase::Expired => "expired",
+        crate::model::Phase::Settling => "settling",
+        crate::model::Phase::Settled => "settled",
+        crate::model::Phase::Delisted => "delisted",
+        _ => "trading",
+    }
+}
+
 /// Feed coordinates for a contract registered with the market-data runtime.
 ///
 /// The registration is derived from the smallest active `MarketDataService`
@@ -5891,6 +5985,7 @@ fn option_ledger_pricer_config(ctx: &OptionLedgerCtx<'_>) -> Value {
         .map(|contract| {
             json!({
                 "contract": contract.binding.contract,
+                "symbol": contract.series.spec.symbol,
                 "underlying": underlying,
                 "strike": contract.series.spec.strike,
                 "expiryTs": contract.expiry.spec.expiry_ts,
@@ -6021,6 +6116,7 @@ fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                     },
                     "contract": {
                         "underlying": contract.underlying.spec.code,
+                        "phase": option_contract_phase(&contract.expiry),
                         "expiry_ts": contract.expiry.spec.expiry_ts,
                         "strike": contract.series.spec.strike,
                         "right": right,
@@ -8281,6 +8377,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -8327,6 +8424,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -8834,6 +8932,7 @@ mod tests {
                 spec: MarketDataServiceSpec {
                     history: None,
                     mark_sources: Vec::new(),
+                    options_mark: None,
                     discovery: Default::default(),
                     cell: "eu-1".to_string(),
                     symbols: Vec::new(),
@@ -8940,6 +9039,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
@@ -9046,6 +9147,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
@@ -9131,6 +9234,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
@@ -9188,6 +9293,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
@@ -9248,6 +9355,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
@@ -9468,6 +9577,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -9629,6 +9739,75 @@ mod tests {
                 })
             });
         assert!(mark_port, "{policy}");
+    }
+
+    #[test]
+    fn market_data_service_renders_options_marks() {
+        let mut catalog = demo_catalog();
+        let mut service = demo_market_data(&mut catalog, "fx-options-mark");
+        service.spec.options_mark = Some(crate::model::MarketDataOptionsMark {
+            underlying: "QQQ".to_string(),
+            underlying_id: 2782887729,
+            pricer_url: "http://quick-options-pricer.match-eu-1.svc.cluster.local:24810"
+                .to_string(),
+            nats_subject: Some("options.quickstart.mark.2782887729".to_string()),
+            oi_url: String::new(),
+            poll_ms: 1_000,
+        });
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let objects = render_market_data_service(&catalog, "fx-options-mark", None).unwrap();
+        let deployment = object(&objects, "Deployment");
+        let args: Vec<&str> = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        for pair in [
+            ["--options-mark-underlying", "QQQ"],
+            ["--options-mark-underlying-id", "2782887729"],
+            [
+                "--options-mark-url",
+                "http://quick-options-pricer.match-eu-1.svc.cluster.local:24810",
+            ],
+            [
+                "--options-mark-nats-subject",
+                "options.quickstart.mark.2782887729",
+            ],
+            ["--options-mark-poll-ms", "1000"],
+        ] {
+            assert!(
+                args.windows(2)
+                    .any(|window| window[0] == pair[0] && window[1] == pair[1]),
+                "missing {pair:?} in {args:?}"
+            );
+        }
+        let config: Value = serde_json::from_str(
+            object(&objects, "ConfigMap")["data"]["marketdata.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["optionsMark"]["underlying"], "QQQ");
+        assert_eq!(
+            config["optionsMark"]["underlyingId"],
+            serde_json::json!(2782887729u32)
+        );
+        let policy = object(&objects, "NetworkPolicy");
+        let options_egress = policy["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| {
+                rule["ports"].as_array().is_some_and(|ports| {
+                    ports
+                        .iter()
+                        .any(|port| port["port"].as_u64() == Some(24810))
+                })
+            });
+        assert!(options_egress, "{policy}");
     }
 
     #[test]
@@ -10049,6 +10228,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),

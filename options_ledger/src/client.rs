@@ -28,9 +28,12 @@ use crate::api::pb::OrderRequest;
 use crate::api::pb::OutboxRequest;
 use crate::api::pb::ReadRequest;
 use crate::api::pb::SequenceRequest;
+use crate::api::pb::StreamUserEventsRequest;
 use crate::api::pb::SubmitBatchRequest;
 use crate::api::pb::SubmitRequest;
 use crate::api::pb::TransferLeaderRequest;
+use crate::api::pb::UserEventBatch;
+use crate::api::pb::UserOverviewRequest;
 use crate::api::pb::UserStateRequest;
 use crate::api::pb::ledger_api_client::LedgerApiClient;
 use crate::network::grpc::MAX_MESSAGE_SIZE;
@@ -65,6 +68,7 @@ use crate::types::TargetId;
 use crate::types::TransferId;
 use crate::types::UnderlyingId;
 use crate::types::UserId;
+use crate::types::UserOverviewView;
 use crate::types::UserStateView;
 use crate::wire::WireError;
 use crate::wire::decode_response;
@@ -494,6 +498,68 @@ impl OptionLedgerClient {
             .into_inner();
         self.note_seq(response.seq);
         decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    pub async fn user_overview(
+        &self,
+        user: UserId,
+        asset: u32,
+        order_limit: usize,
+        transfer_limit: usize,
+    ) -> Result<UserOverviewView, ClientError> {
+        self.user_overview_after(user, asset, order_limit, transfer_limit, self.last_seq())
+            .await
+    }
+
+    /// Per-user overview with an explicit applied-sequence barrier. The
+    /// private-stream hub uses the batch seq so a coalesced read cannot miss
+    /// the event that triggered it on a lagging replica.
+    pub async fn user_overview_after(
+        &self,
+        user: UserId,
+        asset: u32,
+        order_limit: usize,
+        transfer_limit: usize,
+        min_seq: u64,
+    ) -> Result<UserOverviewView, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = UserOverviewRequest {
+                    user,
+                    asset,
+                    order_limit: u32::try_from(order_limit.clamp(1, 2_000)).unwrap_or(2_000),
+                    transfer_limit: u32::try_from(transfer_limit.clamp(1, 4096)).unwrap_or(4096),
+                    min_seq,
+                    leader_only: false,
+                };
+                async move { client.get_user_overview(request).await }
+            })
+            .await?
+            .into_inner();
+        self.note_seq(response.seq);
+        decode_value(&response.payload).map_err(ClientError::Wire)
+    }
+
+    /// Opens the ordered applied-user-event stream. The caller reconnects with
+    /// its last processed sequence; the server returns a `resync` batch when
+    /// that sequence is no longer live.
+    pub async fn stream_user_events(
+        &self,
+        after_seq: u64,
+        min_user: u64,
+        max_user: u64,
+    ) -> Result<tonic::Streaming<UserEventBatch>, ClientError> {
+        let response = self
+            .with_leader(|mut client| {
+                let request = StreamUserEventsRequest {
+                    after_seq,
+                    min_user,
+                    max_user,
+                };
+                async move { client.stream_user_events(request).await }
+            })
+            .await?;
+        Ok(response.into_inner())
     }
 
     pub async fn order(&self, order_id: OrderId) -> Result<Option<OrderView>, ClientError> {

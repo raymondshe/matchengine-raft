@@ -140,8 +140,12 @@ spec:
             - match-quickstart
             - --profile
             - local
+            # Spec changes are watch-driven; the resync only refreshes the
+            # pod/readiness observations for 438 option engine endpoints. A
+            # 60s cadence keeps idle CPU low; a spec change still reconciles
+            # immediately through the CRD watches.
             - --resync-seconds
-            - "5"
+            - "60"
             - --retention-seconds
             - "0"
           ports:

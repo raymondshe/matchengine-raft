@@ -112,6 +112,33 @@ struct Opt {
     #[clap(long, default_value_t = 1000)]
     mark_poll_ms: u64,
 
+    /// Options mark/index source underlying code, e.g. `QQQ`. Enables
+    /// `<underlying>@optionMarkPrice` and `!index@arr`. Each pricer `MarkView`
+    /// entry is routed to the discovered contract by its public symbol.
+    #[clap(long)]
+    options_mark_underlying: Option<String>,
+
+    /// Options-ledger underlying id used by the pricer `/v1/mark/<id>` route.
+    #[clap(long)]
+    options_mark_underlying_id: Option<u32>,
+
+    /// Options pricer base URL, e.g. `http://options-pricer:24810`.
+    #[clap(long)]
+    options_mark_url: Option<String>,
+
+    /// Exact NATS subject carrying the pricer `MarkView` JSON.
+    #[clap(long)]
+    options_mark_nats_subject: Option<String>,
+
+    /// Options mark poll/watchdog cadence in milliseconds.
+    #[clap(long, default_value_t = 1000)]
+    options_mark_poll_ms: u64,
+
+    /// Optional options open-interest source (the BFF's public
+    /// `/eapi/v1/openInterest` URL). Polled every 60 s.
+    #[clap(long)]
+    options_mark_oi_url: Option<String>,
+
     /// Engine market-data JSONL file, repeatable and aligned with --symbol.
     #[clap(long, env = "MARKET_DATA_LOG")]
     market_data_log: Vec<PathBuf>,
@@ -570,6 +597,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.snapshot_levels = opt.snapshot_levels.max(1);
     config.mark_sources = mark_sources;
     config.mark_nats_url = mark_nats_url;
+    let options_mark_requested = opt.options_mark_underlying.is_some()
+        || opt.options_mark_underlying_id.is_some()
+        || opt.options_mark_url.is_some()
+        || opt.options_mark_nats_subject.is_some();
+    if options_mark_requested {
+        let code = opt
+            .options_mark_underlying
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .ok_or("--options-mark-underlying is required with options mark flags")?;
+        let underlying_id = opt
+            .options_mark_underlying_id
+            .filter(|id| *id != 0)
+            .ok_or("--options-mark-underlying-id is required with options mark flags")?;
+        let url = opt
+            .options_mark_url
+            .as_deref()
+            .map(str::trim)
+            .map(|url| url.trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        if !(url.is_empty() || url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("--options-mark-url must be an http(s) URL".into());
+        }
+        let subject = opt
+            .options_mark_nats_subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|subject| !subject.is_empty())
+            .map(str::to_string);
+        if let Some(subject) = &subject {
+            validate_mark_subject(subject)
+                .map_err(|error| format!("--options-mark-nats-subject: {error}"))?;
+        }
+        if url.is_empty() && subject.is_none() {
+            return Err(
+                "an options mark source needs --options-mark-url or --options-mark-nats-subject"
+                    .into(),
+            );
+        }
+        if subject.is_some() && config.mark_nats_url.is_none() {
+            return Err(
+                "--options-mark-nats-subject requires --mark-nats-url or --nats-url".into(),
+            );
+        }
+        let oi_url = opt
+            .options_mark_oi_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or_default();
+        if !(oi_url.is_empty() || oi_url.starts_with("http://") || oi_url.starts_with("https://")) {
+            return Err("--options-mark-oi-url must be an http(s) URL".into());
+        }
+        config.options_mark = Some(matchengine_marketdata::config::OptionMarkSpec {
+            underlying: code.to_ascii_lowercase(),
+            underlying_code: code.to_ascii_uppercase(),
+            underlying_id,
+            url,
+            nats_subject: subject,
+            oi_url: oi_url.to_string(),
+            poll_ms: opt.options_mark_poll_ms.clamp(100, 60_000),
+        });
+    }
     config.discovery = DiscoveryConfig {
         enabled: discovery_configured,
         cell: opt.discovery_cell,

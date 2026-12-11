@@ -722,6 +722,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: vec![

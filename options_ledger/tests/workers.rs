@@ -671,11 +671,12 @@ async fn expiry_worker_advances_close_only_halt_and_settlement_across_restarts()
         matchengine_options_ledger::types::ContractStatus::Settled
     );
 
-    // A restart after settlement cannot settle twice.
+    // A restart after settlement cannot settle twice: the terminal status is
+    // recognized without submitting another settlement page.
     let mut fourth = worker(&client);
     let stats = fourth.tick(NOW + 60_000).await.unwrap();
     assert!(stats.done);
-    assert_eq!(stats.pages_settled, 1);
+    assert_eq!(stats.pages_settled, 0);
     assert_eq!(
         read::<matchengine_options_ledger::types::OptionSettlement>(&mut admin, "settlement:1:7")
             .await

@@ -49,9 +49,12 @@ ledger, grouping, phase, settlement) is in
 The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in
 10-point steps, calls and puts) in one 3-pod packed supervisor shard (`me-qqq-options`), with one
 engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500`
-fixture; the live chain is 41 strikes. Risk and expiry run as two supervisor pods (82 children each)
-with one ConfigMap per component; adding a strike updates the ConfigMap and the supervisor starts the
-child without a pod restart.
+fixture; the quickstart lab runs 146 contracts across four expiries (three 21-strike daily chains
+plus the 20 static contracts). Risk and expiry run as two supervisor pods (82 children each in the
+reference cell) with one ConfigMap per component; adding a strike updates the ConfigMap and the
+supervisor starts the child without a pod restart. Each expiry child caches the contract spec for
+30 s and short-circuits once settled, so the 250 ms per-contract cadence is a local timer check
+rather than a ledger read.
 
 ## 🗺️ Service map
 
@@ -292,7 +295,11 @@ options-worker-supervisor --config /tmp/risk-workers.json \
 `GET /health`, `GET /ready` and `GET /processes` expose liveness, all-children-running readiness and
 the desired/running/rejected child list. The control plane renders the pair for the live QQQ chain
 (`options-qqq-risk-supervisor`, `options-qqq-expiry-supervisor`), 82 children each; a new strike only
-updates the ConfigMap.
+updates the ConfigMap. Each expiry child caches the replicated contract spec for 30 s and drops the
+cache on every status write, so a supervisor's 250 ms poll does not issue one ledger read per
+contract per tick; it logs on phase changes and while cancelling/settling instead of every poll.
+On the 146-contract quickstart chain that moved the expiry supervisor from ~115m to ~34m and the
+options ledger from ~131m to ~36m (60 s averages).
 
 Run the write/apply workers against one engine target:
 

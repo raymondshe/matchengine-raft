@@ -5,8 +5,8 @@ Options V1 is implemented. The ledger and off-ledger pricer live in
 market-data discovery, the order-entry BFF with its native `/options/v1` and Binance-compatible
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
-and the chain-first terminal. The strategy/IV builder (UI-4), the private user-data WebSocket
-(#49c) and the dynamic target catalog plus rotation/rollout drills (S3–S5 of #54) remain. The
+and the chain-first terminal. The strategy/IV builder (UI-4) and the dynamic target catalog plus rotation/rollout drills
+(S3–S5 of #54) remain; the #49c WebSocket surface is complete. The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
 supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
@@ -23,15 +23,23 @@ daily dates with 21 strikes centered on the live index (42 contracts each, 146 t
 static chain) in one supervisor shard per date. The OrbStack
 `match-quickstart` lab runs the daily chain on images `0.0.35`; the listing and zero-restart
 evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
-The WebSocket follow-up (#49c) is designed in
-[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md): a private user-data stream fed by an additive
-options-ledger event feed, plus `/market`/`/public` aliases on the existing market-data hub. It
-adds no new pod or CRD; a JetStream KV bucket on the existing NATS broker and WebSocket routes are the only new infrastructure objects.
+The #49c WebSocket surface is implemented in
+[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md): a private `/private/stream` fed by the
+options-ledger `StreamUserEvents`/`GetUserOverview` feed, plus `/market`/`/public` aliases on the
+existing market-data hub. It adds no new pod or CRD. The options mark source projects
+`<underlying>@optionMarkPrice` (pricer mark/IV/Greeks + live BBO), `!index@arr`, `!optionSymbol`,
+`optionTicker` and `optionOpenInterest`; the private hub emits `GREEK_UPDATE` and
+`RISK_LEVEL_CHANGE`. Listen keys use the shared NATS JetStream KV bucket with a process-local
+fallback.
 The
-**supervisor family shard is live**: the live QQQ cell runs the 82-contract chain in one 3-pod packed supervisor shard, with one
-single-symbol engine child per contract per pod and `processes.json` add/remove for daily expiry
-rotation. Risk and expiry run under one `options-worker-supervisor` pod per component (82 children
-each), so the chain uses two worker pods instead of 164. A multi-book engine group is documented as
+**supervisor family shard is live**: the production QQQ cell runs the 82-contract chain in one
+3-pod packed supervisor shard, with one single-symbol engine child per contract per pod and
+`processes.json` add/remove for daily expiry rotation; the quickstart lab runs 146 contracts
+across four expiries. Risk and expiry run under one `options-worker-supervisor` pod per component
+(82 children each in the production reference, 146 each in the lab), so the chain uses two worker
+pods instead of 164. Each expiry child caches the contract spec for 30 s and short-circuits a
+settled contract, so the 250 ms cadence does not read the ledger on every tick. A multi-book engine
+group is documented as
 a deferred alternative if the live chain outgrows process packing
 ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). Contract/feed registration is mapped in
 [`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the proposed normalized live-contract billboard
@@ -41,7 +49,7 @@ a deferred alternative if the live chain outgrows process packing
 
 *Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes, 31 mounted rows and the full 500-strike scroll body. A rendering/performance fixture, not live market data.*
 
-The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
+The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the quickstart lab runs 146 contracts across four expiries. The terminal shows the tradeable targets.
 
 - [Options ledger](../../options_ledger/README.md) — the V1 ledger: contracts, USD
   collateral/holds, signed positions, stress margin, intents/outbox, dispatcher/ingestor/bridge,
@@ -77,7 +85,7 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 - [Options BFF and Binance-compatible API](OPTIONS_BINANCE_API.md) — implemented
   `order_system` options target, native `/options/v1` reads/mutations and the signed `/eapi/v1`
   REST subset, with auth, schemas, errors, rate limits, margin extensions, deviation notes and the
-  remaining WebSocket follow-ups.
+  implemented private/public WebSocket scope (#49c).
 - [Options trading UI](OPTIONS_TRADING_UI.md) — Binance-referenced chain-first layout, expiry and
   strike filters, margin ticket, payoff, positions/orders/history and responsive behaviour.
   [Interactive wireframe](options-terminal-wireframe.html) · [screenshot](options-terminal-wireframe.jpg).

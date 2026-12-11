@@ -421,8 +421,14 @@ budget returns `429` with `Retry-After` and `X-MBX-USED-WEIGHT-1M`. `depth`/`tra
 projected from the engine's replicated book and event window; `klines` delegates to
 `market_data_system` when `marketDataAddr` is set (a missing service returns a typed `-1006`);
 `mark`/`index` use `options-pricer` when configured and `mark` falls back to the replicated ledger
-mark. Public `/market`/`/public` streams and the private `/private/stream` user-data stream remain
-follow-ups (#49c for private WS; public WS aliases belong to the market-data service). The full
+mark. The private `/private/stream` user-data WebSocket is implemented through the options
+ledger's `StreamUserEvents`/`GetUserOverview` feed, the BFF `OptionsWsHub` and the native
+`/options/v1/private/listen-key` routes (`POST`/`PUT`/`DELETE`); `/eapi/v1/listenKey` shares the
+same store. The store uses a NATS JetStream KV bucket when `--nats-url` is set (shared across
+replicas, 60-minute max age, `<bucket>.revoked` close notifications) and falls back to the
+process-local map; the hub emits order/account/position, aggregate `GREEK_UPDATE` and
+transition-only `RISK_LEVEL_CHANGE` events. The public `/market`/`/public` aliases,
+mark/index/lifecycle/ticker/OI streams live in the market-data service. The full
 contract, schemas, errors, rate limits and deviations are in
 [`docs/options/OPTIONS_BINANCE_API.md`](../docs/options/OPTIONS_BINANCE_API.md).
 

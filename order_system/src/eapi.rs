@@ -29,6 +29,7 @@ use sha2::Sha256;
 use matchengine_options_ledger::types::ContractStatus;
 use matchengine_options_ledger::types::OptionContractSpec;
 use matchengine_options_ledger::types::OptionRight;
+use matchengine_options_ledger::types::OptionRiskView;
 use matchengine_options_ledger::types::OrderView;
 use matchengine_raft::order_book::Fixed;
 
@@ -65,7 +66,6 @@ type HmacSha256 = Hmac<Sha256>;
 const DEFAULT_RECV_WINDOW: u64 = 5_000;
 const MAX_RECV_WINDOW: u64 = 60_000;
 const MAX_RATE_WEIGHT: u64 = 2_400;
-const LISTEN_KEY_TTL_MS: u64 = 60 * 60 * 1_000;
 
 #[derive(Clone, Debug)]
 struct ApiKey {
@@ -85,18 +85,13 @@ struct RateWindow {
     used: u64,
 }
 
-struct ListenKey {
-    user: u64,
-    expires: Instant,
-}
-
 /// Process-local auth/rate/session state for the compatibility surface.
 pub struct OptionsApiState {
     keys: HashMap<String, ApiKey>,
     allow_user_id: bool,
     max_weight: u64,
     rate: Mutex<RateWindow>,
-    listen_keys: Mutex<HashMap<String, ListenKey>>,
+    listen_keys: std::sync::Arc<crate::options_private::ListenKeyStore>,
     client_ids: ClientOrderIds,
     http: reqwest::Client,
 }
@@ -231,7 +226,7 @@ impl OptionsApiState {
                 started: Instant::now(),
                 used: 0,
             }),
-            listen_keys: Mutex::new(HashMap::new()),
+            listen_keys: std::sync::Arc::new(crate::options_private::ListenKeyStore::new()),
             client_ids: ClientOrderIds::default(),
             http,
         })
@@ -239,6 +234,16 @@ impl OptionsApiState {
 
     pub fn with_max_weight(mut self, max_weight: u64) -> Self {
         self.max_weight = max_weight.max(1);
+        self
+    }
+
+    /// Shares the private-stream key store so a key created by either REST
+    /// surface validates on the WebSocket and `DELETE` closes local sockets.
+    pub fn with_listen_keys(
+        mut self,
+        listen_keys: std::sync::Arc<crate::options_private::ListenKeyStore>,
+    ) -> Self {
+        self.listen_keys = listen_keys;
         self
     }
 
@@ -327,52 +332,29 @@ impl OptionsApiState {
         }
     }
 
-    fn listen_key(&self, user: u64, create: bool) -> Result<String, EapiError> {
-        let mut keys = self.listen_keys.lock().expect("listen keys");
-        let now = Instant::now();
-        keys.retain(|_, entry| entry.expires > now);
-        if let Some((key, _)) = keys.iter().find(|(_, entry)| entry.user == user) {
-            return Ok(key.clone());
+    async fn listen_key(&self, user: u64, create: bool) -> Result<String, EapiError> {
+        if create {
+            return Ok(self.listen_keys.create(user).await);
         }
-        if !create {
-            return Err(EapiError::bad(-1125, "Invalid listen key."));
-        }
-        let counter = now_ms();
-        let hash = blake3::hash(
-            format!("{}:{}:{}:{}", user, counter, std::process::id(), keys.len()).as_bytes(),
-        );
-        let key = hex::encode(&hash.as_bytes()[..20]);
-        keys.insert(
-            key.clone(),
-            ListenKey {
-                user,
-                expires: now + std::time::Duration::from_millis(LISTEN_KEY_TTL_MS),
-            },
-        );
-        Ok(key)
-    }
-
-    fn keepalive_listen_key(&self, user: u64) -> Result<(), EapiError> {
-        let mut keys = self.listen_keys.lock().expect("listen keys");
-        let now = Instant::now();
-        if let Some((_, entry)) = keys.iter_mut().find(|(_, entry)| entry.user == user) {
-            entry.expires = now + std::time::Duration::from_millis(LISTEN_KEY_TTL_MS);
-            return Ok(());
-        }
+        // The REST surface has no lookup-by-user read; a non-creating call is
+        // only used internally by the native route.
         Err(EapiError::bad(-1125, "Invalid listen key."))
     }
 
-    fn close_listen_key(&self, user: u64) -> Result<(), EapiError> {
-        let mut keys = self.listen_keys.lock().expect("listen keys");
-        if let Some(key) = keys
-            .iter()
-            .find(|(_, entry)| entry.user == user)
-            .map(|(key, _)| key.clone())
-        {
-            keys.remove(&key);
-            return Ok(());
+    async fn keepalive_listen_key(&self, user: u64) -> Result<(), EapiError> {
+        if self.listen_keys.extend(user).await {
+            Ok(())
+        } else {
+            Err(EapiError::bad(-1125, "Invalid listen key."))
         }
-        Err(EapiError::bad(-1125, "Invalid listen key."))
+    }
+
+    async fn close_listen_key(&self, user: u64) -> Result<(), EapiError> {
+        self.listen_keys
+            .delete(user)
+            .await
+            .map(|_| ())
+            .ok_or_else(|| EapiError::bad(-1125, "Invalid listen key."))
     }
 }
 
@@ -932,9 +914,9 @@ pub async fn ticker_handler(
             Ok(options) => options,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        let spec = match options.contract().await {
+        let spec = match resolve_option_contract(None, options).await {
             Ok(spec) => spec,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
+            Err(error) => return eapi_error(error, used),
         };
         let depth = match engine_depth(backend.as_ref()).await {
             Ok(depth) => depth,
@@ -1060,7 +1042,95 @@ pub async fn open_interest(
         .get("underlyingAsset")
         .map(|value| underlying_base(value));
     let wanted_expiry = params.get("expiration").cloned();
+    let shared_ledger = app
+        .targets()
+        .iter()
+        .find_map(|target| target.options().map(|options| options.client().clone()));
+    if let Some(client) = &shared_ledger {
+        let contracts: Vec<OptionContractSpec> = client
+            .read_json("contracts")
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let risks: Vec<OptionRiskView> = client
+            .read_json("contract_risks")
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        let risk_by: HashMap<u32, Fixed> = risks
+            .into_iter()
+            .map(|risk| (risk.contract, risk.open_interest))
+            .collect();
+        let targets = app.targets();
+        let target_underlying: HashMap<u64, String> = targets
+            .iter()
+            .filter_map(|target| {
+                target.options().map(|options| {
+                    (
+                        options.target(),
+                        underlying_base(target.options_underlying()),
+                    )
+                })
+            })
+            .collect();
+        let pricer = targets
+            .iter()
+            .find_map(|target| target.options().and_then(|options| options.pricer()));
+        let mut underlying_prices: HashMap<u32, Fixed> = HashMap::new();
+        let mut rows = Vec::new();
+        for spec in contracts {
+            let Some(underlying) = target_underlying.get(&spec.target) else {
+                continue;
+            };
+            if let Some(base) = &wanted_base
+                && !underlying.eq_ignore_ascii_case(base)
+            {
+                continue;
+            }
+            if let Some(expiry) = &wanted_expiry
+                && crate::options_flow::yymmdd(spec.expiry_ts) != *expiry
+            {
+                continue;
+            }
+            let underlying_price = match underlying_prices.get(&spec.underlying_id) {
+                Some(price) => *price,
+                None => {
+                    let price = match pricer {
+                        Some(pricer) => match pricer.mark(spec.underlying_id).await {
+                            Ok(mark) => mark.underlying_price,
+                            Err(_) => Fixed::ZERO,
+                        },
+                        None => Fixed::ZERO,
+                    };
+                    underlying_prices.insert(spec.underlying_id, price);
+                    price
+                }
+            };
+            let open = risk_by
+                .get(&spec.contract_id)
+                .copied()
+                .unwrap_or(Fixed::ZERO);
+            rows.push(serde_json::json!({
+                "symbol": option_api_symbol(underlying, &spec),
+                "sumOpenInterest": open,
+                "sumOpenInterestUsd": open * spec.contract_multiplier * underlying_price,
+                "timestamp": now_ms().to_string(),
+            }));
+        }
+        return ok(HttpResponse::Ok().json(rows), used);
+    }
     let mut rows = Vec::new();
+    // One pricer read per underlying; the mark view already carries every
+    // contract, so a chain-wide OI read must not call it once per contract.
+    let mut underlying_prices: HashMap<u32, Fixed> = HashMap::new();
+    // Every target points at the same options ledger; one shared client keeps
+    // the per-contract risk reads on a warm channel instead of 146 channels.
+    let shared_ledger = app
+        .targets()
+        .iter()
+        .find_map(|target| target.options().map(|options| options.client().clone()));
     for backend in app
         .targets()
         .iter()
@@ -1075,26 +1145,44 @@ pub async fn open_interest(
             Ok(options) => options,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        let spec = match options.contract().await {
+        let spec = match resolve_option_contract(shared_ledger.as_ref(), options).await {
             Ok(spec) => spec,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
+            Err(error) => return eapi_error(error, used),
         };
         if let Some(expiry) = &wanted_expiry
             && crate::options_flow::yymmdd(spec.expiry_ts) != *expiry
         {
             continue;
         }
-        let risk = match options.risk_view().await {
-            Ok(risk) => risk,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
+        let risk = match &shared_ledger {
+            Some(client) => match client.contract_risk(spec.contract_id).await {
+                Ok(risk) => risk,
+                Err(error) => {
+                    return eapi_error(
+                        EapiError::from_api(crate::options_flow::ledger_error(error)),
+                        used,
+                    );
+                }
+            },
+            None => match options.risk_view().await {
+                Ok(risk) => risk,
+                Err(error) => return eapi_error(EapiError::from_api(error), used),
+            },
         };
         let open = risk.map_or(Fixed::ZERO, |risk| risk.open_interest);
-        let underlying_price = match options.pricer() {
-            Some(pricer) => match pricer.mark(spec.underlying_id).await {
-                Ok(mark) => mark.underlying_price,
-                Err(_) => Fixed::ZERO,
-            },
-            None => Fixed::ZERO,
+        let underlying_price = match underlying_prices.get(&spec.underlying_id) {
+            Some(price) => *price,
+            None => {
+                let price = match options.pricer() {
+                    Some(pricer) => match pricer.mark(spec.underlying_id).await {
+                        Ok(mark) => mark.underlying_price,
+                        Err(_) => Fixed::ZERO,
+                    },
+                    None => Fixed::ZERO,
+                };
+                underlying_prices.insert(spec.underlying_id, price);
+                price
+            }
         };
         rows.push(serde_json::json!({
             "symbol": option_api_symbol(backend.options_underlying(), &spec),
@@ -1130,9 +1218,9 @@ pub async fn exercise_history(
             Ok(options) => options,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        let spec = match options.contract().await {
+        let spec = match resolve_option_contract(None, options).await {
             Ok(spec) => spec,
-            Err(error) => return eapi_error(EapiError::from_api(error), used),
+            Err(error) => return eapi_error(error, used),
         };
         let symbol = option_api_symbol(backend.options_underlying(), &spec);
         if params
@@ -1394,7 +1482,31 @@ pub async fn position_handler(
     ok(HttpResponse::Ok().json(rows), used)
 }
 
-fn order_projection(
+async fn resolve_option_contract(
+    shared: Option<&matchengine_options_ledger::client::OptionLedgerClient>,
+    options: &crate::options_flow::OptionsEnforcement,
+) -> Result<OptionContractSpec, EapiError> {
+    if let Some(client) = shared {
+        let contract = match client.contract(options.contract_id()).await {
+            Ok(Some(contract)) => contract,
+            Ok(None) => {
+                return Err(EapiError::bad(-1121, "Option contract is not configured."));
+            }
+            Err(error) => {
+                return Err(EapiError::from_api(crate::options_flow::ledger_error(
+                    error,
+                )));
+            }
+        };
+        if contract.target != options.target() {
+            return Err(EapiError::bad(-1121, "Option target mismatch."));
+        }
+        return Ok(contract);
+    }
+    options.contract().await.map_err(EapiError::from_api)
+}
+
+pub(crate) fn order_projection(
     view: &OrderView,
     spec: &OptionContractSpec,
     backend: &EngineBackend,
@@ -2375,7 +2487,7 @@ pub async fn create_listen_key(state: Data<OptionsApiState>, request: HttpReques
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    match state.listen_key(auth.user, true) {
+    match state.listen_key(auth.user, true).await {
         Ok(key) => ok(
             HttpResponse::Ok().json(serde_json::json!({"listenKey": key})),
             used,
@@ -2393,7 +2505,7 @@ pub async fn keepalive_listen_key(
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    match state.keepalive_listen_key(auth.user) {
+    match state.keepalive_listen_key(auth.user).await {
         Ok(()) => ok(HttpResponse::Ok().json(serde_json::json!({})), used),
         Err(error) => eapi_error(error, used),
     }
@@ -2405,7 +2517,7 @@ pub async fn close_listen_key(state: Data<OptionsApiState>, request: HttpRequest
         Ok(result) => result,
         Err(error) => return eapi_error(error, state.max_weight),
     };
-    match state.close_listen_key(auth.user) {
+    match state.close_listen_key(auth.user).await {
         Ok(()) => ok(HttpResponse::Ok().json(serde_json::json!({})), used),
         Err(error) => eapi_error(error, used),
     }
@@ -2562,15 +2674,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn listen_keys_are_created_kept_alive_and_closed() {
+    #[tokio::test]
+    async fn listen_keys_are_created_kept_alive_and_closed() {
         let state = state();
-        let first = state.listen_key(7, true).unwrap();
-        assert_eq!(first, state.listen_key(7, true).unwrap());
-        state.keepalive_listen_key(7).unwrap();
-        state.close_listen_key(7).unwrap();
-        assert_eq!(-1125, state.keepalive_listen_key(7).unwrap_err().code);
-        assert!(state.listen_key(9, false).is_err());
+        let first = state.listen_key(7, true).await.unwrap();
+        assert_eq!(first, state.listen_key(7, true).await.unwrap());
+        state.keepalive_listen_key(7).await.unwrap();
+        state.close_listen_key(7).await.unwrap();
+        assert_eq!(-1125, state.keepalive_listen_key(7).await.unwrap_err().code);
+        assert!(state.listen_key(9, false).await.is_err());
     }
 
     #[test]

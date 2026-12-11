@@ -63,6 +63,16 @@ pub enum StreamKind {
     Lifecycle,
     /// Perpetual mark/index/funding update (`@markPrice` or `@markPrice@1s`).
     MarkPrice,
+    /// Options mark/IV/Greeks update (`<underlying>@optionMarkPrice`).
+    OptionMark,
+    /// Options underlying index array (`!index@arr`).
+    IndexArray,
+    /// Options contract listing/lifecycle event (`!optionSymbol`).
+    OptionSymbol,
+    /// Options 24 h rolling ticker (`<symbol>@optionTicker`).
+    OptionTicker,
+    /// Options open interest (`<underlying>@optionOpenInterest@<exp>`).
+    OptionOpenInterest,
 }
 
 /// A validated stream subscription.
@@ -70,6 +80,10 @@ pub enum StreamKind {
 pub struct StreamSpec {
     /// Canonical stream name, used as the registry key.
     pub key: String,
+    /// Client-facing stream name for the combined wrapper. It keeps an
+    /// accepted alias (`optionBookTicker`) while `key` points at the engine
+    /// feed (`bookTicker`).
+    pub display: String,
     /// Canonical symbol part of the name.
     pub symbol: String,
     pub kind: StreamKind,
@@ -81,7 +95,14 @@ impl StreamSpec {
     pub fn is_latest_value(&self) -> bool {
         matches!(
             self.kind,
-            StreamKind::BookTicker | StreamKind::DepthPartial { .. } | StreamKind::MarkPrice
+            StreamKind::BookTicker
+                | StreamKind::DepthPartial { .. }
+                | StreamKind::MarkPrice
+                | StreamKind::OptionMark
+                | StreamKind::IndexArray
+                | StreamKind::OptionSymbol
+                | StreamKind::OptionTicker
+                | StreamKind::OptionOpenInterest
         )
     }
 }
@@ -102,6 +123,31 @@ impl ProtocolError {
     }
 }
 
+/// Normalizes the Binance options stream names onto the engine feed names.
+///
+/// The engine publishes `trade`/`bookTicker`/`depth...`; official options
+/// clients subscribe with `optionTrade`/`optionBookTicker`/`optionDepth...`.
+/// Both spellings share one registry key. The symbol part is lowercased to
+/// match discovered CR names.
+pub fn normalize_stream_name(name: &str) -> String {
+    let Some((symbol, rest)) = name.split_once('@') else {
+        return name.to_ascii_lowercase();
+    };
+    let lower = rest.to_ascii_lowercase();
+    let canonical = if let Some(suffix) = lower.strip_prefix("optiondepth") {
+        format!("depth{suffix}")
+    } else {
+        match lower.as_str() {
+            "optiontrade" => "trade".to_string(),
+            "optionsweep" => "sweep".to_string(),
+            "optionbookticker" => "bookTicker".to_string(),
+            "ticker" => "optionTicker".to_string(),
+            _ => rest.to_string(),
+        }
+    };
+    format!("{}@{canonical}", symbol.to_ascii_lowercase())
+}
+
 /// Parses `<symbol>@<stream>` against the configured symbol.
 pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolError> {
     let (symbol, rest) = name
@@ -115,6 +161,7 @@ pub fn parse_stream(config: &Config, name: &str) -> Result<StreamSpec, ProtocolE
         // Canonical lowercase symbol, so `EURUSD@bookTicker` and
         // `eurusd@bookTicker` share one registry key.
         key: format!("{}@{}", spec.symbol, rest),
+        display: format!("{}@{}", spec.symbol, rest),
         symbol: spec.symbol.clone(),
         kind,
     })
@@ -132,6 +179,7 @@ pub fn parse_stream_with_symbol(
     let kind = parse_stream_kind(config, rest)?;
     Ok(StreamSpec {
         key: format!("{symbol}@{rest}"),
+        display: format!("{symbol}@{rest}"),
         symbol: symbol.to_string(),
         kind,
     })
@@ -143,6 +191,10 @@ fn parse_stream_kind(config: &Config, rest: &str) -> Result<StreamKind, Protocol
         "sweep" if config.extensions => Ok(StreamKind::Sweep),
         "bookTicker" => Ok(StreamKind::BookTicker),
         "markPrice" | "markPrice@1s" => Ok(StreamKind::MarkPrice),
+        "optionMarkPrice" => Ok(StreamKind::OptionMark),
+        "optionTicker" => Ok(StreamKind::OptionTicker),
+        rest if rest.starts_with("optionOpenInterest@") => Ok(StreamKind::OptionOpenInterest),
+        "arr" => Ok(StreamKind::IndexArray),
         "status" if config.extensions => Ok(StreamKind::Status),
         "lifecycle" if config.lifecycle => Ok(StreamKind::Lifecycle),
         rest if rest.starts_with("kline_") => {
@@ -503,6 +555,186 @@ pub fn mark_price_payload(symbol: &SymbolSpec, view: &MarkPriceView) -> Vec<u8> 
     .into_bytes()
 }
 
+/// One options mark observation. The pricer owns the pricing; this struct
+/// only carries the public projection to the market-data payload.
+#[derive(Clone, Debug)]
+pub struct OptionMarkRecord {
+    pub contract: u32,
+    pub symbol: String,
+    pub mark: Fixed,
+    pub iv: Fixed,
+    pub bid_iv: Option<Fixed>,
+    pub ask_iv: Option<Fixed>,
+    pub delta: Fixed,
+    pub gamma: Fixed,
+    pub vega: Fixed,
+    pub theta: Fixed,
+    pub rho: Fixed,
+    pub stress_im_per_contract: Fixed,
+    pub stress_mm_per_contract: Fixed,
+}
+
+/// Binance-style options mark payload. One frame per contract on
+/// `<underlying>@optionMarkPrice`; `bo/ao/bq/aq` are merged from the live BBO.
+#[allow(clippy::too_many_arguments)]
+pub fn option_mark_payload(
+    underlying: &str,
+    index: Fixed,
+    record: &OptionMarkRecord,
+    bbo: Option<&matchengine_raft::market_data::BboRecord>,
+    epoch: u64,
+    ts_ms: u64,
+    healthy: bool,
+    reason: &str,
+) -> Vec<u8> {
+    json!({
+        "e": "optionMarkPrice",
+        "E": ts_ms,
+        "s": record.symbol,
+        "contract": record.contract,
+        "mp": record.mark,
+        // Additive alias for clients that call the field `mark`.
+        "mark": record.mark,
+        "i": index,
+        "u": underlying,
+        "iv": record.iv,
+        "bidIv": record.bid_iv,
+        "askIv": record.ask_iv,
+        "delta": record.delta,
+        "gamma": record.gamma,
+        "vega": record.vega,
+        "theta": record.theta,
+        "rho": record.rho,
+        "bo": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid),
+        "ao": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask),
+        "bq": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid_volume),
+        "aq": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask_volume),
+        "im": record.stress_im_per_contract,
+        "mm": record.stress_mm_per_contract,
+        "epoch": epoch,
+        "h": healthy,
+        "reason": reason,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Binance options open-interest frame.
+pub fn option_open_interest_payload(
+    symbol: &str,
+    expiration: &str,
+    sum_open_interest: Fixed,
+    sum_open_interest_usd: Fixed,
+    ts_ms: u64,
+) -> Vec<u8> {
+    json!({
+        "e": "optionOpenInterest",
+        "E": ts_ms,
+        "s": symbol,
+        "expiration": expiration,
+        "sumOpenInterest": sum_open_interest,
+        "sumOpenInterestUsd": sum_open_interest_usd,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// One 24-hour rolling trade window for the options ticker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RollingTradeStats {
+    pub window_start_ms: u64,
+    pub open: Fixed,
+    pub high: Fixed,
+    pub low: Fixed,
+    pub last: Fixed,
+    pub volume: Fixed,
+    pub quote_volume: Fixed,
+    pub trades: u64,
+}
+
+impl RollingTradeStats {
+    pub fn record(&mut self, trade: &matchengine_raft::market_data::TradeRecord) {
+        const DAY_MS: u64 = 86_400_000;
+        if self.window_start_ms == 0 || trade.ts_ms.saturating_sub(self.window_start_ms) >= DAY_MS {
+            *self = Self {
+                window_start_ms: trade.ts_ms,
+                open: trade.price,
+                high: trade.price,
+                low: trade.price,
+                last: trade.price,
+                volume: trade.volume,
+                quote_volume: trade.quote_volume,
+                trades: 1,
+            };
+            return;
+        }
+        self.high = self.high.max(trade.price);
+        self.low = if self.low <= Fixed::ZERO {
+            trade.price
+        } else {
+            self.low.min(trade.price)
+        };
+        self.last = trade.price;
+        self.volume += trade.volume;
+        self.quote_volume += trade.quote_volume;
+        self.trades = self.trades.saturating_add(1);
+    }
+}
+
+/// Binance options ticker over the current 24 h rolling trade window.
+pub fn option_ticker_payload(
+    symbol: &SymbolSpec,
+    stats: &RollingTradeStats,
+    bbo: Option<&matchengine_raft::market_data::BboRecord>,
+    ts_ms: u64,
+) -> Vec<u8> {
+    json!({
+        "e": "optionTicker",
+        "E": ts_ms,
+        "s": symbol.symbol,
+        "b": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid),
+        "B": bbo.map_or(Fixed::ZERO, |bbo| bbo.bid_volume),
+        "a": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask),
+        "A": bbo.map_or(Fixed::ZERO, |bbo| bbo.ask_volume),
+        "o": stats.open,
+        "h": stats.high,
+        "l": stats.low,
+        "c": stats.last,
+        "v": stats.volume,
+        "q": stats.quote_volume,
+        "n": stats.trades,
+        "w": stats.window_start_ms,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Binance `!optionSymbol` contract lifecycle event.
+pub fn option_symbol_payload(symbol: &str, phase: &str, ts_ms: u64) -> Vec<u8> {
+    json!({
+        "e": "optionSymbol",
+        "E": ts_ms,
+        "s": symbol,
+        "ps": phase.to_ascii_uppercase(),
+        "t": ts_ms,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Binance `!index@arr` options underlying index update.
+pub fn option_index_payload(underlying: &str, price: Fixed, ts_ms: u64) -> Vec<u8> {
+    json!([{
+        "e": "indexPriceUpdate",
+        "E": ts_ms,
+        "s": underlying,
+        "i": underlying,
+        "p": price,
+    }])
+    .to_string()
+    .into_bytes()
+}
+
 /// One OHLCV bar on `<symbol>@kline_<interval>`.
 pub fn kline_payload(
     symbol: &SymbolSpec,
@@ -710,6 +942,72 @@ mod tests {
         assert!(parse_stream(&config, "eurusd@depth@250ms").is_err());
         assert!(parse_stream(&config, "eurusd@kline_2m").is_err());
         assert!(parse_stream(&config, "eurusd").is_err());
+    }
+
+    #[test]
+    fn options_stream_names_normalize_to_the_engine_names() {
+        let config = config();
+        for (alias, canonical) in [
+            ("EURUSD@optionTrade", "eurusd@trade"),
+            ("eurusd@optionBookTicker", "eurusd@bookTicker"),
+            ("eurusd@optionDepth@100ms", "eurusd@depth@100ms"),
+            ("eurusd@optionDepth5@1000ms", "eurusd@depth5@1000ms"),
+        ] {
+            let normalized = normalize_stream_name(alias);
+            assert_eq!(canonical, normalized, "{alias}");
+            assert_eq!(
+                parse_stream(&config, canonical).unwrap().kind,
+                parse_stream(&config, &normalized).unwrap().kind,
+                "{alias}"
+            );
+        }
+        assert_eq!("eurusd@trade", normalize_stream_name("EURUSD@trade"));
+        assert_eq!("optiontrade", normalize_stream_name("optionTrade"));
+    }
+
+    #[test]
+    fn parses_options_mark_and_index_streams() {
+        let config = config();
+        let mark = parse_stream_with_symbol(&config, "qqq", "qqq@optionMarkPrice").unwrap();
+        assert_eq!(StreamKind::OptionMark, mark.kind);
+        assert_eq!("qqq@optionMarkPrice", mark.key);
+        assert!(mark.is_latest_value());
+        let index = parse_stream_with_symbol(&config, "!index", "!index@arr").unwrap();
+        assert_eq!(StreamKind::IndexArray, index.kind);
+        assert_eq!("!index@arr", index.key);
+        assert_eq!(
+            StreamKind::OptionTicker,
+            parse_stream_with_symbol(&config, "eurusd", "eurusd@optionTicker")
+                .unwrap()
+                .kind
+        );
+        assert_eq!(
+            "eurusd@optionTicker",
+            normalize_stream_name("EURUSD@ticker")
+        );
+        let oi = parse_stream_with_symbol(&config, "qqq", "qqq@optionOpenInterest@261211").unwrap();
+        assert_eq!(StreamKind::OptionOpenInterest, oi.kind);
+        assert_eq!("qqq@optionOpenInterest@261211", oi.key);
+        let symbol_event: serde_json::Value =
+            serde_json::from_slice(&option_symbol_payload("qqq-261211-630-c", "trading", 1_000))
+                .unwrap();
+        assert_eq!("optionSymbol", symbol_event["e"]);
+        assert_eq!("TRADING", symbol_event["ps"]);
+        assert_eq!(
+            serde_json::json!([{
+                "e": "indexPriceUpdate",
+                "E": 1_000,
+                "s": "QQQ",
+                "i": "QQQ",
+                "p": "630",
+            }]),
+            serde_json::from_slice::<serde_json::Value>(&option_index_payload(
+                "QQQ",
+                Fixed::from_units(630),
+                1_000
+            ))
+            .unwrap()
+        );
     }
 
     #[test]

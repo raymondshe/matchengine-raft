@@ -170,7 +170,13 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   (native `/options/v1` plus the signed Binance-compatible `/eapi/v1` REST subset) and `#50` the
   expiry/risk-close workers, `#51a`–`#51c` the options control plane/family/listing lifecycle and
   `#52a`–`#52c` the chain-first terminal are complete; the options V1 surface is complete. The
-  private user-data WebSocket remains `#49c`; the supervisor family shard (reusing the spot supervisor mode) is tracked as `#54`; multi-book is deferred.
+  private user-data WebSocket (49c-1/49c-2) is implemented through the options-ledger
+  `StreamUserEvents`/`GetUserOverview` feed and the BFF `/private/stream`; market-data serves the
+  public option `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest`
+  streams and the private `GREEK_UPDATE`/`RISK_LEVEL_CHANGE`; listen keys use the NATS JetStream KV
+  bucket with a process-local fallback. The
+  supervisor family shard (reusing the spot supervisor mode) is tracked as `#54`; multi-book is
+  deferred.
   The options architecture and
   V1 design is `docs/options/OPTIONS_SYSTEM_DESIGN.md`; the V1 reference example is **QQQ/USD**
   (100 shares per contract, USD quote), with crypto/USDT using the same model. The market
@@ -258,12 +264,18 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   request-weight limits; `options_order_entry_test` drives the full ledger→dispatcher→engine→
   ingestor round trip. `OptionLedgerService` (#51a), the family supervisor/listing lifecycle
   (#51b/#51c) and the chain-first terminal (#52a/#52b) are implemented; the remaining product
-  slices are the private user-data WebSocket and #52c chart/strategy/virtualization polish. The phase and risk workers are `options-expiry` (`expiry.rs`) and `options-risk`
+  slices are #52c chart/strategy/virtualization
+  polish. The phase and risk workers are `options-expiry` (`expiry.rs`) and `options-risk`
   (`risk_close.rs`): the expiry worker advances Trading→CloseOnly→ExpiryHalt→Settling→Settled from
   replicated status, cancels working orders, settles from a source quorum with evidence and can
   optionally delist; the risk worker pages `positions_page`, uses mark-to-market account health
   from the latest checkpoint (strict stale skip), blocks new short risk while an account is
-  close-only and submits deterministic `LiquidateOptionPosition` decisions. The ledger's
+  close-only and submits deterministic `LiquidateOptionPosition` decisions. A supervisor hosts one
+  expiry child per contract, so the expiry worker caches the replicated contract spec for 30 s
+  (invalidated on every status write), returns immediately once the contract is settled, and logs
+  only phase changes/cancels/settles rather than every poll; a 250 ms cadence therefore does not
+  become one ledger read per contract per tick. On the 146-contract quickstart this measured
+  ~115m → ~34m for the expiry supervisor and ~131m → ~36m for the options ledger over 60 s. The ledger's
   `LiquidateOptionPosition` validates epoch/sequence/band/health, releases margin, pays cost, draws
   the insurance pool and records a frozen `OptionLiquidation` with any shortfall; new reads are
   `positions_page`, `open_orders_by_contract`, `liquidation:<id>` and `liquidations:<user>:<limit>`.

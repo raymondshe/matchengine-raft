@@ -59,6 +59,7 @@ same-origin:
 
 - `/md/ws`, `/md/stream`, `/md/*` → the global market-data service
 - `/mdopt/ws`, `/mdopt/stream`, `/mdopt/*` → an optional dedicated options-cell feed
+- `/private/stream` → the options user-data WebSocket on the order-system BFF
 - `/demo/api/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF
 - `Host $host` is preserved so the BFF's `X-Demo-Action`/Origin check passes.
 
@@ -81,6 +82,9 @@ reinvented:
   client, including the durable 202 intent and cancel path
 - `src/lib/optionTicket.ts` — pure option deep-link parsing, tick snapping and
   the reduce-only Close seed, covered by `tests/options.test.ts`
+- `src/hooks/useOptionsPrivateStream.ts` — the options listen-key/private WebSocket
+  client; it refreshes the account/orders/portfolio hooks on `ORDER_TRADE_UPDATE`/
+  `ACCOUNT_UPDATE` pushes and leaves the 1 s polls as the reconnect fallback.
 - `src/hooks/` — the desk's state poll (1 s), event cursor-follow (700 ms,
   trim-aware reset), debounced freeze preview (250 ms), options chain
   (1 s), selected-contract market feed (WS or 700 ms REST), account/orders/
@@ -93,7 +97,9 @@ on the spread, amend via a form, and the ledger-backed wallet strip and ticket
 
 ### Wallet and ticket balances
 
-The terminal polls `GET /demo/api/assets` with the selected `user_id` alongside
+The options page opens `/private/stream` (listen key from `POST /options/v1/private/listen-key`)
+and refreshes on pushes; if the socket is unavailable it falls back to the existing 1 s options
+polls with no UI change. The desk still polls `GET /demo/api/assets` with the selected `user_id` alongside
 the 1 s desk state. The BFF reads the ledger's `GetAccount` for the selected
 pair's base and quote assets through the first ledger-enabled target's client,
 and merges in that target's own pair, so the wallet shows the selected pair

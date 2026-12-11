@@ -1873,6 +1873,11 @@ data:
     http_port: 8222
     max_payload: 8388608
     write_deadline: "10s"
+    jetstream {
+      store_dir: "/tmp/jetstream"
+      max_mem: 64M
+      max_file: 256M
+    }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -2007,6 +2012,16 @@ spec:
       url: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
       natsSubject: md.quickstart.perp.mark.1
       pollMs: 1000
+  # Options marks: the pricer publishes one MarkView per underlying; the
+  # market-data service routes each entry to the discovered contract symbol,
+  # merges the live BBO and serves <underlying>@optionMarkPrice + !index@arr.
+  optionsMark:
+    underlying: QQQ
+    underlyingId: 2782887729
+    pricerUrl: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+    natsSubject: options.quickstart.mark.2782887729
+    oiUrl: http://quick-orders.match-quickstart.svc.cluster.local:24300/eapi/v1/openInterest?underlyingAsset=QQQ
+    pollMs: 1000
   release:
     wireVersion: 7
     snapshotVersion: 11
@@ -2353,6 +2368,10 @@ spec:
   port: 24300
   replicas: 1
   requireLedger: true
+  # Shared options listen keys; falls back to process-local keys if NATS KV
+  # is unavailable. The bucket has a 60-minute max age.
+  natsUrl: nats://nats.match-quickstart.svc.cluster.local:4222
+  optionsListenKeyBucket: quickstart-options-listenkeys
   shards:
     - name: users-0
       userIdMin: 0
@@ -2873,7 +2892,11 @@ data:
         args = parser.parse_args()
         os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
         contracts = load_contracts(args.contracts)
-        last = None
+        # The lab must stay readable when the public index feed is unreachable.
+        # Keep the last network price, or this deterministic fallback, so the
+        # pricer always receives a fresh underlying/quotes pair.
+        fallback = Decimal(os.environ.get("QQQ_FALLBACK_PRICE", "633.90"))
+        last = fallback
         while True:
             # A daily listing rewrites the pricer projection; reload it so the
             # demo quote feed covers the new date without a sidecar restart.

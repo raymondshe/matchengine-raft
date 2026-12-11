@@ -8,6 +8,7 @@ import { useOptionMark } from "../../hooks/useOptionMark";
 import { useOptionsMarket } from "../../hooks/useOptionsMarket";
 import { useOptionsOrders } from "../../hooks/useOptionsOrders";
 import { useOptionsPortfolio } from "../../hooks/useOptionsPortfolio";
+import { useOptionsPrivateStream } from "../../hooks/useOptionsPrivateStream";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import {
   cancelOptionOrder,
@@ -206,9 +207,14 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     );
   }, [selection?.contract, targetsForUnderlying, source]);
 
-  const account = useOptionsAccount(selectedTarget, userId);
-  const orders = useOptionsOrders(source, userId);
-  const portfolio = useOptionsPortfolio(targetsForUnderlying, userId);
+  const privateStream = useOptionsPrivateStream(userId, ready);
+  const account = useOptionsAccount(selectedTarget, userId, privateStream.revision);
+  const orders = useOptionsOrders(source, userId, privateStream.revision);
+  const portfolio = useOptionsPortfolio(
+    targetsForUnderlying,
+    userId,
+    privateStream.revision,
+  );
   const market = useOptionsMarket(selectedTarget, selectedRow);
 
   const underlyingMarkNum = useMemo(() => {
@@ -554,6 +560,7 @@ export function OptionsPage({ targets, ready, userId }: Props) {
         onMaxStrike={setMaxStrike}
         markHealthy={markHealthy}
         markAgeMs={markAge}
+        privateLive={privateStream.connected}
         now={now}
       />
       {warning ? <div className="warning-banner options-warning">{warning}</div> : null}

@@ -154,6 +154,8 @@ pub struct SharedState {
     /// revised or when history is disabled.
     pub bar_rev: HashMap<(u64, u64), u32>,
     pub status: Option<matchengine_raft::market_data::StatusRecord>,
+    /// Current 24 h rolling trade window for `<symbol>@optionTicker`.
+    pub rolling: protocol::RollingTradeStats,
     /// Latest public mark/index observation from an optional mark source.
     pub mark_price: Option<MarkPriceView>,
     /// Update id (= `market_seq + 1`) of the last applied diff depth.
@@ -181,6 +183,7 @@ impl SharedState {
             self.recent_trades.pop_front();
         }
         self.recent_trades.push_back(trade.clone());
+        self.rolling.record(trade);
     }
 
     /// Records a bar in the per-interval history a late subscriber replays.
@@ -234,6 +237,9 @@ pub struct SymbolRuntime {
     pub snapshot_requester: Option<crate::source::SnapshotRequester>,
     /// Discovery registration metadata; `None` for a static `--symbol`.
     pub registration: Option<crate::discovery::RegistrationMeta>,
+    /// A synthetic owner for a global/derived stream (options underlying,
+    /// `!index`). It has no engine feed and never gates `/ready`.
+    pub synthetic: bool,
 }
 
 /// Live symbol map shared by the server, sessions and the discovery admin.
@@ -1043,6 +1049,16 @@ impl Feed {
                 }
                 let payload = protocol::book_ticker_payload(&self.symbol, bbo, update_id);
                 self.publish("bookTicker", payload);
+                let ticker = {
+                    let state = self.shared.lock().expect("state lock");
+                    protocol::option_ticker_payload(
+                        &self.symbol,
+                        &state.rolling,
+                        state.bbo.as_ref(),
+                        message.ts_ms,
+                    )
+                };
+                self.publish("optionTicker", ticker);
             }
             MessageBody::Trade(fills) => {
                 self.accumulate_quotes(fills);
@@ -1072,6 +1088,17 @@ impl Feed {
                         }
                     }
                 }
+                let ticker_ts = fills.last().map_or(message.ts_ms, |fill| fill.ts_ms);
+                let ticker = {
+                    let state = self.shared.lock().expect("state lock");
+                    protocol::option_ticker_payload(
+                        &self.symbol,
+                        &state.rolling,
+                        state.bbo.as_ref(),
+                        ticker_ts,
+                    )
+                };
+                self.publish("optionTicker", ticker);
                 if self.extensions {
                     let payload = protocol::sweep_payload(&self.symbol, &message);
                     if !payload.is_empty() {

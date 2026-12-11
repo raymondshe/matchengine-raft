@@ -1010,6 +1010,36 @@ pub struct OptionEvent {
     pub maker_fee: Fixed,
 }
 
+/// One user-scoped change derived from an applied command. The private BFF
+/// stream uses this instead of polling every contract; it is not part of the
+/// replicated command or snapshot shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OptionUserEventKind {
+    OrderChanged,
+    Fill,
+    RiskChanged,
+    TransferChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionUserEvent {
+    pub user: UserId,
+    pub contract: ContractId,
+    pub order_id: Option<OrderId>,
+    pub kind: OptionUserEventKind,
+    /// Exact engine fill for `Fill`; the BFF projects `l/L/z/N/n` from it.
+    pub fill: Option<OptionEvent>,
+}
+
+/// One applied ledger entry's affected-user batch. `seq` is the applied
+/// sequence after the entry; a batch with no events still advances it so a
+/// reconnecting consumer does not see a false gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedUserEvents {
+    pub seq: u64,
+    pub events: Vec<OptionUserEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OptionCommand {
     Noop,
@@ -1492,6 +1522,23 @@ pub struct UserStateView {
     pub risk: Option<OptionRiskView>,
     pub margin: Option<OptionAccountRisk>,
     pub settlement: Option<OptionSettlement>,
+    pub seq: u64,
+}
+
+/// One atomic per-user read across every contract. The private WebSocket hub
+/// uses it for the connect/resync snapshot and for coalesced account updates;
+/// it is the N-contract replacement for N `GetUserState` calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserOverviewView {
+    pub user: UserId,
+    pub asset: AssetId,
+    pub account: AccountView,
+    pub positions: Vec<OptionPositionView>,
+    pub orders: Vec<OrderView>,
+    pub transfers: Vec<BridgeTransferView>,
+    pub settlements: Vec<OptionSettlement>,
+    /// Aggregate account risk when the user has a position; `None` otherwise.
+    pub risk: Option<OptionAccountRisk>,
     pub seq: u64,
 }
 

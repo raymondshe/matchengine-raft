@@ -275,6 +275,7 @@ impl SymbolAdmin for DynamicSymbolAdmin {
                         shared,
                         snapshot_requester: source.requester,
                         registration: Some(meta),
+                        synthetic: false,
                     }),
                 );
                 configured_ids
@@ -628,8 +629,58 @@ pub async fn start_with_snapshot_requesters(
                 shared,
                 snapshot_requester,
                 registration: None,
+                synthetic: false,
             }),
         );
+    }
+
+    // Options marks use synthetic stream owners (`qqq`, `!index`) because
+    // the underlying itself has no engine feed. They are inserted only when
+    // an options mark source is configured, after the real feeds exist.
+    if let Some(spec) = config.options_mark.clone() {
+        let mut map = symbols.write().expect("symbol map lock");
+        map.entry(spec.underlying.clone()).or_insert_with(|| {
+            Arc::new(SymbolRuntime {
+                spec: SymbolSpec {
+                    symbol: spec.underlying.clone(),
+                    symbol_id: 0,
+                    base_asset: spec.underlying_code.clone(),
+                    quote_asset: "USD".to_string(),
+                },
+                shared: Arc::new(Mutex::new(SharedState::default())),
+                snapshot_requester: None,
+                registration: None,
+                synthetic: true,
+            })
+        });
+        map.entry("!index".to_string()).or_insert_with(|| {
+            Arc::new(SymbolRuntime {
+                spec: SymbolSpec {
+                    symbol: "!index".to_string(),
+                    symbol_id: 0,
+                    base_asset: spec.underlying_code.clone(),
+                    quote_asset: "USD".to_string(),
+                },
+                shared: Arc::new(Mutex::new(SharedState::default())),
+                snapshot_requester: None,
+                registration: None,
+                synthetic: true,
+            })
+        });
+        map.entry("!optionsymbol".to_string()).or_insert_with(|| {
+            Arc::new(SymbolRuntime {
+                spec: SymbolSpec {
+                    symbol: "!optionSymbol".to_string(),
+                    symbol_id: 0,
+                    base_asset: spec.underlying_code.clone(),
+                    quote_asset: "USD".to_string(),
+                },
+                shared: Arc::new(Mutex::new(SharedState::default())),
+                snapshot_requester: None,
+                registration: None,
+                synthetic: true,
+            })
+        });
     }
 
     // Optional perpetual index/mark sources. They are independent of the
@@ -652,6 +703,21 @@ pub async fn start_with_snapshot_requesters(
             registry.clone(),
             config.mark_nats_url.clone(),
             mark_history_tx.clone(),
+            stop_rx.clone(),
+        ));
+    }
+
+    if let Some(spec) = config.options_mark.clone() {
+        tokio::spawn(crate::options_mark::run(
+            spec,
+            symbols.clone(),
+            registry.clone(),
+            config.mark_nats_url.clone(),
+            stop_rx.clone(),
+        ));
+        tokio::spawn(crate::options_lifecycle::run(
+            symbols.clone(),
+            registry.clone(),
             stop_rx.clone(),
         ));
     }
@@ -724,6 +790,8 @@ pub async fn start_with_snapshot_requesters(
             .service(ws_bare)
             .service(ws_single)
             .service(ws_combined)
+            .service(market_stream)
+            .service(public_stream)
     })
     .listen(listener)?
     .run();
@@ -903,9 +971,11 @@ async fn ready(state: Data<AppState>) -> HttpResponse {
             let discovered = runtime.registration.is_some();
             if discovered {
                 discovered_count += 1;
-            } else {
+            } else if !runtime.synthetic {
                 // A static `--symbol` is a deployment contract; a discovered
                 // symbol is reported per symbol and never fails the process.
+                // Synthetic stream owners (options underlying, `!index`) have
+                // no engine feed and must not gate readiness.
                 configured_ready &= ready;
             }
             let discovery_state = state
@@ -2193,6 +2263,57 @@ async fn ws_bare(
         return Ok(terminal_disabled());
     }
     connect(req, body, state, false, FeedProfile::Terminal, Vec::new()).await
+}
+
+#[derive(Deserialize)]
+struct AliasQuery {
+    streams: Option<String>,
+}
+
+/// Binance options market endpoint. Without `streams` it is the same bare
+/// control socket as `/ws`; with `streams` it uses the combined wrapper.
+#[get("/market/stream")]
+async fn market_stream(
+    req: HttpRequest,
+    body: web::Payload,
+    query: web::Query<AliasQuery>,
+    state: Data<AppState>,
+) -> Result<HttpResponse, actix_web::Error> {
+    alias_connect(req, body, state, query.streams.clone()).await
+}
+
+/// Binance options public endpoint; identical hub and limits as `/market/stream`.
+#[get("/public/stream")]
+async fn public_stream(
+    req: HttpRequest,
+    body: web::Payload,
+    query: web::Query<AliasQuery>,
+    state: Data<AppState>,
+) -> Result<HttpResponse, actix_web::Error> {
+    alias_connect(req, body, state, query.streams.clone()).await
+}
+
+async fn alias_connect(
+    req: HttpRequest,
+    body: web::Payload,
+    state: Data<AppState>,
+    streams: Option<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    if state.config.fast_only {
+        return Ok(terminal_disabled());
+    }
+    let Some(streams) = streams else {
+        return connect(req, body, state, false, FeedProfile::Terminal, Vec::new()).await;
+    };
+    let streams: Vec<String> = streams
+        .split('/')
+        .filter(|stream| !stream.is_empty())
+        .map(str::to_string)
+        .collect();
+    if streams.is_empty() {
+        return Ok(HttpResponse::BadRequest().json(json!({"error": "streams is required"})));
+    }
+    connect(req, body, state, true, FeedProfile::Terminal, streams).await
 }
 
 #[get("/ws/{stream}")]

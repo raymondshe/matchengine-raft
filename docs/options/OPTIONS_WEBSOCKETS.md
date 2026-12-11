@@ -1,14 +1,33 @@
 # Options WebSocket streams (#49c)
 
-Status: **design** (2026-12-11). The REST surface is complete; this document defines the
-private user-data stream and the public `/market`/`/public` aliases without adding a new
-Deployment, StatefulSet, CRD or controller.
+Status: **#49c complete** (2026-12-11); the lab soaked 5,000 private connections. A 10k capacity run and terminal adoption of the public mark stream are optional follow-ups. The REST surface is
+complete; this document defines the private user-data stream and the public `/market`/`/public`
+aliases without adding a new Deployment, StatefulSet, CRD or controller.
 
 **Short answer.** No new pod. New in-process components: a ledger `StreamUserEvents` feed and
 `GetUserOverview` read; a BFF `OptionsWsHub`, listen-key store and Binance event projector; a
 market-data option-mark/lifecycle projection; a terminal private-stream hook. New infrastructure
 surface: a NATS JetStream KV bucket (the NATS broker already exists) and WebSocket routes in the
-existing ingress/nginx. Public OI/ticker and strict one-active-key semantics are later slices.
+existing ingress/nginx. Strict one-active-key semantics and the terminal's public-mark adoption
+remain later polish.
+
+**Implementation (2026-12-11).** `/market/stream` and `/public/stream` accept the existing hub
+protocol and the `optionTrade`/`optionBookTicker`/`optionDepth…` aliases (normalized onto the
+engine feed names). The options ledger has `StreamUserEvents` (ordered per-user order/fill/risk/
+transfer events derived from apply) and `GetUserOverview` (one atomic all-contract read). The BFF
+has `OptionsWsHub`, a 60-minute process-local `ListenKeyStore`, `GET /private/stream` (plus the
+native `/ws/<listenKey>` alias), `POST/PUT/DELETE /options/v1/private/listen-key`, and the Binance
+`SNAPSHOT`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` projector. The terminal
+opens the socket, refreshes its account/orders/portfolio hooks on each push, and keeps the 1 s
+polls as the reconnect fallback. The BFF also emits aggregate `GREEK_UPDATE` for held contracts
+and transition-only `RISK_LEVEL_CHANGE`. Listen keys are now stored in the shared NATS JetStream
+KV bucket with a process-local fallback, cross-replica `revoked` notifications and an 8,192
+connection admission cap per replica. Market-data serves `optionMarkPrice`/`!index@arr` from the
+pricer, `!optionSymbol` from the registration phase, `optionTicker` from a 24 h rolling trade
+window and `optionOpenInterest` from a once-per-minute BFF poll. The 49c-5 lab evidence covers a graceful ledger restart with `1012` resync and a post-reconnect
+order push, a BFF replica restart with a still-valid NATS-KV key, cross-replica `DELETE`
+revocation, and a 5,000-connection burst (5,000 snapshots, zero errors, 9.9 s). A 10k capacity
+run and terminal adoption of the public mark stream are optional follow-ups.
 
 Related: [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) §7–§8 (wire contracts),
 [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md) §2.8 (BFF placement),
@@ -68,7 +87,7 @@ bucket on the existing broker and WebSocket routes in the existing ingress/nginx
 | `options-pricer` | **Low** — additive mark fields only | Add underlying symbol/code to the published view if missing; keep the NATS subject and schema additive | No |
 | `trading_terminal/` | **Medium** — consume private push, keep fallback | `optionsPrivate.ts`/`useOptionsPrivateStream.ts`; merge into account/orders/portfolio; reconnect/resync; tests | No |
 | `k8s_control_plane/` | **Medium** — config and ingress routes | OrderSystem `streams`/NATS config and args; NATS JetStream enablement/store volume; nginx/Ingress WebSocket routes; quickstart manifest | No (NATS config + volume + routes) |
-| NATS | **Low** — shared listen-key store | Enable JetStream (`jetstream { store_dir }`); create the `<cell>.options.listenkeys` KV bucket with `max_age` 60 min; emptyDir in the lab, PVC in production | No (existing NATS pod) |
+| NATS | **Low** — shared listen-key store | Enable JetStream (`jetstream { store_dir }`); create the `<cell>-options-listenkeys` KV bucket with `max_age` 60 min; emptyDir in the lab, PVC in production | No (existing NATS pod) |
 | `trading_terminal/nginx/` | **Low** — same-origin plumbing | Proxy `/private/stream`, `/market/stream`, `/public/stream` with `Upgrade`/`Connection` and long read timeouts | No |
 | `docs/` + tests | **Medium** | This document, API/README/TODO updates, WS integration tests | No |
 
@@ -80,9 +99,9 @@ bucket on the existing broker and WebSocket routes in the existing ingress/nginx
 | `GetUserOverview` RPC | options ledger | One per-user read: account, all positions, open/recent orders, transfers and `seq`; avoids one RPC per contract |
 | `OptionUserEvent` types | options ledger | `OrderChanged`, `Fill`, `RiskChanged`, `TransferChanged` with only the ids/event data the BFF needs |
 | `OptionsWsHub` | options BFF | Connection registry, one ledger stream per replica, per-user fan-out, coalescing and queue budgets |
-| `ListenKeyStore` | options BFF | NATS JetStream KV bucket (`<cell>.options.listenkeys`) with a 60 min bucket `max_age`, shared by all replicas; process-local map fallback for a single-replica lab |
+| `ListenKeyStore` | options BFF | NATS JetStream KV bucket (`<cell>-options-listenkeys`) with a 60 min bucket `max_age`, shared by all replicas; process-local map fallback for a single-replica lab |
 | `OptionsPrivateProjector` | options BFF | Ledger event → Binance `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`/`GREEK_UPDATE`/`RISK_LEVEL_CHANGE`; diff against the last snapshot |
-| `OptionsPublicMarks` | market-data | Subscribe to the pricer `MarkView`, map contract ids to discovered symbols, merge the local BBO and emit `optionMarkPrice` |
+| `OptionsPublicMarks` | market-data | Subscribe to the pricer `MarkView`, map entries to discovered symbols by public `symbol`, merge the local BBO and emit `optionMarkPrice`/`!index@arr` |
 | `OptionSymbolLifecycle` | market-data | Emit `!optionSymbol` when a discovered contract becomes `TRADING` |
 
 ### 3.2 Configuration surface (additive)
@@ -182,9 +201,9 @@ the socket to another, so the WS handshake needs a shared store.
 **Recommended: a NATS KV bucket on the existing NATS deployment.**
 
 ```text
-bucket: <cell>.options.listenkeys
-key:    hex(16 random bytes)          value: {"user": 7, "expiresMs": ...}
-user:   user:<id>                     value: <current key>
+bucket: quickstart-options-listenkeys   (the lab) or <cell>-options-listenkeys
+key:    hex(16 random bytes)             value: {"user": 7, "expires_ms": ...}
+user:   user:<id>                        value: <current key>
 bucket max_age: 60 minutes (each put resets the entry age)
 ```
 
@@ -199,7 +218,7 @@ bucket max_age: 60 minutes (each put resets the entry age)
   BFF can use the process-local fallback; multi-replica key validation is the only reason #49c
   needs JetStream, and HA of that store depends on #8 (multi-node NATS).
 - `DELETE /eapi/v1/listenKey` deletes both entries and publishes
-  `<cell>.options.listenkeys.revoked` with the key; every BFF replica closes its local sockets for
+  `<cell>-options-listenkeys.revoked` with the key; every BFF replica closes its local sockets for
   that key. The same socket path also revalidates periodically (e.g. every 60 s) so a missed
   event cannot keep a deleted key alive.
 - Any replica validates the handshake with one KV `get`; no sticky sessions, no new pod.
@@ -207,8 +226,11 @@ bucket max_age: 60 minutes (each put resets the entry age)
 - The NATS URL is passed to the BFF (`--nats-url` or `NATS_URL`). The quickstart and production
   NATS deployments already exist for market data, so this adds no broker.
 - **Fallback:** with no NATS URL or without JetStream, the BFF keeps the current process-local map
-  with a warning. That is correct only for one BFF replica (the quickstart can run this way if
-  needed) and must not be used behind a load balancer.
+  with a warning. That is correct only for one BFF replica and must not be used behind a load
+  balancer. **Implemented:** the BFF connects to the bucket on startup, treats a create failure as
+  a warning and falls back locally; `DELETE` publishes `<bucket>.revoked` so every replica closes
+  its local sockets. The live quickstart validated a key created on one replica and a socket
+  opened on another.
 - **Trust:** the KV is on the same internal broker as market data; NATS auth/TLS remains #1a.
   A compromised broker can read listen keys, so the bucket must be internal-only.
 - **Alternative (not recommended):** a stateless HMAC token cannot implement the Binance
@@ -398,11 +420,11 @@ are inherited.
 | `<symbol>@depth5/10/20@...` | Engine depth (existing) | 49c-1 |
 | `<symbol>@bookTicker` | Engine BBO (existing) | 49c-1 |
 | `<symbol>@kline_<interval>` | Engine bars / TDengine replay (existing) | 49c-1 |
-| `<underlying>@optionMarkPrice` | Pricer `MarkView` + local BBO | 49c-2 |
-| `!optionSymbol` | Discovery `TRADING` transition | 49c-2 |
-| `<symbol>@optionTicker<expiration>` | 24 h rolling trade/bar state | 49c-3 |
-| `<underlying>@optionOpenInterest@<exp>` | Ledger risk view (needs a public OI publisher) | 49c-3+ |
-| `!index@arr` | Pricer underlying price | 49c-2 |
+| `<underlying>@optionMarkPrice` | Pricer `MarkView` + local BBO | 49c-3 (implemented) |
+| `!optionSymbol` | Discovery registration phase | 49c-3 (implemented) |
+| `<symbol>@optionTicker` | 24 h rolling trade state | 49c-4 (implemented) |
+| `<underlying>@optionOpenInterest@<exp>` | BFF `/eapi/v1/openInterest` poll | 49c-4 (implemented) |
+| `!index@arr` | Pricer underlying price | 49c-3 (implemented) |
 
 Aliases (normalized before routing): `<underlying>@markPrice` → `optionMarkPrice`,
 `<symbol>@trade` → `optionTrade`, `<symbol>@ticker` → `optionTicker`,
@@ -441,24 +463,23 @@ The pricer publishes `<prefix>.mark.<underlying>`:
   (marks are off-ledger).
 
 No new pod: the task lives in the existing market-data service. The config gains an options mark
-source (NATS prefix and/or HTTP URL); the control plane renders it from the existing
-`OptionLedgerService`/`OrderSystem` options target metadata.
+source (NATS subject and/or HTTP URL); the control plane renders it from
+`MarketDataService.spec.optionsMark` (`underlying`, `underlyingId`, `pricerUrl`, `natsSubject`,
+`pollMs`). The pricer `MarkView` entries now carry the public `symbol`, so the market-data service
+does not need a ledger client or term matching. The source republishes the last view with
+`h:false` when quiet, and maps each entry to its discovered runtime symbol before merging
+`bo/ao/bq/aq`.
 
-### 6.4 Deferred public data
+### 6.4 Open interest and ticker
 
-`optionOpenInterest` needs ledger state. The market-data service deliberately has no ledger
-client. Three options, in order of preference:
-
-1. **Defer** to 49c-3+; keep `GET /eapi/v1/openInterest` as the OI read. This is the recommended
-   first slice because it avoids a new cross-service dependency.
-2. Add a compact ledger→NATS OI publisher in the **options ingestor** (the ordered writer that
-   already applies fills), one subject per contract, with a ledger `seq` for dedupe. The
-   market-data service subscribes; no new pod, but a new NATS subject and a publisher.
-3. Have market-data poll the BFF `/eapi/v1/openInterest` every 60 s. Simple, but couples the
-   public feed to a user-facing BFF and multiplies reads.
-
-`optionTicker` can be derived from the service's rolling trade/bar state; it is a later slice
-because the current hub has no 24 h aggregate per symbol.
+`optionOpenInterest` is implemented with the low-risk cross-service option: market-data polls the
+BFF's public `/eapi/v1/openInterest` once per minute (`MarketDataService.spec.optionsMark.oiUrl`)
+and publishes one `<underlying>@optionOpenInterest@<exp>` frame per contract. The BFF read is
+cached to one pricer mark per underlying so a 146-contract chain does not make 146 upstream mark
+requests. `optionTicker` is derived locally from the service's per-symbol 24 h rolling trade
+window (open/high/low/last/volume/quote-volume/trade count) plus the live BBO; it is emitted on
+every BBO and trade. A dedicated ledger→NATS OI publisher remains an optional future refinement
+if the BFF dependency becomes undesirable; no market-data process gets a ledger client.
 
 ---
 
@@ -510,15 +531,27 @@ No new UI component; the existing account/orders/portfolio components receive fr
 
 ---
 
+**Lab evidence (2026-12-11).** On the OrbStack quickstart (146 contracts, one options ledger) the
+BFF returned a native `SNAPSHOT` with `seq=135595` immediately after the handshake. Placing a
+1-lot QQQ buy produced `ORDER_TRADE_UPDATE x=NEW`; amending it produced `x=AMENDMENT`; cancelling
+produced `x=CANCELED`, all on the same socket with no REST poll in between. A combined
+`/market/stream?streams=…@optionBookTicker` subscription produced the combined wrapper with the
+client's alias name and `/public/stream` accepted `…@optionTrade`; both normalize onto the engine
+feed while the wrapper preserves the subscribed spelling. For 49c-3 the pricer served 146 marks
+carrying the public `symbol`; a `qqq@optionMarkPrice`/`!index@arr` subscription returned the
+contract mark frame (mark/IV/Greeks/BBO/`h`) and the `indexPriceUpdate` array, `/ready` stayed true
+with the synthetic `qqq`/`!index` owners excluded from the gate, and the chain returned to
+`Ready 146/146`.
+
 ## 9. Rollout slices
 
 | Slice | Scope | Gate |
 |---|---|---|
 | **49c-1 Public aliases** | `/market/stream`, `/public/stream`, combined wrapper, optionTrade/depth/bookTicker/kline aliases; no OI/ticker | Existing `/ws` unchanged; alias tests and combined-stream close codes |
 | **49c-2 Private MVP** | Ledger `StreamUserEvents` + `GetUserOverview`; BFF hub; NATS JetStream KV listen keys (process-local fallback); `ORDER_TRADE_UPDATE` + account/position snapshots; terminal private hook with polling fallback | Fill/cancel/amend push within 100 ms in the lab; reconnect/resync; multi-replica key validation; no new pod |
-| **49c-3 Public marks/symbols** | `optionMarkPrice`, `!optionSymbol`, `!index@arr`; pricer mark source; terminal mark/chain updates | Stale/unhealthy mark behavior; discovery lag; no ledger client in market-data |
-| **49c-4 Greeks/risk/OI** | `GREEK_UPDATE`, `RISK_LEVEL_CHANGE`, `optionOpenInterest`, `optionTicker` (or explicitly defer OI/ticker) | Transition-only risk events; OI source decision; 24 h aggregate correctness |
-| **49c-5 HA/soak** | Ledger leader kill, BFF roll, listen-key expiry, slow consumer, 10k connections/replica, terminal soak | No missed order events; `1013`/resync; leader failover; no new deployments |
+| **49c-3 Public marks/symbols** | `optionMarkPrice` and `!index@arr` are implemented via the pricer mark source; `!optionSymbol` and terminal mark/chain adoption remain | Stale/unhealthy mark behavior; discovery lag; no ledger client in market-data |
+| **49c-4 Greeks/risk/OI** | Implemented: aggregate `GREEK_UPDATE`, transition-only `RISK_LEVEL_CHANGE`, 24 h `optionTicker` and BFF-polled `optionOpenInterest` | BFF OI dependency; 24 h window is per-process and resets on restart |
+| **49c-5 HA/soak** | Implemented: ledger restart/resync, BFF roll, cross-replica keys/revocation, 8,192 admission cap and a 5,000-connection burst; 10k capacity is optional | No missed order events; `1012` resync; leader failover; no new deployments |
 
 Rollout order is ledger → BFF → market-data → terminal. The ledger RPC is additive; an old BFF
 ignores it. The market-data alias routes are additive. The terminal feature-detects the private
@@ -568,12 +601,12 @@ switch to JetStream KV when the BFF is scaled horizontally (HA of the KV store f
 1. **Ledger feed vs BFF polling.** Recommended: `StreamUserEvents` + `GetUserOverview`. A polling
    fallback is acceptable for 49c-1 if the ledger change must wait, but it cannot emit every
    rejected/expired transition exactly.
-2. **Listen-key store.** NATS JetStream KV is recommended because NATS is already deployed. If a
-   deployment cannot enable JetStream or has no NATS (bare-metal BFF only), use the process-local
-   fallback (single replica) or add a shared store; a stateless HMAC token cannot implement the
-   Binance 60-minute PUT contract without changing clients.
-3. **Public OI/ticker.** Defer to 49c-3+ or add a ledger→NATS OI publisher in the ingestor. The
-   market-data service must not acquire a ledger client.
+2. **Listen-key store.** Implemented with NATS JetStream KV; a deployment without JetStream keeps
+   the documented process-local fallback. A stateless HMAC token cannot implement the Binance
+   60-minute PUT contract without changing clients.
+3. **Public OI/ticker.** Implemented with a once-per-minute BFF OI poll and a local 24 h ticker.
+   A ledger→NATS OI publisher in the ingestor remains an optional future refinement; the
+   market-data service does not acquire a ledger client.
 4. **Exact `ap`/trade id.** The fill event gives `l/L/z`; cumulative `ap` is tracked while
    connected. A bounded `GetOrderFills` read is the clean fix for reconnect-exact `ap`.
 5. **Snapshot shape.** Native `SNAPSHOT` plus Binance `ACCOUNT_UPDATE` is recommended; a

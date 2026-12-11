@@ -103,8 +103,16 @@ impl OptionsEnforcement {
         self.contract_id
     }
 
+    pub fn client(&self) -> &OptionLedgerClient {
+        &self.client
+    }
+
     pub fn pricer(&self) -> Option<&PricerClient> {
         self.pricer.as_ref()
+    }
+
+    pub fn pricer_client(&self) -> Option<PricerClient> {
+        self.pricer.clone()
     }
 
     pub async fn contract(&self) -> Result<OptionContractSpec, ApiError> {
@@ -555,6 +563,7 @@ impl OptionsEnforcement {
 }
 
 /// Thin client for the off-ledger `options-pricer` HTTP read model.
+#[derive(Clone)]
 pub struct PricerClient {
     base: String,
     http: reqwest::Client,

@@ -18,6 +18,7 @@ export interface OptionsOrdersState {
 export function useOptionsOrders(
   source: DeskTarget | null,
   userId: number,
+  externalRevision = 0,
 ): OptionsOrdersState {
   const [orders, setOrders] = useState<OptionOrderView[]>([]);
   const [warning, setWarning] = useState<string | null>(null);
@@ -54,7 +55,7 @@ export function useOptionsOrders(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [source, userId, revision]);
+  }, [source, userId, revision, externalRevision]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 

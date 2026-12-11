@@ -127,13 +127,26 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms.max(50)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_phase: Option<String> = None;
     loop {
         tokio::select! {
             _ = matchengine_options_ledger::shutdown_signal() => break,
             _ = ticker.tick() => {
                 match worker.tick(now_ms()).await {
                     Ok(stats) => {
-                        tracing::info!(?stats, "expiry tick");
+                        // One line per phase change (and while cancelling or
+                        // settling) instead of one per poll: a supervisor runs
+                        // one child per contract, so per-tick info logs would
+                        // dominate a large chain's CPU.
+                        let progressed = stats.open_orders_cancelled > 0
+                            || stats.pages_settled > 0
+                            || last_phase.as_deref() != Some(stats.phase.as_str());
+                        if progressed {
+                            tracing::info!(?stats, "expiry tick");
+                            last_phase = Some(stats.phase.clone());
+                        } else {
+                            tracing::debug!(?stats, "expiry tick");
+                        }
                         if opt.once {
                             println!("{}", serde_json::to_string_pretty(&stats)?);
                             break;

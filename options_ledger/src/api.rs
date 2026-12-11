@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::Stream;
 use openraft::BasicNode;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
@@ -66,11 +68,15 @@ use pb::OutboxResponse;
 use pb::ReadRequest;
 use pb::ReadResponse;
 use pb::SequenceRequest;
+use pb::StreamUserEventsRequest;
 use pb::SubmitBatchRequest;
 use pb::SubmitBatchResponse;
 use pb::SubmitRequest;
 use pb::SubmitResponse;
 use pb::TransferLeaderRequest;
+use pb::UserEventBatch;
+use pb::UserOverviewRequest;
+use pb::UserOverviewResponse;
 use pb::UserStateRequest;
 use pb::UserStateResponse;
 use pb::ledger_api_server::LedgerApi;
@@ -187,6 +193,9 @@ impl LedgerApiService {
 
 #[tonic::async_trait]
 impl LedgerApi for LedgerApiService {
+    type StreamUserEventsStream =
+        Pin<Box<dyn Stream<Item = Result<UserEventBatch, Status>> + Send>>;
+
     async fn submit(
         &self,
         request: Request<SubmitRequest>,
@@ -310,6 +319,101 @@ impl LedgerApi for LedgerApiService {
         }))
     }
 
+    async fn get_user_overview(
+        &self,
+        request: Request<UserOverviewRequest>,
+    ) -> Result<Response<UserOverviewResponse>, Status> {
+        let request = request.get_ref();
+        if request.leader_only {
+            self.ensure_leader()?;
+        }
+        self.ensure_read_seq(request.min_seq).await?;
+        let order_limit = usize::try_from(request.order_limit)
+            .unwrap_or(0)
+            .clamp(1, 2_000);
+        let transfer_limit = usize::try_from(request.transfer_limit)
+            .unwrap_or(0)
+            .clamp(1, 4096);
+        let view = self
+            .state_machine
+            .user_overview(request.user, request.asset, order_limit, transfer_limit)
+            .await;
+        let seq = view.seq;
+        let mut buffer = Vec::with_capacity(1024);
+        encode_value(&view, &mut buffer).map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(UserOverviewResponse {
+            payload: buffer,
+            seq,
+        }))
+    }
+
+    async fn stream_user_events(
+        &self,
+        request: Request<StreamUserEventsRequest>,
+    ) -> Result<Response<Self::StreamUserEventsStream>, Status> {
+        self.ensure_leader()?;
+        let request = *request.get_ref();
+        let mut receiver = self.state_machine.subscribe_user_events();
+        let current = self.state_machine.seq().await;
+        let min_user = request.min_user;
+        let max_user = request.max_user;
+        let stream = async_stream::try_stream! {
+            let mut last = current;
+            if request.after_seq != 0 && request.after_seq != current {
+                let empty: Vec<crate::types::OptionUserEvent> = Vec::new();
+                let mut buffer = Vec::with_capacity(16);
+                encode_value(&empty, &mut buffer)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                yield UserEventBatch {
+                    seq: current,
+                    payload: buffer,
+                    resync: true,
+                };
+                return;
+            }
+            loop {
+                let batch = match receiver.recv().await {
+                    Ok(batch) => batch,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let empty: Vec<crate::types::OptionUserEvent> = Vec::new();
+                        let mut buffer = Vec::with_capacity(16);
+                        encode_value(&empty, &mut buffer)
+                            .map_err(|error| Status::internal(error.to_string()))?;
+                        yield UserEventBatch {
+                            seq: last,
+                            payload: buffer,
+                            resync: true,
+                        };
+                        return;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                if batch.seq <= last {
+                    continue;
+                }
+                last = batch.seq;
+                let filtered: Vec<crate::types::OptionUserEvent> = batch
+                    .events
+                    .into_iter()
+                    .filter(|event| {
+                        (min_user == 0 && max_user == 0)
+                            || (event.user >= min_user
+                                && (max_user == 0 || event.user <= max_user))
+                    })
+                    .collect();
+                let mut buffer = Vec::with_capacity(64);
+                encode_value(&filtered, &mut buffer)
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                yield UserEventBatch {
+                    seq: batch.seq,
+                    payload: buffer,
+                    resync: false,
+                };
+            }
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
     async fn get_order(
         &self,
         request: Request<OrderRequest>,
@@ -389,6 +493,8 @@ impl LedgerApi for LedgerApiService {
             ["state_hash"] | ["state_digest"] => {
                 serde_json::json!(self.state_machine.state_digest().await)
             }
+            ["contracts"] => serde_json::json!(self.state_machine.contracts_view().await),
+            ["contract_risks"] => serde_json::json!(self.state_machine.contract_risks().await),
             ["contract", id] => {
                 let id = id
                     .parse::<u32>()

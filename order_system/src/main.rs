@@ -6,6 +6,7 @@ mod freeze;
 mod ledger_flow;
 mod options_api;
 mod options_flow;
+mod options_private;
 mod perp_flow;
 mod state;
 
@@ -151,6 +152,20 @@ struct Opt {
     /// Per-minute request-weight budget for `/eapi/v1`.
     #[arg(long, default_value_t = 2_400)]
     options_api_max_weight: u64,
+
+    /// Maximum concurrent options private WebSocket connections per replica.
+    #[arg(long, default_value_t = 8192)]
+    options_ws_max_connections: usize,
+
+    /// NATS URL for the shared listen-key bucket. Without it the BFF keeps
+    /// process-local keys (single-replica fallback).
+    #[arg(long, env = "NATS_URL")]
+    nats_url: Option<String>,
+
+    /// NATS JetStream KV bucket for shared options listen keys. The bucket is
+    /// created with a 60-minute max age; every put resets the key age.
+    #[arg(long, default_value = "options-listenkeys")]
+    options_listen_key_bucket: String,
 
     /// Stable ledger target id for the legacy spot target.
     #[arg(long, env = "LEDGER_TARGET")]
@@ -444,9 +459,32 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    let listen_keys = Arc::new(match &opt.nats_url {
+        Some(url) => {
+            match options_private::ListenKeyStore::connect_nats(url, &opt.options_listen_key_bucket)
+                .await
+            {
+                Ok(store) => {
+                    println!(
+                        "options private stream: shared listen keys in NATS bucket {}",
+                        opt.options_listen_key_bucket
+                    );
+                    store
+                }
+                Err(error) => {
+                    eprintln!(
+                        "options private stream: NATS listen-key bucket unavailable ({error}); using process-local keys"
+                    );
+                    options_private::ListenKeyStore::new()
+                }
+            }
+        }
+        None => options_private::ListenKeyStore::new(),
+    });
     let api_state = eapi::OptionsApiState::new(&opt.options_api_key, opt.options_api_allow_user_id)
         .map_err(|error| anyhow::anyhow!(error))?
-        .with_max_weight(opt.options_api_max_weight);
+        .with_max_weight(opt.options_api_max_weight)
+        .with_listen_keys(listen_keys.clone());
     let target_summary = app
         .backends()
         .targets
@@ -465,12 +503,21 @@ async fn main() -> anyhow::Result<()> {
     // is ready and shows the connection error until then.
     let app = web::Data::from(app);
     let api_state = web::Data::new(api_state);
+    // One private ledger feed per BFF replica. The feed starts only when an
+    // options target is configured; the REST/poll paths are unchanged.
+    let private_state = options_private::OptionsPrivateState::start(
+        app.clone(),
+        listen_keys,
+        opt.options_ws_max_connections,
+    )
+    .await;
 
     let builder = HttpServer::new(move || {
         App::new()
             .wrap(Logger::default())
             .app_data(app.clone())
             .app_data(api_state.clone())
+            .app_data(web::Data::from(private_state.clone()))
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
             .app_data(web::PayloadConfig::new(1024 * 1024))
             .service(api::redirect)
@@ -552,6 +599,11 @@ async fn main() -> anyhow::Result<()> {
             .service(eapi::create_listen_key)
             .service(eapi::keepalive_listen_key)
             .service(eapi::close_listen_key)
+            .service(options_private::private_stream)
+            .service(options_private::private_stream_alias)
+            .service(options_private::create_native_key)
+            .service(options_private::keepalive_native_key)
+            .service(options_private::delete_native_key)
     });
     let builder = if opt.workers > 0 {
         builder.workers(opt.workers)

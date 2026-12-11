@@ -24,6 +24,7 @@ use openraft::storage::RaftStateMachine;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio::sync::broadcast;
 use tokio::sync::watch;
 
 use crate::OptionTypeConfig;
@@ -31,6 +32,7 @@ use crate::state::ArchiveRecord;
 use crate::state::CanonicalState;
 use crate::state::OptionState;
 use crate::types::AccountView;
+use crate::types::AppliedUserEvents;
 use crate::types::AssetId;
 use crate::types::BridgeBacking;
 use crate::types::BridgeState;
@@ -60,6 +62,7 @@ use crate::types::TargetStatus;
 use crate::types::TransferId;
 use crate::types::UnderlyingId;
 use crate::types::UserId;
+use crate::types::UserOverviewView;
 use crate::types::UserStateView;
 
 const SNAPSHOT_FILE: &str = "current.snap";
@@ -94,6 +97,9 @@ pub struct OptionStateMachine {
     inner: Arc<Mutex<Inner>>,
     /// Applied sequence. Read/wait paths use it as a coarse wakeup clock.
     state_watch: watch::Sender<u64>,
+    /// Local user-event feed for the BFF private WebSocket. The broadcast is
+    /// process-local and not replicated or snapshotted.
+    user_events: broadcast::Sender<AppliedUserEvents>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,6 +147,7 @@ impl OptionStateMachine {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let seq = state.seq();
         let (state_watch, _) = watch::channel(seq);
+        let (user_events, _) = broadcast::channel(4096);
 
         Ok(Self {
             dir,
@@ -152,6 +159,7 @@ impl OptionStateMachine {
                 current_snapshot,
             })),
             state_watch,
+            user_events,
         })
     }
 
@@ -165,6 +173,13 @@ impl OptionStateMachine {
 
     pub fn subscribe_state(&self) -> watch::Receiver<u64> {
         self.state_watch.subscribe()
+    }
+
+    /// Subscribes to the process-local applied user-event feed. A receiver that
+    /// lags the broadcast gets `Lagged`; the gRPC stream turns that into a
+    /// resync marker instead of replaying history.
+    pub fn subscribe_user_events(&self) -> broadcast::Receiver<AppliedUserEvents> {
+        self.user_events.subscribe()
     }
 
     /// Canonical logical state digest for backup/restore drills.
@@ -299,6 +314,20 @@ impl OptionStateMachine {
             .user_state_view(user, asset, contract, transfer_limit)
     }
 
+    pub async fn user_overview(
+        &self,
+        user: UserId,
+        asset: AssetId,
+        order_limit: usize,
+        transfer_limit: usize,
+    ) -> UserOverviewView {
+        self.inner
+            .lock()
+            .await
+            .state
+            .user_overview(user, asset, order_limit, transfer_limit)
+    }
+
     pub async fn positions_page(
         &self,
         after: Option<(UserId, ContractId)>,
@@ -373,6 +402,10 @@ impl OptionStateMachine {
 
     pub async fn contract_risk(&self, contract: ContractId) -> Option<OptionRiskView> {
         self.inner.lock().await.state.contract_risk(contract)
+    }
+
+    pub async fn contract_risks(&self) -> Vec<OptionRiskView> {
+        self.inner.lock().await.state.contract_risks()
     }
 
     pub async fn account_risk(
@@ -530,7 +563,7 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
             + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let (response, seq, pruned) = {
+            let (response, seq, pruned, user_events) = {
                 let mut inner = self.inner.lock().await;
                 inner.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
@@ -546,6 +579,7 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
                     response,
                     inner.state.seq(),
                     inner.state.take_pruned_archive(),
+                    inner.state.take_user_events(),
                 )
             };
 
@@ -561,6 +595,14 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
                     *current = seq;
                 }
                 changed
+            });
+
+            // The broadcast wakes the private-stream projector. It is local,
+            // bounded and lossy by design: a lagging subscriber receives a
+            // resync marker rather than blocking apply.
+            let _ = self.user_events.send(AppliedUserEvents {
+                seq,
+                events: user_events,
             });
 
             if let Some(responder) = responder {

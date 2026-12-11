@@ -8,10 +8,13 @@ keeps its own options ledger, contract-family engines, pricing/risk and leverage
 Implemented: public `ping`/`time`/`exchangeInfo`/`depth`/`trades`/`klines`/`mark`/`ticker`/`index`/
 `openInterest`/`exerciseHistory` and private `marginAccount`/`account`/`position`/order
 POST-DELETE-GET/`openOrders`/`historyOrders`/`userTrades`/`batchOrders`/`allOpenOrders`/
-`allOpenOrdersByUnderlying`/`commission`/`exerciseRecord`/`bill`/`listenKey`. Private
-`/private/stream` user-data WebSocket and the public `/market`/`/public` aliases are designed in
-[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md) (#49c; implementation follows). Kline history
-delegates to `market_data_system` when the target config has `marketDataAddr`.
+`allOpenOrdersByUnderlying`/`commission`/`exerciseRecord`/`bill`/`listenKey`. The
+`/private/stream` user-data WebSocket and the public `/market`/`/public` aliases are implemented
+for the full #49c scope: order/account/position pushes, listen-key lifecycle, combined streams,
+`optionMarkPrice`/`!index@arr`/`!optionSymbol`, `optionTicker`, `optionOpenInterest` and the private
+`GREEK_UPDATE`/`RISK_LEVEL_CHANGE` events. See
+[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md). Kline history delegates to
+`market_data_system` when the target config has `marketDataAddr`.
 
 **References:** Binance Developer Docs, Derivatives Trading Options (accessed 2026-12-09); the
 official `binance-sdk-derivatives-trading-options` OpenAPI 1.0.0 models; the official
@@ -609,14 +612,19 @@ Field subsets returned by the read endpoints:
 `POST /eapi/v1/listenKey` → `{"listenKey":"..."}`
 `PUT /eapi/v1/listenKey` (keepalive, same key, extends 60 minutes)
 `DELETE /eapi/v1/listenKey`
+`POST /options/v1/private/listen-key` `{"userId":7}` → `{"listenKey":"..."}` (native terminal route)
+`PUT /options/v1/private/listen-key?userId=7` (keepalive)
+`DELETE /options/v1/private/listen-key?listenKey=...` (or `?userId=...`)
 
-- `POST` returns `{"listenKey":"..."}`; `PUT`/`DELETE` return `{}`.
+- `POST` returns `{"listenKey":"..."}`; `PUT`/`DELETE` return `{}` (the native keepalive echoes
+  the key).
 - The key is valid for 60 minutes after creation/keepalive.
 - The private WS URL is `/private/stream` with `?listenKey=...` (and the native
   `/ws/<listenKey>` alias).
 - Expiry sends `{"e":"listenKeyExpired","E":...}` and closes the socket.
-- Keys are stored in the BFF session store (Postgres/control-plane table) so any BFF replica can
-  validate; the BFF remains stateless for trading state.
+- Keys are stored in the BFF process-local `ListenKeyStore` in the current slice; a single BFF
+  replica is the supported quickstart topology. The shared NATS JetStream KV bucket (so any BFF
+  replica can validate) is the #49c-5 HA follow-up; trading state remains on the ledger.
 
 ---
 
@@ -649,8 +657,9 @@ payloads.
 |---|---|---|---|
 | `!index@arr` | 1 s | pricer/index | array of index events |
 | `<symbol>@kline_<interval>` | 1 s | engine bars / TDengine | kline event |
-| `!optionSymbol` | on listing | discovery registration | new symbol event |
-| `<underlying>@optionOpenInterest@<expirationDate>` | 60 s | ledger risk view | open interest |
+| `!optionSymbol` | phase change | discovery registration phase | symbol phase event |
+| `<symbol>@optionTicker` | per trade/BBO | engine rolling 24 h state | ticker event |
+| `<underlying>@optionOpenInterest@<expirationDate>` | 60 s | BFF `/eapi/v1/openInterest` poll | open interest |
 | `<underlying>@optionMarkPrice` | 1 s | pricer mark view | mark/IV/Greeks |
 
 `optionMarkPrice` payload:
@@ -662,12 +671,11 @@ payloads.
  "d":"0.50","t":"-0.05","g":"0.01","v":"0.10"}
 ```
 
-`!optionSymbol` is emitted when the control plane marks the contract `TRADING`, not on a draft
-registration. Payload:
+`!optionSymbol` is emitted from the registration's additive, time-derived `phase` (and again on
+every 30 s refresh). Payload:
 
 ```json
-{"e":"optionSymbol","E":1765296000000,"s":"QQQ-261225-500-C","ps":"QQQUSD","qa":"USD",
- "d":"CALL","sp":"500","dt":1798185600000,"u":100,"ot":1765296000000,"cs":"TRADING"}
+{"e":"optionSymbol","E":1765296000000,"s":"qqq-261225-500-c","ps":"TRADING","t":1765296000000}
 ```
 
 `optionOpenInterest` payload:
@@ -789,7 +797,8 @@ provide the delta, otherwise `ACCOUNT_UPDATE` only.
 1. `POST /eapi/v1/listenKey` creates a key for the authenticated user; one active key per user.
 2. Connect to `/private/stream?listenKey=...` (or `/ws/<listenKey>`).
 3. `PUT /eapi/v1/listenKey` every ≤60 min; the key expiry resets.
-4. `DELETE` closes; the socket receives `listenKeyExpired` and closes.
+4. `DELETE` closes; local sockets get a normal close and the next handshake fails. An expired key
+   receives `listenKeyExpired` and closes.
 5. The BFF maps ledger events to Binance events exactly once per key; a reconnect does not replay
    old events. The client must call `/openOrders`, `/position`, `/marginAccount` after reconnect to
    resync.

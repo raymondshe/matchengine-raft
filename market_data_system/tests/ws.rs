@@ -675,6 +675,49 @@ async fn combined_streams_wrap_payloads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn market_aliases_accept_option_stream_names() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(64);
+    let running = start_single(config, source).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/market/stream?streams=EURUSD@optionBookTicker",
+        running.addr
+    ))
+    .await
+    .expect("connect");
+    tx.send(Ok(bbo(2))).await.unwrap();
+    let frame = loop {
+        let frame = next_json(&mut ws).await;
+        if frame["stream"].is_string() {
+            break frame;
+        }
+    };
+    assert_eq!("eurusd@optionBookTicker", frame["stream"]);
+    assert_eq!("1.085", frame["data"]["b"]);
+
+    let (mut public, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/public/stream", running.addr))
+            .await
+            .expect("connect");
+    public
+        .send(Message::text(
+            r#"{"method":"SUBSCRIBE","params":["eurusd@optionTrade"],"id":3}"#,
+        ))
+        .await
+        .unwrap();
+    let result = loop {
+        let frame = next_json(&mut public).await;
+        if frame["id"] == 3 {
+            break frame;
+        }
+    };
+    assert!(result["result"].is_null());
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_streams_are_rejected() {
     let config = Config::for_test("127.0.0.1:0");
     let (_tx, source) = channel_source(8);
@@ -2522,5 +2565,118 @@ async fn mark_price_source_ingests_nats_and_ages_out_without_http() {
     assert_eq!(stale["p"], "61234.5");
     assert_eq!(stale["reason"], "mark source stale");
 
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn options_mark_and_index_streams_follow_the_pricer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pricer = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let body = r#"{"schema":1,"underlying":7,"underlyingPrice":"630.12","underlyingTsMs":1796991000000,"epoch":42,"tsMs":1796991000500,"healthy":true,"marks":[{"contract":11,"symbol":"qqq-261211-630-c","mark":"12","iv":"0.25","bidIv":"0.24","askIv":"0.26","delta":"0.5","gamma":"0.01","vega":"0.1","theta":"-0.05","rho":"0.02","stressImPerContract":"4000","stressMmPerContract":"3000"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let mut config = Config::for_test("127.0.0.1:0");
+    config.symbols = vec![SymbolSpec {
+        symbol: "qqq-261211-630-c".to_string(),
+        symbol_id: 11,
+        base_asset: "QQQ".to_string(),
+        quote_asset: "USD".to_string(),
+    }];
+    config.options_mark = Some(matchengine_marketdata::config::OptionMarkSpec {
+        underlying: "qqq".to_string(),
+        underlying_code: "QQQ".to_string(),
+        underlying_id: 7,
+        url: format!("http://{pricer}"),
+        nats_subject: None,
+        oi_url: String::new(),
+        poll_ms: 100,
+    });
+    let (_tx, source) = channel_source(8);
+    let running = start_single(config, source).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{}/market/stream?streams=qqq@optionMarkPrice/!index@arr",
+        running.addr
+    ))
+    .await
+    .expect("connect");
+
+    let mut mark = None;
+    let mut index = None;
+    let mut mark_stream = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (mark.is_none() || index.is_none()) && tokio::time::Instant::now() < deadline {
+        let frame = next_json(&mut ws).await;
+        let data = &frame["data"];
+        if data["e"] == "optionMarkPrice" {
+            mark = Some(data.clone());
+            mark_stream = frame["stream"].as_str().unwrap_or_default().to_string();
+        } else if let Some(items) = data.as_array()
+            && items
+                .first()
+                .is_some_and(|item| item["e"] == "indexPriceUpdate")
+        {
+            index = items.first().cloned();
+        }
+    }
+    let mark = mark.expect("option mark frame");
+    assert_eq!("qqq@optionMarkPrice", mark_stream);
+    assert_eq!("qqq-261211-630-c", mark["s"]);
+    assert_eq!("12", mark["mp"]);
+    assert_eq!("630.12", mark["i"]);
+    assert_eq!("0.25", mark["iv"]);
+    assert_eq!("0.5", mark["delta"]);
+    assert_eq!(true, mark["h"]);
+
+    let index = index.expect("index frame");
+    assert_eq!("QQQ", index["s"]);
+    assert_eq!("630.12", index["p"]);
+
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn option_ticker_tracks_the_rolling_trade_window() {
+    let config = Config::for_test("127.0.0.1:0");
+    let (tx, source) = channel_source(16);
+    let running = start_single(config, source).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws", running.addr))
+        .await
+        .expect("connect");
+    ws.send(Message::text(
+        r#"{"method":"SUBSCRIBE","params":["eurusd@ticker"],"id":4}"#,
+    ))
+    .await
+    .unwrap();
+    tx.send(Ok(trade(1))).await.unwrap();
+    let frame = loop {
+        let frame = next_json(&mut ws).await;
+        // The subscribe snapshot can be the empty rolling window before the
+        // trade is applied; wait for the ticker that contains the trade.
+        if frame["e"] == "optionTicker" && frame["n"].as_u64().unwrap_or(0) > 0 {
+            break frame;
+        }
+    };
+    assert_eq!("eurusd", frame["s"]);
+    assert_eq!("1.085", frame["o"]);
+    assert_eq!("1.085", frame["h"]);
+    assert_eq!("1.085", frame["l"]);
+    assert_eq!("1.085", frame["c"]);
+    assert_eq!("4", frame["v"]);
+    assert_eq!("4.34", frame["q"]);
+    assert_eq!(1, frame["n"]);
     running.shutdown().await;
 }

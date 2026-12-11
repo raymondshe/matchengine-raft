@@ -65,6 +65,8 @@ use crate::types::OptionRiskPolicy;
 use crate::types::OptionRiskView;
 use crate::types::OptionSettlement;
 use crate::types::OptionStats;
+use crate::types::OptionUserEvent;
+use crate::types::OptionUserEventKind;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
 use crate::types::OrderSide;
@@ -80,6 +82,7 @@ use crate::types::TargetStatus;
 use crate::types::TransferId;
 use crate::types::TransferRecord;
 use crate::types::UserId;
+use crate::types::UserOverviewView;
 use crate::types::UserStateView;
 use crate::types::bridge_next;
 
@@ -286,6 +289,10 @@ pub struct OptionState {
     /// Terminal rows removed by the caps since the last drain. Not serialized;
     /// the state machine appends them to the archive sink.
     pruned_archive: Vec<ArchiveRecord>,
+    /// User-scoped changes derived from the current applied command. Not
+    /// serialized and not part of the replicated state: the state machine
+    /// drains it after each applied entry and publishes a local feed.
+    user_events: Vec<OptionUserEvent>,
     seq: u64,
 }
 
@@ -508,6 +515,39 @@ impl OptionState {
         rows.sort_by_key(|decision| decision.created_seq);
         rows.truncate(limit.clamp(1, 512));
         rows
+    }
+
+    /// Open-interest/risk views for every configured contract. One pass over
+    /// positions, used by the public OI projection and operator reads.
+    pub fn contract_risks(&self) -> Vec<OptionRiskView> {
+        let mut open: rustc_hash::FxHashMap<ContractId, (Fixed, u64)> =
+            rustc_hash::FxHashMap::default();
+        for position in self.positions.values() {
+            if position.is_open() {
+                let entry = open.entry(position.contract).or_insert((Fixed::ZERO, 0));
+                entry.0 += position.abs_size();
+                entry.1 += 1;
+            }
+        }
+        self.contracts
+            .iter()
+            .map(|(contract, spec)| {
+                let (open_interest, positions) =
+                    open.get(contract).copied().unwrap_or((Fixed::ZERO, 0));
+                OptionRiskView {
+                    contract: *contract,
+                    mark: self.mark_view(*contract),
+                    insurance: self.insurance.get(&spec.insurance_pool).copied(),
+                    open_interest,
+                    positions,
+                    risk_epoch: self
+                        .risk_checkpoints
+                        .get(&spec.underlying_id)
+                        .map_or(0, |checkpoint| checkpoint.epoch),
+                    seq: self.seq,
+                }
+            })
+            .collect()
     }
 
     pub fn contract_risk(&self, contract: ContractId) -> Option<OptionRiskView> {
@@ -837,6 +877,54 @@ impl OptionState {
         }
     }
 
+    /// One coherent per-user read across every contract. Used by the private
+    /// BFF stream for its connect snapshot and coalesced account updates.
+    pub fn user_overview(
+        &self,
+        user: UserId,
+        asset: AssetId,
+        order_limit: usize,
+        transfer_limit: usize,
+    ) -> UserOverviewView {
+        let settlement_asset = if asset != 0 {
+            asset
+        } else {
+            self.positions
+                .iter()
+                .find(|((owner, _), _)| *owner == user)
+                .and_then(|((_, contract), _)| self.contracts.get(contract))
+                .map_or_else(
+                    || {
+                        self.contracts
+                            .values()
+                            .next()
+                            .map_or(0, |spec| spec.settlement_asset)
+                    },
+                    |spec| spec.settlement_asset,
+                )
+        };
+        let risk = self
+            .positions
+            .keys()
+            .find(|(owner, _)| *owner == user)
+            .and_then(|(_, contract)| self.account_risk(user, *contract));
+        UserOverviewView {
+            user,
+            asset: settlement_asset,
+            account: self.account_view(user, settlement_asset),
+            positions: self.positions_view(user),
+            orders: self.orders_for_user(user, false, order_limit.max(1)),
+            transfers: self
+                .bridge_transfers_for_user(user, transfer_limit.max(1))
+                .iter()
+                .map(BridgeTransferView::from)
+                .collect(),
+            settlements: self.settlements_for_user(user),
+            risk,
+            seq: self.seq,
+        }
+    }
+
     pub fn pending_outbox(&self, limit: usize) -> Vec<OutboxRecord> {
         self.pending_outbox_page(None, limit, &[])
     }
@@ -1080,6 +1168,7 @@ impl OptionState {
         let seq = self.seq;
         match self.apply_inner(command, seq) {
             Ok(outcome) => {
+                self.emit_command_events(command, seq);
                 let records = self.response_records(&outcome);
                 OptionResponse {
                     seq,
@@ -1094,6 +1183,135 @@ impl OptionState {
                 records: Vec::new(),
                 batch: Vec::new(),
             },
+        }
+    }
+
+    /// Drains the user-scoped changes derived from the commands applied since
+    /// the last call. The state machine publishes them after releasing its
+    /// lock; they are never serialized.
+    pub fn take_user_events(&mut self) -> Vec<OptionUserEvent> {
+        std::mem::take(&mut self.user_events)
+    }
+
+    fn push_user_event(
+        &mut self,
+        user: UserId,
+        contract: ContractId,
+        order_id: Option<OrderId>,
+        kind: OptionUserEventKind,
+        fill: Option<OptionEvent>,
+    ) {
+        if user == 0 {
+            return;
+        }
+        self.user_events.push(OptionUserEvent {
+            user,
+            contract,
+            order_id,
+            kind,
+            fill,
+        });
+    }
+
+    fn order_user_event(
+        &mut self,
+        order_id: OrderId,
+        kind: OptionUserEventKind,
+        fill: Option<OptionEvent>,
+    ) {
+        let Some(order) = self.orders.get(&order_id).copied() else {
+            return;
+        };
+        self.push_user_event(order.user, order.contract, Some(order.id), kind, fill);
+    }
+
+    fn sequence_user_event(&mut self, target: TargetId, sequence: u64, kind: OptionUserEventKind) {
+        let Some(order_id) = self.sequence_orders.get(&(target, sequence)).copied() else {
+            return;
+        };
+        self.order_user_event(order_id, kind, None);
+    }
+
+    /// Derives the private-stream events for one successfully applied command.
+    /// Fills are emitted inside `apply_fill` because only that path knows
+    /// which events were actually accepted; this covers the order lifecycle,
+    /// collateral, margin, bridge and settlement transitions.
+    fn emit_command_events(&mut self, command: &OptionCommand, seq: u64) {
+        match command {
+            OptionCommand::CreditCollateral { user, .. }
+            | OptionCommand::DebitCollateral { user, .. } => {
+                self.push_user_event(*user, 0, None, OptionUserEventKind::RiskChanged, None);
+            }
+            OptionCommand::PlaceOptionIntent { order_id, .. }
+            | OptionCommand::CancelOptionIntent { order_id }
+            | OptionCommand::AmendOptionIntent { order_id, .. }
+            | OptionCommand::BindOptionOrder { order_id, .. }
+            | OptionCommand::RejectOptionOrder { order_id }
+            | OptionCommand::ConfirmAmend { order_id }
+            | OptionCommand::RejectAmend { order_id }
+            | OptionCommand::CancelOptionOrder { order_id }
+            | OptionCommand::ExpireOptionOrder { order_id } => {
+                self.order_user_event(*order_id, OptionUserEventKind::OrderChanged, None);
+            }
+            OptionCommand::AdjustOptionMargin { user, contract, .. }
+            | OptionCommand::LiquidateOptionPosition { user, contract, .. } => {
+                self.push_user_event(
+                    *user,
+                    *contract,
+                    None,
+                    OptionUserEventKind::RiskChanged,
+                    None,
+                );
+            }
+            OptionCommand::BeginBridgeTransfer { user, .. } => {
+                self.push_user_event(*user, 0, None, OptionUserEventKind::TransferChanged, None);
+            }
+            OptionCommand::AdvanceBridgeTransfer { transfer_id, .. }
+            | OptionCommand::FailBridgeTransfer { transfer_id, .. } => {
+                if let Some(user) = self
+                    .bridge_transfers
+                    .get(transfer_id)
+                    .map(|transfer| transfer.user)
+                {
+                    self.push_user_event(user, 0, None, OptionUserEventKind::TransferChanged, None);
+                }
+            }
+            OptionCommand::SettleExpiryBatch { contract, .. } => {
+                let users: Vec<UserId> = self
+                    .settlement_records
+                    .values()
+                    .filter(|record| record.contract == *contract && record.seq == seq)
+                    .map(|record| record.user)
+                    .collect();
+                for user in users {
+                    self.push_user_event(
+                        user,
+                        *contract,
+                        None,
+                        OptionUserEventKind::RiskChanged,
+                        None,
+                    );
+                }
+            }
+            OptionCommand::ApplyOptionEvents { target, events, .. } => {
+                for event in events.iter() {
+                    let kind = match event.kind {
+                        // Emitted by `apply_fill` with the exact fill payload.
+                        OptionEventKind::Fill | OptionEventKind::Triggered => continue,
+                        OptionEventKind::Rested => OptionUserEventKind::OrderChanged,
+                        OptionEventKind::Cancelled
+                        | OptionEventKind::Expired
+                        | OptionEventKind::Rejected => OptionUserEventKind::OrderChanged,
+                        OptionEventKind::Amended => OptionUserEventKind::OrderChanged,
+                    };
+                    let sequence = event
+                        .previous_sequence
+                        .filter(|sequence| self.sequence_orders.contains_key(&(*target, *sequence)))
+                        .unwrap_or(event.order_sequence);
+                    self.sequence_user_event(*target, sequence, kind);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2821,6 +3039,17 @@ impl OptionState {
         } else if let Some(id) = maker_id {
             self.fill_order(id, taker_qty, event.event_id.log_index);
         }
+        for order_id in [buyer_id, seller_id].into_iter().flatten() {
+            if let Some(order) = self.orders.get(&order_id).copied() {
+                self.push_user_event(
+                    order.user,
+                    order.contract,
+                    Some(order.id),
+                    OptionUserEventKind::Fill,
+                    Some(*event),
+                );
+            }
+        }
         Ok(true)
     }
 
@@ -4340,6 +4569,75 @@ mod tests {
             liquidation_penalty: Fixed::ZERO,
             max_risk_age_ms: 5_000,
         }
+    }
+
+    #[test]
+    fn user_events_cover_order_and_collateral_changes() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.apply(&OptionCommand::CreditCollateral {
+            transfer_id: 1,
+            user: 8,
+            asset: usd,
+            amount: Fixed::from_units(10_000),
+        });
+        let events = state.take_user_events();
+        assert_eq!(1, events.len());
+        assert_eq!(8, events[0].user);
+        assert_eq!(OptionUserEventKind::RiskChanged, events[0].kind);
+
+        let price = Fixed::from_units(10);
+        let volume = Fixed::from_units(1);
+        let response = state.apply(&OptionCommand::PlaceOptionIntent {
+            order_id: 99,
+            client_key: 99,
+            user: 8,
+            contract: 1,
+            side: OrderSide::Buy,
+            price,
+            volume,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 0,
+            expected_risk_epoch: 0,
+            max_initial_margin: Fixed::ZERO,
+            reduce_only: false,
+            hold_id: 99,
+            now_ms: 1_000,
+            engine_order: {
+                let mut order = Order::new(
+                    matchengine_raft::order_book::OrderSide::Buy,
+                    price,
+                    volume,
+                    0,
+                );
+                order.symbol_id = 1;
+                order
+            },
+        });
+        assert!(
+            matches!(response.outcome, OptionOutcome::Intent { .. }),
+            "{:?}",
+            response.outcome
+        );
+        let events = state.take_user_events();
+        assert!(
+            events.iter().any(|event| {
+                event.user == 8
+                    && event.order_id == Some(99)
+                    && event.kind == OptionUserEventKind::OrderChanged
+                    && event.contract == 1
+            }),
+            "{events:?}"
+        );
+
+        let overview = state.user_overview(8, 0, 64, 8);
+        assert_eq!(8, overview.user);
+        assert_eq!(usd, overview.asset);
+        assert_eq!(1, overview.orders.len());
+        assert_eq!(99, overview.orders[0].order.id);
+        assert!(overview.account.held > Fixed::ZERO);
     }
 
     #[test]

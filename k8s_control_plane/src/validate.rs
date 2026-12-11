@@ -253,6 +253,62 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
                 "HPA CPU utilization needs a CPU request; the default is 100m",
             );
         }
+        if let Some(options) = &service.spec.options_mark {
+            if options.underlying.trim().is_empty() {
+                report.error(
+                    "market_data_options_underlying",
+                    object,
+                    "optionsMark.underlying must not be empty",
+                );
+            }
+            if options.underlying_id == 0 {
+                report.error(
+                    "market_data_options_underlying_id",
+                    object,
+                    "optionsMark.underlyingId must be positive",
+                );
+            }
+            let url = options.pricer_url.trim();
+            if !(url.is_empty() || url.starts_with("http://") || url.starts_with("https://")) {
+                report.error(
+                    "market_data_options_url",
+                    object,
+                    "optionsMark.pricerUrl must be an http(s) URL",
+                );
+            }
+            let oi_url = options.oi_url.trim();
+            if !(oi_url.is_empty()
+                || oi_url.starts_with("http://")
+                || oi_url.starts_with("https://"))
+            {
+                report.error(
+                    "market_data_options_oi_url",
+                    object,
+                    "optionsMark.oiUrl must be an http(s) URL",
+                );
+            }
+            let subject = options
+                .nats_subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|subject| !subject.is_empty());
+            if let Some(subject) = subject
+                && let Err(error) = crate::render::validate_mark_nats_subject(subject)
+            {
+                report.error(
+                    "market_data_options_subject",
+                    object,
+                    format!("optionsMark.natsSubject: {error}"),
+                );
+            }
+            if url.is_empty() && subject.is_none() {
+                report.error(
+                    "market_data_options_source",
+                    object,
+                    "optionsMark needs pricerUrl or natsSubject",
+                );
+            }
+        }
         let names = service.spec.symbol_names();
         if names.is_empty() && !service.spec.discovery.k8s {
             report.error(
@@ -2020,6 +2076,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
@@ -2076,6 +2134,8 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                nats_url: String::new(),
+                options_listen_key_bucket: String::new(),
                 options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
@@ -2475,6 +2535,7 @@ mod tests {
             spec: MarketDataServiceSpec {
                 history: None,
                 mark_sources: Vec::new(),
+                options_mark: None,
                 discovery: Default::default(),
                 cell: "eu-1".to_string(),
                 symbols: Vec::new(),
@@ -2499,6 +2560,36 @@ mod tests {
                 paused: false,
             },
             status: Default::default(),
+        }
+    }
+
+    #[test]
+    fn market_data_services_validate_options_marks() {
+        let mut catalog = crate::store::demo_catalog();
+        let mut service = market_data_service();
+        service.spec.options_mark = Some(crate::model::MarketDataOptionsMark {
+            underlying: String::new(),
+            underlying_id: 0,
+            pricer_url: "ftp://pricer".to_string(),
+            nats_subject: Some("bad subject".to_string()),
+            oi_url: "ftp://oi".to_string(),
+            poll_ms: 1_000,
+        });
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let report = validate_catalog(&catalog);
+        for code in [
+            "market_data_options_underlying",
+            "market_data_options_underlying_id",
+            "market_data_options_url",
+            "market_data_options_subject",
+        ] {
+            assert!(
+                report.errors.iter().any(|issue| issue.code == code),
+                "missing {code}: {}",
+                report.to_text()
+            );
         }
     }
 

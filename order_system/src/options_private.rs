@@ -1,0 +1,1167 @@
+//! Options private user-data WebSocket and the shared listen-key store.
+//!
+//! The BFF subscribes once to the options ledger's `StreamUserEvents` feed and
+//! fans commits out to the sockets of this replica. A reconnect (or a ledger
+//! `resync` marker) closes the local sockets; the client then re-reads the
+//! REST snapshot, exactly like the Binance user-data stream. Listen keys are
+//! process-local in this slice; the bucket can be moved to NATS JetStream
+//! without changing the socket or REST contract.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+use actix_web::HttpRequest;
+use actix_web::HttpResponse;
+use actix_web::delete;
+use actix_web::get;
+use actix_web::post;
+use actix_web::put;
+use actix_web::web;
+use actix_ws::CloseCode;
+use actix_ws::CloseReason;
+use actix_ws::Message;
+use futures::StreamExt;
+use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::types::OptionContractSpec;
+use matchengine_options_ledger::types::OptionUserEvent;
+use matchengine_options_ledger::types::OptionUserEventKind;
+use matchengine_options_ledger::types::OrderState;
+use matchengine_options_ledger::types::UserOverviewView;
+use matchengine_options_ledger::wire::decode_value;
+use matchengine_raft::order_book::Fixed;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::eapi::order_projection;
+use crate::options_api::project_position;
+use crate::options_flow::PricerClient;
+use crate::options_flow::PricerMark;
+use crate::options_flow::option_api_symbol;
+use crate::options_flow::underlying_base;
+use crate::state::DemoApp;
+use crate::state::EngineBackend;
+
+/// Binance keeps a listen key alive for 60 minutes; `PUT` resets the age.
+pub const LISTEN_KEY_TTL: Duration = Duration::from_secs(60 * 60);
+const PRIVATE_MAX_QUEUE: usize = 256;
+
+struct ListenEntry {
+    user: u64,
+    expires: Instant,
+}
+
+/// Process-local listen-key map. Key strings are bearer tokens and are never
+/// logged. The lock is synchronous: every operation is a small map update.
+pub struct ListenKeyStore {
+    inner: Mutex<ListenStoreInner>,
+    /// Shared NATS JetStream KV backend. `None` keeps the single-replica
+    /// process-local fallback.
+    backend: Option<NatsKeyBackend>,
+    next: AtomicU64,
+}
+
+#[derive(Clone)]
+struct NatsKeyBackend {
+    kv: async_nats::jetstream::kv::Store,
+    client: async_nats::Client,
+    bucket: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyEntry {
+    user: u64,
+    expires_ms: u64,
+}
+
+#[derive(Default)]
+struct ListenStoreInner {
+    keys: HashMap<String, ListenEntry>,
+    by_user: HashMap<u64, String>,
+}
+
+fn user_index(user: u64) -> String {
+    format!("user:{user}")
+}
+
+impl ListenKeyStore {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(ListenStoreInner::default()),
+            backend: None,
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// Connects the shared NATS JetStream KV bucket. A failure is non-fatal:
+    /// the caller keeps the process-local store (valid for one BFF replica).
+    pub async fn connect_nats(url: &str, bucket: &str) -> Result<Self, String> {
+        let client = async_nats::connect(url)
+            .await
+            .map_err(|error| format!("connect {url}: {error}"))?;
+        let jetstream = async_nats::jetstream::new(client.clone());
+        let config = async_nats::jetstream::kv::Config {
+            bucket: bucket.to_string(),
+            max_age: LISTEN_KEY_TTL,
+            history: 1,
+            ..Default::default()
+        };
+        let kv = jetstream
+            .create_key_value(config)
+            .await
+            .map_err(|error| format!("create bucket {bucket}: {error}"))?;
+        Ok(Self {
+            inner: Mutex::new(ListenStoreInner::default()),
+            backend: Some(NatsKeyBackend {
+                kv,
+                client,
+                bucket: bucket.to_string(),
+            }),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    /// Revocation subject publisher/subscriber pair for cross-replica deletes.
+    pub fn revocation_watch(&self) -> Option<(async_nats::Client, String)> {
+        self.backend.as_ref().map(|backend| {
+            (
+                backend.client.clone(),
+                format!("{}.revoked", backend.bucket),
+            )
+        })
+    }
+
+    /// Returns the live key for a user or creates a new one. The existing REST
+    /// behavior keeps the key stable across repeated `POST`s.
+    pub async fn create(&self, user: u64) -> String {
+        if let Some(backend) = &self.backend {
+            let now = now_ms();
+            if let Ok(Some(bytes)) = backend.kv.get(user_index(user)).await
+                && let Ok(key) = String::from_utf8(bytes.to_vec())
+                && let Some(entry) = self.nats_entry(backend, &key).await
+                && entry.user == user
+                && entry.expires_ms > now
+            {
+                let _ = self.nats_put(backend, &key, user, now + ttl_ms()).await;
+                return key;
+            }
+            let key = self.random_key();
+            if self
+                .nats_put(backend, &key, user, now + ttl_ms())
+                .await
+                .is_some()
+            {
+                let _ = backend
+                    .kv
+                    .put(user_index(user), bytes::Bytes::from(key.clone()))
+                    .await;
+                return key;
+            }
+        }
+        self.local_create(user)
+    }
+
+    /// Validates a handshake key without extending it. An expired entry is
+    /// removed and its user index cleared.
+    pub async fn validate(&self, key: &str) -> Option<u64> {
+        if let Some(backend) = &self.backend
+            && let Some(entry) = self.nats_entry(backend, key).await
+        {
+            if entry.expires_ms <= now_ms() {
+                let _ = backend.kv.delete(key).await;
+                let _ = backend.kv.delete(user_index(entry.user)).await;
+                return None;
+            }
+            return Some(entry.user);
+        }
+        self.local_validate(key)
+    }
+
+    /// `PUT /listenKey`: resets the age and keeps the key string stable.
+    pub async fn keepalive(&self, user: u64) -> String {
+        self.create(user).await
+    }
+
+    /// Extends an existing user's key without creating one.
+    pub async fn extend(&self, user: u64) -> bool {
+        if let Some(backend) = &self.backend {
+            let now = now_ms();
+            if let Ok(Some(bytes)) = backend.kv.get(user_index(user)).await
+                && let Ok(key) = String::from_utf8(bytes.to_vec())
+                && let Some(entry) = self.nats_entry(backend, &key).await
+                && entry.user == user
+                && entry.expires_ms > now
+            {
+                return self
+                    .nats_put(backend, &key, user, now + ttl_ms())
+                    .await
+                    .is_some();
+            }
+        }
+        self.local_extend(user)
+    }
+
+    /// `DELETE /listenKey`: removes the key and returns it so the hub can
+    /// close that key's local sockets.
+    pub async fn delete(&self, user: u64) -> Option<String> {
+        if let Some(backend) = &self.backend {
+            let key = backend
+                .kv
+                .get(user_index(user))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
+            if let Some(key) = key {
+                let _ = backend.kv.delete(&key).await;
+                let _ = backend.kv.delete(user_index(user)).await;
+                let _ = backend
+                    .client
+                    .publish(
+                        format!("{}.revoked", backend.bucket),
+                        bytes::Bytes::from(key.clone()),
+                    )
+                    .await;
+                return Some(key);
+            }
+        }
+        self.local_delete(user)
+    }
+
+    pub async fn delete_by_key(&self, key: &str) -> bool {
+        if let Some(backend) = &self.backend {
+            let entry = self.nats_entry(backend, key).await;
+            let _ = backend.kv.delete(key).await;
+            if let Some(entry) = entry {
+                let _ = backend.kv.delete(user_index(entry.user)).await;
+            }
+            let _ = backend
+                .client
+                .publish(
+                    format!("{}.revoked", backend.bucket),
+                    bytes::Bytes::from(key.to_string()),
+                )
+                .await;
+        }
+        self.local_remove(key);
+        true
+    }
+
+    async fn nats_entry(&self, backend: &NatsKeyBackend, key: &str) -> Option<KeyEntry> {
+        let bytes = backend.kv.get(key).await.ok().flatten()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn nats_put(
+        &self,
+        backend: &NatsKeyBackend,
+        key: &str,
+        user: u64,
+        expires_ms: u64,
+    ) -> Option<()> {
+        let body = serde_json::to_vec(&KeyEntry { user, expires_ms }).ok()?;
+        backend
+            .kv
+            .put(key, bytes::Bytes::from(body))
+            .await
+            .ok()
+            .map(|_| ())
+    }
+
+    fn local_create(&self, user: u64) -> String {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.purge_expired();
+        if let Some(key) = inner.by_user.get(&user).cloned()
+            && let Some(entry) = inner.keys.get_mut(&key)
+        {
+            entry.expires = Instant::now() + LISTEN_KEY_TTL;
+            return key;
+        }
+        let key = self.random_key();
+        inner.by_user.insert(user, key.clone());
+        inner.keys.insert(
+            key.clone(),
+            ListenEntry {
+                user,
+                expires: Instant::now() + LISTEN_KEY_TTL,
+            },
+        );
+        key
+    }
+
+    fn local_validate(&self, key: &str) -> Option<u64> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let expired = inner
+            .keys
+            .get(key)
+            .is_some_and(|entry| entry.expires <= Instant::now());
+        if expired {
+            inner.remove(key);
+            return None;
+        }
+        inner.keys.get(key).map(|entry| entry.user)
+    }
+
+    fn local_extend(&self, user: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.purge_expired();
+        let Some(key) = inner.by_user.get(&user).cloned() else {
+            return false;
+        };
+        let Some(entry) = inner.keys.get_mut(&key) else {
+            return false;
+        };
+        entry.expires = Instant::now() + LISTEN_KEY_TTL;
+        true
+    }
+
+    fn local_delete(&self, user: u64) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.purge_expired();
+        let key = inner.by_user.remove(&user)?;
+        inner.keys.remove(&key);
+        Some(key)
+    }
+
+    fn local_remove(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.remove(key);
+    }
+
+    fn random_key(&self) -> String {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            let nonce = self.next.fetch_add(1, Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |value| value.as_nanos());
+            let hash = blake3::hash(format!("{now}:{nonce}:{}", std::process::id()).as_bytes());
+            bytes.copy_from_slice(&hash.as_bytes()[..16]);
+        }
+        hex::encode(bytes)
+    }
+}
+
+fn ttl_ms() -> u64 {
+    LISTEN_KEY_TTL.as_millis() as u64
+}
+
+impl Default for ListenKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListenStoreInner {
+    fn purge_expired(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .keys
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            self.remove(&key);
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.keys.remove(key)
+            && self.by_user.get(&entry.user) == Some(&key.to_string())
+        {
+            self.by_user.remove(&entry.user);
+        }
+    }
+}
+
+/// One outbound instruction for a private socket.
+pub enum WsOut {
+    Text(String),
+    Close(u16, String),
+}
+
+struct Connection {
+    id: u64,
+    key: String,
+    tx: mpsc::Sender<WsOut>,
+}
+
+#[derive(Default)]
+struct HubInner {
+    by_user: HashMap<u64, Vec<Connection>>,
+}
+
+/// Per-replica connection registry. The ledger feed is shared; fan-out is
+/// local and never blocks the feed on a slow socket.
+#[derive(Default)]
+pub struct OptionsWsHub {
+    inner: Mutex<HubInner>,
+    next: AtomicU64,
+}
+
+impl OptionsWsHub {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HubInner::default()),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    pub fn register(&self, user: u64, key: String) -> (u64, mpsc::Receiver<WsOut>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(PRIVATE_MAX_QUEUE);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .by_user
+            .entry(user)
+            .or_default()
+            .push(Connection { id, key, tx });
+        (id, rx)
+    }
+
+    pub fn unregister(&self, user: u64, id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut empty = false;
+        if let Some(list) = inner.by_user.get_mut(&user) {
+            list.retain(|connection| connection.id != id);
+            empty = list.is_empty();
+        }
+        if empty {
+            inner.by_user.remove(&user);
+        }
+    }
+
+    pub fn connection_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_user
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    pub fn has_user(&self, user: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_user
+            .get(&user)
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    /// Enqueues one message for every socket of a user. A full queue drops the
+    /// connection (the socket task sees a closed channel and closes it), so the
+    /// ledger feed never waits for a slow consumer.
+    pub fn send(&self, user: u64, message: WsOut) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(list) = inner.by_user.get_mut(&user) else {
+            return;
+        };
+        let mut failed = Vec::new();
+        for connection in list.iter() {
+            if connection.tx.try_send(message_clone(&message)).is_err() {
+                failed.push(connection.id);
+            }
+        }
+        if !failed.is_empty() {
+            list.retain(|connection| !failed.contains(&connection.id));
+        }
+        if list.is_empty() {
+            inner.by_user.remove(&user);
+        }
+    }
+
+    pub fn close_key(&self, key: &str, code: u16, reason: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for list in inner.by_user.values_mut() {
+            list.retain(|connection| {
+                if connection.key == key {
+                    let _ = connection
+                        .tx
+                        .try_send(WsOut::Close(code, reason.to_string()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        inner.by_user.retain(|_, list| !list.is_empty());
+    }
+
+    pub fn close_all(&self, code: u16, reason: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for list in inner.by_user.values() {
+            for connection in list {
+                let _ = connection
+                    .tx
+                    .try_send(WsOut::Close(code, reason.to_string()));
+            }
+        }
+        inner.by_user.clear();
+    }
+}
+
+fn message_clone(message: &WsOut) -> WsOut {
+    match message {
+        WsOut::Text(text) => WsOut::Text(text.clone()),
+        WsOut::Close(code, reason) => WsOut::Close(*code, reason.clone()),
+    }
+}
+
+/// Shared private-stream state: the ledger client, key store and local hub.
+pub struct OptionsPrivateState {
+    app: web::Data<DemoApp>,
+    listen_keys: Arc<ListenKeyStore>,
+    hub: Arc<OptionsWsHub>,
+    ledger: Option<OptionLedgerClient>,
+    pricer: Option<PricerClient>,
+    underlying_id: u32,
+    underlying_code: String,
+    risk_levels: Mutex<HashMap<u64, String>>,
+    max_connections: usize,
+}
+
+impl OptionsPrivateState {
+    /// Builds the state and starts the single ledger feed task when at least
+    /// one options target is configured.
+    pub async fn start(
+        app: web::Data<DemoApp>,
+        listen_keys: Arc<ListenKeyStore>,
+        max_connections: usize,
+    ) -> Arc<Self> {
+        let backend = app
+            .targets()
+            .into_iter()
+            .find(|backend| backend.options().is_some());
+        let ledger = backend
+            .as_ref()
+            .and_then(|backend| backend.options())
+            .map(|options| options.client().clone());
+        let pricer = backend
+            .as_ref()
+            .and_then(|backend| backend.options())
+            .and_then(|options| options.pricer_client());
+        let underlying_code = backend
+            .as_ref()
+            .map(|backend| underlying_base(backend.options_underlying()))
+            .unwrap_or_else(|| "OPTIONS".to_string());
+        let underlying_id = match backend.as_ref().and_then(|backend| backend.options()) {
+            Some(options) => options.underlying_id().await.unwrap_or(0),
+            None => 0,
+        };
+        let state = Arc::new(Self {
+            app: app.clone(),
+            listen_keys,
+            hub: Arc::new(OptionsWsHub::new()),
+            ledger,
+            pricer,
+            underlying_id,
+            underlying_code,
+            risk_levels: Mutex::new(HashMap::new()),
+            max_connections: max_connections.max(1),
+        });
+        if let Some((client, subject)) = state.listen_keys.revocation_watch() {
+            let hub = state.hub.clone();
+            tokio::spawn(async move {
+                let Ok(mut subscriber) = client.subscribe(subject).await else {
+                    return;
+                };
+                while let Some(message) = subscriber.next().await {
+                    if let Ok(key) = String::from_utf8(message.payload.to_vec()) {
+                        hub.close_key(&key, 1000, "listen key deleted");
+                    }
+                }
+            });
+        }
+        if let Some(client) = state.ledger.clone() {
+            let feed = state.clone();
+            tokio::spawn(async move {
+                feed_loop(feed, client).await;
+            });
+        }
+        state
+    }
+
+    fn risk_level(&self, overview: &UserOverviewView) -> String {
+        match overview.risk.as_ref() {
+            Some(risk)
+                if risk.liquidation_health > Fixed::ZERO
+                    && risk.health <= risk.liquidation_health =>
+            {
+                "LIQUIDATION".to_string()
+            }
+            Some(risk) if risk.close_only => "MARGIN_CALL".to_string(),
+            _ => "NORMAL".to_string(),
+        }
+    }
+
+    fn greek_update(
+        &self,
+        user: u64,
+        overview: &UserOverviewView,
+        mark: &PricerMark,
+    ) -> Option<Value> {
+        let mut delta = Fixed::ZERO;
+        let mut gamma = Fixed::ZERO;
+        let mut theta = Fixed::ZERO;
+        let mut vega = Fixed::ZERO;
+        let mut rho = Fixed::ZERO;
+        let mut held = 0u32;
+        for position in &overview.positions {
+            let Some(entry) = mark
+                .marks
+                .iter()
+                .find(|entry| entry.contract == position.contract.contract_id)
+            else {
+                continue;
+            };
+            let size = position.position.size;
+            delta += entry.delta * size;
+            gamma += entry.gamma * size;
+            theta += entry.theta * size;
+            vega += entry.vega * size;
+            rho += entry.rho * size;
+            held += 1;
+        }
+        if held == 0 {
+            return None;
+        }
+        Some(json!({
+            "e": "GREEK_UPDATE",
+            "E": now_ms(),
+            "u": user,
+            "underlying": self.underlying_code,
+            "delta": delta,
+            "gamma": gamma,
+            "theta": theta,
+            "vega": vega,
+            "rho": rho,
+            "markTsMs": mark.ts_ms,
+            "healthy": mark.healthy,
+        }))
+    }
+
+    async fn overview(&self, user: u64) -> Option<UserOverviewView> {
+        let client = self.ledger.as_ref()?;
+        client.user_overview(user, 0, 200, 64).await.ok()
+    }
+
+    fn snapshot(&self, overview: &UserOverviewView) -> Value {
+        let mut value = serde_json::to_value(overview).unwrap_or_else(|_| json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("e".to_string(), json!("SNAPSHOT"));
+            object.insert("E".to_string(), json!(now_ms()));
+        }
+        value
+    }
+
+    fn account_update(&self, overview: &UserOverviewView) -> Value {
+        let total = overview.account.available + overview.account.held;
+        let balances = vec![json!({
+            "a": "USD",
+            "wb": total,
+            "cw": overview.account.available,
+            "bc": 0,
+        })];
+        let positions: Vec<Value> = overview
+            .positions
+            .iter()
+            .map(|position| {
+                let projected = project_position(position, position.contract.contract_multiplier);
+                let symbol = self
+                    .backend_for_contract(position.contract.contract_id)
+                    .map(|backend| {
+                        option_api_symbol(backend.options_underlying(), &position.contract)
+                    })
+                    .unwrap_or_else(|| position.contract.contract_id.to_string());
+                json!({
+                    "s": symbol,
+                    "pa": position.position.size,
+                    "ep": position.position.entry_price,
+                    "up": projected.unrealized,
+                    "mt": "isolated",
+                    "iw": position.position.margin,
+                    "ps": if position.position.size >= matchengine_raft::order_book::Fixed::ZERO {
+                        "LONG"
+                    } else {
+                        "SHORT"
+                    },
+                })
+            })
+            .collect();
+        json!({
+            "e": "ACCOUNT_UPDATE",
+            "E": now_ms(),
+            "T": now_ms(),
+            "a": {
+                "m": "ORDER",
+                "B": balances,
+                "P": positions,
+            },
+        })
+    }
+
+    fn balance_position_update(&self, overview: &UserOverviewView) -> Value {
+        let mut update = self.account_update(overview);
+        if let Some(object) = update.as_object_mut() {
+            object.insert("e".to_string(), json!("BALANCE_POSITION_UPDATE"));
+        }
+        update
+    }
+
+    fn backend_for_contract(&self, contract: u32) -> Option<std::sync::Arc<EngineBackend>> {
+        self.app.targets().into_iter().find(|backend| {
+            backend
+                .options()
+                .is_some_and(|options| options.contract_id() == contract)
+        })
+    }
+
+    async fn order_trade_update(
+        &self,
+        event: &OptionUserEvent,
+        overview: &UserOverviewView,
+    ) -> Option<Value> {
+        let order_id = event.order_id?;
+        let view = match overview
+            .orders
+            .iter()
+            .find(|view| view.order.id == order_id)
+            .cloned()
+        {
+            Some(view) => view,
+            None => self.ledger.as_ref()?.order(order_id).await.ok().flatten()?,
+        };
+        let backend = self.backend_for_contract(event.contract)?;
+        let options = backend.options()?;
+        let spec: OptionContractSpec = options.contract().await.ok()?;
+        let mut order = order_projection(&view, &spec, backend.as_ref(), None);
+        let state = view.order.state;
+        let (execution, status) = match event.kind {
+            OptionUserEventKind::Fill => (
+                "TRADE",
+                if state == OrderState::Filled {
+                    "FILLED"
+                } else {
+                    "PARTIALLY_FILLED"
+                },
+            ),
+            _ => {
+                let execution = if state == OrderState::Cancelled {
+                    "CANCELED"
+                } else if state == OrderState::Expired {
+                    "EXPIRED"
+                } else if state == OrderState::Rejected {
+                    "REJECTED"
+                } else if view.order.pending_amend.is_some() {
+                    "AMENDMENT"
+                } else {
+                    "NEW"
+                };
+                (execution, binance_status(state))
+            }
+        };
+        let fill = event.fill;
+        let side = fill.map_or(view.order.side, |fill| fill.side);
+        let fee = fill.map_or(matchengine_raft::order_book::Fixed::ZERO, |fill| {
+            if side == view.order.side {
+                fill.taker_fee
+            } else {
+                fill.maker_fee
+            }
+        });
+        if let Some(pending) = view.order.pending_amend
+            && execution == "AMENDMENT"
+            && let Some(object) = order.as_object_mut()
+        {
+            object.insert("price".to_string(), json!(pending.new_price));
+            object.insert("quantity".to_string(), json!(pending.new_volume));
+        }
+        if let Some(object) = order.as_object_mut() {
+            object.insert("x".to_string(), json!(execution));
+            object.insert("X".to_string(), json!(status));
+            object.insert(
+                "l".to_string(),
+                json!(
+                    fill.map_or(matchengine_raft::order_book::Fixed::ZERO, |fill| fill
+                        .volume)
+                ),
+            );
+            object.insert(
+                "L".to_string(),
+                json!(fill.map_or(matchengine_raft::order_book::Fixed::ZERO, |fill| fill.price)),
+            );
+            object.insert("z".to_string(), json!(view.order.filled_volume));
+            object.insert("n".to_string(), json!(fee));
+            object.insert("N".to_string(), json!("USD"));
+            object.insert(
+                "t".to_string(),
+                json!(fill.map_or(0, |fill| {
+                    fill.event_id
+                        .log_index
+                        .saturating_mul(1_000)
+                        .saturating_add(u64::from(fill.event_id.ordinal))
+                })),
+            );
+            object.insert("T".to_string(), json!(now_ms()));
+        }
+        Some(json!({
+            "e": "ORDER_TRADE_UPDATE",
+            "E": now_ms(),
+            "T": now_ms(),
+            "o": order,
+        }))
+    }
+}
+
+fn binance_status(state: OrderState) -> &'static str {
+    match state {
+        OrderState::PendingSubmit | OrderState::Open => "NEW",
+        OrderState::PartiallyFilled => "PARTIALLY_FILLED",
+        OrderState::Filled => "FILLED",
+        OrderState::Cancelled => "CANCELED",
+        OrderState::Rejected => "REJECTED",
+        OrderState::Expired | OrderState::Unknown => "EXPIRED",
+    }
+}
+
+async fn feed_loop(state: Arc<OptionsPrivateState>, client: OptionLedgerClient) {
+    let mut after_seq = 0u64;
+    loop {
+        match client.stream_user_events(after_seq, 0, 0).await {
+            Ok(mut stream) => {
+                while let Ok(Some(batch)) = stream.message().await {
+                    if batch.resync {
+                        state
+                            .hub
+                            .close_all(1012, "ledger resync; reconnect and REST-resync");
+                        after_seq = 0;
+                        break;
+                    }
+                    after_seq = batch.seq;
+                    let events: Vec<OptionUserEvent> =
+                        decode_value(&batch.payload).unwrap_or_default();
+                    if events.is_empty() {
+                        continue;
+                    }
+                    dispatch_batch(&state, &client, events, batch.seq).await;
+                }
+            }
+            Err(error) => {
+                eprintln!("options private stream: ledger feed unavailable: {error}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn dispatch_batch(
+    state: &OptionsPrivateState,
+    client: &OptionLedgerClient,
+    events: Vec<OptionUserEvent>,
+    seq: u64,
+) {
+    let mut by_user: HashMap<u64, Vec<OptionUserEvent>> = HashMap::new();
+    for event in events {
+        if state.hub.has_user(event.user) {
+            by_user.entry(event.user).or_default().push(event);
+        }
+    }
+    let mark = match (&state.pricer, state.underlying_id) {
+        (Some(pricer), underlying) if underlying != 0 => pricer.mark(underlying).await.ok(),
+        _ => None,
+    };
+    for (user, events) in by_user {
+        let Ok(overview) = client.user_overview_after(user, 0, 200, 64, seq).await else {
+            continue;
+        };
+        for event in &events {
+            if event.order_id.is_some()
+                && matches!(
+                    event.kind,
+                    OptionUserEventKind::OrderChanged | OptionUserEventKind::Fill
+                )
+                && let Some(message) = state.order_trade_update(event, &overview).await
+            {
+                state.hub.send(user, WsOut::Text(message.to_string()));
+            }
+        }
+        state.hub.send(
+            user,
+            WsOut::Text(state.account_update(&overview).to_string()),
+        );
+        state.hub.send(
+            user,
+            WsOut::Text(state.balance_position_update(&overview).to_string()),
+        );
+        if let Some(mark) = &mark
+            && let Some(update) = state.greek_update(user, &overview, mark)
+        {
+            state.hub.send(user, WsOut::Text(update.to_string()));
+        }
+        let level = state.risk_level(&overview);
+        let changed = {
+            let mut levels = state
+                .risk_levels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if levels.get(&user) == Some(&level) {
+                false
+            } else {
+                levels.insert(user, level.clone());
+                true
+            }
+        };
+        if changed {
+            let risk = overview.risk.as_ref();
+            state.hub.send(
+                user,
+                WsOut::Text(
+                    json!({
+                        "e": "RISK_LEVEL_CHANGE",
+                        "E": now_ms(),
+                        "u": user,
+                        "level": level,
+                        "health": risk.map_or(Fixed::ZERO, |risk| risk.health),
+                        "marginEquity": risk.map_or(Fixed::ZERO, |risk| risk.margin_equity),
+                        "initialMargin": risk.map_or(Fixed::ZERO, |risk| risk.initial_margin),
+                        "maintenanceMargin": risk.map_or(Fixed::ZERO, |risk| risk.maintenance_margin),
+                        "closeOnly": risk.is_some_and(|risk| risk.close_only),
+                    })
+                    .to_string(),
+                ),
+            );
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_millis() as u64)
+}
+
+#[derive(Deserialize)]
+pub struct StreamQuery {
+    #[serde(rename = "listenKey")]
+    pub listen_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct KeyQuery {
+    #[serde(rename = "listenKey")]
+    pub listen_key: Option<String>,
+    #[serde(rename = "userId")]
+    pub user_id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateKeyBody {
+    #[serde(rename = "userId")]
+    pub user_id: u64,
+}
+
+fn same_origin(request: &HttpRequest) -> bool {
+    let Some(origin) = request.headers().get("origin") else {
+        return true;
+    };
+    let origin = origin.to_str().unwrap_or_default();
+    let origin_host = origin
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(origin);
+    origin_host == request.connection_info().host()
+}
+
+#[get("/private/stream")]
+pub async fn private_stream(
+    request: HttpRequest,
+    body: web::Payload,
+    state: web::Data<OptionsPrivateState>,
+    query: web::Query<StreamQuery>,
+) -> Result<HttpResponse, actix_web::Error> {
+    private_stream_inner(request, body, state, query.listen_key.clone()).await
+}
+
+/// Native `/ws/<listenKey>` alias used by clients that already hold a key.
+#[get("/ws/{listenKey}")]
+pub async fn private_stream_alias(
+    request: HttpRequest,
+    body: web::Payload,
+    state: web::Data<OptionsPrivateState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    private_stream_inner(request, body, state, Some(path.into_inner())).await
+}
+
+async fn private_stream_inner(
+    request: HttpRequest,
+    body: web::Payload,
+    state: web::Data<OptionsPrivateState>,
+    listen_key: Option<String>,
+) -> Result<HttpResponse, actix_web::Error> {
+    if !same_origin(&request) {
+        return Ok(HttpResponse::Forbidden().json(json!({"error": "cross-origin socket"})));
+    }
+    let Some(key) = listen_key else {
+        return Ok(HttpResponse::BadRequest().json(json!({"error": "listenKey is required"})));
+    };
+    let Some(user) = state.listen_keys.validate(&key).await else {
+        return Ok(HttpResponse::Unauthorized().json(json!({"error": "invalid listen key"})));
+    };
+    if state.hub.connection_count() >= state.max_connections {
+        return Ok(HttpResponse::ServiceUnavailable()
+            .json(json!({"error": "private stream connection limit reached"})));
+    }
+    let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
+    let (id, mut rx) = state.hub.register(user, key.clone());
+
+    let worker = state.clone();
+    let worker_key = key.clone();
+    actix_web::rt::spawn(async move {
+        if let Some(overview) = worker.overview(user).await {
+            let _ = session.text(worker.snapshot(&overview).to_string()).await;
+        }
+        let mut ping = tokio::time::interval(Duration::from_secs(180));
+        let mut expiry = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                message = stream.next() => match message {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if session.pong(&payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                },
+                outbound = rx.recv() => match outbound {
+                    Some(WsOut::Text(text)) => {
+                        if session.text(text).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(WsOut::Close(code, reason)) => {
+                        let _ = session
+                            .close(Some(CloseReason {
+                                code: CloseCode::from(code),
+                                description: Some(reason),
+                            }))
+                            .await;
+                        break;
+                    }
+                    None => {
+                        let _ = session.close(None).await;
+                        break;
+                    }
+                },
+                _ = ping.tick() => {
+                    if session.ping(b"").await.is_err() {
+                        break;
+                    }
+                }
+                _ = expiry.tick() => {
+                    if worker.listen_keys.validate(&worker_key).await.is_none() {
+                        let _ = session
+                            .text(
+                                json!({"e": "listenKeyExpired", "E": now_ms()}).to_string(),
+                            )
+                            .await;
+                        let _ = session.close(None).await;
+                        break;
+                    }
+                }
+            }
+        }
+        worker.hub.unregister(user, id);
+    });
+
+    Ok(response)
+}
+
+#[post("/options/v1/private/listen-key")]
+pub async fn create_native_key(
+    state: web::Data<OptionsPrivateState>,
+    body: web::Json<CreateKeyBody>,
+) -> HttpResponse {
+    if body.user_id == 0 {
+        return HttpResponse::BadRequest().json(json!({"error": "userId is required"}));
+    }
+    HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.create(body.user_id).await}))
+}
+
+#[put("/options/v1/private/listen-key")]
+pub async fn keepalive_native_key(
+    state: web::Data<OptionsPrivateState>,
+    query: web::Query<KeyQuery>,
+) -> HttpResponse {
+    match query.user_id {
+        Some(user) if user != 0 => {
+            HttpResponse::Ok().json(json!({"listenKey": state.listen_keys.keepalive(user).await}))
+        }
+        _ => HttpResponse::BadRequest().json(json!({"error": "userId is required"})),
+    }
+}
+
+#[delete("/options/v1/private/listen-key")]
+pub async fn delete_native_key(
+    state: web::Data<OptionsPrivateState>,
+    query: web::Query<KeyQuery>,
+) -> HttpResponse {
+    let key = match query.listen_key.clone() {
+        Some(key) => Some(key),
+        None => match query.user_id {
+            Some(user) => state.listen_keys.delete(user).await,
+            None => None,
+        },
+    };
+    if let Some(key) = key {
+        state.hub.close_key(&key, 1000, "listen key deleted");
+        state.listen_keys.delete_by_key(&key).await;
+    }
+    HttpResponse::Ok().json(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listen_keys_are_stable_validated_and_deleted() {
+        let store = ListenKeyStore::new();
+        let key = store.create(7).await;
+        assert_eq!(Some(7), store.validate(&key).await);
+        assert_eq!(key, store.create(7).await);
+        assert!(store.extend(7).await);
+        assert!(!store.extend(8).await);
+        assert_eq!(Some(key.clone()), store.delete(7).await);
+        assert_eq!(None, store.validate(&key).await);
+        assert!(!store.extend(7).await);
+    }
+
+    #[tokio::test]
+    async fn hub_fans_out_and_closes_by_key() {
+        let hub = OptionsWsHub::new();
+        let (id, mut rx) = hub.register(7, "key-a".to_string());
+        assert!(hub.has_user(7));
+        hub.send(7, WsOut::Text("one".to_string()));
+        assert!(matches!(rx.recv().await, Some(WsOut::Text(text)) if text == "one"));
+        hub.close_key("key-a", 1012, "resync");
+        assert!(matches!(
+            rx.recv().await,
+            Some(WsOut::Close(1012, reason)) if reason == "resync"
+        ));
+        assert!(!hub.has_user(7));
+        hub.unregister(7, id);
+    }
+}

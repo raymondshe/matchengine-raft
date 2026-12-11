@@ -41,13 +41,13 @@ Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续�
 | | ♾️ **永续服务** | 💱 **现货服务** | 📈 **期权服务** |
 |---|---|---|---|
 | **产品** | USDT 本位线性永续，v1 逐仓保证金，mark price 风险 | 现货交易，预冻结、maker/taker 手续费和按资产结算 | 欧式现金交割单腿期权；每个合约一个单 symbol 引擎进程，复用现货 supervisor mode 将一条链打包进 3-pod 合约族 shard；QQQ/USD 参考 |
-| **状态** | **V1 已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 82 合约 supervisor 链和 supervisor 管理的 risk/expiry worker；每日到期/下一日期轮换（#56 D0–D4/R0–R4）已完成，包括日期物化、ready 投影、零滚动接入、结算/退役和有界保留；私有/公开 WebSocket 设计（#49c）已完成；动态 target catalog/轮换演练（S3–S5）待完成 |
+| **状态** | **V1 已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 supervisor 链（quickstart profile 为 146 合约/4 个到期日）和 supervisor 管理的 risk/expiry worker；每日到期/下一日期轮换（#56 D0–D4/R0–R4）已完成，包括日期物化、ready 投影、零滚动接入、结算/退役和有界保留；公开 `/market`/`/public` 别名、私有 `/private/stream` user-data WebSocket 和完整期权流（`optionMarkPrice`、`!index@arr`、`!optionSymbol`、`optionTicker`、`optionOpenInterest`、Greeks/risk）均已实现（#49c 完成）；动态 target catalog/轮换演练（S3–S5）待完成 |
 | **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v2** |
 | **下单链路** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 压力 IM/MM、5×/8× 策略上限、close-only 和强制平仓 |
-| **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 500 档窗口化链、图表/盘口、加保证金桥、`OptionLedgerService`、合约族发现/上市生命周期、实盘 82 合约 full-chain supervisor shard；risk/expiry worker 也由 supervisor 管理；multi-book 延后 |
+| **特色** | mark 触发 TP/SL、三源 mark、engine-order ADL + backstop auction、现货↔永续抵押桥 | `Submit` 合批、`SubmitBatch`、claim/lease outbox、18 位定点精确记账 | 500 档窗口化链、图表/盘口、加保证金桥、`OptionLedgerService`、合约族发现/上市生命周期、82 合约参考 full-chain supervisor shard（quickstart 为 146）；risk/expiry worker 也由 supervisor 管理；multi-book 延后 |
 | **启动** | `./scripts/demo-perp-mvp.sh` 或 `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` 或 `./scripts/demo-pair.sh` | `kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml`；`./scripts/options-orbstack-smoke.sh` |
-| **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 | #49c 私有 user-data WS、UI-4 策略/IV 面、#53 live-contract billboard、#54 动态 target catalog/轮换演练 |
+| **下一步** | [#46g 产品深度](./TODO.md)、user-range 路由、D19 | #37g 签名交易所 API、#38 PostgreSQL 投影、#40 鉴权/提现、#43 规模 | UI-4 策略/IV 面、#53 live-contract billboard、#54 动态 target catalog/轮换演练 |
 
 **永续服务是主产品路径**，**期权（Options）V1 产品面也已完整**：采用欧式、现金交割的
 单腿合约，复用同一套引擎、行情和控制平面，并使用独立的 options ledger。期权账本位于
@@ -55,10 +55,11 @@ Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续�
 负责 mark/IV/Greeks 与 replicated stress checkpoint。期权栈包括行情动态发现、期权 BFF
 （原生 `/options/v1` 与 Binance 兼容 `/eapi/v1` REST 子集）、到期/风险平仓 worker、期权 CRD 与
 `OptionLedgerService` 控制平面渲染/API/GUI、合约族发现/ready 门禁与到期生命周期、packed supervisor
-合约族 shard 和 risk/expiry worker supervisor（82 合约在一个 3-pod shard，两个 worker pod），以及
+合约族 shard 和 risk/expiry worker supervisor（生产参考为 82 合约在一个 3-pod shard，quickstart
+为 146 合约/4 个到期日，两个 worker pod），以及
 chain-first 终端（500 档窗口化链路、图表/盘口页、WebSocket 盘口与成交、加保证金流程和手机底部
-面板）。策略/IV 构建器（UI-4）、私有 user-data WebSocket（#49c）以及动态 target catalog/轮换演练
-（S3–S5）仍待后续。每日到期/下一日期轮换（#56）已完成并在实验室验证：**R0** 删除平仓/强平/结算后的执行状态；**D0/D1a**
+面板）。expiry supervisor 为每个合约缓存 30 秒的 replicated spec，并在合约 settled 后停止轮询，
+因此 250 ms 的每合约轮询不会变成每次 tick 一次账本读取。策略/IV 构建器（UI-4）和动态 target catalog/轮换演练（S3–S5）仍待后续。每日到期/下一日期轮换（#56）已完成并在实验室验证：**R0** 删除平仓/强平/结算后的执行状态；**D0/D1a**
 增加 additive `spec.listing`/`status.chain` schema、纯规划器与 `/plan` 预览，并物化某日期的
 expiry/series/symbol/deployment/route CR 和 `openTs` 门禁；**D1b** 发布 ready 链
 （`ListingPartial`/`ChainReady`）并渲染 pricer 投影；**D2** 热加载 ledger bootstrap、dispatcher/
@@ -68,8 +69,7 @@ reduce-only 成交竞态。D4 已在 OrbStack quickstart 验证：40 合约/11 �
 且 `liveExpiries` 2→10 轮换期间无 pod 重启。仓库内置的 quickstart profile 在同一个
 按每个日期一个 supervisor shard 物化三个每日日期；每个日期 21 个行权价、以实时 QQQ 指数为中心
 （42 合约），加上 20 个静态合约共 146 合约/4 个到期日。
-私有/公开 WebSocket 设计（#49c）见 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md)：
-一个账本事件流、NATS JetStream KV listen key、BFF fan-out hub 和行情 `/market`/`/public` 别名，不新增 pod 或 CRD。
+私有/公开 WebSocket（#49c）见 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md)：账本 `StreamUserEvents`/`GetUserOverview` 事件流、NATS JetStream KV listen key（进程内 fallback）、BFF fan-out hub 和行情 `/market`/`/public` 别名，不新增 pod 或 CRD。
 现货服务是资产基础，
 也是 ledger-only 下单的参考实现。组件架构、功能清单、复用映射和开放决策见
 [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) 和
@@ -88,15 +88,17 @@ reduce-only 成交竞态。D4 已在 OrbStack quickstart 验证：40 合约/11 �
 `/v1/chain`/`/v1/surface` 读模型。订单 BFF 提供期权 target、原生
 `/options/v1` 账户/持仓/保证金/链/订单读接口以及带 HMAC 的 `/eapi/v1` REST 子集；
 `options-expiry`/`options-risk` 负责到期结算和带保险/短缺瀑布的强制平仓，可由每个 component 一个
-`options-worker-supervisor` pod 管理、每合约一个子进程；每个新合约引擎会向行情服务注册，行情服务
+`options-worker-supervisor` pod 管理、每合约一个子进程；expiry 子进程缓存 30 秒的 replicated
+contract spec（状态写入后失效），并在合约 settled 后停止轮询，因此大链不会每次 poll 都读一次账本。每个新合约引擎会向行情服务注册，行情服务
 无需重启即可增加对应的 feed、WebSocket 流和 TDengine 历史。期权卖方可以缴纳基于压力测试的保证金，
 并在策略上限内使用杠杆（标准 5×、做市商 8×）；买方权利金全额支付，且权利金永远不是保证金基数。
 行情服务提供每个已发现合约的行情流。终端采用 chain-first 布局：到期/行权价过滤、500 档窗口化双边
 call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、保证金/杠杆票据、加保证金/抵押流程、
 持仓/订单/行权历史和手机底部面板。`OptionLedgerService` 控制平面 cell 负责账本、worker、发现注册
 和上市/到期生命周期。定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性
-执行。公开期权 `/market`/`/public` 流别名和私有 `/private/stream` user-data WS 仍是后续工作
-（#49c）；组合单/RFQ、美式行权、实物交割和组合保证金明确放在后续阶段。
+执行。公开期权 `/market`/`/public` 别名和私有 `/private/stream` user-data WS 已实现订单、成交、
+账户和持仓推送，以及 `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest`
+和私有 `GREEK_UPDATE`/`RISK_LEVEL_CHANGE`（#49c 完成）。组合单/RFQ、美式行权、实物交割和组合保证金明确放在后续阶段。
 
 [期权账本 →](./options_ledger/README.md) ·
 [架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
@@ -124,7 +126,7 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 
 *OrbStack quickstart 上的实时 QQQ/USD 期权终端：12-11 到期日以实时指数为中心的 21 个行权价，146 个合约 target（三条每日链加静态 12-25 链），以及 chain/book 切换、mark/Greeks 和 ledger 保证金票据。*
 
-实盘 QQQ 参考 cell 列出完整的 **82 合约** `qqq-261225` 链（400–800，每 10 点一个行权价，call/put），运行在一个 3-pod supervisor shard 中，每个合约在每个 pod 一个引擎子进程。risk/expiry 各由一个 `options-worker-supervisor` pod 管理 82 个子进程，新行权价只更新渲染出的 ConfigMap。上图为 quickstart 实验室：每个每日到期日 21 个行权价，四个到期日共 146 个合约。500 档 `?optionsStress=500` 仍为 dev-only 渲染/性能视图。
+实盘 QQQ 参考 cell 列出完整的 **82 合约** `qqq-261225` 链（400–800，每 10 点一个行权价，call/put），运行在一个 3-pod supervisor shard 中，每个合约在每个 pod 一个引擎子进程。risk/expiry 各由一个 `options-worker-supervisor` pod 管理 82 个子进程，新行权价只更新渲染出的 ConfigMap；expiry 子进程缓存 contract spec 30 秒并在 settled 后短路，稳态轮询不再读取账本。上图为 quickstart 实验室：每个每日到期日 21 个行权价，四个到期日共 146 个合约。500 档 `?optionsStress=500` 仍为 dev-only 渲染/性能视图。
 
 <a name="永续服务"></a>
 ## ♾️ 永续服务

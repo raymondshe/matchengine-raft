@@ -183,8 +183,12 @@ impl From<RightFile> for OptionRight {
 #[serde(rename_all = "camelCase")]
 struct ContractFile {
     contract: u32,
-    #[serde(alias = "underlyingId", alias = "underlying_id")]
+    #[serde(default, alias = "underlyingId", alias = "underlying_id")]
     underlying: u32,
+    /// Canonical public option symbol, e.g. `qqq-261225-650-c`. The options
+    /// control plane renders it into `contracts.json`; older files omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
     strike: Fixed,
     expiry_ts: u64,
     right: RightFile,
@@ -231,6 +235,10 @@ struct MarkView {
 #[serde(rename_all = "camelCase")]
 struct MarkEntry {
     contract: u32,
+    /// Public option symbol when the contracts file carries one. Market-data
+    /// uses it to route a mark to the discovered feed without guessing terms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol: Option<String>,
     mark: Fixed,
     iv: Fixed,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,7 +340,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     params
         .validate()
         .map_err(|error| format!("invalid risk parameters: {}", error.reason()))?;
-    let contracts = load_contracts(&opt.contracts_file, opt.underlying_id)?;
+    let (contracts, symbols) = load_contracts_with_symbols(&opt.contracts_file, opt.underlying_id)?;
     if contracts.is_empty() {
         return Err("contracts file has no contracts for the configured underlying".into());
     }
@@ -371,6 +379,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &opt,
             &params,
             &contracts,
+            &symbols,
             None,
             &mut previous,
             &mut pending,
@@ -395,6 +404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         opt.clone(),
         params,
         contracts,
+        symbols,
         ledger,
         latest,
         epoch,
@@ -478,11 +488,22 @@ async fn publish_policy(
     }
 }
 
+#[cfg(test)]
 fn load_contracts(path: &PathBuf, underlying: u32) -> Result<Vec<RiskContract>, String> {
+    Ok(load_contracts_with_symbols(path, underlying)?.0)
+}
+
+/// Loads the risk contracts plus the contract-id → public-symbol map used by
+/// the public `MarkView`.
+fn load_contracts_with_symbols(
+    path: &PathBuf,
+    underlying: u32,
+) -> Result<(Vec<RiskContract>, BTreeMap<u32, String>), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let files: Vec<ContractFile> =
         serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut contracts = Vec::new();
+    let mut symbols = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for file in files {
         if file.underlying != underlying {
@@ -491,9 +512,16 @@ fn load_contracts(path: &PathBuf, underlying: u32) -> Result<Vec<RiskContract>, 
         if file.contract == 0 || !seen.insert(file.contract) {
             return Err(format!("duplicate contract id {}", file.contract));
         }
+        if let Some(symbol) = file
+            .symbol
+            .clone()
+            .filter(|symbol| !symbol.trim().is_empty())
+        {
+            symbols.insert(file.contract, symbol.to_ascii_lowercase());
+        }
         contracts.push(file.risk_contract());
     }
-    Ok(contracts)
+    Ok((contracts, symbols))
 }
 
 async fn connect_ledger(
@@ -557,6 +585,7 @@ async fn run_loop(
     opt: Opt,
     params: RiskParams,
     mut contracts: Vec<RiskContract>,
+    mut symbols: BTreeMap<u32, String>,
     ledger: Option<OptionLedgerClient>,
     latest: Arc<RwLock<Option<Snapshot>>>,
     epoch: Arc<AtomicU64>,
@@ -595,8 +624,8 @@ async fn run_loop(
                     && (contracts_hash != Some(hash)
                         || last_contract_reconcile.elapsed() >= Duration::from_secs(5))
                 {
-                    match load_contracts(&opt.contracts_file, opt.underlying_id) {
-                        Ok(next) if !next.is_empty() => {
+                    match load_contracts_with_symbols(&opt.contracts_file, opt.underlying_id) {
+                        Ok((next, next_symbols)) if !next.is_empty() => {
                             let verified = match &ledger {
                                 Some(client) => {
                                     verify_contracts(client, &next, opt.underlying_id).await
@@ -610,6 +639,7 @@ async fn run_loop(
                                 tracing::warn!(%error, "contract reload rejected; retrying");
                             } else {
                                 contracts = next;
+                                symbols = next_symbols;
                                 last_hash = None;
                                 // Re-read after the load: the ConfigMap symlink
                                 // can swap between the pre-load hash and the
@@ -621,7 +651,7 @@ async fn run_loop(
                                 tracing::info!(count = contracts.len(), "contract terms reloaded");
                             }
                         }
-                        Ok(_) => tracing::warn!("contract reload produced no contracts"),
+                        Ok((_, _)) => tracing::warn!("contract reload produced no contracts"),
                         Err(error) => tracing::warn!(%error, "contract reload failed; retrying"),
                     }
                 }
@@ -646,6 +676,7 @@ async fn run_loop(
                     &opt,
                     &params,
                     &contracts,
+                    &symbols,
                     Some(&client),
                     &mut previous_price,
                     &mut pending_move,
@@ -764,6 +795,7 @@ async fn build_snapshot(
     opt: &Opt,
     params: &RiskParams,
     contracts: &[RiskContract],
+    symbols: &BTreeMap<u32, String>,
     client: Option<&reqwest::Client>,
     previous_price: &mut Option<f64>,
     pending_move: &mut Option<f64>,
@@ -803,6 +835,7 @@ async fn build_snapshot(
         .iter()
         .map(|option| MarkEntry {
             contract: option.contract.contract,
+            symbol: symbols.get(&option.contract.contract).cloned(),
             mark: option.mark,
             iv: option.iv,
             bid_iv: option.bid_iv,
@@ -1233,6 +1266,7 @@ mod tests {
     pub(super) fn contract_json(now: u64) -> Value {
         json!({
             "contract": 1,
+            "symbol": "QQQ-261225-100-C",
             "underlying": 1,
             "strike": "100",
             "expiryTs": now + 30 * 86_400_000,
@@ -1323,10 +1357,13 @@ mod tests {
         let opt = test_opt(contracts, quotes, "100");
         let mut previous = None;
         let mut pending = None;
+        let (risk_contracts, symbols) =
+            load_contracts_with_symbols(&opt.contracts_file, 1).unwrap();
         let snapshot = build_snapshot(
             &opt,
             &params(),
-            &load_contracts(&opt.contracts_file, 1).unwrap(),
+            &risk_contracts,
+            &symbols,
             None,
             &mut previous,
             &mut pending,
@@ -1342,6 +1379,10 @@ mod tests {
             snapshot.evaluated[0].iv
         );
         assert!(snapshot.evaluated[0].stress_im_per_contract > Fixed::ZERO);
+        assert_eq!(
+            Some("qqq-261225-100-c"),
+            snapshot.mark_view.marks[0].symbol.as_deref()
+        );
         let checkpoint = snapshot.checkpoint(&params(), 3).unwrap();
         assert_eq!(3, checkpoint.epoch);
         assert_eq!(1, checkpoint.marks.len());
@@ -1362,6 +1403,7 @@ mod tests {
             &opt,
             &params(),
             &load_contracts(&opt.contracts_file, 1).unwrap(),
+            &BTreeMap::new(),
             None,
             &mut previous,
             &mut pending,
@@ -1459,6 +1501,17 @@ mod tests {
 
     #[tonic::async_trait]
     impl matchengine_options_ledger::api::pb::ledger_api_server::LedgerApi for FakeCheckpointLedger {
+        type StreamUserEventsStream = std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = Result<
+                            matchengine_options_ledger::api::pb::UserEventBatch,
+                            tonic::Status,
+                        >,
+                    > + Send,
+            >,
+        >;
+
         async fn submit(
             &self,
             request: tonic::Request<matchengine_options_ledger::api::pb::SubmitRequest>,
@@ -1523,6 +1576,26 @@ mod tests {
             tonic::Response<matchengine_options_ledger::api::pb::UserStateResponse>,
             tonic::Status,
         > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn get_user_overview(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::UserOverviewRequest>,
+        ) -> Result<
+            tonic::Response<matchengine_options_ledger::api::pb::UserOverviewResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("test ledger"))
+        }
+
+        async fn stream_user_events(
+            &self,
+            _: tonic::Request<matchengine_options_ledger::api::pb::StreamUserEventsRequest>,
+        ) -> Result<
+            tonic::Response<<Self as matchengine_options_ledger::api::pb::ledger_api_server::LedgerApi>::StreamUserEventsStream>,
+            tonic::Status,
+        >{
             Err(tonic::Status::unimplemented("test ledger"))
         }
 
@@ -1721,6 +1794,7 @@ mod tests {
             opt,
             params(),
             load_contracts(&contracts, 1).unwrap(),
+            BTreeMap::new(),
             None,
             latest,
             Arc::new(AtomicU64::new(1)),
@@ -1782,6 +1856,7 @@ mod tests {
             opt.clone(),
             params(),
             load_contracts(&opt.contracts_file, 1).unwrap(),
+            BTreeMap::new(),
             Some(client),
             latest.clone(),
             epoch.clone(),
@@ -1844,6 +1919,7 @@ mod http_tests {
             &opt,
             &params(),
             &load_contracts(&opt.contracts_file, 1).unwrap(),
+            &BTreeMap::new(),
             None,
             &mut previous,
             &mut pending,

@@ -255,6 +255,28 @@ pub struct MarkSourceSpec {
     pub poll_ms: u64,
 }
 
+/// One options mark/index source served as `<underlying>@optionMarkPrice` and
+/// `!index@arr`. The pricer publishes one `MarkView` per underlying; each
+/// entry carries the public contract symbol and Greeks.
+#[derive(Clone, Debug)]
+pub struct OptionMarkSpec {
+    /// Lowercase stream symbol for the underlying, e.g. `qqq`.
+    pub underlying: String,
+    /// Display code in payloads, e.g. `QQQ`.
+    pub underlying_code: String,
+    /// Options-ledger underlying id used by `/v1/mark/<id>`.
+    pub underlying_id: u32,
+    /// Pricer base URL, e.g. `http://options-pricer:24810`. Empty when the
+    /// source is NATS-only.
+    pub url: String,
+    /// Exact NATS subject carrying the latest `MarkView`.
+    pub nats_subject: Option<String>,
+    /// Optional BFF `/eapi/v1/openInterest` URL for the public OI stream.
+    pub oi_url: String,
+    /// Poll/watchdog cadence in milliseconds.
+    pub poll_ms: u64,
+}
+
 /// Aeron source for one symbol.
 #[derive(Clone, Debug)]
 pub struct AeronSpec {
@@ -373,6 +395,8 @@ pub struct Config {
     /// NATS URL for mark sources that subscribe to a `perp-mark` subject.
     /// Usually the same server as the engine feed.
     pub mark_nats_url: Option<String>,
+    /// Optional options mark/index source for one underlying.
+    pub options_mark: Option<OptionMarkSpec>,
     /// Runtime symbol discovery (`--discovery-file` / `--discovery-nats-url`).
     pub discovery: crate::discovery::DiscoveryConfig,
 }
@@ -411,6 +435,7 @@ impl Config {
             history: HistoryConfig::default(),
             mark_sources: Vec::new(),
             mark_nats_url: None,
+            options_mark: None,
             discovery: crate::discovery::DiscoveryConfig::default(),
         }
     }

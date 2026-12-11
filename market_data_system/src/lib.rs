@@ -18,6 +18,8 @@ pub mod feed;
 pub mod history;
 pub mod mark_source;
 pub mod nats_source;
+pub mod options_lifecycle;
+pub mod options_mark;
 pub mod protocol;
 pub mod server;
 pub mod session;

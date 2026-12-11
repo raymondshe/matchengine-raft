@@ -8,15 +8,19 @@ publish = false
 
 [dependencies]
 actix-web = "4.22.0"
+actix-ws = "0.4.1"
 anyhow = "1.0.105"
+async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "kv"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 env_logger = "0.11.12"
 futures = "0.3.34"
+getrandom = "0.4.4"
 matchengine-raft = { path = "../match_engine" }
 matchengine-ledger = { path = "../ledger" }
 matchengine-perp-ledger = { path = "../perp_ledger" }
 matchengine-options-ledger = { path = "../options_ledger" }
 blake3 = "1.8.9"
+bytes = "1.10.1"
 hex = "0.4.3"
 hmac = "0.12.1"
 sha2 = "0.10.9"

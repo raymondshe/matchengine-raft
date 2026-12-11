@@ -28,6 +28,7 @@ export interface OptionsAccountState {
 export function useOptionsAccount(
   target: DeskTarget | null,
   userId: number,
+  externalRevision = 0,
 ): OptionsAccountState {
   const [contract, setContract] = useState<OptionContract | null>(null);
   const [state, setState] = useState<OptionStateView | null>(null);
@@ -95,7 +96,7 @@ export function useOptionsAccount(
       cancelled = true;
       clearInterval(timer);
     };
-  }, [target, userId, revision]);
+  }, [target, userId, revision, externalRevision]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
