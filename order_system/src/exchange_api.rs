@@ -759,9 +759,10 @@ pub(crate) async fn open_orders_inner(
     params: OpenOrdersParams,
 ) -> Result<Vec<ExchangeOrder>, ExchangeError> {
     let user = params.user_id.unwrap_or(0);
-    let backends: Vec<&crate::state::EngineBackend> = match params.symbol.as_deref() {
+    let backends: Vec<std::sync::Arc<crate::state::EngineBackend>> = match params.symbol.as_deref()
+    {
         Some(symbol) => vec![app.backend_by_symbol(symbol)?],
-        None => app.targets().iter().collect(),
+        None => app.targets(),
     };
     let mut orders = Vec::new();
     for backend in backends {

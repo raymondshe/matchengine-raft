@@ -16,9 +16,9 @@ use crate::model::{
     Cell, DeploymentState, LedgerService, MarketDataService, MarketDataTransportMode,
     OptionContractBinding, OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying,
     OptionWorkerMode, OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PackingMode,
-    PerpLedgerService, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment, SymbolShard,
-    TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
-    is_multicast_ipv4, port_name,
+    PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment,
+    SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
+    is_multicast_ipv4, option_expiry_phase, port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -69,6 +69,9 @@ struct Ctx<'a> {
     deployments: Vec<(&'a SymbolDeployment, &'a TradingSymbol)>,
     /// Engine-side market-data egress derived from a matching `MarketDataService`.
     market_data: BTreeMap<String, MarketDataEgress>,
+    /// Minimum `listing.retention.keepDataDays` across option cells on this
+    /// shard; `0` disables supervisor data-directory pruning.
+    data_retention_days: u32,
     opts: &'a RenderOptions,
     namespace: String,
 }
@@ -521,6 +524,21 @@ pub fn render_shard(
             );
         }
     }
+    // The supervisor prunes retired engine data directories after the shortest
+    // retention requested by any option cell placed on this shard (#56/D3).
+    let data_retention_days = catalog
+        .option_ledger_services
+        .values()
+        .filter_map(|service| {
+            service
+                .spec
+                .listing
+                .as_ref()
+                .filter(|listing| listing.enabled && listing.placement.shard == shard.name)
+                .map(|listing| listing.retention.keep_data_days)
+        })
+        .min()
+        .unwrap_or(0);
     let ctx = Ctx {
         shard,
         cell,
@@ -536,6 +554,7 @@ pub fn render_shard(
             })
             .collect(),
         market_data,
+        data_retention_days,
         opts,
         namespace: opts
             .namespace
@@ -1182,6 +1201,12 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
         json!("--max-processes"),
         json!(ctx.shard.spec.packing.max_processes_per_pod.to_string()),
     ];
+    if ctx.data_retention_days > 0 {
+        supervisor_args.extend([
+            json!("--data-retention-days"),
+            json!(ctx.data_retention_days.to_string()),
+        ]);
+    }
     if let Some(root) = &ctx.shard.spec.packing.cgroup_root {
         supervisor_args.extend([json!("--cgroup-root"), json!(root)]);
     }
@@ -2806,66 +2831,267 @@ fn order_system_meta_labels(
     labels
 }
 
+fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
+    let mut entry = json!({
+        "id": target.id,
+        "label": target.label,
+        "engine": target.engine,
+        "engineId": target.engine_id,
+        "product": target.product,
+        "engineMembers": target
+            .engine_members
+            .iter()
+            .map(|(node_id, addr)| json!({ "nodeId": node_id, "addr": addr }))
+            .collect::<Vec<_>>(),
+    });
+    if let Some(addr) = &target.ledger_addr {
+        entry["ledgerAddr"] = json!(addr);
+    }
+    if let Some(id) = target.ledger_target {
+        entry["ledgerTarget"] = json!(id);
+    }
+    if let Some(addr) = &target.perp_ledger_addr {
+        entry["perpLedgerAddr"] = json!(addr);
+    }
+    if let Some(id) = target.perp_instrument {
+        entry["perpInstrument"] = json!(id);
+    }
+    if let Some(id) = target.perp_target {
+        entry["perpTarget"] = json!(id);
+    }
+    if let Some(addr) = &target.perp_mark_addr {
+        entry["perpMarkAddr"] = json!(addr);
+    }
+    if let Some(addr) = &target.options_ledger_addr {
+        entry["optionsLedgerAddr"] = json!(addr);
+    }
+    if let Some(contract) = target.options_contract {
+        entry["optionsContract"] = json!(contract);
+    }
+    if let Some(target_id) = target.options_target {
+        entry["optionsTarget"] = json!(target_id);
+    }
+    if let Some(addr) = &target.options_pricer_addr {
+        entry["optionsPricerAddr"] = json!(addr);
+    }
+    if let Some(addr) = &target.market_data_addr {
+        entry["marketDataAddr"] = json!(addr);
+    }
+    if let Some(symbol) = &target.market_data_symbol {
+        entry["marketDataSymbol"] = json!(symbol);
+    }
+    if let Some(underlying) = &target.options_underlying {
+        entry["optionsUnderlying"] = json!(underlying);
+    }
+    entry
+}
+
 fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
-    let targets: Vec<Value> = ctx
-        .targets
-        .iter()
-        .map(|target| {
-            let mut entry = json!({
-                "id": target.id,
-                "label": target.label,
-                "engine": target.engine,
-                "engineId": target.engine_id,
-                "product": target.product,
-                "engineMembers": target
-                    .engine_members
-                    .iter()
-                    .map(|(node_id, addr)| json!({ "nodeId": node_id, "addr": addr }))
-                    .collect::<Vec<_>>(),
-            });
-            if let Some(addr) = &target.ledger_addr {
-                entry["ledgerAddr"] = json!(addr);
-            }
-            if let Some(id) = target.ledger_target {
-                entry["ledgerTarget"] = json!(id);
-            }
-            if let Some(addr) = &target.perp_ledger_addr {
-                entry["perpLedgerAddr"] = json!(addr);
-            }
-            if let Some(id) = target.perp_instrument {
-                entry["perpInstrument"] = json!(id);
-            }
-            if let Some(id) = target.perp_target {
-                entry["perpTarget"] = json!(id);
-            }
-            if let Some(addr) = &target.perp_mark_addr {
-                entry["perpMarkAddr"] = json!(addr);
-            }
-            if let Some(addr) = &target.options_ledger_addr {
-                entry["optionsLedgerAddr"] = json!(addr);
-            }
-            if let Some(contract) = target.options_contract {
-                entry["optionsContract"] = json!(contract);
-            }
-            if let Some(target_id) = target.options_target {
-                entry["optionsTarget"] = json!(target_id);
-            }
-            if let Some(addr) = &target.options_pricer_addr {
-                entry["optionsPricerAddr"] = json!(addr);
-            }
-            if let Some(addr) = &target.market_data_addr {
-                entry["marketDataAddr"] = json!(addr);
-            }
-            if let Some(symbol) = &target.market_data_symbol {
-                entry["marketDataSymbol"] = json!(symbol);
-            }
-            if let Some(underlying) = &target.options_underlying {
-                entry["optionsUnderlying"] = json!(underlying);
-            }
-            entry
-        })
-        .collect();
+    let targets: Vec<Value> = ctx.targets.iter().map(order_system_target_value).collect();
     json!({ "targets": targets })
+}
+
+/// Resolves `OrderSystem.spec.optionsDiscovery` from the referenced cells'
+/// active bindings. The output uses the same `TargetSpec` shape as the static
+/// file; the BFF merges both by target id. Retired (`Delisted`) dates are
+/// omitted so a new date only updates this file (#56/D1b/D2).
+fn order_system_options_targets(
+    catalog: &Catalog,
+    system: &OrderSystem,
+    namespace: &str,
+) -> Result<Vec<OrderSystemTargetResolved>, ApiError> {
+    let mut targets = Vec::new();
+    for discovery in &system.spec.options_discovery {
+        let service_name = discovery.ledger_service.trim();
+        if service_name.is_empty() {
+            return Err(market_data_error(
+                "order_system_options_discovery",
+                &system.name,
+                "optionsDiscovery.ledgerService is required",
+            ));
+        }
+        let service = catalog
+            .option_ledger_services
+            .get(service_name)
+            .ok_or_else(|| {
+                market_data_error(
+                    "order_system_options_discovery",
+                    &system.name,
+                    format!("unknown OptionLedgerService {service_name}"),
+                )
+            })?;
+        let ledger_namespace = if service.namespace.is_empty() {
+            namespace
+        } else {
+            service.namespace.as_str()
+        };
+        let ledger_addr = format!(
+            "{}.{}.svc.cluster.local:{}",
+            dns_label(&service.name),
+            ledger_namespace,
+            service.spec.api_port
+        );
+        for binding in &service.spec.contracts {
+            let series = catalog.option_series.get(&binding.series).ok_or_else(|| {
+                market_data_error(
+                    "order_system_options_discovery",
+                    &system.name,
+                    format!("unknown option series {}", binding.series),
+                )
+            })?;
+            let expiry = catalog.option_expiry(&series.spec.expiry).ok_or_else(|| {
+                market_data_error(
+                    "order_system_options_discovery",
+                    &system.name,
+                    format!("unknown option expiry {}", series.spec.expiry),
+                )
+            })?;
+            let (phase, _) = option_expiry_phase(&expiry.spec, crate::store::now_epoch() * 1_000);
+            if phase == Phase::Delisted {
+                continue;
+            }
+            let underlying = catalog
+                .option_underlying(&series.spec.underlying)
+                .ok_or_else(|| {
+                    market_data_error(
+                        "order_system_options_discovery",
+                        &system.name,
+                        format!("unknown option underlying {}", series.spec.underlying),
+                    )
+                })?;
+            let symbol = catalog.symbols.get(&series.spec.symbol).ok_or_else(|| {
+                market_data_error(
+                    "order_system_options_discovery",
+                    &system.name,
+                    format!("unknown trading symbol {}", series.spec.symbol),
+                )
+            })?;
+            let deployment = catalog
+                .deployments
+                .values()
+                .filter(|deployment| {
+                    deployment.spec.symbol_ref == series.spec.symbol
+                        && deployment.spec.desired_state != DeploymentState::Disabled
+                })
+                .min_by_key(|deployment| deployment.name.as_str())
+                .ok_or_else(|| {
+                    market_data_error(
+                        "order_system_options_discovery",
+                        &system.name,
+                        format!(
+                            "symbol {} has no active engine deployment",
+                            series.spec.symbol
+                        ),
+                    )
+                })?;
+            let shard = catalog
+                .shards
+                .get(&deployment.spec.shard_ref)
+                .ok_or_else(|| {
+                    market_data_error(
+                        "order_system_options_discovery",
+                        &system.name,
+                        format!(
+                            "deployment {} references unknown shard {}",
+                            deployment.name, deployment.spec.shard_ref
+                        ),
+                    )
+                })?;
+            let shard_namespace = if shard.namespace.is_empty() {
+                ledger_namespace
+            } else {
+                shard.namespace.as_str()
+            };
+            let supervisor = shard.spec.class == ShardClass::Packed
+                && shard.spec.packing.mode == PackingMode::Supervisor;
+            let engine = if supervisor {
+                slot_service_addr(
+                    &shard.name,
+                    deployment.spec.placement.slot,
+                    shard_namespace,
+                    deployment.spec.placement.http_port,
+                )
+            } else {
+                format!(
+                    "{}-leader.{}.svc.cluster.local:{}",
+                    dns_label(&shard.name),
+                    shard_namespace,
+                    deployment.spec.placement.http_port
+                )
+            };
+            let engine_members = if supervisor {
+                Vec::new()
+            } else {
+                (0..shard.spec.replicas)
+                    .map(|ordinal| {
+                        (
+                            deployment.spec.raft_id_offset + u64::from(ordinal),
+                            format!(
+                                "{}-{}.{}-headless.{}.svc.cluster.local:{}",
+                                shard.name,
+                                ordinal,
+                                shard.name,
+                                shard_namespace,
+                                deployment.spec.placement.http_port
+                            ),
+                        )
+                    })
+                    .collect()
+            };
+            targets.push(OrderSystemTargetResolved {
+                id: symbol.name.clone(),
+                label: format!(
+                    "{} {} {} {}",
+                    underlying.spec.code,
+                    series.spec.expiry,
+                    series.spec.strike,
+                    if series.spec.right.eq_ignore_ascii_case("put") {
+                        "P"
+                    } else {
+                        "C"
+                    }
+                ),
+                engine,
+                engine_id: binding.engine_id,
+                product: OrderSystemProduct::Options,
+                engine_members,
+                ledger_addr: None,
+                ledger_target: None,
+                perp_ledger_addr: None,
+                perp_instrument: None,
+                perp_target: None,
+                perp_mark_addr: None,
+                options_ledger_addr: Some(ledger_addr.clone()),
+                options_contract: Some(binding.contract),
+                options_target: Some(binding.target),
+                options_pricer_addr: (!discovery.pricer_addr.trim().is_empty())
+                    .then(|| discovery.pricer_addr.trim().to_string()),
+                market_data_addr: (!discovery.market_data_addr.trim().is_empty())
+                    .then(|| discovery.market_data_addr.trim().to_string()),
+                market_data_symbol: Some(series.spec.symbol.clone()),
+                options_underlying: Some(underlying.spec.code.clone()),
+            });
+        }
+    }
+    Ok(targets)
+}
+
+fn order_system_options_config_map(
+    ctx: &OrderSystemCtx<'_>,
+    options: &[OrderSystemTargetResolved],
+) -> Value {
+    let targets: Vec<Value> = options.iter().map(order_system_target_value).collect();
+    let body = serde_json::to_string_pretty(&json!({ "targets": targets })).unwrap_or_default();
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-options-targets", ctx.system.name),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&order_system_labels(ctx, None)),
+        },
+        "data": { "options-targets.json": body },
+    })
 }
 
 fn order_system_config_map(ctx: &OrderSystemCtx<'_>, config: &Value) -> Value {
@@ -2891,7 +3117,11 @@ fn order_system_resources(ctx: &OrderSystemCtx<'_>) -> Resources {
         .unwrap_or_else(|| Resources::new("100m", "128Mi", "1000m", "512Mi"))
 }
 
-fn order_system_deployment(ctx: &OrderSystemCtx<'_>, config: &Value) -> Value {
+fn order_system_deployment(
+    ctx: &OrderSystemCtx<'_>,
+    config: &Value,
+    options_targets: bool,
+) -> Value {
     let spec = &ctx.system.spec;
     let name = dns_label(&ctx.system.name);
     let labels = order_system_labels(ctx, None);
@@ -2975,6 +3205,28 @@ fn order_system_deployment(ctx: &OrderSystemCtx<'_>, config: &Value) -> Value {
             },
         },
     });
+    if options_targets
+        && let Some(args) =
+            deployment["spec"]["template"]["spec"]["containers"][0]["args"].as_array_mut()
+    {
+        args.push(json!("--options-targets"));
+        args.push(json!("/etc/order-system-options/options-targets.json"));
+        if let Some(mounts) =
+            deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"].as_array_mut()
+        {
+            mounts.push(json!({
+                "name": "options-targets",
+                "mountPath": "/etc/order-system-options",
+                "readOnly": true,
+            }));
+        }
+        if let Some(volumes) = deployment["spec"]["template"]["spec"]["volumes"].as_array_mut() {
+            volumes.push(json!({
+                "name": "options-targets",
+                "configMap": { "name": format!("{}-options-targets", ctx.system.name) },
+            }));
+        }
+    }
     // The HPA owns the replica count; only pin it when the system is paused.
     if spec.paused {
         deployment["spec"]["replicas"] = json!(0);
@@ -3168,6 +3420,17 @@ pub fn render_order_system(
             "declare at least one user-ID shard",
         ));
     }
+    let namespace = namespace
+        .map(str::to_string)
+        .filter(|namespace| !namespace.is_empty())
+        .or_else(|| {
+            if system.namespace.is_empty() {
+                Some(cell.namespace.clone())
+            } else {
+                Some(system.namespace.clone())
+            }
+        })
+        .unwrap_or_default();
     let mut targets = Vec::new();
     let mut ledger_keys = BTreeSet::new();
     for target in &system.spec.targets {
@@ -3418,13 +3681,6 @@ pub fn render_order_system(
             options_underlying: target.options_underlying.clone(),
         });
     }
-    if targets.is_empty() {
-        return Err(market_data_error(
-            "order_system_targets",
-            name,
-            "declare at least one engine/symbol target",
-        ));
-    }
     if system.spec.require_ledger
         && system
             .spec
@@ -3444,17 +3700,29 @@ pub fn render_order_system(
             "spec.requireLedger is true; spot targets need ledgerAddr/ledgerTarget, perpetual targets need perpLedgerAddr and options targets need optionsLedgerAddr",
         ));
     }
-    let namespace = namespace
-        .map(str::to_string)
-        .filter(|namespace| !namespace.is_empty())
-        .or_else(|| {
-            if system.namespace.is_empty() {
-                Some(cell.namespace.clone())
-            } else {
-                Some(system.namespace.clone())
-            }
-        })
-        .unwrap_or_default();
+    let options_targets = order_system_options_targets(catalog, system, &namespace)?;
+    if targets.is_empty() && options_targets.is_empty() {
+        return Err(market_data_error(
+            "order_system_targets",
+            name,
+            "declare at least one engine/symbol target or optionsDiscovery entry",
+        ));
+    }
+    for target in &options_targets {
+        if targets
+            .iter()
+            .any(|static_target| static_target.id == target.id)
+        {
+            return Err(market_data_error(
+                "order_system_options_discovery",
+                name,
+                format!(
+                    "discovered options target {} duplicates a static target",
+                    target.id
+                ),
+            ));
+        }
+    }
     let ctx = OrderSystemCtx {
         system,
         cell,
@@ -3463,7 +3731,11 @@ pub fn render_order_system(
     };
     let config = order_system_config(&ctx);
     let mut objects = vec![order_system_config_map(&ctx, &config)];
-    objects.push(order_system_deployment(&ctx, &config));
+    let has_options_targets = !options_targets.is_empty();
+    if has_options_targets {
+        objects.push(order_system_options_config_map(&ctx, &options_targets));
+    }
+    objects.push(order_system_deployment(&ctx, &config, has_options_targets));
     objects.push(order_system_service(&ctx));
     objects.push(order_system_pdb(&ctx));
     if !system.spec.paused {
@@ -4512,6 +4784,13 @@ fn perp_ledger_network_policy(ctx: &PerpLedgerCtx<'_>) -> Value {
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
                 {
+                    // The operator reads the worker supervisors' `/processes`
+                    // for the daily-chain readiness gate. Worker pods share the
+                    // service selector, so this port needs an explicit rule.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                    "ports": [{ "port": 9090, "protocol": "TCP" }],
+                },
+                {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
@@ -5513,6 +5792,13 @@ fn option_ledger_network_policy(ctx: &OptionLedgerCtx<'_>) -> Value {
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
                 {
+                    // The operator reads the worker supervisors' `/processes`
+                    // for the daily-chain readiness gate. Worker pods share the
+                    // service selector, so this port needs an explicit rule.
+                    "from": [{ "namespaceSelector": { "matchLabels": { "matching.io/role": "control-plane" } } }],
+                    "ports": [{ "port": 9090, "protocol": "TCP" }],
+                },
+                {
                     "from": [{ "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "match-observability" } } }],
                     "ports": [{ "port": status, "protocol": "TCP" }],
                 },
@@ -5556,6 +5842,118 @@ fn option_ledger_bootstrap_config(ctx: &OptionLedgerCtx<'_>) -> Value {
         },
         "data": data,
     })
+}
+
+fn option_target_json(contract: &ResolvedOptionContract) -> Value {
+    json!({
+        "target": contract.binding.target,
+        "contract": contract.binding.contract,
+        "engine": contract.engine_addr,
+        "engineId": contract.engine_id,
+    })
+}
+
+/// Reloadable dispatcher/ingestor target projection. The file is deliberately
+/// not part of the worker pod-template hash, so a new date only updates this
+/// ConfigMap and the running workers reconcile it (#56/D2).
+fn option_ledger_targets_config(ctx: &OptionLedgerCtx<'_>) -> Value {
+    let targets: Vec<Value> = ctx.contracts.iter().map(option_target_json).collect();
+    let body = serde_json::to_string_pretty(&json!({ "targets": targets })).unwrap_or_default();
+    let mut labels = option_ledger_meta_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "options-targets".to_string(),
+    );
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-targets", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&labels),
+        },
+        "data": { "targets.json": body },
+    })
+}
+
+/// Off-ledger pricer projection rendered from the same resolved contract set
+/// as the ledger bootstrap, so a daily date cannot drift (#56/D1b/D2). The
+/// pricer reloads this file on a content hash.
+fn option_ledger_pricer_config(ctx: &OptionLedgerCtx<'_>) -> Value {
+    let underlying = ctx
+        .contracts
+        .first()
+        .map(|contract| option_underlying_id(&contract.underlying.spec.code))
+        .unwrap_or(0);
+    let contracts: Vec<Value> = ctx
+        .contracts
+        .iter()
+        .map(|contract| {
+            json!({
+                "contract": contract.binding.contract,
+                "underlying": underlying,
+                "strike": contract.series.spec.strike,
+                "expiryTs": contract.expiry.spec.expiry_ts,
+                "right": contract.series.spec.right.to_ascii_lowercase(),
+                "multiplier": contract.series.spec.multiplier,
+            })
+        })
+        .collect();
+    let mut data = serde_json::Map::new();
+    data.insert(
+        "contracts.json".to_string(),
+        json!(serde_json::to_string_pretty(&contracts).unwrap_or_default()),
+    );
+    if let Some(policy) = ctx.policy {
+        data.insert(
+            "risk-policy.json".to_string(),
+            json!(
+                serde_json::to_string_pretty(&option_pricer_policy_json(policy, underlying))
+                    .unwrap_or_default()
+            ),
+        );
+    }
+    let mut labels = option_ledger_meta_labels(ctx);
+    labels.insert(
+        "app.kubernetes.io/component".to_string(),
+        "options-pricer".to_string(),
+    );
+    json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": format!("{}-pricer", ctx.name()),
+            "namespace": ctx.namespace,
+            "labels": labels_value(&labels),
+        },
+        "data": data,
+    })
+}
+
+/// `OptionRiskPolicy` JSON as the pricer expects it (snake_case, numeric
+/// underlying id).
+fn option_pricer_policy_json(policy: &OptionsRiskPolicy, underlying: u32) -> Value {
+    json!({
+        "underlying_id": underlying,
+        "max_leverage_standard": policy.spec.max_leverage_standard,
+        "max_leverage_market_maker": policy.spec.max_leverage_market_maker,
+        "im_floor_rate": policy.spec.im_floor_rate,
+        "mm_floor_rate": policy.spec.mm_floor_rate,
+        "im_buffer": policy.spec.im_buffer,
+        "mm_buffer": policy.spec.mm_buffer,
+        "max_short_notional_per_account": policy.spec.max_short_notional_per_account,
+        "max_short_contracts_per_contract": policy.spec.max_short_contracts_per_contract,
+        "max_open_interest_per_contract": policy.spec.max_open_interest_per_contract,
+        "close_only_health": policy.spec.close_only_health,
+        "liquidation_health": policy.spec.liquidation_health,
+        "liquidation_penalty": policy.spec.liquidation_penalty,
+        "max_risk_age_ms": policy.spec.max_risk_age_ms,
+    })
+}
+
+fn option_underlying_id(code: &str) -> u32 {
+    let hash = blake3::hash(code.as_bytes());
+    u32::from_le_bytes(hash.as_bytes()[..4].try_into().expect("4-byte hash")).max(1)
 }
 
 fn option_ledger_registrations(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
@@ -5899,6 +6297,8 @@ fn option_expiry_worker_args(
         json!(ledger_addr),
         json!("--contract"),
         json!(contract.binding.contract.to_string()),
+        json!("--open-ts"),
+        json!(contract.expiry.spec.open_ts.to_string()),
         json!("--cutoff-ms"),
         json!(contract.expiry.spec.cutoff_ms.to_string()),
         json!("--settlement-delay-ms"),
@@ -6061,6 +6461,29 @@ fn option_worker_supervisor_deployment(
     })
 }
 
+/// Adds the reloadable `<cell>-targets` ConfigMap to a worker Deployment. The
+/// mount is part of the pod template (one-time change); the file content is
+/// not hashed, so a new date does not roll the Deployment.
+fn with_option_target_mount(mut deployment: Value, config_map: &str) -> Value {
+    if let Some(containers) = deployment["spec"]["template"]["spec"]["containers"].as_array_mut()
+        && let Some(container) = containers.first_mut()
+        && let Some(mounts) = container["volumeMounts"].as_array_mut()
+    {
+        mounts.push(json!({
+            "name": "targets",
+            "mountPath": "/etc/options",
+            "readOnly": true,
+        }));
+    }
+    if let Some(volumes) = deployment["spec"]["template"]["spec"]["volumes"].as_array_mut() {
+        volumes.push(json!({
+            "name": "targets",
+            "configMap": { "name": config_map },
+        }));
+    }
+    deployment
+}
+
 fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
     let spec = &ctx.service.spec;
     if spec.paused || ctx.contracts.is_empty() {
@@ -6073,58 +6496,52 @@ fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
         ctx.namespace,
         ctx.api_port()
     );
+    let targets_config = format!("{}-targets", ctx.name());
     let mut objects = Vec::new();
     if workers.dispatcher {
-        let mut args = vec![
+        let args = vec![
             json!("--ledger-addr"),
             json!(ledger_addr),
             json!("--page-limit"),
             json!(workers.page_limit.to_string()),
             json!("--poll-ms"),
             json!(workers.poll_ms.to_string()),
+            json!("--targets"),
+            json!("/etc/options/targets.json"),
         ];
-        for contract in &ctx.contracts {
-            args.push(json!("--engine"));
-            args.push(json!(format!(
-                "{}={}={}",
-                contract.binding.target, contract.engine_addr, contract.engine_id
-            )));
-        }
-        objects.push(option_ledger_worker_deployment(
-            ctx,
-            &format!("{}-dispatcher", ctx.name()),
-            "dispatcher",
-            "options-dispatcher",
-            args,
-            None,
+        objects.push(with_option_target_mount(
+            option_ledger_worker_deployment(
+                ctx,
+                &format!("{}-dispatcher", ctx.name()),
+                "dispatcher",
+                "options-dispatcher",
+                args,
+                None,
+            ),
+            &targets_config,
         ));
     }
     if workers.ingestor {
-        let mut args = vec![
+        let args = vec![
             json!("--ledger-addr"),
             json!(ledger_addr),
             json!("--page-limit"),
             json!(workers.page_limit.to_string()),
             json!("--poll-ms"),
             json!(workers.poll_ms.to_string()),
+            json!("--targets"),
+            json!("/etc/options/targets.json"),
         ];
-        for contract in &ctx.contracts {
-            args.push(json!("--ingest"));
-            args.push(json!(format!(
-                "{}={}={}={}",
-                contract.binding.target,
-                contract.engine_addr,
-                contract.engine_id,
-                contract.binding.contract
-            )));
-        }
-        objects.push(option_ledger_worker_deployment(
-            ctx,
-            &format!("{}-ingestor", ctx.name()),
-            "ingestor",
-            "options-ingestor",
-            args,
-            None,
+        objects.push(with_option_target_mount(
+            option_ledger_worker_deployment(
+                ctx,
+                &format!("{}-ingestor", ctx.name()),
+                "ingestor",
+                "options-ingestor",
+                args,
+                None,
+            ),
+            &targets_config,
         ));
     }
     if workers.bridge {
@@ -6265,6 +6682,7 @@ fn option_bootstrap_contract(contract: &ResolvedOptionContract) -> Value {
         "exerciseStyle": exercise_style,
         "settlementStyle": settlement_style,
         "expiryTs": expiry.expiry_ts,
+        "openTs": expiry.open_ts,
         "lastTradeTs": expiry.last_trade_ts,
         "settlementTs": expiry.settlement_ts,
         "priceTick": series.price_tick,
@@ -6348,11 +6766,16 @@ pub fn render_option_ledger_service(
             "spec.storage.size is required",
         ));
     }
-    if service.spec.contracts.is_empty() {
+    let listing_enabled = service
+        .spec
+        .listing
+        .as_ref()
+        .is_some_and(|listing| listing.enabled);
+    if service.spec.contracts.is_empty() && !listing_enabled {
         return Err(market_data_error(
             "option_ledger_service_contracts",
             name,
-            "declare at least one contract",
+            "declare at least one contract (or enable spec.listing)",
         ));
     }
     if service.spec.spot_ledger.trim().is_empty() {
@@ -6423,7 +6846,6 @@ pub fn render_option_ledger_service(
     let mut targets = BTreeSet::new();
     let mut series_names = BTreeSet::new();
     let mut underlying_code: Option<String> = None;
-    let mut supervisor_expiries: BTreeMap<String, String> = BTreeMap::new();
     for binding in &service.spec.contracts {
         if binding.contract == 0 || binding.target == 0 {
             return Err(market_data_error(
@@ -6563,22 +6985,6 @@ pub fn render_option_ledger_service(
         }
         let supervisor = shard.spec.class == ShardClass::Packed
             && shard.spec.packing.mode == PackingMode::Supervisor;
-        if supervisor {
-            if let Some(existing) = supervisor_expiries.get(&shard.name) {
-                if existing != &series.spec.expiry {
-                    return Err(market_data_error(
-                        "option_ledger_service_shard",
-                        name,
-                        format!(
-                            "supervisor shard {} mixes expiries {} and {}; use one OptionExpiry per supervisor packing",
-                            shard.name, existing, series.spec.expiry
-                        ),
-                    ));
-                }
-            } else {
-                supervisor_expiries.insert(shard.name.clone(), series.spec.expiry.clone());
-            }
-        }
         if shard.spec.class == ShardClass::Dedicated {
             if catalog.shard_deployments(&shard.name).len() != 1 {
                 return Err(market_data_error(
@@ -6678,6 +7084,8 @@ pub fn render_option_ledger_service(
     objects.push(option_ledger_pdb(&ctx));
     objects.push(option_ledger_network_policy(&ctx));
     objects.push(option_ledger_bootstrap_config(&ctx));
+    objects.push(option_ledger_targets_config(&ctx));
+    objects.push(option_ledger_pricer_config(&ctx));
     objects.push(option_ledger_stateful_set(&ctx));
     objects.push(ledger_console_service(
         &ctx.name(),
@@ -8532,6 +8940,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -8637,6 +9046,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -8721,6 +9131,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -8777,6 +9188,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -8836,6 +9248,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,
@@ -10251,10 +10664,27 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(
-            args.iter().any(|arg| arg
-                .as_str()
-                .is_some_and(|value| value.contains("me-qqq-options-slot-0"))),
+            args.windows(2)
+                .any(|pair| pair[0] == "--targets" && pair[1] == "/etc/options/targets.json"),
             "{args:?}"
+        );
+        let targets = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["metadata"]["name"] == "options-qqq-targets"
+            })
+            .and_then(|object| object["data"]["targets.json"].as_str())
+            .expect("targets config");
+        let targets: Value = serde_json::from_str(targets).unwrap();
+        assert!(
+            targets["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|target| target["engine"]
+                    .as_str()
+                    .is_some_and(|value| value.contains("me-qqq-options-slot-0"))),
+            "{targets}"
         );
         let market_data =
             render_market_data_service(&catalog, "qqq-options-marketdata", None).unwrap();
@@ -10267,6 +10697,84 @@ mod tests {
             market_data
                 .iter()
                 .any(|object| object["kind"] == "ServiceAccount")
+        );
+
+        // OrderSystem.spec.optionsDiscovery resolves the same contract set into
+        // a separate, unhashed dynamic target file (#56/D1b/D2).
+        let system: OrderSystem = serde_json::from_value(json!({
+            "name": "orders-qqq",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-order-system:test",
+                "port": 24300,
+                "shards": [{"name": "users-1", "userIdMin": 0, "userIdMax": 999}],
+                "targets": [],
+                "optionsDiscovery": [{
+                    "ledgerService": "options-qqq",
+                    "pricerAddr": "http://options-pricer.match-eu-1.svc.cluster.local:24810",
+                    "marketDataAddr": "http://options-marketdata.match-eu-1.svc.cluster.local:24804"
+                }]
+            }
+        }))
+        .unwrap();
+        catalog.order_systems.insert(system.name.clone(), system);
+        let orders = render_order_system(&catalog, "orders-qqq", None).unwrap();
+        let dynamic = orders
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == "orders-qqq-options-targets"
+            })
+            .and_then(|object| object["data"]["options-targets.json"].as_str())
+            .expect("dynamic options targets");
+        let dynamic: Value = serde_json::from_str(dynamic).unwrap();
+        let rows = dynamic["targets"].as_array().unwrap();
+        assert_eq!(82, rows.len());
+        assert!(rows.iter().all(|row| row["product"] == "options"));
+        assert!(rows.iter().all(|row| {
+            row["optionsLedgerAddr"]
+                .as_str()
+                .is_some_and(|addr| addr.contains("options-qqq.match-eu-1.svc.cluster.local:7400"))
+        }));
+        assert!(
+            rows.iter()
+                .all(|row| row["optionsContract"].as_u64().is_some())
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["optionsTarget"].as_u64().is_some())
+        );
+        let deployment = orders
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment" && object["metadata"]["name"] == "orders-qqq"
+            })
+            .unwrap();
+        let args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        assert!(args.windows(2).any(|pair| pair[0] == "--options-targets"
+            && pair[1] == "/etc/order-system-options/options-targets.json"));
+        // The static config hash must not include the dynamic file: a new date
+        // updates the mounted ConfigMap without rolling the BFF.
+        let hash =
+            deployment["spec"]["template"]["metadata"]["annotations"]["matching.io/config-hash"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let again = render_order_system(&catalog, "orders-qqq", None).unwrap();
+        let deployment = again
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment" && object["metadata"]["name"] == "orders-qqq"
+            })
+            .unwrap();
+        assert_eq!(
+            hash,
+            deployment["spec"]["template"]["metadata"]["annotations"]["matching.io/config-hash"]
+                .as_str()
+                .unwrap()
         );
     }
 
@@ -10502,10 +11010,28 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(
-            args.iter().any(|arg| arg.as_str().is_some_and(|arg| {
-                arg.starts_with("31=") && arg.contains("-leader.match-eu-1.svc.cluster.local:")
-            })),
+            args.windows(2)
+                .any(|pair| pair[0] == "--targets" && pair[1] == "/etc/options/targets.json"),
             "{args:?}"
+        );
+        let targets = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["metadata"]["name"] == "options-qqq-targets"
+            })
+            .and_then(|object| object["data"]["targets.json"].as_str())
+            .expect("targets config");
+        let targets: Value = serde_json::from_str(targets).unwrap();
+        assert!(
+            targets["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|target| target["target"] == 31
+                    && target["engine"].as_str().is_some_and(
+                        |value| value.contains("-leader.match-eu-1.svc.cluster.local:")
+                    )),
+            "{targets}"
         );
         let expiry = deployments
             .iter()

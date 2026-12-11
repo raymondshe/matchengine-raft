@@ -76,6 +76,9 @@ pub enum SettlementSource {
 #[derive(Clone, Debug)]
 pub struct ExpiryConfig {
     pub contract: ContractId,
+    /// Session open. A `Listed` contract is promoted to `Trading` at this
+    /// time; `0` promotes immediately.
+    pub open_ts: u64,
     /// Enter close-only this long before `last_trade_ts`.
     pub cutoff_before_last_trade_ms: u64,
     /// Settle only after `settlement_ts` plus this delay.
@@ -93,6 +96,7 @@ impl Default for ExpiryConfig {
     fn default() -> Self {
         Self {
             contract: 1,
+            open_ts: 0,
             cutoff_before_last_trade_ms: 300_000,
             settlement_delay_ms: 0,
             delist_after_ms: 0,
@@ -110,6 +114,66 @@ struct SettlementQuote {
     price: Fixed,
     #[serde(default, alias = "tsMs", alias = "ts_ms")]
     ts_ms: u64,
+}
+
+/// Settlement source adapter. Accepts the native `{ "price": "...", "tsMs": 0 }`
+/// shape, an object with `close`, an array of Binance-style kline arrays, or an
+/// array of objects. The last row wins. This lets the existing market-data
+/// service (`/klines`) or an external closing-price endpoint be a source
+/// without a new component (#56/D3).
+fn parse_settlement_quote(value: &serde_json::Value) -> Result<SettlementQuote, String> {
+    let numberish = |value: &serde_json::Value| -> Option<String> {
+        match value {
+            serde_json::Value::String(text) if !text.trim().is_empty() => {
+                Some(text.trim().to_string())
+            }
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    };
+    let timestamp = |value: &serde_json::Value| -> u64 {
+        value
+            .get("tsMs")
+            .or_else(|| value.get("ts_ms"))
+            .or_else(|| value.get("closeTime"))
+            .or_else(|| value.get("close_time"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let (price, ts_ms) = if let Some(object) = value.as_object() {
+        let price = object
+            .get("price")
+            .or_else(|| object.get("close"))
+            .and_then(numberish)
+            .ok_or_else(|| "expected a price/close field".to_string())?;
+        (price, timestamp(value))
+    } else {
+        let rows = value
+            .as_array()
+            .ok_or_else(|| "expected an object or an array".to_string())?;
+        let last = rows
+            .last()
+            .ok_or_else(|| "empty settlement history array".to_string())?;
+        if let Some(row) = last.as_array() {
+            let price = row
+                .get(4)
+                .and_then(numberish)
+                .ok_or_else(|| "kline row has no close at index 4".to_string())?;
+            let ts_ms = row.get(6).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            (price, ts_ms)
+        } else {
+            let price = last
+                .get("price")
+                .or_else(|| last.get("close"))
+                .and_then(numberish)
+                .ok_or_else(|| "history row has no price/close field".to_string())?;
+            (price, timestamp(last))
+        }
+    };
+    let price = price
+        .parse::<Fixed>()
+        .map_err(|error| format!("invalid settlement price {price:?}: {error}"))?;
+    Ok(SettlementQuote { price, ts_ms })
 }
 
 pub struct ExpiryWorker {
@@ -182,6 +246,14 @@ impl ExpiryWorker {
             stats.phase = "delisted".into();
             stats.done = true;
             return Ok(stats);
+        }
+        if spec.status == ContractStatus::Listed {
+            if now_ms < self.config.open_ts {
+                stats.phase = "listed".into();
+                return Ok(stats);
+            }
+            self.set_status(ContractStatus::Trading).await?;
+            stats.phase = "trading".into();
         }
 
         let cutoff = spec
@@ -463,7 +535,9 @@ impl ExpiryWorker {
             SettlementSource::File(path) => {
                 let bytes = std::fs::read(path)
                     .map_err(|error| ExpiryError::Source(format!("{}: {error}", path.display())))?;
-                let quote: SettlementQuote = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| ExpiryError::Source(format!("{}: {error}", path.display())))?;
+                let quote = parse_settlement_quote(&value)
                     .map_err(|error| ExpiryError::Source(format!("{}: {error}", path.display())))?;
                 Ok((
                     quote.price,
@@ -488,9 +562,11 @@ impl ExpiryWorker {
                         response.status()
                     )));
                 }
-                let quote: SettlementQuote = response
+                let value: serde_json::Value = response
                     .json()
                     .await
+                    .map_err(|error| ExpiryError::Source(format!("{url}: {error}")))?;
+                let quote = parse_settlement_quote(&value)
                     .map_err(|error| ExpiryError::Source(format!("{url}: {error}")))?;
                 Ok((
                     quote.price,
@@ -521,5 +597,50 @@ mod tests {
         assert_eq!(quote.ts_ms, 7);
         let quote: SettlementQuote = serde_json::from_str(r#"{"price":"1"}"#).unwrap();
         assert_eq!(quote.ts_ms, 0);
+    }
+
+    #[test]
+    fn settlement_adapter_accepts_close_objects_and_kline_arrays() {
+        let quote = parse_settlement_quote(&serde_json::json!({
+            "close": "650.12",
+            "closeTime": 1_797_022_800_000u64
+        }))
+        .unwrap();
+        assert_eq!(quote.price.to_string(), "650.12");
+        assert_eq!(quote.ts_ms, 1_797_022_800_000);
+
+        let quote = parse_settlement_quote(&serde_json::json!([
+            [
+                1_797_000_000_000u64,
+                "640",
+                "655",
+                "638",
+                "649.75",
+                "10",
+                1_797_022_800_000u64
+            ],
+            [
+                1_797_022_800_000u64,
+                "649",
+                "662",
+                "648",
+                "651.5",
+                "12",
+                1_797_045_600_000u64
+            ]
+        ]))
+        .unwrap();
+        assert_eq!(quote.price.to_string(), "651.5");
+        assert_eq!(quote.ts_ms, 1_797_045_600_000);
+
+        let quote = parse_settlement_quote(&serde_json::json!([
+            {"close": "1", "tsMs": 1},
+            {"close": "2", "tsMs": 2}
+        ]))
+        .unwrap();
+        assert_eq!(quote.price.to_string(), "2");
+        assert_eq!(quote.ts_ms, 2);
+        assert!(parse_settlement_quote(&serde_json::json!({"other": "1"})).is_err());
+        assert!(parse_settlement_quote(&serde_json::json!([])).is_err());
     }
 }

@@ -269,6 +269,26 @@ impl OptionDispatcher {
         self
     }
 
+    /// Replaces the target set from a reloaded target file. In-flight ticks
+    /// finish against the old map; the next claim uses the new one. The ledger
+    /// cursor is keyed by `(target, engine_id)`, so a new contract gets a fresh
+    /// cursor.
+    pub fn set_targets(
+        &mut self,
+        targets: HashMap<TargetId, EngineTarget>,
+    ) -> Result<(), DispatchError> {
+        let mut clients = HashMap::with_capacity(targets.len());
+        for (target, config) in targets {
+            clients.insert(target, TargetClient::new(config)?);
+        }
+        self.targets = clients;
+        Ok(())
+    }
+
+    pub fn targets(&self) -> impl Iterator<Item = TargetId> + '_ {
+        self.targets.keys().copied()
+    }
+
     pub fn await_pending(&self) -> Duration {
         self.await_pending
     }

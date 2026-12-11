@@ -52,7 +52,7 @@ spot-ledger, market-data, BFF, terminal and Kubernetes control-plane stack.
 | Matching | single-leg central limit order book; price-time priority |
 | Contract grouping | **one single-symbol match engine process/Raft group per contract**, managed by a contract-family supervisor that **reuses the existing supervisor mode**: one 3-pod `SymbolShard` per underlying/capacity bucket, one engine child per contract per pod, each contract group 3 voters. Adding/removing a contract updates `processes.json`; no pod restart and no multi-book engine state change. Dedicated shards remain for hot/single contracts; multi-book is a deferred alternative ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). |
 | Market-data discovery | the family supervisor **registers each new contract** with the market-data service; the service adds the feed, WebSocket streams and TDengine history without a restart; trading waits for the feed-ready ack ([design](../MARKET_DATA_DISCOVERY.md)) |
-| API surface | **Binance Options-compatible `/eapi/v1`** public/private subset, `/market`/`/public`/`/private` WebSocket streams and native `/options/v1` chain/margin/risk extensions ([design](./OPTIONS_BINANCE_API.md)) |
+| API surface | **Binance Options-compatible `/eapi/v1`** public/private subset, `/market`/`/public`/`/private` WebSocket streams and native `/options/v1` chain/margin/risk extensions ([REST design](./OPTIONS_BINANCE_API.md), [stream design](./OPTIONS_WEBSOCKETS.md)) |
 | Ledger authority | a **separate `options_ledger` Raft group per underlying**; collateral enters through the existing spot bridge pattern |
 | Pricing / mark | off-ledger `options-pricer`; IV surface, mark and Greeks; only decisions/checkpoints reach the ledger |
 | Expiry | a leader-elected `options-expiry` worker drives cutoff, halt/cancel, settlement-price record, auto-exercise and cash settlement |
@@ -172,7 +172,13 @@ hot contract or expiry.
   the supervisor start the new children; initialize each new Raft group, apply `ConfigureSymbol`,
   register the feed and wait for `ready`; then enable the BFF target. At expiry, close-only, cancel,
   settle and delist, disable the deployment, let the supervisor SIGTERM the child, retire the feed
-  and retain its data directory. The 3 pods stay in place.
+  and retain its data directory. The 3 pods stay in place. The automated listing calendar,
+  deterministic IDs and zero-restart pickup are implemented in
+  [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md); the planner runs in the existing
+  `match-operator`, not a dedicated controller. R0 (ledger dead-state removal), D0 (additive schema
+  + read-only planner endpoint), D1a/b (materialization, `openTs`, readiness/projections), D2
+  (zero-restart pickup), D3 (ledger-aware settlement/retirement) and R1–R4 (bounded state, mark
+  filtering, archive, reduce-only guard) are landed; D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod restarts across a `liveExpiries` 2→10 rotation).
 
 #### Worker supervisors
 
@@ -523,7 +529,7 @@ All read paths obey the #43b discipline: bounded pages, explicit cursors and no 
 |---|---|
 | Engine voter/leader loss | Existing Raft recovery; the ledger outbox retries idempotent writes. |
 | Options ledger voter/leader loss | Ledger quorum continues; dispatcher leases and idempotent keys prevent duplicate binds/settlements. |
-| Duplicate fill / replay | `(engine_id, log_index, ordinal)` dedupe; positions/premium unchanged. |
+| Duplicate fill / replay | `(target, log_index, ordinal)` dedupe; positions/premium unchanged. |
 | Stale/missing mark | Risk/mark-dependent actions reject; risk-increasing entry blocks; alert. |
 | Settlement source unavailable | Expiry halts/retries; no invented price; no exercise posted. |
 | Expiry worker crash | Resume from the committed phase; every phase is keyed and idempotent. |

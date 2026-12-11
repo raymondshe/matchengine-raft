@@ -166,6 +166,25 @@ python3 scripts/options-sim.py \
   --trade-every 2 --requote 3 --burst 2 --max-position 3
 ```
 
+Separately, the minimal `match-quickstart` lab exposes the read-only daily-chain
+preview; it does not need the simulator or a running engine. It resolves the
+next dates/strikes/ids from the cell's `spec.listing` block and reports
+conflicts. The quickstart now runs the chain live (20 static contracts plus three
+daily dates at one strike each, 26 contracts/4 expiries under `maxProcessesPerPod: 64`), so the
+preview is a planner check rather than the deployed state:
+
+```sh
+curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
+./scripts/options-daily-rotation.sh plan   # T/T+1/T+2 preview
+./scripts/options-daily-rotation.sh live   # add a date and prove zero restarts
+```
+
+The endpoint accepts `?nowMs=`, `?anchor=` and `?underlying=` for previews and
+never writes. Materialization, readiness/projections, zero-restart pickup and
+settlement/retirement (D1–D3) are landed, and D4's live rotation drill is
+`scripts/options-daily-rotation.sh` (the D4 section of #56 has the 40-contract/11-expiry
+acceptance run).
+
 `--target` accepts a configured BFF target id (`qqq-630c`), the contract symbol
 (`QQQ-261225-630-C`), or a strike alias such as `qqq-500c`; the symbol and
 alias forms are resolved through `/demo/api/backends` and the chain. The maker

@@ -7,6 +7,26 @@ market-data discovery, the order-entry BFF with its native `/options/v1` and Bin
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
 and the chain-first terminal. The strategy/IV builder (UI-4), the private user-data WebSocket
 (#49c) and the dynamic target catalog plus rotation/rollout drills (S3–S5 of #54) remain. The
+daily-expiry/next-date chain automation is implemented; see
+[`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
+supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
+close, liquidation or settlement position, drops the settlement paging cursor on completion, drops
+the target gate on delist, and trims dead rows when older snapshots load. D0 added the additive
+`spec.listing`/`status.chain`/`optionsDiscovery` schema and a pure planner with the read-only
+`GET /api/v1/option-ledger-services/{name}/plan` preview (dates, strikes, deterministic ids,
+capacity and conflicts); D1a/b added materialization, `openTs`, `status.chain` and the
+readiness/projections; D2 added zero-restart pickup; D3 added ledger-aware settlement and retirement;
+R1–R4 bound the ledger's terminal state, filter stale marks, archive before prune and guard the
+reduce-only fill race. D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod
+restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes three
+daily dates at one 650 strike each (26 contracts/4 expiries) in the same shard. The OrbStack
+`match-quickstart` lab runs the daily chain on images `0.0.35`; the listing and zero-restart
+evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
+The WebSocket follow-up (#49c) is designed in
+[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md): a private user-data stream fed by an additive
+options-ledger event feed, plus `/market`/`/public` aliases on the existing market-data hub. It
+adds no new pod or CRD; a JetStream KV bucket on the existing NATS broker and WebSocket routes are the only new infrastructure objects.
+The
 **supervisor family shard is live**: the live QQQ cell runs the 82-contract chain in one 3-pod packed supervisor shard, with one
 single-symbol engine child per contract per pod and `processes.json` add/remove for daily expiry
 rotation. Risk and expiry run under one `options-worker-supervisor` pod per component (82 children
@@ -49,6 +69,10 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
   contract-family supervisor (reusing the spot supervisor mode; one existing engine per
   contract), dynamic market-data registration, separate options ledger, pricing/risk, expiry
   settlement, data model, failure/recovery and phased acceptance gates.
+- [Daily expiry and next-date chain automation](OPTIONS_DAILY_EXPIRY.md) — daily listing calendar,
+  deterministic strike/contract IDs, the existing operator as the planner, one long-lived
+  supervisor shard, zero-restart contract pickup, source-quorum settlement, and bounded ledger
+  compaction/retention for expired contracts. Adds no new Deployment, StatefulSet or CRD.
 - [Options BFF and Binance-compatible API](OPTIONS_BINANCE_API.md) — implemented
   `order_system` options target, native `/options/v1` reads/mutations and the signed `/eapi/v1`
   REST subset, with auth, schemas, errors, rate limits, margin extensions, deviation notes and the

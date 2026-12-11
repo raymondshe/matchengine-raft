@@ -250,12 +250,12 @@ impl ContractStatus {
         matches!(self, Self::Trading)
     }
 
-    /// Cancel/reduce paths remain available through the expiry halt.
+    /// Cancel/reduce paths remain available through the expiry halt. Once
+    /// settlement starts (`Settling`) the ledger owns every position and new
+    /// orders are refused; otherwise a late reduce-only fill could race the
+    /// settlement pages and reopen or strand a position.
     pub const fn accepts_reduction(self) -> bool {
-        matches!(
-            self,
-            Self::Trading | Self::CloseOnly | Self::ExpiryHalt | Self::Settling
-        )
+        matches!(self, Self::Trading | Self::CloseOnly | Self::ExpiryHalt)
     }
 }
 
@@ -1518,11 +1518,25 @@ pub struct OptionStats {
     pub outbox_leases: u64,
     pub insurance_pools: u64,
     pub settlements: u64,
+    /// Retained per-user settlement records (capped).
+    #[serde(default)]
+    pub settlement_records: u64,
     pub margin_decisions: u64,
     pub liquidations: u64,
+    /// Retained collateral idempotency records (capped).
+    #[serde(default)]
+    pub transfers: u64,
     pub bridge_pending: u64,
     pub bridge_complete: u64,
     pub bridge_failed: u64,
+    /// Reduce-only fills whose quantity exceeded the remaining position. The
+    /// excess is dropped instead of opening the opposite side (#56/R4).
+    #[serde(default)]
+    pub reduce_only_excess_fills: u64,
+    /// Risk-checkpoint marks ignored because the contract is unknown or
+    /// terminal (#56/R2).
+    #[serde(default)]
+    pub ignored_marks: u64,
     pub seq: u64,
 }
 

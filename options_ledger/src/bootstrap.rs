@@ -6,6 +6,7 @@
 //! contract that already exists is treated as configured.
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -54,6 +55,9 @@ pub struct BootstrapContract {
     pub expiry_ts: u64,
     pub last_trade_ts: u64,
     pub settlement_ts: u64,
+    /// Session open; `0` means trade immediately after bootstrap.
+    #[serde(default)]
+    pub open_ts: u64,
     pub price_tick: String,
     pub qty_step: String,
     #[serde(default = "default_min_order")]
@@ -83,6 +87,12 @@ pub struct BootstrapContract {
 impl BootstrapContract {
     /// Convert the control-plane contract into the replicated contract spec.
     pub fn spec(&self) -> Result<OptionContractSpec> {
+        self.spec_at(now_ms())
+    }
+
+    /// Convert with an explicit clock. A future `openTs` starts `Listed`;
+    /// the expiry worker promotes it at the session open.
+    pub fn spec_at(&self, now_ms: u64) -> Result<OptionContractSpec> {
         if self.contract == 0 {
             anyhow::bail!("contract must be non-zero");
         }
@@ -143,7 +153,11 @@ impl BootstrapContract {
             max_order,
             max_position,
             max_exercise: parse_fixed("maxExercise", &self.max_exercise)?,
-            status: crate::types::ContractStatus::Trading,
+            status: if self.open_ts > 0 && now_ms < self.open_ts {
+                crate::types::ContractStatus::Listed
+            } else {
+                crate::types::ContractStatus::Trading
+            },
             auto_exercise: true,
             price_band_bps: self.price_band_bps,
             max_leverage: self.max_leverage,
@@ -163,6 +177,13 @@ pub fn load(path: &Path) -> Result<Vec<BootstrapContract>> {
         .with_context(|| format!("read bootstrap contracts {}", path.display()))?;
     serde_json::from_slice::<Vec<BootstrapContract>>(&raw)
         .with_context(|| format!("parse bootstrap contracts {}", path.display()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn parse_fixed(field: &str, value: &str) -> Result<Fixed> {
@@ -237,6 +258,219 @@ pub async fn apply(raft: OptionRaft, node_id: u64, specs: Vec<OptionContractSpec
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Watch the mounted bootstrap files and reconcile them without a restart.
+///
+/// The ConfigMap is not part of the StatefulSet pod template, so the kubelet
+/// updates the mounted file in place. On every file change the leader submits
+/// only the missing contracts (in `OptionCommand::Batch` groups of 128) and a
+/// changed risk policy, then waits for the next change. Contracts are never
+/// deleted when they disappear from the file; retirement is an operator
+/// projection concern (#56/D2).
+pub async fn watch(
+    raft: OptionRaft,
+    node_id: u64,
+    state_machine: crate::OptionStateMachine,
+    contracts_path: Option<PathBuf>,
+    risk_policy_path: Option<PathBuf>,
+) {
+    let mut contracts_hash = None;
+    let mut risk_hash = None;
+    loop {
+        let contracts_changed = contracts_path
+            .as_deref()
+            .is_some_and(|path| file_changed(path, &mut contracts_hash));
+        let risk_changed = risk_policy_path
+            .as_deref()
+            .is_some_and(|path| file_changed(path, &mut risk_hash));
+        if contracts_changed || risk_changed {
+            if raft.metrics().borrow_watched().current_leader == Some(node_id) {
+                if contracts_changed && let Some(path) = &contracts_path {
+                    reconcile_contracts(&raft, &state_machine, path).await;
+                }
+                if risk_changed && let Some(path) = &risk_policy_path {
+                    reconcile_risk_policy(&raft, &state_machine, path).await;
+                }
+            } else {
+                // A follower will reconcile when it becomes the leader; keep
+                // the change visible by clearing the observed hash.
+                if contracts_changed {
+                    contracts_hash = None;
+                }
+                if risk_changed {
+                    risk_hash = None;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5_000)).await;
+    }
+}
+
+fn file_changed(path: &Path, observed: &mut Option<u64>) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let hash = u64::from_le_bytes(
+                blake3::hash(&bytes).as_bytes()[..8]
+                    .try_into()
+                    .expect("8-byte hash prefix"),
+            );
+            if *observed == Some(hash) {
+                false
+            } else {
+                *observed = Some(hash);
+                true
+            }
+        }
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot read bootstrap file");
+            false
+        }
+    }
+}
+
+async fn reconcile_contracts(
+    raft: &OptionRaft,
+    state_machine: &crate::OptionStateMachine,
+    path: &Path,
+) -> usize {
+    let contracts = match load(path) {
+        Ok(contracts) => contracts,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot load bootstrap contracts");
+            return 1;
+        }
+    };
+    let now = now_ms();
+    let mut missing = Vec::new();
+    for contract in &contracts {
+        let spec = match contract.spec_at(now) {
+            Ok(spec) => spec,
+            Err(error) => {
+                warn!(
+                    contract = contract.contract,
+                    %error,
+                    "invalid bootstrap contract"
+                );
+                continue;
+            }
+        };
+        match state_machine.contract_view(spec.contract_id).await {
+            None => missing.push(spec),
+            Some(existing) if same_terms(&existing, &spec) => {}
+            Some(_) => warn!(
+                contract = spec.contract_id,
+                "bootstrap contract changed; immutable terms are not overwritten"
+            ),
+        }
+    }
+    if missing.is_empty() {
+        return 0;
+    }
+    let total = missing.len();
+    for chunk in missing.chunks(128) {
+        let commands = chunk
+            .iter()
+            .cloned()
+            .map(|spec| OptionCommand::ConfigureContract { spec })
+            .collect::<Vec<_>>();
+        let count = commands.len();
+        match raft.client_write(OptionCommand::Batch { commands }).await {
+            Ok(response) => match response.data.outcome {
+                OptionOutcome::Batch { applied } => info!(
+                    applied,
+                    requested = count,
+                    "option contract bootstrap batch applied"
+                ),
+                outcome => warn!(
+                    ?outcome,
+                    "unexpected option contract bootstrap batch response"
+                ),
+            },
+            Err(error) => {
+                warn!(%error, "option contract bootstrap batch failed; retrying next change")
+            }
+        }
+    }
+    let mut configured_now = 0usize;
+    for contract in &contracts {
+        if let Ok(spec) = contract.spec_at(now)
+            && state_machine
+                .contract_view(spec.contract_id)
+                .await
+                .is_some()
+        {
+            configured_now += 1;
+        }
+    }
+    info!(
+        configured = configured_now,
+        total = contracts.len(),
+        missing = total,
+        "option contract bootstrap reconcile"
+    );
+    contracts.len().saturating_sub(configured_now)
+}
+
+async fn reconcile_risk_policy(
+    raft: &OptionRaft,
+    state_machine: &crate::OptionStateMachine,
+    path: &Path,
+) -> bool {
+    let policy = match load_risk_policy(path) {
+        Ok(policy) => policy,
+        Err(error) => {
+            warn!(path = %path.display(), %error, "cannot load bootstrap risk policy");
+            return false;
+        }
+    };
+    if state_machine
+        .risk_policy_view(policy.underlying_id)
+        .await
+        .as_ref()
+        == Some(&policy)
+    {
+        return true;
+    }
+    match raft
+        .client_write(OptionCommand::SetRiskPolicy {
+            policy: policy.clone(),
+        })
+        .await
+    {
+        Ok(response) => match response.data.outcome {
+            OptionOutcome::RiskPolicy { underlying, epoch } => {
+                info!(
+                    underlying,
+                    epoch, "option risk policy hot-reloaded from bootstrap"
+                );
+                true
+            }
+            OptionOutcome::Rejected { code } => {
+                warn!(
+                    code = code.as_str(),
+                    "option risk policy hot reload rejected"
+                );
+                false
+            }
+            outcome => {
+                warn!(?outcome, "unexpected option risk policy reload response");
+                false
+            }
+        },
+        Err(error) => {
+            warn!(%error, "option risk policy hot reload failed");
+            false
+        }
+    }
+}
+
+/// Compares a configured spec with the desired file spec while ignoring the
+/// lifecycle `status`: the expiry worker owns Listed→Trading promotion.
+fn same_terms(existing: &OptionContractSpec, desired: &OptionContractSpec) -> bool {
+    let mut desired = desired.clone();
+    desired.status = existing.status;
+    existing == &desired
 }
 
 /// Control-plane risk policy document. The control plane writes asset codes and
@@ -438,6 +672,7 @@ mod tests {
             expiry_ts: 1_800_000_000_000,
             last_trade_ts: 1_799_999_000_000,
             settlement_ts: 1_800_000_100_000,
+            open_ts: 0,
             price_tick: "0.01".to_string(),
             qty_step: "1".to_string(),
             min_order: "1".to_string(),
@@ -469,6 +704,24 @@ mod tests {
     }
 
     #[test]
+    fn open_ts_starts_listed_and_promotes_with_the_clock() {
+        let mut contract = sample();
+        contract.open_ts = 1_000;
+        assert_eq!(
+            contract.spec_at(500).unwrap().status,
+            crate::types::ContractStatus::Listed
+        );
+        assert_eq!(
+            contract.spec_at(1_000).unwrap().status,
+            crate::types::ContractStatus::Trading
+        );
+        assert_eq!(
+            contract.spec_at(2_000).unwrap().status,
+            crate::types::ContractStatus::Trading
+        );
+    }
+
+    #[test]
     fn json_defaults_match_the_reference_contract() {
         let raw = r#"{
             "contract": 2,
@@ -493,6 +746,20 @@ mod tests {
         assert_eq!(spec.max_order, Fixed::from_units(10_000));
         assert_eq!(spec.price_band_bps, 500);
         assert_eq!(spec.right, OptionRight::Put);
+    }
+
+    #[test]
+    fn same_terms_ignores_lifecycle_status_only() {
+        let desired = sample().spec_at(500).unwrap();
+        let mut existing = desired.clone();
+        existing.status = crate::types::ContractStatus::Trading;
+        assert!(same_terms(&existing, &desired));
+        let mut changed = desired.clone();
+        changed.strike = Fixed::from_units(501);
+        assert!(!same_terms(&existing, &changed));
+        let mut open_changed = desired.clone();
+        open_changed.expiry_ts = open_changed.expiry_ts.saturating_add(1);
+        assert!(!same_terms(&existing, &open_changed));
     }
 
     #[test]

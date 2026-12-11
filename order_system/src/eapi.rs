@@ -527,9 +527,10 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
     let mut contracts = Vec::new();
     let mut assets = std::collections::BTreeSet::new();
     let mut seen_pairs = std::collections::BTreeSet::new();
-    let mut backends: Vec<&EngineBackend> = app
-        .targets()
+    let targets = app.targets();
+    let mut backends: Vec<&EngineBackend> = targets
         .iter()
+        .map(|target| target.as_ref())
         .filter(|target| target.product == crate::freeze::Product::Options)
         .collect();
     backends.sort_by(|a, b| a.id.cmp(&b.id));
@@ -680,9 +681,9 @@ pub async fn depth_handler(
         Ok(backend) => backend,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    match engine_depth(backend).await {
+    match engine_depth(backend.as_ref()).await {
         Ok(depth) => {
-            let sequence = book_sequence(backend).await.unwrap_or(0);
+            let sequence = book_sequence(backend.as_ref()).await.unwrap_or(0);
             let bids: Vec<[String; 2]> = depth
                 .bids
                 .iter()
@@ -744,7 +745,7 @@ pub async fn trades_handler(
         Ok(spec) => spec,
         Err(error) => return eapi_error(EapiError::from_api(error), used),
     };
-    match recent_events(backend).await {
+    match recent_events(backend.as_ref()).await {
         Ok(events) => {
             let mut rows: Vec<serde_json::Value> = fills(&events)
                 .into_iter()
@@ -877,7 +878,7 @@ pub async fn mark_handler(
     let mut rows = Vec::new();
     if let Some(symbol) = params.get("symbol") {
         match app.options_backend_by_symbol(symbol).await {
-            Ok(backend) => match mark_json(backend).await {
+            Ok(backend) => match mark_json(backend.as_ref()).await {
                 Ok(row) => rows.push(row),
                 Err(error) => return eapi_error(EapiError::from_api(error), used),
             },
@@ -889,7 +890,7 @@ pub async fn mark_handler(
             .iter()
             .filter(|target| target.product == crate::freeze::Product::Options)
         {
-            match mark_json(backend).await {
+            match mark_json(backend.as_ref()).await {
                 Ok(row) => rows.push(row),
                 Err(error) => return eapi_error(EapiError::from_api(error), used),
             }
@@ -912,19 +913,21 @@ pub async fn ticker_handler(
         Ok(params) => params,
         Err(error) => return eapi_error(error, used),
     };
-    let backends: Vec<&EngineBackend> = if let Some(symbol) = params.get("symbol") {
+    let targets = app.targets();
+    let backends: Vec<std::sync::Arc<EngineBackend>> = if let Some(symbol) = params.get("symbol") {
         match app.options_backend_by_symbol(symbol).await {
             Ok(backend) => vec![backend],
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         }
     } else {
-        app.targets()
+        targets
             .iter()
             .filter(|target| target.product == crate::freeze::Product::Options)
+            .cloned()
             .collect()
     };
     let mut rows = Vec::new();
-    for backend in backends {
+    for backend in &backends {
         let options = match backend.options_required() {
             Ok(options) => options,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
@@ -933,12 +936,12 @@ pub async fn ticker_handler(
             Ok(spec) => spec,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        let depth = match engine_depth(backend).await {
+        let depth = match engine_depth(backend.as_ref()).await {
             Ok(depth) => depth,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
-        let last = last_trade(backend).await.unwrap_or(None);
-        let events = match recent_events(backend).await {
+        let last = last_trade(backend.as_ref()).await.unwrap_or(None);
+        let events = match recent_events(backend.as_ref()).await {
             Ok(events) => events,
             Err(error) => return eapi_error(EapiError::from_api(error), used),
         };
@@ -971,7 +974,7 @@ pub async fn ticker_handler(
             "strikePrice": spec.strike,
             "exercisePrice": spec.strike,
             "optionSide": option_side(&spec),
-            "quoteAsset": quote_asset(backend),
+            "quoteAsset": quote_asset(backend.as_ref()),
         }));
     }
     ok(HttpResponse::Ok().json(rows), used)
@@ -1277,9 +1280,9 @@ async fn margin_account_inner(
             }],
             "greek": [{
                 "underlying": api_underlying(
-                    app.options_backend("")
-                        .map(EngineBackend::options_underlying)
-                        .unwrap_or("QQQ")
+                    &app.options_backend("")
+                        .map(|backend| backend.options_underlying().to_string())
+                        .unwrap_or_else(|_| "QQQ".to_string())
                 ),
                 "delta": delta,
                 "gamma": gamma,
@@ -1372,7 +1375,7 @@ pub async fn position_handler(
                 "priceScale": price_scale(spec.price_tick),
                 "quantityScale": quantity_scale(spec.qty_step),
                 "optionSide": option_side(&spec),
-                "quoteAsset": quote_asset(backend),
+                "quoteAsset": quote_asset(backend.as_ref()),
                 "time": now_ms(),
                 "bidQuantity": Fixed::ZERO,
                 "askQuantity": Fixed::ZERO,
@@ -1610,7 +1613,7 @@ pub async fn place_order(
     let body = order_projection(
         &view,
         &spec,
-        backend,
+        backend.as_ref(),
         state.order_client_id(intent.order_id),
     );
     let mut response = ok(HttpResponse::Ok().json(body), used);
@@ -1649,7 +1652,7 @@ pub async fn cancel_order(
         .get("origClientOrderId")
         .or_else(|| params.get("clientOrderId"))
         .map(String::as_str);
-    let view = match find_order_value(backend, auth.user, &params, client_id).await {
+    let view = match find_order_value(backend.as_ref(), auth.user, &params, client_id).await {
         Ok(Some(view)) => view,
         Ok(None) => return eapi_error(EapiError::bad(-2013, "Order does not exist."), used),
         Err(error) => return eapi_error(error, used),
@@ -1672,7 +1675,7 @@ pub async fn cancel_order(
         HttpResponse::Ok().json(order_projection(
             &view,
             &spec,
-            backend,
+            backend.as_ref(),
             state
                 .order_client_id(order_id)
                 .or_else(|| client_id.map(ToOwned::to_owned)),
@@ -1707,7 +1710,7 @@ pub async fn query_order(
         .get("origClientOrderId")
         .or_else(|| params.get("clientOrderId"))
         .map(String::as_str);
-    let view = match find_order_value(backend, auth.user, &params, client_id).await {
+    let view = match find_order_value(backend.as_ref(), auth.user, &params, client_id).await {
         Ok(Some(view)) => view,
         Ok(None) => return eapi_error(EapiError::bad(-2013, "Order does not exist."), used),
         Err(error) => return eapi_error(error, used),
@@ -1720,7 +1723,7 @@ pub async fn query_order(
         HttpResponse::Ok().json(order_projection(
             &view,
             &spec,
-            backend,
+            backend.as_ref(),
             state.order_client_id(view.order.id),
         )),
         used,
@@ -1810,7 +1813,14 @@ pub async fn history_orders(
     let rows: Vec<serde_json::Value> = orders
         .into_iter()
         .filter(|view| view.order.state.is_terminal())
-        .map(|view| order_projection(&view, &spec, backend, state.order_client_id(view.order.id)))
+        .map(|view| {
+            order_projection(
+                &view,
+                &spec,
+                backend.as_ref(),
+                state.order_client_id(view.order.id),
+            )
+        })
         .collect();
     ok(HttpResponse::Ok().json(rows), used)
 }
@@ -1871,7 +1881,7 @@ pub async fn user_trades(
                 "priceScale": price_scale(spec.price_tick),
                 "quantityScale": quantity_scale(spec.qty_step),
                 "optionSide": option_side(&spec),
-                "quoteAsset": quote_asset(backend),
+                "quoteAsset": quote_asset(backend.as_ref()),
                 "aggregate": true,
             })
         })
@@ -2038,7 +2048,7 @@ pub async fn batch_orders(
                         Ok(spec) => rows.push(order_projection(
                             &view,
                             &spec,
-                            backend,
+                            backend.as_ref(),
                             state.order_client_id(intent.order_id),
                         )),
                         Err(error) => {
@@ -2129,7 +2139,7 @@ pub async fn batch_cancel(
             Ok(_) => rows.push(order_projection(
                 &view,
                 &spec,
-                backend,
+                backend.as_ref(),
                 state.order_client_id(order_id),
             )),
             Err(error) => {
@@ -2292,7 +2302,7 @@ pub async fn exercise_record(
         if let Some(record) = view.settlement {
             rows.push(serde_json::json!({
                 "id": format!("{}-{}", record.contract, record.user),
-                "currency": quote_asset(backend),
+                "currency": quote_asset(backend.as_ref()),
                 "symbol": symbol,
                 "exercisePrice": record.settlement_price,
                 "quantity": record.contracts,
@@ -2303,7 +2313,7 @@ pub async fn exercise_record(
                 "quantityScale": quantity_scale(spec.qty_step),
                 "optionSide": option_side(&spec),
                 "positionSide": if record.long { "LONG" } else { "SHORT" },
-                "quoteAsset": quote_asset(backend),
+                "quoteAsset": quote_asset(backend.as_ref()),
             }));
         }
     }
@@ -2346,7 +2356,7 @@ pub async fn bill_handler(
             };
             rows.push(serde_json::json!({
                 "id": transfer.transfer_id,
-                "asset": quote_asset(backend),
+                "asset": quote_asset(backend.as_ref()),
                 "amount": signed,
                 "symbol": option_api_symbol(backend.options_underlying(), &spec),
                 "type": transfer.direction.to_ascii_uppercase(),

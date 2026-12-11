@@ -2020,6 +2020,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:test".to_string(),
                 replicas: 1,
@@ -2075,6 +2076,7 @@ mod tests {
             name: "orders".to_string(),
             namespace: "match-eu-1".to_string(),
             spec: OrderSystemSpec {
+                options_discovery: Vec::new(),
                 cell: "eu-1".to_string(),
                 image: "matchengine-order-system:arm64-v2".to_string(),
                 replicas: 1,

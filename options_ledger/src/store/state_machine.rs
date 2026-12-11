@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use tokio::sync::watch;
 
 use crate::OptionTypeConfig;
+use crate::state::ArchiveRecord;
 use crate::state::CanonicalState;
 use crate::state::OptionState;
 use crate::types::AccountView;
@@ -47,6 +48,7 @@ use crate::types::OptionMark;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
 use crate::types::OptionRiskCheckpoint;
+use crate::types::OptionRiskPolicy;
 use crate::types::OptionRiskView;
 use crate::types::OptionSettlement;
 use crate::types::OptionStats;
@@ -85,6 +87,10 @@ struct Inner {
 #[derive(Clone)]
 pub struct OptionStateMachine {
     dir: PathBuf,
+    /// Optional node-local terminal archive. Pruned rows are appended to
+    /// `terminal.jsonl` before they leave the state; the archive is not
+    /// replicated and does not affect the state hash (#56/R3).
+    archive_dir: Option<PathBuf>,
     inner: Arc<Mutex<Inner>>,
     /// Applied sequence. Read/wait paths use it as a coarse wakeup clock.
     state_watch: watch::Sender<u64>,
@@ -99,8 +105,20 @@ struct SnapshotFile<C: RaftTypeConfig> {
 
 impl OptionStateMachine {
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_archive(dir, None)
+    }
+
+    /// Opens the state machine and appends terminal rows removed by the
+    /// retention caps to `archive_dir/terminal.jsonl`.
+    pub fn open_with_archive(
+        dir: impl Into<PathBuf>,
+        archive_dir: Option<PathBuf>,
+    ) -> io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
+        if let Some(archive) = &archive_dir {
+            std::fs::create_dir_all(archive)?;
+        }
 
         let (state, last_applied_log, last_membership, current_snapshot) =
             match read_snapshot::<OptionTypeConfig>(&dir)? {
@@ -126,6 +144,7 @@ impl OptionStateMachine {
 
         Ok(Self {
             dir,
+            archive_dir,
             inner: Arc::new(Mutex::new(Inner {
                 state,
                 last_applied_log,
@@ -165,7 +184,9 @@ impl OptionStateMachine {
             ("outboxLeases".to_string(), stats.outbox_leases),
             ("insurancePools".to_string(), stats.insurance_pools),
             ("settlements".to_string(), stats.settlements),
+            ("settlementRecords".to_string(), stats.settlement_records),
             ("marginDecisions".to_string(), stats.margin_decisions),
+            ("transfers".to_string(), stats.transfers),
             ("bridgePending".to_string(), stats.bridge_pending),
             ("bridgeComplete".to_string(), stats.bridge_complete),
             ("bridgeFailed".to_string(), stats.bridge_failed),
@@ -329,6 +350,10 @@ impl OptionStateMachine {
 
     pub async fn contract_view(&self, contract: ContractId) -> Option<OptionContractSpec> {
         self.inner.lock().await.state.contract(contract)
+    }
+
+    pub async fn risk_policy_view(&self, underlying: UnderlyingId) -> Option<OptionRiskPolicy> {
+        self.inner.lock().await.state.risk_policy(underlying)
     }
 
     pub async fn mark_view(&self, contract: ContractId) -> Option<OptionMark> {
@@ -505,7 +530,7 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
             + OptionalSend,
     {
         while let Some((entry, responder)) = entries.try_next().await? {
-            let (response, seq) = {
+            let (response, seq, pruned) = {
                 let mut inner = self.inner.lock().await;
                 inner.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
@@ -517,8 +542,18 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
                         OptionResponse::none()
                     }
                 };
-                (response, inner.state.seq())
+                (
+                    response,
+                    inner.state.seq(),
+                    inner.state.take_pruned_archive(),
+                )
             };
+
+            if !pruned.is_empty()
+                && let Some(dir) = &self.archive_dir
+            {
+                append_archive(dir, &pruned);
+            }
 
             self.state_watch.send_if_modified(|current| {
                 let changed = seq > *current;
@@ -606,7 +641,11 @@ fn encode_snapshot(
 fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<OptionState> {
     let payload: SnapshotFile<C> = postcard::from_bytes(bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(OptionState::from_canonical(payload.state))
+    let mut state = OptionState::from_canonical(payload.state);
+    // Both local restart and learner snapshot install go through here. An
+    // older snapshot may still carry closed zero-size position rows.
+    state.trim_terminal_on_load();
+    Ok(state)
 }
 
 fn write_snapshot(dir: &Path, body: &[u8]) -> io::Result<()> {
@@ -692,12 +731,41 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Appends pruned terminal rows to `<archive>/terminal.jsonl`. Best-effort:
+/// a failed archive never fails apply or changes replicated state, but it is
+/// logged loudly because the row is otherwise gone after the cap.
+fn append_archive(dir: &Path, records: &[ArchiveRecord]) {
+    let path = dir.join("terminal.jsonl");
+    let result = (|| -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        for record in records {
+            serde_json::to_writer(&mut file, record)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            file.write_all(b"\n")?;
+        }
+        file.sync_data()
+    })();
+    if let Err(error) = result {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            records = records.len(),
+            "option terminal archive append failed"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use matchengine_raft::order_book::Fixed;
 
     use crate::types::OptionCommand;
+    use crate::types::OptionPosition;
+    use crate::types::OptionPositionState;
     use crate::types::OrderSide;
 
     fn meta() -> SnapshotMetaOf<OptionTypeConfig> {
@@ -884,6 +952,41 @@ mod tests {
         assert_eq!(bridge.state, crate::types::BridgeState::SpotSourceApplied);
         assert_eq!(bridge.user, 7);
         assert_eq!(loaded.bridge_stats().pending, 1);
+        loaded.validate().unwrap();
+    }
+
+    #[test]
+    fn decode_snapshot_trims_closed_positions_from_an_old_body() {
+        let mut state = OptionState::default();
+        assert!(
+            state
+                .apply(&OptionCommand::ConfigureContract { spec: spec() })
+                .is_ok()
+        );
+        let mut canonical = state.canonical();
+        canonical.positions.push(OptionPosition {
+            user: 9,
+            contract: 1,
+            size: Fixed::ZERO,
+            entry_price: Fixed::ZERO,
+            margin: Fixed::ZERO,
+            realized_pnl: Fixed::ZERO,
+            im_per_contract: Fixed::ZERO,
+            mm_per_contract: Fixed::ZERO,
+            risk_epoch: 0,
+            margin_mode: crate::types::MarginMode::Standard,
+            requested_leverage: 1,
+            state: OptionPositionState::Closed,
+            opened_seq: 1,
+            updated_seq: 1,
+        });
+        let body = postcard::to_allocvec(&SnapshotFile::<OptionTypeConfig> {
+            meta: meta(),
+            state: canonical,
+        })
+        .unwrap();
+        let loaded = decode_snapshot::<OptionTypeConfig>(&body).unwrap();
+        assert!(loaded.position(9, 1).is_none());
         loaded.validate().unwrap();
     }
 

@@ -1,0 +1,659 @@
+//! Pure materialization of a daily options chain.
+//!
+//! `materialize` turns one planner result into the exact catalog objects a
+//! date needs: `OptionExpiry`, `OptionSeries`, `TradingSymbol`,
+//! `SymbolDeployment`, `SymbolRoute` and the `OptionLedgerService` binding
+//! union. It never talks to Kubernetes; the operator applies the returned
+//! objects and reports immutable conflicts instead of overwriting them.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use crate::model::AssetClass;
+use crate::model::AssetId;
+use crate::model::DeploymentSpec;
+use crate::model::DeploymentState;
+use crate::model::FeeAssetPolicy;
+use crate::model::OptionContractBinding;
+use crate::model::OptionExpiry;
+use crate::model::OptionExpirySpec;
+use crate::model::OptionLedgerService;
+use crate::model::OptionSeries;
+use crate::model::OptionSeriesSpec;
+use crate::model::Placement;
+use crate::model::RouteSpec;
+use crate::model::RouteState;
+use crate::model::StpMode;
+use crate::model::SymbolDeployment;
+use crate::model::SymbolRoute;
+use crate::model::TradingSymbol;
+use crate::model::TradingSymbolSpec;
+use crate::options_plan;
+use crate::options_plan::ChainPlan;
+use crate::options_plan::PlanContext;
+use crate::store::Catalog;
+
+/// Objects that do not exist yet. Existing objects are verified against the
+/// desired spec and omitted from the create lists.
+#[derive(Debug, Clone)]
+pub struct ChainMaterialization {
+    pub plan: ChainPlan,
+    pub expiries: Vec<OptionExpiry>,
+    pub series: Vec<OptionSeries>,
+    pub symbols: Vec<TradingSymbol>,
+    pub deployments: Vec<SymbolDeployment>,
+    pub routes: Vec<SymbolRoute>,
+    /// Full sorted binding union for the ledger service.
+    pub bindings: Vec<OptionContractBinding>,
+    pub changed: bool,
+}
+
+/// Build the desired objects for one `OptionLedgerService` listing.
+///
+/// `anchor` is the resolved strike anchor (fixed, live index or previous
+/// close). Any planner conflict, immutable-field mismatch, missing shard or
+/// occupied slot is an error: the operator must not partially materialize a
+/// date.
+pub fn materialize(
+    catalog: &Catalog,
+    service: &OptionLedgerService,
+    now_ms: u64,
+    anchor: Option<&str>,
+) -> Result<ChainMaterialization, String> {
+    let listing = service
+        .spec
+        .listing
+        .as_ref()
+        .ok_or_else(|| "spec.listing is not configured".to_string())?;
+    if !listing.enabled {
+        return Err("spec.listing.enabled is false".to_string());
+    }
+    let namespace = service_namespace(catalog, service);
+    let underlying = catalog
+        .option_underlying(&listing.underlying)
+        .ok_or_else(|| format!("unknown option underlying {}", listing.underlying))?;
+    let shard = catalog
+        .shards
+        .get(&listing.placement.shard)
+        .ok_or_else(|| format!("unknown placement shard {}", listing.placement.shard))?;
+    let existing_slots: Vec<(u16, String)> = catalog
+        .deployments
+        .values()
+        .filter(|deployment| {
+            deployment.spec.shard_ref == shard.name
+                && deployment.spec.desired_state != DeploymentState::Disabled
+        })
+        .map(|deployment| {
+            (
+                deployment.spec.placement.slot,
+                deployment.spec.symbol_ref.clone(),
+            )
+        })
+        .collect();
+    let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
+    let plan = options_plan::plan_chain(
+        listing,
+        &PlanContext {
+            now_ms,
+            underlying: &listing.underlying,
+            anchor,
+            bindings: &service.spec.contracts,
+            existing_series: &existing_series,
+            shard_capacity: Some(u32::from(shard.spec.packing.max_processes_per_pod)),
+            http_base_port: Some(shard.spec.network.http_base_port),
+            existing_slots: &existing_slots,
+        },
+    );
+    if !plan.conflicts.is_empty() {
+        return Err(format!(
+            "planner conflicts: {}",
+            plan.conflicts
+                .iter()
+                .map(|conflict| format!("{}: {}", conflict.code, conflict.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    if plan
+        .expiries
+        .iter()
+        .all(|expiry| expiry.contracts.is_empty())
+    {
+        return Err("planner produced no contracts (missing anchor?)".to_string());
+    }
+
+    let mut expiries = Vec::new();
+    let mut series_objects = Vec::new();
+    let mut symbols = Vec::new();
+    let mut deployments = Vec::new();
+    let mut routes = Vec::new();
+    let mut bindings = service.spec.contracts.clone();
+    let mut changed = false;
+
+    for planned_expiry in &plan.expiries {
+        if planned_expiry.contracts.is_empty() {
+            continue;
+        }
+        let expiry = OptionExpiry {
+            name: planned_expiry.expiry.clone(),
+            namespace: namespace.clone(),
+            spec: OptionExpirySpec {
+                expiry_ts: planned_expiry.expiry_ts,
+                last_trade_ts: planned_expiry.last_trade_ts,
+                settlement_ts: planned_expiry.settlement_ts,
+                open_ts: planned_expiry.open_ts,
+                cutoff_ms: listing.session.cutoff_ms,
+                settlement_delay_ms: listing.session.settlement_delay_ms,
+                delist_after_ms: listing.session.delist_after_ms,
+                settlement_sources: listing.settlement.sources.clone(),
+                settlement_price: listing.settlement.fallback_price.clone(),
+                min_sources: listing.settlement.min_sources,
+                quorum_bps: f64::from(listing.settlement.quorum_bps),
+                max_source_age_ms: listing.settlement.max_source_age_ms,
+                auto_exercise: true,
+            },
+            status: Default::default(),
+        };
+        match catalog.option_expiries.get(&expiry.name) {
+            Some(existing) if existing.spec == expiry.spec => {}
+            Some(_) => {
+                return Err(format!(
+                    "OptionExpiry {} exists with different terms",
+                    expiry.name
+                ));
+            }
+            None => {
+                expiries.push(expiry.clone());
+                changed = true;
+            }
+        }
+
+        for contract in &planned_expiry.contracts {
+            let series = OptionSeries {
+                name: contract.series.clone(),
+                namespace: namespace.clone(),
+                spec: OptionSeriesSpec {
+                    underlying: listing.underlying.clone(),
+                    expiry: planned_expiry.expiry.clone(),
+                    symbol: contract.symbol.clone(),
+                    strike: contract.strike.clone(),
+                    right: contract.right.clone(),
+                    multiplier: listing.contract.multiplier.clone(),
+                    price_tick: listing.contract.price_tick.clone(),
+                    qty_step: listing.contract.qty_step.clone(),
+                    min_order: listing.contract.min_order.clone(),
+                    max_order: listing.contract.max_order.clone(),
+                    max_position: listing.contract.max_position.clone(),
+                    max_exercise: listing.contract.max_exercise.clone(),
+                    maker_fee: listing.contract.maker_fee.clone(),
+                    taker_fee: listing.contract.taker_fee.clone(),
+                    exercise_fee: listing.contract.exercise_fee.clone(),
+                    settlement_fee: listing.contract.settlement_fee.clone(),
+                    price_band_bps: listing.contract.price_band_bps,
+                    max_leverage: listing.contract.max_leverage,
+                    insurance_pool: listing.contract.insurance_pool,
+                    exercise_style: listing.contract.exercise_style.clone(),
+                    settlement_style: listing.contract.settlement_style.clone(),
+                    generation: 1,
+                },
+                status: Default::default(),
+            };
+            match catalog.option_series.get(&series.name) {
+                Some(existing) if existing.spec == series.spec => {}
+                Some(_) => {
+                    return Err(format!(
+                        "OptionSeries {} exists with different terms",
+                        series.name
+                    ));
+                }
+                None => {
+                    series_objects.push(series.clone());
+                    changed = true;
+                }
+            }
+
+            let symbol = TradingSymbol {
+                name: contract.symbol.clone(),
+                namespace: namespace.clone(),
+                spec: TradingSymbolSpec {
+                    symbol_id: contract.symbol_id,
+                    base: AssetId {
+                        code: underlying.spec.code.clone(),
+                        class: parse_asset_class(&listing.contract.base_class)?,
+                        decimals: listing.contract.base_decimals,
+                    },
+                    quote: AssetId {
+                        code: underlying.spec.quote.clone(),
+                        class: parse_asset_class(&listing.contract.quote_class)?,
+                        decimals: listing.contract.quote_decimals,
+                    },
+                    price_decimals: decimal_places(&listing.contract.price_tick)?,
+                    price_tick: listing.contract.price_tick.clone(),
+                    base_lot: listing.contract.qty_step.clone(),
+                    fee_asset_policy: parse_fee_asset_policy(&listing.contract.fee_asset_policy)?,
+                    stp: parse_stp(&listing.contract.stp)?,
+                    owner: service.name.clone(),
+                    generation: 1,
+                },
+                status: Default::default(),
+            };
+            match catalog.symbols.get(&symbol.name) {
+                Some(existing) if existing.spec == symbol.spec => {}
+                Some(_) => {
+                    return Err(format!(
+                        "TradingSymbol {} exists with different terms",
+                        symbol.name
+                    ));
+                }
+                None => {
+                    symbols.push(symbol.clone());
+                    changed = true;
+                }
+            }
+
+            let deployment_name = format!("{}-q1", contract.series);
+            if let Some(existing) = catalog.deployments.values().find(|deployment| {
+                deployment.spec.symbol_ref == contract.series && deployment.name != deployment_name
+            }) {
+                return Err(format!(
+                    "TradingSymbol {} already has deployment {}",
+                    contract.series, existing.name
+                ));
+            }
+            let deployment = SymbolDeployment {
+                name: deployment_name.clone(),
+                namespace: namespace.clone(),
+                spec: DeploymentSpec {
+                    symbol_ref: contract.series.clone(),
+                    generation: 1,
+                    shard_ref: listing.placement.shard.clone(),
+                    placement: Placement {
+                        slot: contract.slot,
+                        http_port: contract.http_port,
+                    },
+                    raft_id_offset: 0,
+                    image: None,
+                    resources: None,
+                    config_hash: String::new(),
+                    desired_state: DeploymentState::Active,
+                },
+                status: Default::default(),
+            };
+            match catalog.deployments.get(&deployment.name) {
+                Some(existing) if existing.spec == deployment.spec => {}
+                Some(_) => {
+                    return Err(format!(
+                        "SymbolDeployment {} exists with different terms",
+                        deployment.name
+                    ));
+                }
+                None => {
+                    deployments.push(deployment.clone());
+                    changed = true;
+                }
+            }
+
+            let route = SymbolRoute {
+                name: contract.series.clone(),
+                namespace: namespace.clone(),
+                spec: RouteSpec {
+                    symbol_ref: contract.series.clone(),
+                    cell_ref: service.spec.cell.clone(),
+                    active_deployment_ref: deployment_name.clone(),
+                    previous_deployment_ref: None,
+                    state: RouteState::Active,
+                },
+                status: Default::default(),
+            };
+            match catalog.routes.get(&route.name) {
+                Some(existing) if existing.spec == route.spec => {}
+                Some(_) => {
+                    return Err(format!(
+                        "SymbolRoute {} exists with different terms",
+                        route.name
+                    ));
+                }
+                None => {
+                    routes.push(route.clone());
+                    changed = true;
+                }
+            }
+
+            let binding = OptionContractBinding {
+                contract: contract.contract,
+                target: contract.target,
+                series: contract.series.clone(),
+                // The BFF's `engineId` is a Raft leader hint, not the
+                // contract id; 0 is a valid member ordinal for a supervisor
+                // target. The deterministic contract id is `contract` and
+                // `target`, which the ledger and BFF use for routing.
+                engine_id: 0,
+            };
+            if let Some(existing) = bindings.iter().find(|existing| {
+                existing.contract == binding.contract
+                    || existing.target == binding.target
+                    || existing.series == binding.series
+            }) {
+                if existing.contract != binding.contract
+                    || existing.target != binding.target
+                    || existing.series != binding.series
+                {
+                    return Err(format!(
+                        "contract binding {} collides with existing contract={} target={} series={}",
+                        binding.series, existing.contract, existing.target, existing.series
+                    ));
+                }
+            } else {
+                bindings.push(binding);
+                changed = true;
+            }
+        }
+    }
+
+    bindings.sort_by_key(|binding| binding.contract);
+    let mut seen = BTreeMap::new();
+    for binding in &bindings {
+        if let Some(existing) = seen.insert(binding.contract, binding.series.clone())
+            && existing != binding.series
+        {
+            return Err(format!(
+                "contract {} is bound to both {} and {}",
+                binding.contract, existing, binding.series
+            ));
+        }
+    }
+    if bindings != service.spec.contracts {
+        changed = true;
+    }
+
+    Ok(ChainMaterialization {
+        plan,
+        expiries,
+        series: series_objects,
+        symbols,
+        deployments,
+        routes,
+        bindings,
+        changed,
+    })
+}
+
+fn service_namespace(catalog: &Catalog, service: &OptionLedgerService) -> String {
+    if !service.namespace.is_empty() {
+        return service.namespace.clone();
+    }
+    catalog
+        .cells
+        .get(&service.spec.cell)
+        .map(|cell| cell.namespace.clone())
+        .unwrap_or_default()
+}
+
+fn parse_asset_class(value: &str) -> Result<AssetClass, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "fiat" => Ok(AssetClass::Fiat),
+        "stablecoin" => Ok(AssetClass::Stablecoin),
+        "crypto" => Ok(AssetClass::Crypto),
+        "equity" => Ok(AssetClass::Equity),
+        "etf" => Ok(AssetClass::Etf),
+        "unknown" | "" => Ok(AssetClass::Unknown),
+        other => Err(format!("unknown asset class {other:?}")),
+    }
+}
+
+fn parse_fee_asset_policy(value: &str) -> Result<FeeAssetPolicy, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "received" => Ok(FeeAssetPolicy::Received),
+        "quote" => Ok(FeeAssetPolicy::Quote),
+        "base" => Ok(FeeAssetPolicy::Base),
+        other => Err(format!("unknown fee asset policy {other:?}")),
+    }
+}
+
+fn parse_stp(value: &str) -> Result<StpMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(StpMode::Off),
+        "cancel_resting" => Ok(StpMode::CancelResting),
+        "cancel_aggressor" => Ok(StpMode::CancelAggressor),
+        "cancel_both" => Ok(StpMode::CancelBoth),
+        other => Err(format!("unknown STP mode {other:?}")),
+    }
+}
+
+fn decimal_places(value: &str) -> Result<u8, String> {
+    let value = value.trim();
+    let fraction = value.split_once('.').map_or("", |(_, fraction)| fraction);
+    u8::try_from(fraction.len()).map_err(|_| format!("priceTick {value:?} has too many decimals"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::demo_catalog;
+    use serde_json::json;
+
+    fn test_catalog() -> Catalog {
+        let mut catalog = demo_catalog();
+        let shard: crate::model::SymbolShard = serde_json::from_value(json!({
+            "name": "quick-options",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "class": "Packed",
+                "image": "matchengine-raft:test",
+                "replicas": 3,
+                "network": { "httpBasePort": 21201 },
+                "packing": { "mode": "supervisor", "maxProcessesPerPod": 100 }
+            }
+        }))
+        .unwrap();
+        catalog.shards.insert(shard.name.clone(), shard);
+        let underlying: crate::model::OptionUnderlying = serde_json::from_value(json!({
+            "name": "qqq",
+            "namespace": "match-eu-1",
+            "spec": { "code": "QQQ", "quote": "USD", "settlement": "USD" }
+        }))
+        .unwrap();
+        catalog
+            .option_underlyings
+            .insert(underlying.name.clone(), underlying);
+        catalog
+    }
+
+    fn service() -> OptionLedgerService {
+        serde_json::from_value(json!({
+            "name": "options-daily",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:test",
+                "replicas": 1,
+                "spotLedger": "ledger-ha",
+                "asset": "USD",
+                "listing": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "cadence": "daily",
+                    "timezone": "America/New_York",
+                    "underlying": "qqq",
+                    "session": { "liveExpiries": 1, "listingLeadTradingDays": 1 },
+                    "strike": {
+                        "anchor": "fixed",
+                        "fixedAnchor": "650",
+                        "spacing": "10",
+                        "eachSide": 0
+                    },
+                    "placement": {
+                        "shard": "quick-options",
+                        "firstContractId": 300000000,
+                        "contractIdBlock": 4096
+                    }
+                }
+            }
+        }))
+        .unwrap()
+    }
+
+    fn now() -> u64 {
+        // Friday 2026-12-11 22:00 UTC (17:00 ET).
+        1_797_026_400_000
+    }
+
+    #[test]
+    fn materializes_a_clean_date_and_is_idempotent() {
+        let catalog = test_catalog();
+        let service = service();
+        let first = materialize(&catalog, &service, now(), Some("650")).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.expiries.len(), 1);
+        assert_eq!(first.series.len(), 2);
+        assert_eq!(first.symbols.len(), 2);
+        assert_eq!(first.deployments.len(), 2);
+        assert_eq!(first.routes.len(), 2);
+        assert_eq!(first.bindings.len(), 2);
+        assert!(first.expiries[0].spec.open_ts > 0);
+        let call = first
+            .series
+            .iter()
+            .find(|series| series.spec.right == "call")
+            .unwrap();
+        let contract = first
+            .bindings
+            .iter()
+            .find(|binding| binding.series == call.name)
+            .unwrap();
+        assert_eq!(contract.engine_id, 0);
+        let deployment = first
+            .deployments
+            .iter()
+            .find(|deployment| deployment.spec.symbol_ref == call.name)
+            .unwrap();
+        assert_eq!(
+            deployment.spec.placement.http_port,
+            21201 + deployment.spec.placement.slot
+        );
+
+        let mut second_catalog = catalog.clone();
+        for expiry in &first.expiries {
+            second_catalog
+                .option_expiries
+                .insert(expiry.name.clone(), expiry.clone());
+        }
+        for series in &first.series {
+            second_catalog
+                .option_series
+                .insert(series.name.clone(), series.clone());
+        }
+        for symbol in &first.symbols {
+            second_catalog
+                .symbols
+                .insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &first.deployments {
+            second_catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment.clone());
+        }
+        for route in &first.routes {
+            second_catalog
+                .routes
+                .insert(route.name.clone(), route.clone());
+        }
+        let mut second_service = service.clone();
+        second_service.spec.contracts = first.bindings.clone();
+        let second = materialize(&second_catalog, &second_service, now(), Some("650")).unwrap();
+        assert!(!second.changed);
+        assert!(second.expiries.is_empty());
+        assert!(second.series.is_empty());
+        assert!(second.deployments.is_empty());
+        assert_eq!(second.bindings, first.bindings);
+    }
+
+    #[test]
+    fn two_live_dates_fit_one_supervisor_shard() {
+        let mut service = service();
+        service.spec.listing.as_mut().unwrap().session.live_expiries = 2;
+        let materialized = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        assert_eq!(materialized.expiries.len(), 2);
+        assert_eq!(materialized.series.len(), 4);
+        let mut slots: Vec<u16> = materialized
+            .deployments
+            .iter()
+            .map(|deployment| deployment.spec.placement.slot)
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, vec![0, 1, 2, 3]);
+        assert_eq!(
+            materialized.bindings.len(),
+            4,
+            "one binding per contract across both dates"
+        );
+    }
+
+    #[test]
+    fn conflicting_series_or_slot_is_rejected() {
+        let mut catalog = test_catalog();
+        let service = service();
+        let series: OptionSeries = serde_json::from_value(json!({
+            "name": "qqq-261214-650-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "underlying": "qqq",
+                "expiry": "qqq-261214",
+                "symbol": "qqq-261214-650-c",
+                "strike": "999",
+                "right": "call",
+                "priceTick": "0.01",
+                "qtyStep": "1"
+            }
+        }))
+        .unwrap();
+        catalog.option_series.insert(series.name.clone(), series);
+        let error = materialize(&catalog, &service, now(), Some("650")).unwrap_err();
+        assert!(error.contains("different terms"), "{error}");
+
+        let mut catalog = test_catalog();
+        let deployment: SymbolDeployment = serde_json::from_value(json!({
+            "name": "other-q1",
+            "namespace": "match-eu-1",
+            "spec": {
+                "symbolRef": "other",
+                "shardRef": "quick-options",
+                "placement": { "slot": 0, "httpPort": 21201 }
+            }
+        }))
+        .unwrap();
+        catalog
+            .deployments
+            .insert(deployment.name.clone(), deployment);
+        // A live static deployment owns slot 0; the planner probes to the
+        // next free slots instead of failing the whole date.
+        let materialized = materialize(&catalog, &service, now(), Some("650")).unwrap();
+        let mut slots: Vec<u16> = materialized
+            .deployments
+            .iter()
+            .map(|deployment| deployment.spec.placement.slot)
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, vec![1, 2]);
+    }
+
+    #[test]
+    fn missing_underlying_and_capacity_are_errors() {
+        let mut catalog = test_catalog();
+        catalog.option_underlyings.clear();
+        let error = materialize(&catalog, &service(), now(), Some("650")).unwrap_err();
+        assert!(error.contains("unknown option underlying"), "{error}");
+
+        let mut catalog = test_catalog();
+        catalog
+            .shards
+            .get_mut("quick-options")
+            .unwrap()
+            .spec
+            .packing
+            .max_processes_per_pod = 1;
+        let error = materialize(&catalog, &service(), now(), Some("650")).unwrap_err();
+        assert!(error.contains("capacity_exceeded"), "{error}");
+    }
+}

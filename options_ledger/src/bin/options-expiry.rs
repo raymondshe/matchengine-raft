@@ -30,6 +30,9 @@ struct Opt {
     /// Replicated contract id to drive through expiry.
     #[arg(long, default_value_t = 1)]
     contract: u32,
+    /// Session open; a Listed contract is promoted to Trading at this time.
+    #[arg(long, default_value_t = 0)]
+    open_ts: u64,
     /// Enter close-only this long before `last_trade_ts`.
     #[arg(long, default_value_t = 300_000)]
     cutoff_ms: u64,
@@ -105,6 +108,7 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let config = ExpiryConfig {
         contract: opt.contract,
+        open_ts: opt.open_ts,
         cutoff_before_last_trade_ms: opt.cutoff_ms,
         settlement_delay_ms: opt.settlement_delay_ms,
         delist_after_ms: opt.delist_after_ms,

@@ -1491,6 +1491,11 @@ pub struct OrderSystemSpec {
     /// Engine/symbol targets available to every shard.
     #[serde(default)]
     pub targets: Vec<OrderSystemTarget>,
+    /// Optional dynamic options target discovery. Each entry resolves the
+    /// referenced `OptionLedgerService`'s active contracts into a separate
+    /// `options-targets.json`; the static target list is left untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options_discovery: Vec<OrderSystemOptionsDiscovery>,
     /// When true, every target must carry `ledgerAddr` and `ledgerTarget`.
     /// Production cells set this so a newly added symbol cannot bypass spot
     /// enforcement by omitting the ledger pair.
@@ -1508,6 +1513,20 @@ pub struct OrderSystemSpec {
     pub resources: Option<Resources>,
     #[serde(default)]
     pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSystemOptionsDiscovery {
+    /// `OptionLedgerService` name in the same cell.
+    #[serde(default)]
+    pub ledger_service: String,
+    /// Optional pricer base URL copied into every discovered target.
+    #[serde(default)]
+    pub pricer_addr: String,
+    /// Optional market-data base URL copied into every discovered target.
+    #[serde(default)]
+    pub market_data_addr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2661,6 +2680,9 @@ pub struct OptionExpirySpec {
     pub expiry_ts: u64,
     pub last_trade_ts: u64,
     pub settlement_ts: u64,
+    /// Session open. `0` means trade immediately after listing.
+    #[serde(default)]
+    pub open_ts: u64,
     /// Close-only lead time before `lastTradeTs`.
     #[serde(default = "default_option_cutoff_ms")]
     pub cutoff_ms: u64,
@@ -3010,6 +3032,10 @@ pub struct OptionLedgerServiceSpec {
     /// Contract bindings. Each contract has one dedicated engine shard.
     #[serde(default)]
     pub contracts: Vec<OptionContractBinding>,
+    /// Optional daily/weekly chain planner. Disabled by default so an existing
+    /// cell renders exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<OptionListingSpec>,
     #[serde(default)]
     pub workers: OptionLedgerWorkers,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3155,6 +3181,9 @@ pub struct OptionLedgerServiceStatus {
     /// Per-contract listing/expiry phase.
     #[serde(default)]
     pub listings: Vec<OptionListingStatus>,
+    /// Compact chain summary written by the listing planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<OptionChainStatus>,
     #[serde(default)]
     pub previous_image: Option<String>,
     #[serde(default)]
@@ -3198,6 +3227,444 @@ pub struct PhaseStatus {
     pub message: String,
 }
 
+/// Daily/weekly chain planner policy on `OptionLedgerService.spec.listing`.
+/// Every field is additive; a cell without this block renders exactly as
+/// before and the planner is inert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Plan and report only; no object is written.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// `daily` is the only cadence implemented in V1.
+    #[serde(default = "default_listing_cadence")]
+    pub cadence: String,
+    /// Session timezone. `UTC` and `America/New_York` are supported.
+    #[serde(default = "default_listing_timezone")]
+    pub timezone: String,
+    /// `OptionUnderlying.name` (lowercase CR name, e.g. `qqq`).
+    #[serde(default)]
+    pub underlying: String,
+    #[serde(default)]
+    pub session: OptionListingSession,
+    #[serde(default)]
+    pub calendar: OptionListingCalendar,
+    #[serde(default)]
+    pub strike: OptionListingStrike,
+    #[serde(default)]
+    pub contract: OptionListingContract,
+    #[serde(default)]
+    pub settlement: OptionListingSettlement,
+    #[serde(default)]
+    pub placement: OptionListingPlacement,
+    #[serde(default)]
+    pub retention: OptionListingRetention,
+}
+
+fn default_listing_cadence() -> String {
+    "daily".to_string()
+}
+
+fn default_listing_timezone() -> String {
+    "America/New_York".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingSession {
+    #[serde(default = "default_listing_open_time")]
+    pub open_time: String,
+    #[serde(default = "default_listing_expiry_time")]
+    pub expiry_time: String,
+    #[serde(default = "default_option_cutoff_ms")]
+    pub cutoff_ms: u64,
+    #[serde(default = "default_listing_settlement_delay_ms")]
+    pub settlement_delay_ms: u64,
+    #[serde(default = "default_listing_delist_after_ms")]
+    pub delist_after_ms: u64,
+    /// Trading days between the listing time and the expiry date.
+    #[serde(default = "default_listing_lead_days")]
+    pub listing_lead_trading_days: u32,
+    #[serde(default = "default_listing_delay_ms")]
+    pub listing_delay_ms: u64,
+    #[serde(default = "default_listing_live_expiries")]
+    pub live_expiries: u32,
+}
+
+impl Default for OptionListingSession {
+    fn default() -> Self {
+        Self {
+            open_time: default_listing_open_time(),
+            expiry_time: default_listing_expiry_time(),
+            cutoff_ms: default_option_cutoff_ms(),
+            settlement_delay_ms: default_listing_settlement_delay_ms(),
+            delist_after_ms: default_listing_delist_after_ms(),
+            listing_lead_trading_days: default_listing_lead_days(),
+            listing_delay_ms: default_listing_delay_ms(),
+            live_expiries: default_listing_live_expiries(),
+        }
+    }
+}
+
+fn default_listing_open_time() -> String {
+    "09:30".to_string()
+}
+fn default_listing_expiry_time() -> String {
+    "16:00".to_string()
+}
+fn default_listing_settlement_delay_ms() -> u64 {
+    60_000
+}
+fn default_listing_delist_after_ms() -> u64 {
+    86_400_000
+}
+fn default_listing_lead_days() -> u32 {
+    1
+}
+fn default_listing_delay_ms() -> u64 {
+    3_600_000
+}
+fn default_listing_live_expiries() -> u32 {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingCalendar {
+    /// Exchange trading weekdays (`Mon`…`Sun`).
+    #[serde(default = "default_listing_weekdays")]
+    pub weekdays: Vec<String>,
+    /// Full-day holidays as `YYYY-MM-DD`.
+    #[serde(default)]
+    pub holidays: Vec<String>,
+    #[serde(default)]
+    pub early_closes: Vec<OptionEarlyClose>,
+}
+
+impl Default for OptionListingCalendar {
+    fn default() -> Self {
+        Self {
+            weekdays: default_listing_weekdays(),
+            holidays: Vec::new(),
+            early_closes: Vec::new(),
+        }
+    }
+}
+
+fn default_listing_weekdays() -> Vec<String> {
+    ["Mon", "Tue", "Wed", "Thu", "Fri"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionEarlyClose {
+    pub date: String,
+    pub close_time: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingStrike {
+    /// `live_index`, `previous_close` or `fixed`.
+    #[serde(default = "default_listing_anchor")]
+    pub anchor: String,
+    #[serde(default)]
+    pub fixed_anchor: String,
+    /// Closing-price JSON endpoint for `anchor: previous_close`. Accepts a
+    /// `{ "close": "..." }` object, an array of kline arrays (Binance shape),
+    /// or an array of objects; the last row wins.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub previous_close_url: String,
+    #[serde(default = "default_listing_anchor_age_ms")]
+    pub max_anchor_age_ms: u64,
+    #[serde(default = "default_listing_spacing")]
+    pub spacing: String,
+    #[serde(default = "default_listing_each_side")]
+    pub each_side: u32,
+    #[serde(default = "default_listing_max_strikes")]
+    pub max_strikes: u32,
+}
+
+impl Default for OptionListingStrike {
+    fn default() -> Self {
+        Self {
+            anchor: default_listing_anchor(),
+            fixed_anchor: String::new(),
+            previous_close_url: String::new(),
+            max_anchor_age_ms: default_listing_anchor_age_ms(),
+            spacing: default_listing_spacing(),
+            each_side: default_listing_each_side(),
+            max_strikes: default_listing_max_strikes(),
+        }
+    }
+}
+
+fn default_listing_anchor() -> String {
+    "live_index".to_string()
+}
+fn default_listing_anchor_age_ms() -> u64 {
+    300_000
+}
+fn default_listing_spacing() -> String {
+    "10".to_string()
+}
+fn default_listing_each_side() -> u32 {
+    4
+}
+fn default_listing_max_strikes() -> u32 {
+    41
+}
+
+/// Terms copied into every generated `OptionSeries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingContract {
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: String,
+    #[serde(default = "default_listing_price_tick")]
+    pub price_tick: String,
+    #[serde(default = "default_option_qty_step")]
+    pub qty_step: String,
+    #[serde(default = "default_option_min_order")]
+    pub min_order: String,
+    #[serde(default = "default_listing_max_order")]
+    pub max_order: String,
+    #[serde(default = "default_listing_max_position")]
+    pub max_position: String,
+    #[serde(default = "default_listing_max_exercise")]
+    pub max_exercise: String,
+    #[serde(default = "default_option_max_leverage")]
+    pub max_leverage: u32,
+    #[serde(default = "default_zero")]
+    pub maker_fee: String,
+    #[serde(default = "default_listing_taker_fee")]
+    pub taker_fee: String,
+    #[serde(default = "default_zero")]
+    pub exercise_fee: String,
+    #[serde(default = "default_zero")]
+    pub settlement_fee: String,
+    #[serde(default = "default_option_price_band_bps")]
+    pub price_band_bps: u32,
+    #[serde(default = "default_option_insurance_pool")]
+    pub insurance_pool: u32,
+    #[serde(default = "default_listing_exercise_style")]
+    pub exercise_style: String,
+    #[serde(default = "default_listing_settlement_style")]
+    pub settlement_style: String,
+    /// Base asset metadata copied into the generated `TradingSymbol`.
+    #[serde(default = "default_listing_base_class")]
+    pub base_class: String,
+    #[serde(default = "default_listing_base_decimals")]
+    pub base_decimals: u8,
+    #[serde(default = "default_listing_quote_class")]
+    pub quote_class: String,
+    #[serde(default = "default_listing_quote_decimals")]
+    pub quote_decimals: u8,
+    /// `received`, `quote` or `base`.
+    #[serde(default = "default_listing_fee_asset_policy")]
+    pub fee_asset_policy: String,
+    /// `off`, `cancel_resting`, `cancel_aggressor` or `cancel_both`.
+    #[serde(default = "default_listing_stp")]
+    pub stp: String,
+}
+
+impl Default for OptionListingContract {
+    fn default() -> Self {
+        Self {
+            multiplier: default_option_multiplier(),
+            price_tick: default_listing_price_tick(),
+            qty_step: default_option_qty_step(),
+            min_order: default_option_min_order(),
+            max_order: default_listing_max_order(),
+            max_position: default_listing_max_position(),
+            max_exercise: default_listing_max_exercise(),
+            max_leverage: default_option_max_leverage(),
+            maker_fee: default_zero(),
+            taker_fee: default_listing_taker_fee(),
+            exercise_fee: default_zero(),
+            settlement_fee: default_zero(),
+            price_band_bps: default_option_price_band_bps(),
+            insurance_pool: default_option_insurance_pool(),
+            exercise_style: default_listing_exercise_style(),
+            settlement_style: default_listing_settlement_style(),
+            base_class: default_listing_base_class(),
+            base_decimals: default_listing_base_decimals(),
+            quote_class: default_listing_quote_class(),
+            quote_decimals: default_listing_quote_decimals(),
+            fee_asset_policy: default_listing_fee_asset_policy(),
+            stp: default_listing_stp(),
+        }
+    }
+}
+
+fn default_listing_price_tick() -> String {
+    "0.01".to_string()
+}
+fn default_listing_max_order() -> String {
+    "100".to_string()
+}
+fn default_listing_max_position() -> String {
+    "1000".to_string()
+}
+fn default_listing_max_exercise() -> String {
+    "1000".to_string()
+}
+fn default_listing_taker_fee() -> String {
+    "0.0003".to_string()
+}
+fn default_listing_exercise_style() -> String {
+    "european".to_string()
+}
+fn default_listing_settlement_style() -> String {
+    "cash".to_string()
+}
+fn default_listing_base_class() -> String {
+    "etf".to_string()
+}
+fn default_listing_base_decimals() -> u8 {
+    2
+}
+fn default_listing_quote_class() -> String {
+    "fiat".to_string()
+}
+fn default_listing_quote_decimals() -> u8 {
+    2
+}
+fn default_listing_fee_asset_policy() -> String {
+    "quote".to_string()
+}
+fn default_listing_stp() -> String {
+    "cancel_resting".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingSettlement {
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default = "default_option_min_sources")]
+    pub min_sources: usize,
+    #[serde(default = "default_listing_quorum_bps")]
+    pub quorum_bps: u32,
+    #[serde(default = "default_listing_source_age_ms")]
+    pub max_source_age_ms: u64,
+    #[serde(default = "default_listing_overdue_ms")]
+    pub overdue_ms: u64,
+    #[serde(default)]
+    pub fallback_price: String,
+}
+
+impl Default for OptionListingSettlement {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            min_sources: default_option_min_sources(),
+            quorum_bps: default_listing_quorum_bps(),
+            max_source_age_ms: default_listing_source_age_ms(),
+            overdue_ms: default_listing_overdue_ms(),
+            fallback_price: String::new(),
+        }
+    }
+}
+
+fn default_listing_quorum_bps() -> u32 {
+    50
+}
+
+fn default_listing_source_age_ms() -> u64 {
+    300_000
+}
+fn default_listing_overdue_ms() -> u64 {
+    300_000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingPlacement {
+    /// Long-lived packed supervisor shard that hosts every live date.
+    #[serde(default)]
+    pub shard: String,
+    /// Per-underlying base id. Zero disables planning with a conflict.
+    #[serde(default)]
+    pub first_contract_id: u32,
+    #[serde(default = "default_contract_id_block")]
+    pub contract_id_block: u32,
+}
+
+impl Default for OptionListingPlacement {
+    fn default() -> Self {
+        Self {
+            shard: String::new(),
+            first_contract_id: 0,
+            contract_id_block: default_contract_id_block(),
+        }
+    }
+}
+
+fn default_contract_id_block() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionListingRetention {
+    #[serde(default = "default_listing_keep_days")]
+    pub keep_expired_days: u32,
+    #[serde(default = "default_listing_keep_days")]
+    pub keep_data_days: u32,
+}
+
+impl Default for OptionListingRetention {
+    fn default() -> Self {
+        Self {
+            keep_expired_days: default_listing_keep_days(),
+            keep_data_days: default_listing_keep_days(),
+        }
+    }
+}
+
+fn default_listing_keep_days() -> u32 {
+    7
+}
+
+/// Compact chain summary on `OptionLedgerService.status.chain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionChainStatus {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub next_listing_at_ms: u64,
+    #[serde(default)]
+    pub expiries: Vec<OptionChainExpiry>,
+    #[serde(default)]
+    pub ready_contracts: u32,
+    #[serde(default)]
+    pub total_contracts: u32,
+    #[serde(default)]
+    pub last_reconcile_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionChainExpiry {
+    #[serde(default)]
+    pub expiry: String,
+    #[serde(default)]
+    pub expiry_ts: u64,
+    #[serde(default)]
+    pub contracts: u32,
+    #[serde(default)]
+    pub ready: u32,
+    #[serde(default)]
+    pub phase: Phase,
+}
+
 /// Derive the contract lifecycle phase from the expiry calendar. The ledger
 /// remains authoritative for risk; this is the control-plane listing status
 /// used by the manager, alerts and the terminal's contract header.
@@ -3229,6 +3696,14 @@ pub fn option_expiry_phase(spec: &OptionExpirySpec, now_ms: u64) -> (Phase, Stri
             format!(
                 "last trade passed at {}; awaiting expiry",
                 spec.last_trade_ts
+            ),
+        )
+    } else if spec.open_ts > 0 && now_ms < spec.open_ts {
+        (
+            Phase::Listed,
+            format!(
+                "listed; opens at {} (last trade {})",
+                spec.open_ts, spec.last_trade_ts
             ),
         )
     } else if now_ms >= close_only_at {
@@ -3284,11 +3759,33 @@ mod tests {
     }
 
     #[test]
+    fn option_expiry_phase_reports_listed_before_open() {
+        let spec = OptionExpirySpec {
+            expiry_ts: 1_000_000,
+            last_trade_ts: 900_000,
+            settlement_ts: 1_100_000,
+            open_ts: 100_000,
+            cutoff_ms: 50_000,
+            settlement_delay_ms: 20_000,
+            delist_after_ms: 0,
+            settlement_sources: Vec::new(),
+            settlement_price: "0".to_string(),
+            min_sources: 1,
+            quorum_bps: 50.0,
+            max_source_age_ms: 5_000,
+            auto_exercise: true,
+        };
+        assert_eq!(option_expiry_phase(&spec, 50_000).0, Phase::Listed);
+        assert_eq!(option_expiry_phase(&spec, 150_000).0, Phase::Trading);
+    }
+
+    #[test]
     fn option_expiry_phase_follows_the_listing_calendar() {
         let spec = OptionExpirySpec {
             expiry_ts: 1_000_000,
             last_trade_ts: 900_000,
             settlement_ts: 1_100_000,
+            open_ts: 0,
             cutoff_ms: 50_000,
             settlement_delay_ms: 20_000,
             delist_after_ms: 100_000,

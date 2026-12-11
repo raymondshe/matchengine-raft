@@ -31,6 +31,7 @@ use crate::model::{
     OptionLedgerRelease, OptionLedgerService, OrderSystem, PerpLedgerService, Release,
     SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
+use crate::options_plan;
 use crate::provision::{self, CreateSymbolRequest};
 use crate::reconcile::{
     Action, MarketDataObservation, MarketDataScenario, PlanStep, ReconcilePlan, Scenario,
@@ -231,6 +232,10 @@ pub fn router_with_options(store: Arc<Store>, console: ConsoleOptions) -> Router
         .route(
             "/api/v1/option-ledger-services/{name}/manifests",
             get(option_ledger_service_manifests),
+        )
+        .route(
+            "/api/v1/option-ledger-services/{name}/plan",
+            get(option_ledger_service_plan),
         )
         .route(
             "/api/v1/option-ledger-services/{name}/scale",
@@ -3197,6 +3202,94 @@ async fn option_ledger_services(State(store): State<Arc<Store>>) -> Json<Value> 
     }))
 }
 
+#[derive(Debug, Deserialize)]
+struct OptionPlanQuery {
+    /// Override the planner clock (epoch milliseconds); useful for previews.
+    #[serde(rename = "nowMs")]
+    now_ms: Option<u64>,
+    /// Override the strike anchor (a decimal price).
+    anchor: Option<String>,
+    /// Override `listing.underlying`.
+    underlying: Option<String>,
+}
+
+/// Read-only daily-chain preview. It renders the same plan the operator will
+/// apply in D1, without creating or updating any catalog object.
+async fn option_ledger_service_plan(
+    State(store): State<Arc<Store>>,
+    Path(name): Path<String>,
+    Query(query): Query<OptionPlanQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let catalog = store.snapshot();
+    let service = catalog.option_ledger_services.get(&name).ok_or_else(|| {
+        ApiError::not_found(
+            "option_ledger_service_not_found",
+            format!("unknown option ledger service {name}"),
+        )
+    })?;
+    let Some(listing) = service.spec.listing.as_ref() else {
+        return Err(ApiError::bad_request(
+            "listing_disabled",
+            "spec.listing is not configured for this option ledger service",
+        ));
+    };
+    if !listing.enabled {
+        return Err(ApiError::bad_request(
+            "listing_disabled",
+            "spec.listing.enabled is false",
+        ));
+    }
+    let underlying = query
+        .underlying
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(&listing.underlying);
+    let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
+    let shard = catalog.shards.get(&listing.placement.shard);
+    let shard_capacity = shard.map(|shard| u32::from(shard.spec.packing.max_processes_per_pod));
+    let http_base_port = shard.map(|shard| shard.spec.network.http_base_port);
+    let existing_slots: Vec<(u16, String)> = catalog
+        .deployments
+        .values()
+        .filter(|deployment| {
+            deployment.spec.shard_ref == listing.placement.shard
+                && deployment.spec.desired_state != DeploymentState::Disabled
+        })
+        .map(|deployment| {
+            (
+                deployment.spec.placement.slot,
+                deployment.spec.symbol_ref.clone(),
+            )
+        })
+        .collect();
+    let now_ms = query
+        .now_ms
+        .unwrap_or_else(|| now_epoch().saturating_mul(1_000));
+    let mut plan = options_plan::plan_chain(
+        listing,
+        &options_plan::PlanContext {
+            now_ms,
+            underlying,
+            anchor: query.anchor.as_deref(),
+            bindings: &service.spec.contracts,
+            existing_series: &existing_series,
+            shard_capacity,
+            http_base_port,
+            existing_slots: &existing_slots,
+        },
+    );
+    if !listing.placement.shard.trim().is_empty() && shard_capacity.is_none() {
+        plan.conflicts.push(options_plan::PlanConflict {
+            code: "shard_missing".to_string(),
+            message: format!(
+                "placement shard {} is not in the catalog",
+                listing.placement.shard
+            ),
+        });
+    }
+    Ok(Json(json!(plan)))
+}
+
 fn validate_option_ledger_service_spec(service: &OptionLedgerService) -> Result<(), ApiError> {
     if service.name.trim().is_empty() {
         return Err(ApiError::bad_request(
@@ -3255,11 +3348,36 @@ fn validate_option_ledger_service_spec(service: &OptionLedgerService) -> Result<
             "spec.spotLedger is required",
         ));
     }
-    if service.spec.contracts.is_empty() {
+    let listing_enabled = service
+        .spec
+        .listing
+        .as_ref()
+        .is_some_and(|listing| listing.enabled);
+    if service.spec.contracts.is_empty() && !listing_enabled {
         return Err(ApiError::bad_request(
             "contracts_required",
-            "declare at least one option contract",
+            "declare at least one option contract (or enable spec.listing)",
         ));
+    }
+    if let Some(listing) = service.spec.listing.as_ref().filter(|_| listing_enabled) {
+        if listing.underlying.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "listing_underlying_required",
+                "spec.listing.underlying is required when the planner is enabled",
+            ));
+        }
+        if listing.placement.first_contract_id == 0 {
+            return Err(ApiError::bad_request(
+                "listing_first_contract_id_required",
+                "spec.listing.placement.firstContractId must be nonzero",
+            ));
+        }
+        if listing.placement.shard.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "listing_shard_required",
+                "spec.listing.placement.shard is required when the planner is enabled",
+            ));
+        }
     }
     if service.spec.workers.page_limit == 0 || service.spec.workers.page_limit > 128 {
         return Err(ApiError::bad_request(
@@ -6124,6 +6242,196 @@ mod tests {
             detail["ledgerService"]["status"]["previousImage"],
             "matchengine-ledger:arm64-v10"
         );
+    }
+
+    #[tokio::test]
+    async fn option_ledger_plan_previews_the_daily_chain_without_writes() {
+        let store = Arc::new(Store::in_memory(true));
+        store
+            .mutate(|catalog| {
+                let spot: crate::model::LedgerService = serde_json::from_value(json!({
+                    "name": "ledger-ha",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-ledger:v1",
+                        "replicas": 3,
+                        "storage": { "className": "local-path", "size": "1Gi" },
+                        "apiPort": 7100,
+                        "instancePrefix": "ledger",
+                        "targets": [],
+                        "workers": { "ingestor": false, "dispatcher": false }
+                    }
+                }))
+                .unwrap();
+                catalog.ledger_services.insert(spot.name.clone(), spot);
+                let shard: crate::model::SymbolShard = serde_json::from_value(json!({
+                    "name": "qqq-options",
+                    "namespace": "match-eu-1",
+                    "spec": {
+                        "cell": "eu-1",
+                        "image": "matchengine-raft:v1",
+                        "packing": { "mode": "supervisor", "maxProcessesPerPod": 100 }
+                    }
+                }))
+                .unwrap();
+                catalog.shards.insert(shard.name.clone(), shard);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let app = router(store.clone());
+        let body = json!({
+            "name": "options-daily",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7400,
+                "instancePrefix": "options",
+                "spotLedger": "ledger-ha",
+                "asset": "USD",
+                "listing": {
+                    "enabled": true,
+                    "dryRun": true,
+                    "cadence": "daily",
+                    "timezone": "America/New_York",
+                    "underlying": "qqq",
+                    "session": {
+                        "openTime": "09:30",
+                        "expiryTime": "16:00",
+                        "liveExpiries": 2
+                    },
+                    "strike": {
+                        "anchor": "live_index",
+                        "spacing": "10",
+                        "eachSide": 4,
+                        "maxStrikes": 41
+                    },
+                    "placement": {
+                        "shard": "qqq-options",
+                        "firstContractId": 100000000,
+                        "contractIdBlock": 4096
+                    }
+                }
+            }
+        });
+        let (status, created) =
+            post_json_to(app.clone(), "/api/v1/option-ledger-services", body).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let before_expiries = store.snapshot().option_expiries.len();
+        let before_series = store.snapshot().option_series.len();
+
+        let plan_url = "/api/v1/option-ledger-services/options-daily/plan?nowMs=1797026400000";
+        let (status, plan) = get_json_from(app.clone(), &format!("{plan_url}&anchor=630.35")).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["underlying"], "qqq");
+        assert_eq!(plan["expiries"][0]["date"], "2026-12-14");
+        assert_eq!(plan["expiries"][0]["expiry"], "qqq-261214");
+        let contracts = plan["expiries"][0]["contracts"].as_array().unwrap();
+        assert_eq!(contracts.len(), 18);
+        let call = contracts
+            .iter()
+            .find(|contract| contract["strike"] == "650" && contract["right"] == "call")
+            .expect("650 call");
+        assert_eq!(call["contract"], 185_200_908u64);
+        assert_eq!(call["series"], "qqq-261214-650-c");
+        assert_eq!(plan["conflicts"].as_array().unwrap().len(), 0);
+        assert_eq!(plan["capacity"]["maxProcessesPerPod"], 100);
+        assert_eq!(plan["capacity"]["plannedContracts"], 36);
+
+        // Same inputs give the same plan; no live anchor is a reported
+        // conflict rather than a fabricated ladder.
+        let (status, replay) =
+            get_json_from(app.clone(), &format!("{plan_url}&anchor=630.35")).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(plan, replay);
+        let (status, missing) = get_json_from(app.clone(), plan_url).await;
+        assert_eq!(status, StatusCode::OK, "{missing}");
+        assert_eq!(missing["conflicts"][0]["code"], "anchor_missing");
+        assert!(
+            missing["expiries"][0]["contracts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Query overrides let a preview target another underlying without
+        // touching the service spec.
+        let (status, spy) = get_json_from(
+            app.clone(),
+            &format!("{plan_url}&anchor=630.35&underlying=spy"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{spy}");
+        assert_eq!(spy["underlying"], "spy");
+        assert!(
+            spy["expiries"][0]["contracts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|contract| contract["series"].as_str().unwrap().starts_with("spy-"))
+        );
+        let (status, error) =
+            get_json_from(app.clone(), "/api/v1/option-ledger-services/missing/plan").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert_eq!(error["error"], "option_ledger_service_not_found");
+
+        // Preview only: the catalog is unchanged.
+        let after = store.snapshot();
+        assert_eq!(after.option_expiries.len(), before_expiries);
+        assert_eq!(after.option_series.len(), before_series);
+
+        // A placement shard that is not in the catalog is a fail-closed
+        // conflict, not a silent no-capacity plan.
+        let mut update = created["optionLedgerService"].clone();
+        update["spec"]["listing"]["placement"]["shard"] = json!("missing-shard");
+        let (status, updated) = put_json_to(
+            app.clone(),
+            "/api/v1/option-ledger-services/options-daily",
+            update,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        let (status, missing_shard) =
+            get_json_from(app, &format!("{plan_url}&anchor=630.35")).await;
+        assert_eq!(status, StatusCode::OK, "{missing_shard}");
+        assert!(
+            missing_shard["conflicts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|conflict| conflict["code"] == "shard_missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn option_ledger_listing_validation_requires_the_placement() {
+        let store = Arc::new(Store::in_memory(true));
+        let app = router(store);
+        let body = json!({
+            "name": "options-daily",
+            "namespace": "match-eu-1",
+            "spec": {
+                "cell": "eu-1",
+                "image": "matchengine-options-ledger:v1",
+                "replicas": 1,
+                "storage": { "className": "local-path", "size": "1Gi" },
+                "apiPort": 7400,
+                "instancePrefix": "options",
+                "spotLedger": "ledger-ha",
+                "asset": "USD",
+                "listing": {
+                    "enabled": true,
+                    "underlying": "qqq"
+                }
+            }
+        });
+        let (status, error) = post_json_to(app, "/api/v1/option-ledger-services", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "listing_first_contract_id_required");
     }
 
     #[tokio::test]

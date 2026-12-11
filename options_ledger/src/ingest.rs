@@ -577,6 +577,33 @@ impl OptionIngestorSet {
         self.ingestors.is_empty()
     }
 
+    pub fn targets(&self) -> Vec<TargetId> {
+        self.ingestors
+            .iter()
+            .map(|ingestor| ingestor.target())
+            .collect()
+    }
+
+    /// Removes a retired target. Its ledger cursor is already persisted, so a
+    /// later re-add resumes from the same sequence. An in-flight tick is
+    /// awaited before the reload runs.
+    pub fn remove(&mut self, target: TargetId) -> bool {
+        let before = self.ingestors.len();
+        self.ingestors
+            .retain(|ingestor| ingestor.target() != target);
+        self.ingestors.len() != before
+    }
+
+    pub fn insert(&mut self, ingestor: OptionIngestor) {
+        if !self
+            .ingestors
+            .iter()
+            .any(|existing| existing.target() == ingestor.target())
+        {
+            self.ingestors.push(ingestor);
+        }
+    }
+
     pub fn cursors(&self) -> Vec<(TargetId, Option<EventId>)> {
         self.ingestors
             .iter()

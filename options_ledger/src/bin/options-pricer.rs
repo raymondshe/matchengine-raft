@@ -571,7 +571,15 @@ async fn run_loop(
     let mut pending_move: Option<f64> = None;
     let mut last_checkpoint: Option<tokio::time::Instant> = None;
     let mut last_hash: Option<u64> = None;
-    let mut contracts_hash = file_hash(&opt.contracts_file);
+    // `main` loaded and verified the file before entering the loop. Start
+    // unknown so the first tick reconciles a file that changed in between
+    // (or a ledger that was still catching up) instead of pinning a hash for
+    // contracts that were never adopted.
+    let mut contracts_hash = None;
+    // A ConfigMap symlink can swap between the hash read and the body read,
+    // so also reconcile the contract set periodically even when the hash looks
+    // unchanged. This is a cheap idempotent verification (one read/contract).
+    let mut last_contract_reconcile = tokio::time::Instant::now() - Duration::from_secs(5);
     let mut nats: Option<async_nats::Client> = None;
     let mut next_nats_attempt = tokio::time::Instant::now();
     let refresh = Duration::from_millis(opt.refresh_ms.max(100));
@@ -584,7 +592,8 @@ async fn run_loop(
             _ = tick.tick() => {
                 metrics.refreshes.fetch_add(1, Ordering::Relaxed);
                 if let Some(hash) = file_hash(&opt.contracts_file)
-                    && contracts_hash != Some(hash)
+                    && (contracts_hash != Some(hash)
+                        || last_contract_reconcile.elapsed() >= Duration::from_secs(5))
                 {
                     match load_contracts(&opt.contracts_file, opt.underlying_id) {
                         Ok(next) if !next.is_empty() => {
@@ -595,18 +604,26 @@ async fn run_loop(
                                 None => Ok(()),
                             };
                             if let Err(error) = verified {
-                                tracing::warn!(%error, "contract reload rejected");
+                                // Leave the hash unset so the next refresh
+                                // retries: the ledger bootstrap may still be
+                                // applying a just-listed date.
+                                tracing::warn!(%error, "contract reload rejected; retrying");
                             } else {
                                 contracts = next;
                                 last_hash = None;
+                                // Re-read after the load: the ConfigMap symlink
+                                // can swap between the pre-load hash and the
+                                // actual read. Pinning the post-load hash makes
+                                // a racing update visible on the next tick.
+                                contracts_hash = file_hash(&opt.contracts_file);
+                                last_contract_reconcile = tokio::time::Instant::now();
                                 metrics.contract_reloads.fetch_add(1, Ordering::Relaxed);
                                 tracing::info!(count = contracts.len(), "contract terms reloaded");
                             }
                         }
                         Ok(_) => tracing::warn!("contract reload produced no contracts"),
-                        Err(error) => tracing::warn!(%error, "contract reload failed"),
+                        Err(error) => tracing::warn!(%error, "contract reload failed; retrying"),
                     }
-                    contracts_hash = Some(hash);
                 }
                 if nats.is_none()
                     && let Some(url) = opt.nats_url.as_deref()

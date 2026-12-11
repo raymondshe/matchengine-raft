@@ -41,7 +41,7 @@ Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续�
 | | ♾️ **永续服务** | 💱 **现货服务** | 📈 **期权服务** |
 |---|---|---|---|
 | **产品** | USDT 本位线性永续，v1 逐仓保证金，mark price 风险 | 现货交易，预冻结、maker/taker 手续费和按资产结算 | 欧式现金交割单腿期权；每个合约一个单 symbol 引擎进程，复用现货 supervisor mode 将一条链打包进 3-pod 合约族 shard；QQQ/USD 参考 |
-| **状态** | **V1 已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 82 合约 supervisor 链和 supervisor 管理的 risk/expiry worker；动态 target catalog/轮换演练（S3–S5）待完成 |
+| **状态** | **V1 已完成并在实验室验证**——保证金/风险、mark、funding、liquidation/ADL、TP/SL、抵押桥、HA | **已完整实现并端到端验证**——ledger-only 下单、冻结、成交、手续费、3/5 投票 HA、对账和备份演练 | **V1 产品面已完成并在实验室验证**——账本/pricer/BFF/控制平面/终端、发现注册、上市/到期、QQQ 实时 82 合约 supervisor 链和 supervisor 管理的 risk/expiry worker；每日到期/下一日期轮换（#56 D0–D4/R0–R4）已完成，包括日期物化、ready 投影、零滚动接入、结算/退役和有界保留；私有/公开 WebSocket 设计（#49c）已完成；动态 target catalog/轮换演练（S3–S5）待完成 |
 | **核心账本** | [`perp_ledger/`](./perp_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — 独立 OpenRaft group，wire **v6**、snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — 独立 OpenRaft group，wire/snapshot **v2** |
 | **下单链路** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → 冻结/手续费 | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **风险模型** | 逐仓保证金、杠杆档位、mark、funding、liquidation/ADL/insurance | 预冻结、精确手续费、无仓位风险 | 压力 IM/MM、5×/8× 策略上限、close-only 和强制平仓 |
@@ -58,7 +58,18 @@ Matchengine Raft 在同一套确定性核心上运行现货、USDT 本位永续�
 合约族 shard 和 risk/expiry worker supervisor（82 合约在一个 3-pod shard，两个 worker pod），以及
 chain-first 终端（500 档窗口化链路、图表/盘口页、WebSocket 盘口与成交、加保证金流程和手机底部
 面板）。策略/IV 构建器（UI-4）、私有 user-data WebSocket（#49c）以及动态 target catalog/轮换演练
-（S3–S5）仍待后续。现货服务是资产基础，
+（S3–S5）仍待后续。每日到期/下一日期轮换（#56）已完成并在实验室验证：**R0** 删除平仓/强平/结算后的执行状态；**D0/D1a**
+增加 additive `spec.listing`/`status.chain` schema、纯规划器与 `/plan` 预览，并物化某日期的
+expiry/series/symbol/deployment/route CR 和 `openTs` 门禁；**D1b** 发布 ready 链
+（`ListingPartial`/`ChainReady`）并渲染 pricer 投影；**D2** 热加载 ledger bootstrap、dispatcher/
+ingestor target 文件和 BFF targets，新日期无需滚动；**D3** 从 ledger 投影结算、接受行情/kline
+收盘源，并在保留期后退役日期；**R1–R4** 限制 ledger 终态、忽略过期 mark、裁剪前归档并修复
+reduce-only 成交竞态。D4 已在 OrbStack quickstart 验证：40 合约/11 个到期日、`ChainReady`，
+且 `liveExpiries` 2→10 轮换期间无 pod 重启。仓库内置的 quickstart profile 在同一个
+supervisor shard 中物化三个每日日期，每个日期一个 650 行权价（26 合约/4 个到期日）。
+私有/公开 WebSocket 设计（#49c）见 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md)：
+一个账本事件流、NATS JetStream KV listen key、BFF fan-out hub 和行情 `/market`/`/public` 别名，不新增 pod 或 CRD。
+现货服务是资产基础，
 也是 ledger-only 下单的参考实现。组件架构、功能清单、复用映射和开放决策见
 [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) 和
 [`docs/options/OPTIONS_SYSTEM_SURVEY.md`](./docs/options/OPTIONS_SYSTEM_SURVEY.md)。
@@ -501,16 +512,27 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 
 `./scripts/quickstart-orbstack.sh` 在 `match-quickstart` 命名空间部署一套最小栈：
 
-- 一个现货市场（GBP/USD）、一个永续（BTC/USDT）和一个 20 合约的 QQQ 期权链
-  （10 个 call + 10 个 put，行权价 600-690）；
+- 一个现货市场（GBP/USD）、一个永续（BTC/USDT）和一个 20 合约的静态 QQQ 期权链
+  （10 个 call + 10 个 put，行权价 600-690），以及控制平面根据 `spec.listing` 每日物化的日期；
 - 现货、永续和期权账本各一个投票者，每个引擎 shard 三个小投票者；
 - 一个 NATS 行情服务、一个下单 BFF 和一个交易终端；
 - 实时外部永续 mark（Binance + Bybit + Gate）和 QQQ/USD 指数（Yahoo，Nasdaq 兜底），以及永续 funding/liquidation worker；
 - 单节点 TDengine 历史行情存储，终端可以加载历史 K 线；
 - 只管理该命名空间的 manager/operator 控制平面。
 
-20 合约链为 600-690，围绕约 650 的实时 QQQ 指数。
-完整实验室使用更宽的 400-800 行权价链。
+20 个静态合约链为 600-690，围绕约 650 的实时 QQQ 指数。
+完整实验室使用更宽的 400-800 行权价链。quickstart 的 `OptionLedgerService` 启用了
+`spec.listing`，operator 会在同一个 supervisor shard 中按每个日期一个 650 行权价物化下一批
+每日日期；内置 profile 从三个日期（26 合约/4 个到期日）开始，子进程上限为 64。控制平面可以
+只读预览该计划：
+
+```shell
+curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
+```
+
+预览为只读，解析日期、行权价和确定性合约 id。物化与零滚动投影已上线；只有计划超出 shard
+容量或槽位冲突时才返回 `capacity_exceeded`/`slot_conflict`。`./scripts/options-daily-rotation.sh live`
+会新增一个日期并验证无 pod 重启。
 
 需要 OrbStack Kubernetes，建议至少 8 GiB 空闲内存（调度请求约 4 GiB）。首次或源码变更后先构建
 八个本地镜像，再启动：

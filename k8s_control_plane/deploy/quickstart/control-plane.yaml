@@ -32,7 +32,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: manager
-          image: matchengine-k8s-control-plane:0.0.33
+          image: matchengine-k8s-control-plane:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/k8s-control-plane"]
           args:
@@ -128,7 +128,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: operator
-          image: matchengine-k8s-control-plane:0.0.33
+          image: matchengine-k8s-control-plane:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/match-operator"]
           args:

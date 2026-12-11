@@ -149,9 +149,11 @@ a pod-template change. The family supervisor allocates unique
 slots/ports/`raftIdOffset` ranges and per-contract
 `TradingSymbol`/`SymbolDeployment`/`SymbolRoute`; the BFF, options-dispatcher and
 options-ingestor use a three-member engine set and follow the contract leader.
-The renderer rejects duplicate contract/target/series values and enforces one
-expiry per supervisor shard. Large chains split above `maxProcessesPerPod`
-(production 20 conservative; lab full-chain profile 100, validator ceiling 128).
+The renderer rejects duplicate contract/target/series values and supports
+multiple expiries in one supervisor shard; per-contract validation still rejects
+duplicate series/contract/target/`symbol_id` values and slot/port collisions.
+Large chains split above `maxProcessesPerPod` (production 20 conservative; lab
+full-chain profile 100, validator ceiling 128).
 The live QQQ cell runs the 82-contract chain in one packed supervisor shard;
 multi-book is deferred. Design:
 [`OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2 and
@@ -189,9 +191,27 @@ phase per contract. Option-ledger PVCs carry the service labels used by
 `backup --kind option-ledger`.
 
 The manager exposes `GET/POST /api/v1/option-ledger-services`, detail/edit/
-delete/scale/upgrade/rollback/manifests endpoints and
+delete/scale/upgrade/rollback/manifests endpoints,
+`GET /api/v1/option-ledger-services/{name}/plan` and
 `GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
-contracts, workers and phases. [`deploy/options-qqq.yaml`](./deploy/options-qqq.yaml)
+contracts, workers and phases. The read-only `/plan` endpoint previews the next
+daily dates, strikes and deterministic contract ids from the additive
+`spec.listing` block without writing. The operator materializes the generated
+expiry/series/symbol/deployment/route CRs, appends the ledger binding and
+publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
+`ListingPartial`/`ChainReady` conditions. Generated bindings use `engineId: 0`
+(a valid engine member ordinal and the dispatcher/ingestor cursor namespace);
+the replicated `target`/`contract` ids remain the routing keys. It renders `<cell>-targets`,
+`<cell>-pricer` and `<system>-options-targets` from the same resolved contract
+set; the ledger bootstrap, dispatcher/ingestor target file, pricer and BFF all
+reload on a content hash, so a new date needs no rollout. After the ledger
+reports `Delisted` and the retention window elapses, the operator deletes the
+generated CRs and removes the binding; the supervisor's
+`--data-retention-days` prunes the retired engine data directory. The private/public
+WebSocket design (#49c) is in
+[`docs/options/OPTIONS_WEBSOCKETS.md`](../docs/options/OPTIONS_WEBSOCKETS.md):
+it adds a JetStream KV listen-key bucket, BFF/market-data configuration and
+WebSocket ingress routes, but no new Deployment or CRD. [`deploy/options-qqq.yaml`](./deploy/options-qqq.yaml)
 is the QQQ/USD reference cell (82-contract packed `me-qqq-options` supervisor
 shard, QQQ reference data, risk policy and options ledger).
 [`deploy/options-qqq-pricer.yaml`](./deploy/options-qqq-pricer.yaml) is the
@@ -224,7 +244,9 @@ The profile runs one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-co
 chain (10 calls + 10 puts, strikes 600-690), with
 single-voter ledgers, three small voters per engine shard, one NATS-fed market-data service,
 live external mark/pricer inputs (Binance/Bybit/Gate perp mark and a Yahoo/Nasdaq QQQ index)
-and perp funding/liquidation workers. A single-node TDengine stores
+and perp funding/liquidation workers. The options cell also carries a `spec.listing` preview
+block, so the manager can show the next daily dates/strikes/ids and fail-closed capacity
+conflicts before any D1 materialization. A single-node TDengine stores
 historical bars; there is no Prometheus/Grafana/Loki stack. The manager and operator are
 namespace-scoped, so they do not reconcile a full lab in another namespace.
 
@@ -236,6 +258,17 @@ namespace-scoped, so they do not reconcile a full lab in another namespace.
 ```
 
 Pass `--no-forward` to deploy and exit without starting the two port-forwards.
+
+Preview the daily chain after the manager is up:
+
+```bash
+curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
+```
+
+The checked-in lab listing enables three daily dates at one 650 strike each (26 contracts/4
+expiries) under `maxProcessesPerPod: 64`, so the preview fits and the operator materializes it into
+the existing shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
+fits; `scripts/options-daily-rotation.sh live` adds a date and proves zero pod restarts.
 
 `deploy/quickstart/platform.yaml` is covered by `tests/quickstart.rs`, which validates the CR
 combination and renders every managed object in CI.

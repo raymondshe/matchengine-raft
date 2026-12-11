@@ -128,6 +128,17 @@ rules:
       - option-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "patch", "update"]
+  # Daily options chain planner. It creates the generated date/contract objects
+  # and deletes only objects carrying its `matching.io/options-chain` label;
+  # label ownership is enforced in code because RBAC cannot scope by label.
+  - apiGroups: ["matching.io"]
+    resources:
+      - tradingsymbols
+      - symboldeployments
+      - symbolroutes
+      - optionexpiries
+      - optionseries
+    verbs: ["create", "delete"]
   # The operations plan/contract-family supervisor writes registrations. The
   # market-data service identity stays read-only (match-marketdata-registrations).
   - apiGroups: ["matching.io"]

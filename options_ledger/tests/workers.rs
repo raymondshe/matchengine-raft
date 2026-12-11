@@ -215,6 +215,30 @@ fn place_at(
     }
 }
 
+fn place_reduce_only_at(
+    order_id: u128,
+    user: u64,
+    side: OrderSide,
+    hold_id: u128,
+    price: i128,
+    epoch: u64,
+    now_ms: u64,
+) -> OptionCommand {
+    let mut command = place_at(order_id, user, side, hold_id, price);
+    if let OptionCommand::PlaceOptionIntent {
+        reduce_only,
+        expected_risk_epoch,
+        now_ms: ticket_now,
+        ..
+    } = &mut command
+    {
+        *reduce_only = true;
+        *expected_risk_epoch = epoch;
+        *ticket_now = now_ms;
+    }
+    command
+}
+
 async fn submit_ok(
     client: &mut matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient<
         tonic::transport::Channel,
@@ -355,6 +379,7 @@ fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
         client.clone(),
         ExpiryConfig {
             contract: 1,
+            open_ts: 0,
             cutoff_before_last_trade_ms: 5_000,
             settlement_delay_ms: 0,
             delist_after_ms: 0,
@@ -367,6 +392,68 @@ fn worker(client: &OptionLedgerClient) -> ExpiryWorker {
         vec![SettlementSource::Static(Fixed::from_units(600))],
     )
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_worker_promotes_listed_at_open() {
+    let (_dir, _raft, _state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await,
+        OptionOutcome::Configured { .. }
+    ));
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetContractStatus {
+                contract: 1,
+                status: matchengine_options_ledger::types::ContractStatus::Listed,
+            }
+        )
+        .await,
+        OptionOutcome::ContractStatus { .. }
+    ));
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let config = ExpiryConfig {
+        contract: 1,
+        open_ts: NOW + 1_000,
+        cutoff_before_last_trade_ms: 5_000,
+        settlement_delay_ms: 0,
+        delist_after_ms: 0,
+        max_positions: 100,
+        min_sources: 1,
+        quorum_bps: 50.0,
+        max_source_age_ms: 5_000,
+        page_limit: 128,
+    };
+    let mut worker = ExpiryWorker::new(
+        client.clone(),
+        config,
+        vec![SettlementSource::Static(Fixed::from_units(600))],
+    )
+    .unwrap();
+    let stats = worker.tick(NOW).await.unwrap();
+    assert_eq!(stats.phase, "listed");
+    assert_eq!(
+        client.contract(1).await.unwrap().unwrap().status,
+        matchengine_options_ledger::types::ContractStatus::Listed
+    );
+    let stats = worker.tick(NOW + 1_000).await.unwrap();
+    assert_eq!(stats.phase, "pre_cutoff");
+    assert_eq!(
+        client.contract(1).await.unwrap().unwrap().status,
+        matchengine_options_ledger::types::ContractStatus::Trading
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -715,6 +802,7 @@ async fn expiry_worker_quorum_settles_from_file_sources_with_evidence() {
         client,
         ExpiryConfig {
             contract: 1,
+            open_ts: 0,
             cutoff_before_last_trade_ms: 5_000,
             settlement_delay_ms: 0,
             delist_after_ms: 0,
@@ -805,6 +893,7 @@ async fn expiry_worker_delists_and_adopts_the_replicated_price() {
     let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
     let config = ExpiryConfig {
         contract: 1,
+        open_ts: 0,
         cutoff_before_last_trade_ms: 5_000,
         settlement_delay_ms: 0,
         delist_after_ms: 1_000,
@@ -884,6 +973,7 @@ async fn expiry_worker_does_not_invent_a_price_without_a_fresh_source() {
         client,
         ExpiryConfig {
             contract: 1,
+            open_ts: 0,
             cutoff_before_last_trade_ms: 5_000,
             settlement_delay_ms: 0,
             delist_after_ms: 0,
@@ -1118,6 +1208,128 @@ async fn risk_worker_skips_stale_marks_and_closes_the_short_once() {
         .available,
         Fixed::ZERO
     );
+
+    let _ = state_machine;
+    let _ = raft;
+    api.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn risk_worker_cancels_working_orders_before_liquidating() {
+    let (_dir, raft, state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    seed_filled_contract(&mut admin).await;
+
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: OptionRiskCheckpoint {
+                    underlying_id: asset_id("QQQ"),
+                    underlying_price: Fixed::from_units(500),
+                    epoch: 2,
+                    ts_ms: NOW + 1_000,
+                    marks: vec![OptionMark {
+                        contract: 1,
+                        mark: Fixed::from_units(2_000),
+                        iv: Fixed::from_units(2) / Fixed::from_units(10),
+                        stress_im_per_contract: Fixed::from_units(4_000_000),
+                        stress_mm_per_contract: Fixed::from_units(3_000_000),
+                    }],
+                }
+            }
+        )
+        .await,
+        OptionOutcome::RiskCheckpoint { .. }
+    ));
+
+    // A reduce-only buy is a legal close-only order, but it still blocks the
+    // forced close until the risk worker cancels it and the ingestor retires
+    // it.
+    assert!(matches!(
+        submit(
+            &mut admin,
+            place_reduce_only_at(40, 8, OrderSide::Buy, 42, 100, 2, NOW + 1_000)
+        )
+        .await,
+        OptionOutcome::Intent { .. } | OptionOutcome::Applied { .. }
+    ));
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::BindOptionOrder {
+                order_id: 40,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+    );
+
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let config = RiskConfig {
+        contract: 1,
+        page_limit: 16,
+        max_decisions: 8,
+        execution_bps: 0,
+    };
+    let mut worker = RiskWorker::new(client.clone(), config.clone()).unwrap();
+    let first = worker.tick(NOW + 2_000).await.unwrap();
+    assert_eq!(first.shorts, 1);
+    assert_eq!(first.liquidatable, 1);
+    assert_eq!(first.cancelled, 1);
+    assert_eq!(first.liquidated, 0);
+
+    let cancelled = OptionEvent {
+        event_id: EventId {
+            log_index: 2,
+            ordinal: 0,
+        },
+        kind: OptionEventKind::Cancelled,
+        order_sequence: 3,
+        counterparty_sequence: None,
+        previous_sequence: None,
+        side: OrderSide::Buy,
+        price: Fixed::from_units(100),
+        volume: Fixed::from_units(1),
+        notional: Fixed::from_units(100),
+        taker_fee: Fixed::ZERO,
+        maker_fee: Fixed::ZERO,
+    };
+    assert!(
+        submit_ok(
+            &mut admin,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![cancelled]),
+            }
+        )
+        .await
+    );
+
+    let second = worker.tick(NOW + 2_000).await.unwrap();
+    assert_eq!(second.shorts, 1);
+    assert_eq!(second.liquidatable, 1);
+    assert_eq!(second.liquidated, 1);
+    assert!(
+        read::<Option<matchengine_options_ledger::types::OptionPositionView>>(
+            &mut admin,
+            "position:8:1"
+        )
+        .await
+        .is_none()
+    );
+    let liquidations: Vec<matchengine_options_ledger::types::OptionLiquidation> =
+        read(&mut admin, "liquidations:8:8").await;
+    assert_eq!(liquidations.len(), 1);
+    assert_eq!(liquidations[0].contracts, Fixed::from_units(1));
 
     let _ = state_machine;
     let _ = raft;

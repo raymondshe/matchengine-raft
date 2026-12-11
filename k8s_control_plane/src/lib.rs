@@ -26,6 +26,8 @@ pub mod images;
 pub mod metrics;
 pub mod model;
 pub mod operator;
+pub mod options_chain;
+pub mod options_plan;
 pub mod provision;
 pub mod reconcile;
 pub mod render;

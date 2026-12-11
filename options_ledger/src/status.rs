@@ -243,8 +243,30 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
     let _ = writeln!(text, "options_positions {}", stats.positions);
     let _ = writeln!(text, "options_orders {}", stats.orders);
     let _ = writeln!(text, "options_settlements {}", stats.settlements);
+    let _ = writeln!(
+        text,
+        "options_settlement_records {}",
+        stats.settlement_records
+    );
     let _ = writeln!(text, "options_margin_decisions {}", stats.margin_decisions);
     let _ = writeln!(text, "options_liquidations {}", stats.liquidations);
+    let _ = writeln!(text, "options_transfer_records {}", stats.transfers);
+    let _ = writeln!(
+        text,
+        "options_reduce_only_excess_fills {}",
+        stats.reduce_only_excess_fills
+    );
+    let _ = writeln!(text, "options_ignored_marks {}", stats.ignored_marks);
+    let _ = writeln!(
+        text,
+        "options_terminal_contract_limit {}",
+        crate::state::TERMINAL_CONTRACT_LIMIT
+    );
+    let _ = writeln!(
+        text,
+        "options_settlement_record_limit {}",
+        crate::state::SETTLEMENT_RECORD_LIMIT
+    );
     let _ = writeln!(text, "options_pending_outbox {}", stats.pending_outbox);
     let _ = writeln!(text, "options_outbox_leases {}", stats.outbox_leases);
     let _ = writeln!(text, "options_insurance_pools {}", stats.insurance_pools);

@@ -233,7 +233,19 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   `options_bridge.rs` and `workers.rs` cover the ledger lifecycle, the real engine slice, leader
   failover, the spot bridge, the expiry phase restart and the risk-close waterfall,
   `tests/status.rs` covers the status/metrics and SIGTERM paths, and `tests/pricer.rs` covers the
-  pricer checkpoint → ledger margin-quote parity and the stale-short block. The off-ledger pricer/risk service is `options-pricer` in the same crate: `pricing.rs`
+  pricer checkpoint → ledger margin-quote parity and the stale-short block. The ledger watches the
+  mounted `--bootstrap-contracts`/`--bootstrap-risk-policy` files (5 s content hash) and submits
+  missing contracts in 128-command batches plus a changed policy without a restart; it never
+  deletes a contract that leaves the file. The dispatcher/ingestor accept a reloadable
+  `--targets /etc/options/targets.json` (`{target, contract, engine, engineId}`) and reconcile it
+  on a content hash; the BFF merges a dynamic `--options-targets` file with its static targets
+  atomically. Retention is bounded by deterministic caps (`options_ledger/src/state.rs`):
+  `TERMINAL_CONTRACT_LIMIT = 10_000`, `SETTLEMENT_RECORD_LIMIT = 500_000`,
+  `MARGIN_DECISION_LIMIT`/`LIQUIDATION_DECISION_LIMIT` = 100_000, `TRANSFER_RECORD_LIMIT` =
+  100_000 and `INSURANCE_POOL_LIMIT = 1_024`; pruned rows are appended to
+  `<archive-dir>/terminal.jsonl` when `--archive-dir` is set. `SetRiskCheckpoint` ignores marks
+  for unknown/terminal contracts (counted as `options_ignored_marks`), and a fill-side reduce-only
+  guard drops the excess instead of opening the opposite side. The off-ledger pricer/risk service is `options-pricer` in the same crate: `pricing.rs`
   (Black-Scholes/IV/Greeks), `risk.rs` (stress IM/MM, chain/surface and source quorum/staleness/move
   guards), and the binary publishes `SetRiskCheckpoint`, a NATS `<prefix>.mark.<underlying>` view
   and `GET /v1/chain`/`/v1/surface`/`/v1/mark/{underlying}`. The order BFF is the `order_system/`
@@ -275,7 +287,8 @@ that directory to `PATH` or invoke the absolute paths when they are not already 
   has two worker pods rather than 164. The multi-book alternative is deferred
   (`docs/options/OPTIONS_ENGINE_GROUPING.md`). `options-ledger` accepts
   `--bootstrap-risk-policy`; the manager exposes option-service CRUD/scale/upgrade/rollback/
-  manifests and the GUI has an **options** view. `deploy/options-qqq.yaml` is the QQQ/USD reference
+  manifests and a read-only `GET /api/v1/option-ledger-services/{name}/plan` daily-chain preview
+  (`nowMs`/`anchor`/`underlying` overrides; no writes), and the GUI has an **options** view. `deploy/options-qqq.yaml` is the QQQ/USD reference
   and `backup --kind option-ledger` selects the cell. #51b derives one `MarketDataRegistration` per
   contract, keeps a discovery-only market-data service at one replica and gates cell `Ready` on
   `DiscoveryRegistered`/`DiscoveryReady` (the operator observes the service's live `/ready` symbol

@@ -36,7 +36,9 @@ ledger, and the BFF serves native `/options/v1` plus a signed Binance-compatible
 subset. The `OptionLedgerService` control-plane cell and the chain-first terminal complete the stack
 ([`k8s_control_plane/`](../k8s_control_plane/README.md),
 [`trading_terminal/`](../trading_terminal/README.md)); the UI-4 strategy/IV surface and the private
-user-data WS (#49c) remain future work. The live-contract billboard design (terms, engine, feed,
+user-data WS (#49c) remain future work. The daily-expiry/next-date rotation (#56) is implemented:
+the control plane renders the resolved contract set, the ledger bootstrap watches its files, and a
+new date enters through reloadable target files without rolling the ledger or workers. The live-contract billboard design (terms, engine, feed,
 ledger, grouping, phase, settlement) is in
 [`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
 
@@ -149,13 +151,25 @@ signed position + premium/margin accounting
   positions in user order with `max_positions` paging (`0` = all). Longs receive intrinsic value;
   shorts release margin, pay with available collateral, draw the insurance pool for any shortfall,
   and any remainder is recorded as `shortfall` — a user balance never goes negative. A settled
-  position reads as `null`, and the contract status becomes `settled`.
+  position is removed from state and reads as `null`; the contract status becomes `settled`.
+  `settling` accepts no new orders (including reduce-only), so a late order cannot race the
+  settlement pages; `delisted` also requires no live orders.
 - **Bridge:** a replicated transfer table with `pending`/spot-source/spot-destination/options-applied
   states, per-user history, liability/backing reads and a `bridge_not_backed` gate. Reconciliation
   compares the spot escrow balance with total option collateral liability.
-- **Retention:** terminal orders are capped at 100,000, bridge transfers at 10,000, and seen fills
-  are a 1,000,000-entry ring; event cursors advance with committed ingestion. Snapshot v2 carries
-  the retained tables, liquidation decisions and the derived indexes rebuilt on load.
+- **Retention:** a full close, liquidation or settlement removes the position instead of keeping
+  a zero-size row; a residual-margin zero-size row is invalid and fails `validate`. Settlement
+  completion removes its page cursor, delist removes the target gate and reduction reservations,
+  and both local restart and learner `InstallSnapshot` trim closed rows. Terminal orders are capped
+  at 100,000, bridge transfers at 10,000, and seen fills are a 1,000,000-entry ring; event cursors
+  advance with committed ingestion. Snapshot v2 carries the retained tables, liquidation decisions
+  and the derived indexes rebuilt on load. The terminal contract ring is capped at 10,000;
+  per-user settlement records at 500,000; margin/liquidation decisions at 100,000 each; transfer
+  idempotency records at 100,000; insurance pools at 1,024 (empty unreferenced pools are removed
+  with their contract). Pruning is by sorted key, not wall-clock. Rows removed by a cap are
+  appended to `<archive-dir>/terminal.jsonl` when `--archive-dir` is set. Risk-checkpoint marks
+  for unknown/terminal contracts are ignored (counted as `options_ignored_marks`, not fatal), and
+  a fill-side reduce-only guard drops the excess instead of opening the opposite side.
 
 ## 🔌 API
 
@@ -290,6 +304,13 @@ options-ingestor --ledger-addr 127.0.0.1:7200 \
   --ingest 1=127.0.0.1:21001=1=1
 ```
 
+The control plane renders a reloadable `targets.json` and passes `--targets
+/etc/options/targets.json` to both workers. They reconcile it on a content hash, so a new daily
+date adds a lane without rolling either Deployment; a removed target stops its lane. The ingestor
+also retries a target whose contract has not been bootstrapped yet on every reload tick, so a slow
+ledger bootstrap does not strand the date. Generated entries use `engineId: 0`; the cursor is keyed
+by `(target, engineId)`, so every target still has an independent cursor.
+
 Move collateral through the spot bridge (defaults: spot ledger `127.0.0.1:7000`, option ledger
 `127.0.0.1:7200`, escrow user `u64::MAX`, asset `USDT`):
 
@@ -300,8 +321,9 @@ options-bridge run       # process pending transfers and reconcile
 options-bridge reconcile # print one backing report
 ```
 
-The ledger binary also renders `--init` from `--members id=raft_addr,...` and bootstraps contracts
-from `--bootstrap-contracts` and the replicated risk policy from `--bootstrap-risk-policy`, so the
+The ledger binary also renders `--init` from `--members id=raft_addr,...` and watches
+`--bootstrap-contracts`/`--bootstrap-risk-policy` for the life of the process: the leader submits
+missing contracts in batches and re-applies a changed policy without a restart, so the
 control plane can start a managed cell without a separate admin call. The policy file uses the
 control-plane camelCase shape (`underlying`, `maxLeverageStandard`, `imFloorRate`, ...). Bootstrap
 is idempotent: an existing contract is skipped and the policy is applied by the elected leader.

@@ -154,7 +154,7 @@ pub async fn contract_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> 
         Err(error) => return api_error(error),
     };
     match options.contract().await {
-        Ok(spec) => HttpResponse::Ok().json(contract_json(backend, &spec)),
+        Ok(spec) => HttpResponse::Ok().json(contract_json(backend.as_ref(), &spec)),
         Err(error) => api_error(error),
     }
 }
@@ -189,7 +189,7 @@ pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> Http
         )
         .await
     {
-        Ok(page) => HttpResponse::Ok().json(chain_view(backend, page)),
+        Ok(page) => HttpResponse::Ok().json(chain_view(backend.as_ref(), page)),
         Err(error) => api_error(error),
     }
 }
@@ -198,7 +198,7 @@ pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> Http
 pub async fn mark_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> HttpResponse {
     let target = query.target.as_deref().unwrap_or("");
     match app.options_backend(target) {
-        Ok(backend) => match mark_json(backend).await {
+        Ok(backend) => match mark_json(backend.as_ref()).await {
             Ok(value) => HttpResponse::Ok().json(value),
             Err(error) => api_error(error),
         },

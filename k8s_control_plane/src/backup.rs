@@ -2580,6 +2580,7 @@ mod tests {
                 name: "options-qqq".to_string(),
                 namespace: "match-eu-1".to_string(),
                 spec: OptionLedgerServiceSpec {
+                    listing: None,
                     cell: "eu-1".to_string(),
                     image: "matchengine-options-ledger:test".to_string(),
                     console_host: String::new(),

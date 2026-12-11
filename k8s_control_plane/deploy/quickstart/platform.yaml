@@ -45,7 +45,7 @@ spec:
   priceTick: "0.00001"
   baseLot: "0.01"
   feeAssetPolicy: received
-  stp: off
+  stp: "off"
   owner: quickstart
   generation: 1
 ---
@@ -58,7 +58,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.33
+  image: matchengine-raft:0.0.35
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -152,7 +152,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Dedicated
-  image: matchengine-raft:0.0.33
+  image: matchengine-raft:0.0.35
   replicas: 3
   httpWrites: false
   defaultProcessResources:
@@ -1313,7 +1313,7 @@ spec:
   cell: quickstart
   environment: lab
   class: Packed
-  image: matchengine-raft:0.0.33
+  image: matchengine-raft:0.0.35
   replicas: 3
   httpWrites: false
   # Every contract is registered through MarketDataRegistration; the
@@ -1332,7 +1332,9 @@ spec:
     httpBasePort: 21201
   packing:
     mode: supervisor
-    maxProcessesPerPod: 20
+    # 20 static contracts + three live daily dates at one strike each (6 children)
+    # with room for the retention window.
+    maxProcessesPerPod: 64
     resourcesSizedForAggregate: true
   raft:
     readPolicy: local_lease
@@ -1970,7 +1972,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-marketdata:0.0.33
+  image: matchengine-marketdata:0.0.35
   history:
     url: http://tdengine.match-quickstart.svc.cluster.local:6041
     database: market_bars
@@ -2037,7 +2039,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-ledger:0.0.33
+  image: matchengine-ledger:0.0.35
   release:
     wireVersion: 6
     snapshotVersion: 7
@@ -2075,7 +2077,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-perp-ledger:0.0.33
+  image: matchengine-perp-ledger:0.0.35
   release:
     wireVersion: 8
     snapshotVersion: 8
@@ -2137,7 +2139,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-options-ledger:0.0.33
+  image: matchengine-options-ledger:0.0.35
   replicas: 1
   storage:
     className: local-path
@@ -2149,6 +2151,66 @@ spec:
   asset: USD
   walSync: false
   riskPolicy: qqq-policy
+  # #56 daily chain: the operator materializes the next trading date from the
+  # same long-lived supervisor shard. The 20 static 2026-12-25 contracts remain;
+  # the lab experience dates are one 650 strike (call+put each) opening at midnight ET;
+  # today's date trades immediately and the next dates stay Listed until their day.
+  # Production uses 09:30 ET and a wider ladder.
+  listing:
+    enabled: true
+    dryRun: false
+    cadence: daily
+    timezone: America/New_York
+    underlying: qqq
+    session:
+      # The lab experience chain opens at midnight ET so the generated dates
+      # trade immediately; production uses the venue's 09:30 ET open.
+      openTime: "00:00"
+      expiryTime: "16:00"
+      cutoffMs: 300000
+      settlementDelayMs: 60000
+      delistAfterMs: 86400000
+      listingLeadTradingDays: 1
+      listingDelayMs: 3600000
+      liveExpiries: 3
+    calendar:
+      weekdays: [Mon, Tue, Wed, Thu, Fri]
+      holidays:
+        - "2026-12-25"
+        - "2027-01-01"
+    strike:
+      anchor: fixed
+      fixedAnchor: "650"
+      spacing: "10"
+      eachSide: 0
+      maxStrikes: 41
+    contract:
+      multiplier: "100"
+      priceTick: "0.01"
+      qtyStep: "1"
+      minOrder: "1"
+      maxOrder: "1000"
+      maxPosition: "10000"
+      maxExercise: "1000"
+      maxLeverage: 5
+      insurancePool: 1
+      exerciseStyle: european
+      settlementStyle: cash
+    settlement:
+      sources: []
+      # Lab fallback only; production daily dates use the source quorum.
+      fallbackPrice: "650"
+      minSources: 2
+      quorumBps: 50
+      maxSourceAgeMs: 300000
+      overdueMs: 300000
+    placement:
+      shard: quick-options
+      firstContractId: 500000000
+      contractIdBlock: 4096
+    retention:
+      keepExpiredDays: 7
+      keepDataDays: 7
   contracts:
     - contract: 1
       target: 1
@@ -2273,7 +2335,7 @@ metadata:
   namespace: match-quickstart
 spec:
   cell: quickstart
-  image: matchengine-order-system:0.0.33
+  image: matchengine-order-system:0.0.35
   port: 24300
   replicas: 1
   requireLedger: true
@@ -2305,206 +2367,13 @@ spec:
       perpTarget: 1
       perpInstrument: 1
       perpMarkAddr: http://quick-perp-mark.match-quickstart.svc.cluster.local:7300
-    - product: options
-      label: QQQ 600 Call
-      symbol: qqq-600c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 1
-      optionsTarget: 1
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
+  # Daily-chain dynamic targets. The operator resolves every active contract in
+  # quick-options-ledger into a separate, unhashed options-targets.json; a new
+  # date updates that file without rolling this Deployment (#56/D2).
+  optionsDiscovery:
+    - ledgerService: quick-options-ledger
+      pricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
       marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-600c
-    - product: options
-      label: QQQ 600 Put
-      symbol: qqq-600p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 2
-      optionsTarget: 2
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-600p
-    - product: options
-      label: QQQ 610 Call
-      symbol: qqq-610c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 3
-      optionsTarget: 3
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-610c
-    - product: options
-      label: QQQ 610 Put
-      symbol: qqq-610p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 4
-      optionsTarget: 4
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-610p
-    - product: options
-      label: QQQ 620 Call
-      symbol: qqq-620c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 5
-      optionsTarget: 5
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-620c
-    - product: options
-      label: QQQ 620 Put
-      symbol: qqq-620p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 6
-      optionsTarget: 6
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-620p
-    - product: options
-      label: QQQ 630 Call
-      symbol: qqq-630c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 7
-      optionsTarget: 7
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-630c
-    - product: options
-      label: QQQ 630 Put
-      symbol: qqq-630p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 8
-      optionsTarget: 8
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-630p
-    - product: options
-      label: QQQ 640 Call
-      symbol: qqq-640c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 9
-      optionsTarget: 9
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-640c
-    - product: options
-      label: QQQ 640 Put
-      symbol: qqq-640p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 10
-      optionsTarget: 10
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-640p
-    - product: options
-      label: QQQ 650 Call
-      symbol: qqq-650c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 11
-      optionsTarget: 11
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-650c
-    - product: options
-      label: QQQ 650 Put
-      symbol: qqq-650p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 12
-      optionsTarget: 12
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-650p
-    - product: options
-      label: QQQ 660 Call
-      symbol: qqq-660c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 13
-      optionsTarget: 13
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-660c
-    - product: options
-      label: QQQ 660 Put
-      symbol: qqq-660p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 14
-      optionsTarget: 14
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-660p
-    - product: options
-      label: QQQ 670 Call
-      symbol: qqq-670c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 15
-      optionsTarget: 15
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-670c
-    - product: options
-      label: QQQ 670 Put
-      symbol: qqq-670p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 16
-      optionsTarget: 16
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-670p
-    - product: options
-      label: QQQ 680 Call
-      symbol: qqq-680c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 17
-      optionsTarget: 17
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-680c
-    - product: options
-      label: QQQ 680 Put
-      symbol: qqq-680p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 18
-      optionsTarget: 18
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-680p
-    - product: options
-      label: QQQ 690 Call
-      symbol: qqq-690c
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 19
-      optionsTarget: 19
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-690c
-    - product: options
-      label: QQQ 690 Put
-      symbol: qqq-690p
-      optionsLedgerAddr: quick-options-ledger.match-quickstart.svc.cluster.local:7400
-      optionsContract: 20
-      optionsTarget: 20
-      optionsUnderlying: QQQ
-      optionsPricerAddr: http://quick-options-pricer.match-quickstart.svc.cluster.local:24810
-      marketDataAddr: http://quickstart-marketdata.match-quickstart.svc.cluster.local:24804
-      marketDataSymbol: qqq-690p
   paused: false
 ---
 apiVersion: apps/v1
@@ -2536,7 +2405,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: terminal
-          image: matchengine-trading-terminal:0.0.33
+          image: matchengine-trading-terminal:0.0.35
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -2631,7 +2500,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mark
-          image: matchengine-perp-ledger:0.0.33
+          image: matchengine-perp-ledger:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-mark"]
           args:
@@ -2730,7 +2599,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: funding
-          image: matchengine-perp-ledger:0.0.33
+          image: matchengine-perp-ledger:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-funding"]
           args:
@@ -2794,7 +2663,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: liquidator
-          image: matchengine-perp-ledger:0.0.33
+          image: matchengine-perp-ledger:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/perp-liquidator"]
           args:
@@ -2976,6 +2845,12 @@ data:
         contracts = load_contracts(args.contracts)
         last = None
         while True:
+            # A daily listing rewrites the pricer projection; reload it so the
+            # demo quote feed covers the new date without a sidecar restart.
+            try:
+                contracts = load_contracts(args.contracts)
+            except Exception:
+                pass
             price = None
             try:
                 price = yahoo_price(fetch_json(YAHOO_URL, args.timeout))
@@ -3025,196 +2900,6 @@ data:
     if __name__ == "__main__":
         main()
 ---
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: quick-options-pricer
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: match-options-pricer
-    app.kubernetes.io/part-of: matchengine-quickstart
-data:
-  contracts.json: |
-    [
-      {
-        "contract": 1,
-        "underlying": 2782887729,
-        "strike": "600",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 2,
-        "underlying": 2782887729,
-        "strike": "600",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 3,
-        "underlying": 2782887729,
-        "strike": "610",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 4,
-        "underlying": 2782887729,
-        "strike": "610",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 5,
-        "underlying": 2782887729,
-        "strike": "620",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 6,
-        "underlying": 2782887729,
-        "strike": "620",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 7,
-        "underlying": 2782887729,
-        "strike": "630",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 8,
-        "underlying": 2782887729,
-        "strike": "630",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 9,
-        "underlying": 2782887729,
-        "strike": "640",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 10,
-        "underlying": 2782887729,
-        "strike": "640",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 11,
-        "underlying": 2782887729,
-        "strike": "650",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 12,
-        "underlying": 2782887729,
-        "strike": "650",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 13,
-        "underlying": 2782887729,
-        "strike": "660",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 14,
-        "underlying": 2782887729,
-        "strike": "660",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 15,
-        "underlying": 2782887729,
-        "strike": "670",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 16,
-        "underlying": 2782887729,
-        "strike": "670",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 17,
-        "underlying": 2782887729,
-        "strike": "680",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 18,
-        "underlying": 2782887729,
-        "strike": "680",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      },
-      {
-        "contract": 19,
-        "underlying": 2782887729,
-        "strike": "690",
-        "expiryTs": 1798156800000,
-        "right": "call",
-        "multiplier": "100"
-      },
-      {
-        "contract": 20,
-        "underlying": 2782887729,
-        "strike": "690",
-        "expiryTs": 1798156800000,
-        "right": "put",
-        "multiplier": "100"
-      }
-    ]
-  risk-policy.json: |
-    {
-      "underlying_id": 2782887729,
-      "max_leverage_standard": 5,
-      "max_leverage_market_maker": 8,
-      "im_floor_rate": "0.05",
-      "mm_floor_rate": "0.03",
-      "im_buffer": "1",
-      "mm_buffer": "1",
-      "max_short_notional_per_account": "0",
-      "max_short_contracts_per_contract": "0",
-      "max_open_interest_per_contract": "0",
-      "close_only_health": "1.25",
-      "liquidation_health": "1.00",
-      "liquidation_penalty": "0",
-      "max_risk_age_ms": 5000
-    }
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -3244,7 +2929,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: pricer
-          image: matchengine-options-ledger:0.0.33
+          image: matchengine-options-ledger:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/options-pricer"]
           args:
@@ -3361,7 +3046,9 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: quick-options-pricer
+            # Rendered by the operator from the resolved option contract set;
+            # the pricer reloads it on a content hash (#56/D1b/D2).
+            name: quick-options-ledger-pricer
         - name: index-feed
           configMap:
             name: quick-options-index
@@ -3415,7 +3102,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seed
-          image: matchengine-ledger:0.0.33
+          image: matchengine-ledger:0.0.35
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           args:

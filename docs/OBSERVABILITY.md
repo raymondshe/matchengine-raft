@@ -192,8 +192,8 @@ The `OptionLedgerService` renderer adds the same scrape annotations to every opt
 using `statusPort = apiPort + 2` (7402 in the QQQ reference cell). The `match-options-ledger`
 Prometheus job discovers pods labelled `app.kubernetes.io/name=match-options-ledger` and scrapes
 the read-only status listener. Metrics include `options_raft_has_leader`,
-`options_raft_last_applied`, `options_state_seq`, `options_contracts`, `options_positions`,
-`options_pending_outbox`, `options_outbox_leases`, `options_bridge_pending`,
+`options_raft_last_applied`, `options_state_seq`, `options_contracts`,
+`options_positions` (open positions only), `options_pending_outbox`, `options_outbox_leases`, `options_bridge_pending`,
 `options_liquidations`, `options_contracts_trading`, `options_contracts_close_only`,
 `options_contracts_expired`, `options_contracts_settled`, `options_submit_*` and
 `options_await_pending_*`. `/ready` is 503 without a known leader or an applied state machine, and

@@ -18,6 +18,7 @@ mod perp_order_entry_test;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use actix_web::App;
@@ -49,6 +50,16 @@ struct Opt {
     /// --engine/--perp-engine flags build `spot` and `perpetual` targets.
     #[arg(long, env = "ORDER_TARGETS")]
     targets: Option<PathBuf>,
+
+    /// Dynamic options target file rendered by the control plane. Merged with
+    /// `--targets` by target id and reloaded on a content hash, so a new daily
+    /// date does not roll the BFF.
+    #[arg(long, env = "ORDER_OPTIONS_TARGETS")]
+    options_targets: Option<PathBuf>,
+
+    /// Dynamic target-file poll interval.
+    #[arg(long, default_value_t = 5_000)]
+    targets_reload_ms: u64,
 
     /// HTTP address of the running engine node that serves the Spot orderbook.
     #[arg(long, default_value = "127.0.0.1:24301")]
@@ -184,7 +195,7 @@ async fn main() -> anyhow::Result<()> {
     if !(0..=300_000).contains(&opt.order_wait_ms) {
         anyhow::bail!("--order-wait-ms must be 0..=300000 (0 returns after the intent)");
     }
-    let targets = if let Some(path) = &opt.targets {
+    let mut targets = if let Some(path) = &opt.targets {
         if opt.ledger_addr.is_some() || opt.ledger_target.is_some() {
             anyhow::bail!(
                 "--ledger-addr/--ledger-target apply to the legacy --engine target; use ledgerAddr/ledgerTarget inside --targets"
@@ -268,6 +279,26 @@ async fn main() -> anyhow::Result<()> {
         }
         targets
     };
+    let static_targets = targets.clone();
+    if let Some(path) = &opt.options_targets {
+        let raw = fs::read_to_string(path).map_err(|error| {
+            anyhow::anyhow!("read --options-targets {}: {error}", path.display())
+        })?;
+        let dynamic = serde_json::from_str::<TargetsFile>(&raw)
+            .map_err(|error| {
+                anyhow::anyhow!("parse --options-targets {}: {error}", path.display())
+            })?
+            .targets;
+        for target in dynamic {
+            if targets.iter().any(|existing| existing.id == target.id) {
+                anyhow::bail!(
+                    "duplicate target id {} across --targets and --options-targets",
+                    target.id
+                );
+            }
+            targets.push(target);
+        }
+    }
     if targets.is_empty() {
         anyhow::bail!("at least one --targets entry is required");
     }
@@ -342,11 +373,77 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    let app = state::DemoApp::new_with_config(
+    let app = Arc::new(state::DemoApp::new_with_config(
         targets,
         order_entry,
         Duration::from_millis(opt.order_wait_ms),
-    );
+    ));
+    if let Some(path) = opt.options_targets.clone() {
+        let app = app.clone();
+        let static_targets = static_targets.clone();
+        let reload_ms = opt.targets_reload_ms.clamp(500, 60_000);
+        tokio::spawn(async move {
+            let mut observed: Option<u64> = None;
+            let mut ticker = tokio::time::interval(Duration::from_millis(reload_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!(
+                            "order system: cannot read targets {}: {error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+                let hash = u64::from_le_bytes(
+                    blake3::hash(&bytes).as_bytes()[..8]
+                        .try_into()
+                        .expect("8-byte hash"),
+                );
+                if observed == Some(hash) {
+                    continue;
+                }
+                match serde_json::from_slice::<TargetsFile>(&bytes) {
+                    Ok(file) => {
+                        let mut merged = static_targets.clone();
+                        let mut duplicate = None;
+                        for target in file.targets {
+                            if merged.iter().any(|existing| existing.id == target.id) {
+                                duplicate = Some(target.id);
+                                break;
+                            }
+                            merged.push(target);
+                        }
+                        if let Some(id) = duplicate {
+                            eprintln!(
+                                "order system: dynamic target {id} duplicates the static set; keeping the old targets"
+                            );
+                            continue;
+                        }
+                        match app.reload_targets(merged) {
+                            Ok(()) => {
+                                observed = Some(hash);
+                                println!(
+                                    "order system: reloaded {} targets",
+                                    app.backends().targets.len()
+                                );
+                            }
+                            Err(error) => {
+                                eprintln!("order system: target reload rejected: {error}")
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!(
+                        "order system: target file {} rejected: {error}",
+                        path.display()
+                    ),
+                }
+            }
+        });
+    }
     let api_state = eapi::OptionsApiState::new(&opt.options_api_key, opt.options_api_allow_user_id)
         .map_err(|error| anyhow::anyhow!(error))?
         .with_max_weight(opt.options_api_max_weight);
@@ -366,7 +463,7 @@ async fn main() -> anyhow::Result<()> {
         .join(", ");
     // The engine may still be starting or uninitialized; the page polls until it
     // is ready and shows the connection error until then.
-    let app = web::Data::new(app);
+    let app = web::Data::from(app);
     let api_state = web::Data::new(api_state);
 
     let builder = HttpServer::new(move || {

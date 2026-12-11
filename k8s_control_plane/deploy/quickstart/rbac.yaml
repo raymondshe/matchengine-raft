@@ -190,6 +190,16 @@ rules:
       - option-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "patch", "update"]
+  # Daily options chain planner: generated catalog objects only. Label
+  # ownership is enforced in code; D1 materialization uses these verbs.
+  - apiGroups: ["matching.io"]
+    resources:
+      - tradingsymbols
+      - symboldeployments
+      - symbolroutes
+      - optionexpiries
+      - optionseries
+    verbs: ["create", "delete"]
   - apiGroups: ["matching.io"]
     resources: ["marketdataregistrations"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

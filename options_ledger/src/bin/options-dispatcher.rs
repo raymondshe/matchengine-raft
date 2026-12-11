@@ -1,5 +1,6 @@
 //! Option-ledger outbox dispatcher: the sole engine writer for option intents.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -7,6 +8,7 @@ use clap::Parser;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::dispatch::EngineTarget;
 use matchengine_options_ledger::dispatch::OptionDispatcher;
+use matchengine_options_ledger::targets::OptionTargetsFile;
 
 #[derive(Parser, Debug)]
 #[command(about = "Dispatch pending options-ledger intents to the match engine")]
@@ -17,6 +19,14 @@ struct Opt {
     /// Repeatable `options_target=engine_http_addr=engine_id`.
     #[arg(long = "engine", value_parser = parse_engine)]
     engines: Vec<(u64, EngineTarget)>,
+    /// Dynamic target file rendered by the control plane. When set, it replaces
+    /// `--engine` and is reloaded on a content hash so a new date does not roll
+    /// the Deployment.
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// Target-file poll interval.
+    #[arg(long, default_value_t = 5_000)]
+    targets_reload_ms: u64,
     /// Pending outbox page size.
     #[arg(long, default_value_t = 128)]
     page_limit: usize,
@@ -73,11 +83,27 @@ async fn main() -> anyhow::Result<()> {
         (1..=4096).contains(&opt.page_limit),
         "--page-limit must be 1..=4096"
     );
-    anyhow::ensure!(!opt.engines.is_empty(), "at least one --engine is required");
+    anyhow::ensure!(
+        opt.targets.is_some() || !opt.engines.is_empty(),
+        "at least one --engine or --targets is required"
+    );
     let mut targets = std::collections::HashMap::new();
-    for (target, engine) in &opt.engines {
-        if targets.insert(*target, engine.clone()).is_some() {
-            anyhow::bail!("duplicate option target {target} in --engine");
+    if let Some(path) = &opt.targets {
+        anyhow::ensure!(
+            opt.engines.is_empty(),
+            "--engine and --targets are mutually exclusive"
+        );
+        for (target, engine) in OptionTargetsFile::load(path)
+            .context("load option target file")?
+            .engines()
+        {
+            targets.insert(target, engine);
+        }
+    } else {
+        for (target, engine) in &opt.engines {
+            if targets.insert(*target, engine.clone()).is_some() {
+                anyhow::bail!("duplicate option target {target} in --engine");
+            }
         }
     }
     let ledger = OptionLedgerClient::connect_lazy_uri(&opt.ledger_addr)
@@ -96,18 +122,61 @@ async fn main() -> anyhow::Result<()> {
     println!(
         "option dispatcher: ledger={} targets={} page_limit={} poll={}ms await_pending={}ms worker={} lease={}ms",
         opt.ledger_addr,
-        opt.engines.len(),
+        dispatcher.targets().count(),
         opt.page_limit,
         opt.poll_ms,
         dispatcher.await_pending().as_millis(),
         dispatcher.worker(),
         opt.lease_ms
     );
-    dispatcher
-        .run_until(async {
-            matchengine_options_ledger::shutdown_signal().await;
-        })
-        .await;
+    let shutdown = matchengine_options_ledger::shutdown_signal();
+    tokio::pin!(shutdown);
+    let mut reload = tokio::time::interval(Duration::from_millis(
+        opt.targets_reload_ms.clamp(500, 60_000),
+    ));
+    reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut observed_hash: Option<u64> = None;
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = dispatcher.tick() => {}
+            _ = reload.tick(), if opt.targets.is_some() => {
+                let Some(path) = &opt.targets else { continue };
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        eprintln!("option dispatcher: cannot read targets {}: {error}", path.display());
+                        continue;
+                    }
+                };
+                let hash = u64::from_le_bytes(
+                    blake3::hash(&bytes).as_bytes()[..8]
+                        .try_into()
+                        .expect("8-byte hash"),
+                );
+                if observed_hash == Some(hash) {
+                    continue;
+                }
+                match OptionTargetsFile::load(path) {
+                    Ok(file) => match dispatcher.set_targets(file.engines().into_iter().collect()) {
+                        Ok(()) => {
+                            observed_hash = Some(hash);
+                            println!(
+                                "option dispatcher: reloaded {} targets",
+                                dispatcher.targets().count()
+                            );
+                        }
+                        Err(error) => eprintln!(
+                            "option dispatcher: target reload rejected: {error}"
+                        ),
+                    },
+                    Err(error) => eprintln!(
+                        "option dispatcher: target file rejected: {error}"
+                    ),
+                }
+            }
+        }
+    }
     let stats = dispatcher.stats();
     println!(
         "option dispatcher stopped: scanned={} submitted={} cancelled={} amended={} rejected={} failures={} batches={} await_waits={} await_ready={} await_timeouts={} await_errors={}",

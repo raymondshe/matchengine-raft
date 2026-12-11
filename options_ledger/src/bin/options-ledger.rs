@@ -75,6 +75,11 @@ struct Opt {
     /// Fsync every N ms instead of every append. Omitted/0 keeps every-append.
     #[arg(long, env = "OPTIONS_WAL_FSYNC_MS", conflicts_with = "wal_sync")]
     wal_fsync_ms: Option<u64>,
+    /// Node-local terminal archive directory. Rows removed by the contract,
+    /// settlement, decision or transfer caps are appended to
+    /// `<dir>/terminal.jsonl` before they leave replicated state (#56/R3).
+    #[arg(long, env = "OPTIONS_ARCHIVE_DIR")]
+    archive_dir: Option<PathBuf>,
 }
 
 /// True when a new entry has been applied since the last snapshot. The timer
@@ -158,8 +163,9 @@ async fn main() -> anyhow::Result<()> {
     .with_context(|| format!("open WAL in {}", node_dir.display()))?;
     log.start_fsync_worker()
         .with_context(|| format!("start WAL fsync task in {}", node_dir.display()))?;
-    let state_machine = OptionStateMachine::open(node_dir.join("snapshot"))
-        .with_context(|| format!("open snapshot in {}", node_dir.display()))?;
+    let state_machine =
+        OptionStateMachine::open_with_archive(node_dir.join("snapshot"), opt.archive_dir.clone())
+            .with_context(|| format!("open snapshot in {}", node_dir.display()))?;
 
     let config = openraft::Config {
         cluster_name: "options-ledger".to_string(),
@@ -250,35 +256,32 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    if let Some(path) = &opt.bootstrap_contracts {
-        let contracts = matchengine_options_ledger::bootstrap::load(path)?;
-        let specs = contracts
-            .iter()
-            .map(|contract| contract.spec())
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        info!(
-            contracts = specs.len(),
-            path = %path.display(),
-            "waiting for leadership to bootstrap option contracts"
-        );
-        tokio::spawn(matchengine_options_ledger::bootstrap::apply(
+    if opt.bootstrap_contracts.is_some() || opt.bootstrap_risk_policy.is_some() {
+        // Fail fast on a malformed startup file, then watch it for the life of
+        // the process. The leader reconciles only missing/changed entries, so a
+        // daily listing does not roll the ledger (#56/D2).
+        if let Some(path) = &opt.bootstrap_contracts {
+            let contracts = matchengine_options_ledger::bootstrap::load(path)?;
+            info!(
+                contracts = contracts.len(),
+                path = %path.display(),
+                "watching bootstrap contracts for changes"
+            );
+        }
+        if let Some(path) = &opt.bootstrap_risk_policy {
+            let policy = matchengine_options_ledger::bootstrap::load_risk_policy(path)?;
+            info!(
+                underlying = policy.underlying_id,
+                path = %path.display(),
+                "watching the bootstrap risk policy for changes"
+            );
+        }
+        tokio::spawn(matchengine_options_ledger::bootstrap::watch(
             raft.clone(),
             opt.id,
-            specs,
-        ));
-    }
-
-    if let Some(path) = &opt.bootstrap_risk_policy {
-        let policy = matchengine_options_ledger::bootstrap::load_risk_policy(path)?;
-        info!(
-            underlying = policy.underlying_id,
-            path = %path.display(),
-            "waiting for leadership to bootstrap the option risk policy"
-        );
-        tokio::spawn(matchengine_options_ledger::bootstrap::apply_risk_policy(
-            raft.clone(),
-            opt.id,
-            policy,
+            state_machine.clone(),
+            opt.bootstrap_contracts.clone(),
+            opt.bootstrap_risk_policy.clone(),
         ));
     }
 

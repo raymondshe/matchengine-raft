@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,12 @@ struct Opt {
     /// Number of rotated files to keep per child, including the active `.log`.
     #[arg(long, default_value_t = 4)]
     log_max_files: usize,
+    /// Remove data directories of retired children after this many days.
+    /// `0` keeps them forever. A directory is only removed when it is not in
+    /// the current process list and has not been written for the retention
+    /// window, so a restarted or rolling child is never disturbed.
+    #[arg(long, default_value_t = 0)]
+    data_retention_days: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +264,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut shutdown = Box::pin(shutdown_signal());
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.poll_interval_ms.max(100)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut prune_ticker = tokio::time::interval(Duration::from_secs(600));
+    prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    prune_ticker.tick().await;
+    // Seed the desired list so the startup prune can never mistake an active
+    // child's directory for a retired one. A missing config skips the prune.
+    refresh_desired(&opt, &mut state);
+    prune_retired_data_dirs(&opt, &state);
 
     loop {
         tokio::select! {
@@ -266,6 +279,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             _ = ticker.tick() => {}
+            _ = prune_ticker.tick() => {
+                prune_retired_data_dirs(&opt, &state);
+                continue;
+            }
         }
 
         refresh_desired(&opt, &mut state);
@@ -657,6 +674,74 @@ async fn cleanup_orphans(state_dir: &Path, engine_bin: &Path) {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Removes data directories of children no longer in the rendered process
+/// list once they have been idle for the retention window. Only directory
+/// names shaped like `<prefix>-<raft-id>` are considered, and active prefixes
+/// are never touched. This is the daily-chain data-dir prune (#56/D3).
+fn prune_retired_data_dirs(opt: &Opt, state: &SupervisorState) {
+    if opt.data_retention_days == 0 || state.last_config_error.is_some() {
+        return;
+    }
+    let active: BTreeSet<String> = state
+        .desired
+        .iter()
+        .map(|spec| {
+            format!(
+                "{}-{}",
+                spec.name,
+                opt.id.saturating_add(spec.raft_id_offset)
+            )
+        })
+        .collect();
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(
+        opt.data_retention_days.saturating_mul(86_400),
+    )) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&opt.data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name == "lost+found" || active.contains(name) {
+            continue;
+        }
+        if name
+            .rsplit_once('-')
+            .is_none_or(|(_, id)| id.parse::<u64>().is_err())
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if modified > cutoff {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => info!(
+                path = %entry.path().display(),
+                retention_days = opt.data_retention_days,
+                "pruned retired engine data directory"
+            ),
+            Err(error) => warn!(
+                path = %entry.path().display(),
+                %error,
+                "cannot prune retired engine data directory"
+            ),
+        }
     }
 }
 

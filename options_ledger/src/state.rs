@@ -15,6 +15,7 @@
 //! value against the clearing boundary. Short positions additionally carry a
 //! margin claim that is released when the position closes or settles.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 
@@ -89,6 +90,51 @@ pub const TERMINAL_ORDER_LIMIT: usize = 100_000;
 pub const TERMINAL_BRIDGE_LIMIT: usize = 10_000;
 /// Retained fill dedupe keys. A key older than this window is assumed applied.
 pub const SEEN_FILL_LIMIT: usize = 1_000_000;
+/// Retained contract specs. A multi-year daily chain must not grow without
+/// bound; only terminal (`Settled`/`Delisted`) contracts are pruned.
+pub const TERMINAL_CONTRACT_LIMIT: usize = 10_000;
+/// Retained per-user settlement records. The oldest `(contract, user)` keys are
+/// pruned first; deterministic and independent of insertion order.
+pub const SETTLEMENT_RECORD_LIMIT: usize = 500_000;
+/// Retained margin adjustment decisions, oldest decision id first.
+pub const MARGIN_DECISION_LIMIT: usize = 100_000;
+/// Retained forced-liquidation decisions, oldest decision id first.
+pub const LIQUIDATION_DECISION_LIMIT: usize = 100_000;
+/// Retained idempotency records for collateral credits/debits, oldest first.
+pub const TRANSFER_RECORD_LIMIT: usize = 100_000;
+/// Retained insurance pools. Pools with a zero balance and no live contract are
+/// removed as contracts retire; this is the hard ceiling.
+pub const INSURANCE_POOL_LIMIT: usize = 1_024;
+
+/// One terminal row exported before the retention caps remove it (#56/R3).
+/// The state machine appends these to `--archive-dir` when configured; the
+/// buffer itself is never serialized and never affects the state hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArchiveRecord {
+    Contract {
+        spec: OptionContractSpec,
+    },
+    Settlement {
+        settlement: ExpirySettlement,
+    },
+    SettlementRecord {
+        record: OptionSettlement,
+    },
+    MarginDecision {
+        decision: MarginAdjustment,
+    },
+    LiquidationDecision {
+        decision: OptionLiquidation,
+    },
+    Transfer {
+        id: TransferId,
+        record: TransferRecord,
+    },
+    Order {
+        order: Box<OrderIntent>,
+    },
+}
 
 /// One side of the double-entry collateral ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -182,7 +228,7 @@ pub struct MarginAdjustment {
 pub struct OptionState {
     accounts: FxHashMap<AccountKey, Buckets>,
     holds: FxHashMap<HoldId, Hold>,
-    contracts: FxHashMap<ContractId, OptionContractSpec>,
+    contracts: BTreeMap<ContractId, OptionContractSpec>,
     risk_policies: FxHashMap<u32, OptionRiskPolicy>,
     risk_checkpoints: FxHashMap<u32, OptionRiskCheckpoint>,
     positions: FxHashMap<(UserId, ContractId), OptionPosition>,
@@ -208,18 +254,21 @@ pub struct OptionState {
     seen_fills: FxHashSet<FillKey>,
     seen_fill_order: VecDeque<FillKey>,
     insurance: FxHashMap<u32, InsuranceFund>,
-    settlements: FxHashMap<ContractId, ExpirySettlement>,
-    settlement_records: FxHashMap<(ContractId, UserId), OptionSettlement>,
+    settlements: BTreeMap<ContractId, ExpirySettlement>,
+    settlement_records: BTreeMap<(ContractId, UserId), OptionSettlement>,
     /// Derived per-contract settlement paging cursor: the last user written.
     settlement_cursor: FxHashMap<ContractId, UserId>,
-    margin_decisions: FxHashMap<DecisionId, MarginAdjustment>,
+    margin_decisions: BTreeMap<DecisionId, MarginAdjustment>,
     /// Frozen forced-close decisions, idempotent by decision id.
-    liquidation_decisions: FxHashMap<DecisionId, OptionLiquidation>,
+    liquidation_decisions: BTreeMap<DecisionId, OptionLiquidation>,
+    /// Derived per-contract decision indexes for terminal pruning.
+    margin_by_contract: FxHashMap<ContractId, BTreeSet<DecisionId>>,
+    liquidation_by_contract: FxHashMap<ContractId, BTreeSet<DecisionId>>,
     bridge_transfers: FxHashMap<TransferId, BridgeTransfer>,
     bridge_backing: FxHashMap<AssetId, BridgeBacking>,
     /// Idempotency records for `CreditCollateral`/`DebitCollateral` and
     /// insurance funding, keyed by transfer id.
-    transfers: FxHashMap<TransferId, TransferRecord>,
+    transfers: BTreeMap<TransferId, TransferRecord>,
     /// Derived newest-first per-user bridge transfers: `(created_ms, id)`.
     bridge_by_user: FxHashMap<UserId, BTreeSet<(u64, TransferId)>>,
     /// Derived pending bridge transfers: `(created_ms, id)`.
@@ -228,6 +277,15 @@ pub struct OptionState {
     bridge_terminal: VecDeque<TransferId>,
     /// Terminal order retention, oldest first.
     terminal_orders: VecDeque<OrderId>,
+    /// Reduce-only fills whose quantity exceeded the remaining position.
+    /// Not serialized: a derived counter that resets on snapshot load.
+    reduce_only_excess_fills: u64,
+    /// Risk-checkpoint marks ignored because the contract is unknown or
+    /// terminal. Not serialized.
+    ignored_marks: u64,
+    /// Terminal rows removed by the caps since the last drain. Not serialized;
+    /// the state machine appends them to the archive sink.
+    pruned_archive: Vec<ArchiveRecord>,
     seq: u64,
 }
 
@@ -268,8 +326,10 @@ impl OptionState {
             outbox_leases: self.outbox_leases.len() as u64,
             insurance_pools: self.insurance.len() as u64,
             settlements: self.settlements.len() as u64,
+            settlement_records: self.settlement_records.len() as u64,
             margin_decisions: self.margin_decisions.len() as u64,
             liquidations: self.liquidation_decisions.len() as u64,
+            transfers: self.transfers.len() as u64,
             bridge_pending: self.bridge_pending.len() as u64,
             bridge_complete: self
                 .bridge_transfers
@@ -281,6 +341,8 @@ impl OptionState {
                 .values()
                 .filter(|transfer| transfer.state == BridgeState::Failed)
                 .count() as u64,
+            reduce_only_excess_fills: self.reduce_only_excess_fills,
+            ignored_marks: self.ignored_marks,
             seq: self.seq,
         }
     }
@@ -1276,6 +1338,12 @@ impl OptionState {
             // One contract per engine target in V1.
             return Err(OptionErrorCode::InvalidContract);
         }
+        if !self.insurance.contains_key(&spec.insurance_pool) {
+            self.trim_insurance();
+            if self.insurance.len() >= INSURANCE_POOL_LIMIT {
+                return Err(OptionErrorCode::InvalidContract);
+            }
+        }
         self.contracts.insert(spec.contract_id, spec.clone());
         self.insurance
             .entry(spec.insurance_pool)
@@ -1283,6 +1351,7 @@ impl OptionState {
                 pool: spec.insurance_pool,
                 balance: Fixed::ZERO,
             });
+        self.trim_contracts();
         Ok(OptionOutcome::Configured {
             contract: spec.contract_id,
         })
@@ -1321,6 +1390,7 @@ impl OptionState {
             return Err(OptionErrorCode::StaleRisk);
         }
         let mut seen = BTreeSet::new();
+        let mut marks = Vec::with_capacity(checkpoint.marks.len());
         for mark in &checkpoint.marks {
             if !seen.insert(mark.contract)
                 || mark.mark < Fixed::ZERO
@@ -1330,20 +1400,37 @@ impl OptionState {
             {
                 return Err(OptionErrorCode::InvalidRiskCheckpoint);
             }
-            let spec = self
-                .contracts
-                .get(&mark.contract)
-                .ok_or(OptionErrorCode::UnknownContract)?;
+            let Some(spec) = self.contracts.get(&mark.contract) else {
+                // A lagging pricer projection can carry a contract that the
+                // ledger already pruned. Ignore the stale mark (counted) so it
+                // cannot block every new short in the underlying (#56/R2).
+                self.ignored_marks = self.ignored_marks.saturating_add(1);
+                continue;
+            };
             if spec.underlying_id != checkpoint.underlying_id {
                 return Err(OptionErrorCode::InvalidRiskCheckpoint);
             }
+            if matches!(
+                spec.status,
+                ContractStatus::Settled | ContractStatus::Delisted
+            ) {
+                // Terminal contracts are no longer risk inputs.
+                self.ignored_marks = self.ignored_marks.saturating_add(1);
+                continue;
+            }
+            marks.push(*mark);
         }
+        let filtered = OptionRiskCheckpoint {
+            marks,
+            ..checkpoint.clone()
+        };
+        let contracts = filtered.marks.len() as u32;
         self.risk_checkpoints
-            .insert(checkpoint.underlying_id, checkpoint.clone());
+            .insert(checkpoint.underlying_id, filtered);
         Ok(OptionOutcome::RiskCheckpoint {
             underlying: checkpoint.underlying_id,
             epoch: checkpoint.epoch,
-            contracts: checkpoint.marks.len() as u32,
+            contracts,
         })
     }
 
@@ -1395,6 +1482,7 @@ impl OptionState {
                 credit,
             },
         );
+        self.trim_transfers();
         let view = self.account_view(user, asset);
         Ok(OptionOutcome::Applied {
             available: view.available,
@@ -1577,6 +1665,15 @@ impl OptionState {
     ) -> Result<OptionOutcome, OptionErrorCode> {
         if reason.len() > MAX_REASON_TEXT {
             return Err(OptionErrorCode::InvalidOrder);
+        }
+        if !self
+            .contracts
+            .values()
+            .any(|spec| spec.target == target && spec.status != ContractStatus::Delisted)
+        {
+            // A retired contract's target is gone. Ignore a late gate write
+            // instead of recreating an orphan entry after delist/pruning.
+            return Ok(OptionOutcome::TargetStatus { target, close_only });
         }
         self.target_status.insert(
             target,
@@ -2425,14 +2522,17 @@ impl OptionState {
                         ))
                     {
                         skipped += 1;
-                    } else {
-                        self.apply_fill(target, event)?;
+                    } else if self.apply_fill(target, event)? {
                         self.record_seen_fill((
                             target,
                             event.event_id.log_index,
                             event.event_id.ordinal,
                         ));
                         applied += 1;
+                    } else {
+                        // A late fill for a settled/delisted contract or an
+                        // already-exhausted taker is ignored, not applied.
+                        skipped += 1;
                     }
                 }
                 OptionEventKind::Rested => {
@@ -2599,7 +2699,13 @@ impl OptionState {
         true
     }
 
-    fn apply_fill(&mut self, target: TargetId, event: &OptionEvent) -> Result<(), OptionErrorCode> {
+    /// Returns `true` when the fill changed ledger state, `false` when it was
+    /// ignored (terminal contract or already-exhausted taker).
+    fn apply_fill(
+        &mut self,
+        target: TargetId,
+        event: &OptionEvent,
+    ) -> Result<bool, OptionErrorCode> {
         let taker_id = self
             .sequence_orders
             .get(&(target, event.order_sequence))
@@ -2621,7 +2727,7 @@ impl OptionState {
             .ok_or(OptionErrorCode::UnknownOrder)?;
         let taker_qty = event.volume.min(taker.open_volume());
         if taker_qty <= Fixed::ZERO {
-            return Ok(());
+            return Ok(false);
         }
 
         let (buyer_id, buyer_is_taker, seller_id, seller_is_taker) = match event.side {
@@ -2637,6 +2743,15 @@ impl OptionState {
             .contracts
             .get(&taker.contract)
             .ok_or(OptionErrorCode::UnknownContract)?;
+        if matches!(
+            spec.status,
+            ContractStatus::Settled | ContractStatus::Delisted
+        ) {
+            // Settlement already fixed every position and paid every holder.
+            // A late fill (a stale event page or a retried engine write) must
+            // not reopen a position or move collateral after that boundary.
+            return Ok(false);
+        }
         let asset = spec.settlement_asset;
         let multiplier = spec.contract_multiplier;
         let premium = event.price * multiplier * taker_qty;
@@ -2706,7 +2821,7 @@ impl OptionState {
         } else if let Some(id) = maker_id {
             self.fill_order(id, taker_qty, event.event_id.log_index);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Consumes `amount` from an order's hold and then its available bucket.
@@ -2733,7 +2848,7 @@ impl OptionState {
         qty: Fixed,
         buy: bool,
         seq: u64,
-    ) -> Result<(), OptionErrorCode> {
+    ) -> Result<Fixed, OptionErrorCode> {
         let spec = self
             .contracts
             .get(&order.contract)
@@ -2751,10 +2866,29 @@ impl OptionState {
             position.opened_seq = seq;
         }
         let before = position.size;
-        let delta = Fixed::from_raw(if buy { qty.raw() } else { -qty.raw() });
         let closing = (before.raw() > 0 && !buy) || (before.raw() < 0 && buy);
+        // #56/R4: a reduce-only order can rest while another order closes the
+        // position. When it later fills, the engine fill is real but the
+        // ledger must not open the opposite side. Apply only the closing
+        // quantity and drop the excess.
+        let applied = if order.reduce_only {
+            if closing {
+                qty.min(before.abs())
+            } else {
+                Fixed::ZERO
+            }
+        } else {
+            qty
+        };
+        if applied < qty {
+            self.reduce_only_excess_fills = self.reduce_only_excess_fills.saturating_add(1);
+        }
+        if applied <= Fixed::ZERO {
+            return Ok(Fixed::ZERO);
+        }
+        let delta = Fixed::from_raw(if buy { applied.raw() } else { -applied.raw() });
         if closing {
-            let close_qty = before.abs().min(qty);
+            let close_qty = before.abs().min(applied);
             let realized = if before.raw() > 0 {
                 (price - position.entry_price) * multiplier * close_qty
             } else {
@@ -2787,14 +2921,14 @@ impl OptionState {
             }
         } else {
             let abs_before = before.abs();
-            let new_abs = abs_before + qty;
+            let new_abs = abs_before + applied;
             position.entry_price = if new_abs > Fixed::ZERO {
-                (position.entry_price * abs_before + price * qty) / new_abs
+                (position.entry_price * abs_before + price * applied) / new_abs
             } else {
                 price
             };
             if delta.raw() < 0 {
-                let requested = order.im_per_contract * qty;
+                let requested = order.im_per_contract * applied;
                 self.move_hold_to_margin(&order, requested, &mut position, asset);
             }
         }
@@ -2812,9 +2946,20 @@ impl OptionState {
             position.risk_epoch = order.risk_epoch;
         }
         position.updated_seq = seq;
+        if position.size == Fixed::ZERO {
+            // A closed position is dead state. Removing it keeps a multi-year
+            // daily chain bounded; reads already hide closed positions. Keep a
+            // zero-size position only if margin dust remains, so the state
+            // invariant still surfaces the accounting bug instead of dropping it.
+            if position.margin == Fixed::ZERO {
+                self.positions.remove(&key);
+                self.user_positions.remove(&key);
+                return Ok(applied);
+            }
+        }
         self.positions.insert(key, position);
         self.user_positions.insert(key);
-        Ok(())
+        Ok(applied)
     }
 
     /// Moves up to `amount` from the order hold into the position's margin
@@ -2987,6 +3132,11 @@ impl OptionState {
                 seq,
             },
         );
+        self.margin_by_contract
+            .entry(contract)
+            .or_default()
+            .insert(decision_id);
+        self.trim_decisions();
         Ok(OptionOutcome::MarginAdjusted {
             decision_id,
             user,
@@ -3044,6 +3194,14 @@ impl OptionState {
             .get(&contract)
             .ok_or(OptionErrorCode::UnknownContract)?
             .clone();
+        if matches!(
+            spec.status,
+            ContractStatus::Settling | ContractStatus::Settled | ContractStatus::Delisted
+        ) {
+            // Settlement owns every position from the first page; a forced
+            // close would compete with the intrinsic settlement.
+            return Err(OptionErrorCode::ContractNotTrading);
+        }
         let policy = self
             .risk_policies
             .get(&spec.underlying_id)
@@ -3139,15 +3297,8 @@ impl OptionState {
             }
         }
         let shortfall = uncovered;
-        let realized =
-            (position.entry_price - execution_price) * spec.contract_multiplier * contracts;
-        if let Some(open) = self.positions.get_mut(&(user, contract)) {
-            open.realized_pnl += realized;
-            open.size = Fixed::ZERO;
-            open.margin = Fixed::ZERO;
-            open.state = OptionPositionState::Closed;
-            open.updated_seq = seq;
-        }
+        self.positions.remove(&(user, contract));
+        self.user_positions.remove(&(user, contract));
         self.liquidation_decisions.insert(
             decision_id,
             OptionLiquidation {
@@ -3170,6 +3321,11 @@ impl OptionState {
                 created_seq: seq,
             },
         );
+        self.liquidation_by_contract
+            .entry(contract)
+            .or_default()
+            .insert(decision_id);
+        self.trim_decisions();
         Ok(OptionOutcome::Liquidated {
             decision_id,
             user,
@@ -3205,6 +3361,13 @@ impl OptionState {
         if settlement_ts < spec.expiry_ts {
             return Err(OptionErrorCode::ContractNotExpired);
         }
+        if self
+            .orders
+            .values()
+            .any(|order| order.contract == contract && !order.state.is_terminal())
+        {
+            return Err(OptionErrorCode::OpenOrdersRemain);
+        }
         if let Some(existing) = self.settlements.get(&contract) {
             if existing.epoch != epoch {
                 return Err(OptionErrorCode::ExpiryAlreadySettled);
@@ -3213,13 +3376,6 @@ impl OptionState {
                 return Err(OptionErrorCode::InvalidSettlementPrice);
             }
         } else {
-            if self
-                .orders
-                .values()
-                .any(|order| order.contract == contract && !order.state.is_terminal())
-            {
-                return Err(OptionErrorCode::OpenOrdersRemain);
-            }
             self.settlements.insert(
                 contract,
                 ExpirySettlement {
@@ -3268,8 +3424,11 @@ impl OptionState {
             .iter()
             .any(|((_, id), position)| *id == contract && position.is_open());
         if !remaining {
-            spec.status = ContractStatus::Settled;
+            if spec.status != ContractStatus::Delisted {
+                spec.status = ContractStatus::Settled;
+            }
             self.contracts.insert(contract, spec);
+            self.settlement_cursor.remove(&contract);
         }
         Ok(OptionOutcome::ExpirySettled {
             contract,
@@ -3338,12 +3497,9 @@ impl OptionState {
                 shortfall = uncovered;
             }
         }
-        if let Some(position) = self.positions.get_mut(&(position.user, spec.contract_id)) {
-            position.size = Fixed::ZERO;
-            position.margin = Fixed::ZERO;
-            position.state = OptionPositionState::Closed;
-            position.updated_seq = seq;
-        }
+        self.positions.remove(&(position.user, spec.contract_id));
+        self.user_positions
+            .remove(&(position.user, spec.contract_id));
         self.settlement_records.insert(
             (spec.contract_id, position.user),
             OptionSettlement {
@@ -3359,6 +3515,7 @@ impl OptionState {
                 seq,
             },
         );
+        self.trim_settlement_records();
     }
 
     fn set_contract_status(
@@ -3366,11 +3523,73 @@ impl OptionState {
         contract: ContractId,
         status: ContractStatus,
     ) -> Result<OptionOutcome, OptionErrorCode> {
+        let (current, target) = {
+            let spec = self
+                .contracts
+                .get(&contract)
+                .ok_or(OptionErrorCode::UnknownContract)?;
+            (spec.status, spec.target)
+        };
+        let has_open_orders = self
+            .orders
+            .values()
+            .any(|order| order.contract == contract && !order.state.is_terminal());
+        if status == ContractStatus::Delisted && current != ContractStatus::Delisted {
+            // Delisting is the tombstone after settlement. It must not hide an
+            // unsettled contract, and it must not strand open positions or
+            // live orders.
+            if current != ContractStatus::Settled
+                || !self.settlements.contains_key(&contract)
+                || has_open_orders
+                || self
+                    .positions
+                    .values()
+                    .any(|position| position.contract == contract && position.is_open())
+            {
+                return Err(OptionErrorCode::InvalidOrder);
+            }
+        }
+        if current == ContractStatus::Delisted && status != ContractStatus::Delisted {
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        if current == ContractStatus::Settled
+            && status != ContractStatus::Settled
+            && status != ContractStatus::Delisted
+        {
+            // Settlement is an immutable boundary; only the tombstone may
+            // follow it.
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        if status == ContractStatus::Settled
+            && current != ContractStatus::Settled
+            && (!self.settlements.contains_key(&contract)
+                || has_open_orders
+                || self
+                    .positions
+                    .values()
+                    .any(|position| position.contract == contract && position.is_open()))
+        {
+            // No false `Settled`: settlement state is written by
+            // `SettleExpiryBatch`, which also records the immutable price, and
+            // it may only follow a fully exercised contract.
+            return Err(OptionErrorCode::InvalidOrder);
+        }
+        if status == ContractStatus::Delisted {
+            // A retired contract has no live target gate or reservation. Keep
+            // `engine_cursors` until the terminal contract prunes: the ingestor
+            // may still be draining its last page.
+            self.target_status.remove(&target);
+            self.settlement_cursor.remove(&contract);
+            self.reduce_reserved.retain(|(_, id, _), _| *id != contract);
+        }
         let spec = self
             .contracts
             .get_mut(&contract)
             .ok_or(OptionErrorCode::UnknownContract)?;
         spec.status = status;
+        if matches!(status, ContractStatus::Settled | ContractStatus::Delisted) {
+            self.trim_contracts();
+        }
         Ok(OptionOutcome::ContractStatus { contract, status })
     }
 
@@ -3407,6 +3626,7 @@ impl OptionState {
             balance: Fixed::ZERO,
         });
         fund.balance += amount;
+        let balance = fund.balance;
         self.transfers.insert(
             key,
             TransferRecord {
@@ -3416,10 +3636,8 @@ impl OptionState {
                 credit: true,
             },
         );
-        Ok(OptionOutcome::InsuranceFunded {
-            pool,
-            balance: fund.balance,
-        })
+        self.trim_transfers();
+        Ok(OptionOutcome::InsuranceFunded { pool, balance })
     }
 
     fn record_terminal_order(&mut self, order_id: OrderId) {
@@ -3663,6 +3881,20 @@ impl OptionState {
         self.sequence_orders.clear();
         self.reduce_reserved.clear();
         self.user_orders.clear();
+        self.margin_by_contract.clear();
+        for decision in self.margin_decisions.values() {
+            self.margin_by_contract
+                .entry(decision.contract)
+                .or_default()
+                .insert(decision.decision_id);
+        }
+        self.liquidation_by_contract.clear();
+        for decision in self.liquidation_decisions.values() {
+            self.liquidation_by_contract
+                .entry(decision.contract)
+                .or_default()
+                .insert(decision.decision_id);
+        }
         for order in self.orders.values() {
             self.user_orders
                 .entry(order.user)
@@ -3724,7 +3956,222 @@ impl OptionState {
                 ids.remove(&(transfer.created_ms, old));
             }
         }
+        // Older snapshots kept a zero-size closed position after a full close,
+        // liquidation or settlement. Drop that dead state on load so a long
+        // daily chain does not grow without bound. A zero-size position with
+        // margin dust is kept so `validate` still reports the accounting bug.
+        self.positions
+            .retain(|_, position| position.size != Fixed::ZERO || position.margin != Fixed::ZERO);
+        let live_contracts: FxHashSet<ContractId> = self
+            .positions
+            .keys()
+            .map(|(_, contract)| *contract)
+            .collect();
+        self.settlement_cursor
+            .retain(|contract, _| live_contracts.contains(contract));
+        self.trim_contracts();
+        self.trim_settlement_records();
+        self.trim_decisions();
+        self.trim_transfers();
+        self.trim_insurance();
         self.rebuild_derived();
+    }
+
+    /// Drops the oldest terminal contracts once the contract cap is exceeded.
+    /// Active contracts are never pruned, so a chain that genuinely needs more
+    /// than [`TERMINAL_CONTRACT_LIMIT`] live specs keeps them all.
+    fn trim_contracts(&mut self) {
+        self.trim_contracts_to(TERMINAL_CONTRACT_LIMIT);
+    }
+
+    fn trim_contracts_to(&mut self, limit: usize) {
+        while self.contracts.len() > limit {
+            let oldest = self
+                .contracts
+                .values()
+                .filter(|spec| {
+                    matches!(
+                        spec.status,
+                        ContractStatus::Settled | ContractStatus::Delisted
+                    )
+                })
+                .min_by_key(|spec| (spec.expiry_ts, spec.contract_id))
+                .map(|spec| spec.contract_id);
+            let Some(contract) = oldest else { break };
+            self.remove_contract(contract);
+        }
+    }
+
+    /// Removes one terminal contract and every derived/history row that is
+    /// only reachable through it. Orders are removed before the spec so the
+    /// per-target outbox/sequence indexes can still resolve the contract.
+    fn remove_contract(&mut self, contract: ContractId) {
+        let Some(spec) = self.contracts.get(&contract).cloned() else {
+            return;
+        };
+        let orders: Vec<OrderId> = self
+            .orders
+            .values()
+            .filter(|order| order.contract == contract)
+            .map(|order| order.id)
+            .collect();
+        for order in orders {
+            if let Some(order) = self.orders.get(&order).cloned() {
+                self.pruned_archive.push(ArchiveRecord::Order {
+                    order: Box::new(order),
+                });
+            }
+            self.remove_order(order);
+        }
+        self.positions.retain(|(_, id), _| *id != contract);
+        self.user_positions.retain(|(_, id)| *id != contract);
+        self.reduce_reserved.retain(|(_, id, _), _| *id != contract);
+        if let Some(settlement) = self.settlements.remove(&contract) {
+            self.pruned_archive
+                .push(ArchiveRecord::Settlement { settlement });
+        }
+        let record_keys: Vec<(ContractId, UserId)> = self
+            .settlement_records
+            .range((contract, 0)..=(contract, UserId::MAX))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in record_keys {
+            if let Some(record) = self.settlement_records.remove(&key) {
+                self.pruned_archive
+                    .push(ArchiveRecord::SettlementRecord { record });
+            }
+        }
+        self.settlement_cursor.remove(&contract);
+        if let Some(ids) = self.margin_by_contract.remove(&contract) {
+            for id in ids {
+                if let Some(decision) = self.margin_decisions.remove(&id) {
+                    self.pruned_archive
+                        .push(ArchiveRecord::MarginDecision { decision });
+                }
+            }
+        }
+        if let Some(ids) = self.liquidation_by_contract.remove(&contract) {
+            for id in ids {
+                if let Some(decision) = self.liquidation_decisions.remove(&id) {
+                    self.pruned_archive
+                        .push(ArchiveRecord::LiquidationDecision { decision });
+                }
+            }
+        }
+        self.engine_cursors
+            .retain(|(target, _), _| *target != spec.target);
+        self.target_status.remove(&spec.target);
+        for checkpoint in self.risk_checkpoints.values_mut() {
+            checkpoint.marks.retain(|mark| mark.contract != contract);
+        }
+        self.pruned_archive.push(ArchiveRecord::Contract { spec });
+        self.contracts.remove(&contract);
+        self.trim_insurance();
+    }
+
+    fn trim_settlement_records(&mut self) {
+        self.trim_settlement_records_to(SETTLEMENT_RECORD_LIMIT);
+    }
+
+    fn trim_settlement_records_to(&mut self, limit: usize) {
+        while self.settlement_records.len() > limit {
+            let Some(key) = self.settlement_records.keys().next().copied() else {
+                break;
+            };
+            if let Some(record) = self.settlement_records.remove(&key) {
+                self.pruned_archive
+                    .push(ArchiveRecord::SettlementRecord { record });
+            }
+        }
+    }
+
+    fn trim_decisions(&mut self) {
+        self.trim_decisions_to(MARGIN_DECISION_LIMIT, LIQUIDATION_DECISION_LIMIT);
+    }
+
+    fn trim_decisions_to(&mut self, margin_limit: usize, liquidation_limit: usize) {
+        while self.margin_decisions.len() > margin_limit {
+            let Some(id) = self.margin_decisions.keys().next().copied() else {
+                break;
+            };
+            if let Some(decision) = self.margin_decisions.remove(&id) {
+                if let Some(ids) = self.margin_by_contract.get_mut(&decision.contract) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.margin_by_contract.remove(&decision.contract);
+                    }
+                }
+                self.pruned_archive
+                    .push(ArchiveRecord::MarginDecision { decision });
+            }
+        }
+        while self.liquidation_decisions.len() > liquidation_limit {
+            let Some(id) = self.liquidation_decisions.keys().next().copied() else {
+                break;
+            };
+            if let Some(decision) = self.liquidation_decisions.remove(&id) {
+                if let Some(ids) = self.liquidation_by_contract.get_mut(&decision.contract) {
+                    ids.remove(&id);
+                    if ids.is_empty() {
+                        self.liquidation_by_contract.remove(&decision.contract);
+                    }
+                }
+                self.pruned_archive
+                    .push(ArchiveRecord::LiquidationDecision { decision });
+            }
+        }
+    }
+
+    fn trim_transfers(&mut self) {
+        self.trim_transfers_to(TRANSFER_RECORD_LIMIT);
+    }
+
+    fn trim_transfers_to(&mut self, limit: usize) {
+        while self.transfers.len() > limit {
+            let Some(id) = self.transfers.keys().next().copied() else {
+                break;
+            };
+            if let Some(record) = self.transfers.remove(&id) {
+                self.pruned_archive
+                    .push(ArchiveRecord::Transfer { id, record });
+            }
+        }
+    }
+
+    /// Drains terminal rows removed since the last call. The state machine
+    /// appends them to `--archive-dir`; state and `state_hash` are unaffected.
+    pub fn take_pruned_archive(&mut self) -> Vec<ArchiveRecord> {
+        std::mem::take(&mut self.pruned_archive)
+    }
+
+    /// Removes empty insurance pools that no live contract references. The
+    /// hard pool cap is enforced at contract configuration.
+    fn trim_insurance(&mut self) {
+        let live: FxHashSet<u32> = self
+            .contracts
+            .values()
+            .map(|spec| spec.insurance_pool)
+            .collect();
+        let pools: Vec<u32> = self.insurance.keys().copied().collect();
+        for pool in pools {
+            if live.contains(&pool) {
+                continue;
+            }
+            let balance = self
+                .insurance
+                .get(&pool)
+                .map_or(Fixed::ZERO, |fund| fund.balance);
+            let account_zero = self
+                .accounts
+                .iter()
+                .filter(|(key, _)| matches!(key, AccountKey::Insurance(id, _) if *id == pool))
+                .all(|(_, buckets)| buckets.total() == Fixed::ZERO);
+            if balance == Fixed::ZERO && account_zero {
+                self.insurance.remove(&pool);
+                self.accounts
+                    .retain(|key, _| !matches!(key, AccountKey::Insurance(id, _) if *id == pool));
+            }
+        }
     }
 
     pub fn state_hash(&self) -> [u8; 32] {
@@ -3754,6 +4201,12 @@ impl OptionState {
                 return Err(format!(
                     "position {}/{} has negative margin",
                     position.user, position.contract
+                ));
+            }
+            if position.size == Fixed::ZERO && position.margin != Fixed::ZERO {
+                return Err(format!(
+                    "position {}/{} is closed with residual margin {}",
+                    position.user, position.contract, position.margin
                 ));
             }
             let spec = self.contracts.get(&position.contract).ok_or_else(|| {
@@ -3812,5 +4265,943 @@ impl OptionState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ContractStatus;
+    use crate::types::ExerciseStyle;
+    use crate::types::MarginMode;
+    use crate::types::OptionCommand;
+    use crate::types::OptionContractSpec;
+    use crate::types::OptionLiquidation;
+    use crate::types::OptionMark;
+    use crate::types::OptionOutcome;
+    use crate::types::OptionPosition;
+    use crate::types::OptionPositionState;
+    use crate::types::OptionRight;
+    use crate::types::OptionRiskCheckpoint;
+    use crate::types::OptionRiskPolicy;
+    use crate::types::SettlementStyle;
+    use crate::types::asset_id;
+
+    fn fee_spec(usd: AssetId, qqq: AssetId) -> OptionContractSpec {
+        OptionContractSpec {
+            contract_id: 1,
+            target: 1,
+            symbol_id: 1,
+            underlying_id: qqq,
+            contract_multiplier: Fixed::from_units(100),
+            quote_asset: usd,
+            settlement_asset: usd,
+            premium_asset: usd,
+            expiry_ts: 2_000,
+            last_trade_ts: 1_500,
+            settlement_ts: 3_000,
+            strike: Fixed::from_units(500),
+            right: OptionRight::Call,
+            exercise_style: ExerciseStyle::European,
+            settlement_style: SettlementStyle::Cash,
+            price_tick: Fixed::from_units(1) / Fixed::from_units(100),
+            qty_step: Fixed::from_units(1),
+            min_order: Fixed::from_units(1),
+            max_order: Fixed::from_units(1_000),
+            max_position: Fixed::from_units(1_000),
+            max_exercise: Fixed::from_units(1_000),
+            status: ContractStatus::Trading,
+            auto_exercise: true,
+            price_band_bps: 500,
+            max_leverage: 5,
+            margin_tiers: Vec::new(),
+            maker_fee_rate: Fixed::ZERO,
+            taker_fee_rate: Fixed::from_units(1) / Fixed::from_units(100),
+            exercise_fee_rate: Fixed::ZERO,
+            settlement_fee_rate: Fixed::ZERO,
+            insurance_pool: 1,
+        }
+    }
+
+    fn fee_policy(qqq: AssetId) -> OptionRiskPolicy {
+        OptionRiskPolicy {
+            underlying_id: qqq,
+            max_leverage_standard: 5,
+            max_leverage_market_maker: 8,
+            im_floor_rate: Fixed::from_units(5) / Fixed::from_units(100),
+            mm_floor_rate: Fixed::from_units(3) / Fixed::from_units(100),
+            im_buffer: Fixed::from_units(1),
+            mm_buffer: Fixed::from_units(1),
+            max_short_notional_per_account: Fixed::ZERO,
+            max_short_contracts_per_contract: Fixed::ZERO,
+            max_open_interest_per_contract: Fixed::ZERO,
+            close_only_health: Fixed::from_units(5) / Fixed::from_units(10),
+            liquidation_health: Fixed::from_units(2) / Fixed::from_units(10),
+            liquidation_penalty: Fixed::ZERO,
+            max_risk_age_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn liquidation_fee_is_paid_before_insurance_and_shortfall() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.risk_policies.insert(qqq, fee_policy(qqq));
+        state.risk_checkpoints.insert(
+            qqq,
+            OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(500),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![OptionMark {
+                    contract: 1,
+                    mark: Fixed::from_units(2_000),
+                    iv: Fixed::from_units(2) / Fixed::from_units(10),
+                    stress_im_per_contract: Fixed::from_units(4_000_000),
+                    stress_mm_per_contract: Fixed::from_units(3_000_000),
+                }],
+            },
+        );
+        state.accounts.insert(
+            AccountKey::user(8, usd),
+            Buckets {
+                available: Fixed::from_units(100_000),
+                held: Fixed::from_units(10_000),
+            },
+        );
+        state.accounts.insert(
+            AccountKey::insurance(1, usd),
+            Buckets {
+                available: Fixed::from_units(50_000),
+                held: Fixed::ZERO,
+            },
+        );
+        state.insurance.insert(
+            1,
+            InsuranceFund {
+                pool: 1,
+                balance: Fixed::from_units(50_000),
+            },
+        );
+        state.positions.insert(
+            (8, 1),
+            OptionPosition {
+                user: 8,
+                contract: 1,
+                size: -Fixed::from_units(1),
+                entry_price: Fixed::from_units(100),
+                margin: Fixed::from_units(10_000),
+                realized_pnl: Fixed::ZERO,
+                im_per_contract: Fixed::from_units(10_000),
+                mm_per_contract: Fixed::from_units(3_000),
+                risk_epoch: 1,
+                margin_mode: MarginMode::Standard,
+                requested_leverage: 5,
+                state: OptionPositionState::Open,
+                opened_seq: 1,
+                updated_seq: 4,
+            },
+        );
+
+        let command = OptionCommand::LiquidateOptionPosition {
+            decision_id: 7,
+            user: 8,
+            contract: 1,
+            position_seq: 4,
+            mark_epoch: 1,
+            execution_price: Fixed::from_units(2_000),
+            reason: "margin_call".to_string(),
+            evidence: "fee waterfall".to_string(),
+            now_ms: 1_000,
+        };
+        // Settlement owns the position once it starts.
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Settling;
+        assert!(matches!(
+            state.apply(&command).outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::ContractNotTrading
+            }
+        ));
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Trading;
+        let response = state.apply(&command);
+
+        match response.outcome {
+            OptionOutcome::Liquidated {
+                contracts,
+                margin_released,
+                execution_price,
+                bankruptcy_price,
+                insurance_draw,
+                shortfall,
+                ..
+            } => {
+                assert_eq!(contracts, Fixed::from_units(1));
+                assert_eq!(margin_released, Fixed::from_units(10_000));
+                assert_eq!(execution_price, Fixed::from_units(2_000));
+                assert_eq!(bankruptcy_price, Fixed::from_units(1_200));
+                assert_eq!(insurance_draw, Fixed::from_units(50_000));
+                assert_eq!(shortfall, Fixed::from_units(42_000));
+            }
+            other => panic!("expected liquidation, got {other:?}"),
+        }
+
+        // The 1% taker fee is charged after the close cost; with no cash left
+        // it joins the insurance/shortfall waterfall instead of creating a
+        // negative user balance.
+        assert_eq!(state.account_view(8, usd).available, Fixed::ZERO);
+        assert_eq!(state.account_view(8, usd).held, Fixed::ZERO);
+        assert_eq!(state.fee(usd).available, Fixed::ZERO);
+        assert_eq!(state.clearing(usd).available, Fixed::from_units(160_000));
+        assert_eq!(state.insurance_account(1, usd).available, Fixed::ZERO);
+        let record: OptionLiquidation = state.liquidation(7).expect("liquidation record");
+        assert_eq!(record.cost, Fixed::from_units(200_000));
+        assert_eq!(record.fee, Fixed::from_units(2_000));
+        assert_eq!(record.insurance_draw, Fixed::from_units(50_000));
+        assert_eq!(record.shortfall, Fixed::from_units(42_000));
+        // The liquidated position is dead state, not a zero-size row.
+        assert!(state.position(8, 1).is_none());
+        assert!(!state.user_positions.contains(&(8, 1)));
+    }
+
+    fn intent(id: u128, user: u64, side: OrderSide) -> OrderIntent {
+        let engine_side = match side {
+            OrderSide::Buy => matchengine_raft::order_book::OrderSide::Buy,
+            OrderSide::Sell => matchengine_raft::order_book::OrderSide::Sell,
+        };
+        let mut engine_order =
+            Order::new(engine_side, Fixed::from_units(100), Fixed::from_units(1), 0);
+        engine_order.symbol_id = 1;
+        OrderIntent {
+            id,
+            client_key: id,
+            user,
+            contract: 1,
+            side,
+            price: Fixed::from_units(100),
+            volume: Fixed::from_units(1),
+            filled_volume: Fixed::ZERO,
+            reduce_only: false,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 5,
+            risk_epoch: 1,
+            im_per_contract: Fixed::from_units(10_000),
+            mm_per_contract: Fixed::from_units(3_000),
+            max_initial_margin: Fixed::ZERO,
+            hold_id: 0,
+            hold_asset: asset_id("USD"),
+            hold_amount: Fixed::ZERO,
+            state: OrderState::Open,
+            cancel_pending: false,
+            pending_amend: None,
+            engine_id: None,
+            engine_sequence: None,
+            engine_order,
+            created_seq: 1,
+            updated_seq: 1,
+        }
+    }
+
+    fn position(user: u64, size: i128, margin: i128) -> OptionPosition {
+        OptionPosition {
+            user,
+            contract: 1,
+            size: Fixed::from_units(size),
+            entry_price: Fixed::from_units(100),
+            margin: Fixed::from_units(margin),
+            realized_pnl: Fixed::ZERO,
+            im_per_contract: Fixed::from_units(10_000),
+            mm_per_contract: Fixed::from_units(3_000),
+            risk_epoch: 1,
+            margin_mode: MarginMode::Standard,
+            requested_leverage: 5,
+            state: OptionPositionState::Open,
+            opened_seq: 1,
+            updated_seq: 4,
+        }
+    }
+
+    #[test]
+    fn full_close_removes_the_long_and_the_short() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+
+        // A long is closed by a sell: premium PnL is realized, no margin.
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.positions.insert((7, 1), position(7, 1, 0));
+        state.user_positions.insert((7, 1));
+        let sell = intent(10, 7, OrderSide::Sell);
+        state
+            .apply_position_side(sell, Fixed::from_units(120), Fixed::from_units(1), false, 5)
+            .unwrap();
+        assert!(state.position(7, 1).is_none());
+        assert!(!state.user_positions.contains(&(7, 1)));
+        assert!(state.positions_page(None, 10).is_empty());
+        let risk = state.contract_risk(1).expect("contract risk");
+        assert_eq!(risk.open_interest, Fixed::ZERO);
+        assert_eq!(risk.positions, 0);
+
+        // A short is covered by a buy: the margin claim returns to available
+        // and the position row disappears.
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.positions.insert((8, 1), position(8, -1, 10_000));
+        state.user_positions.insert((8, 1));
+        state.accounts.insert(
+            AccountKey::user(8, usd),
+            Buckets {
+                available: Fixed::ZERO,
+                held: Fixed::from_units(10_000),
+            },
+        );
+        let buy = intent(11, 8, OrderSide::Buy);
+        state
+            .apply_position_side(buy, Fixed::from_units(80), Fixed::from_units(1), true, 6)
+            .unwrap();
+        assert!(state.position(8, 1).is_none());
+        assert_eq!(
+            state.account_view(8, usd).available,
+            Fixed::from_units(10_000)
+        );
+        assert_eq!(state.account_view(8, usd).held, Fixed::ZERO);
+    }
+
+    #[test]
+    fn trim_terminal_on_load_drops_dead_positions_but_keeps_margin_dust() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.positions.insert((7, 1), position(7, 1, 0));
+        state.positions.insert((8, 1), position(8, -1, 500));
+        state.settlement_cursor.insert(1, 8);
+        let mut closed = position(9, 0, 0);
+        closed.state = OptionPositionState::Closed;
+        state.positions.insert((9, 1), closed);
+        let mut dust = position(10, 0, 25);
+        dust.state = OptionPositionState::Closed;
+        state.positions.insert((10, 1), dust);
+        // A cursor for a contract with no live position is stale.
+        state.settlement_cursor.insert(2, 9);
+        state.trim_terminal_on_load();
+        assert!(state.position(7, 1).is_some());
+        assert!(state.position(8, 1).is_some());
+        assert!(state.position(9, 1).is_none());
+        assert_eq!(
+            state.position(10, 1).map(|position| position.margin),
+            Some(Fixed::from_units(25))
+        );
+        assert!(
+            state.validate().is_err(),
+            "residual margin must fail validate"
+        );
+        assert_eq!(state.settlement_cursor.len(), 1);
+        assert!(state.settlement_cursor.contains_key(&1));
+    }
+
+    #[test]
+    fn delist_requires_settlement_and_clears_target_state() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        state.target_status.insert(
+            1,
+            TargetStatus {
+                target: 1,
+                close_only: true,
+                reason: "expiry".to_string(),
+                updated_seq: 1,
+            },
+        );
+        state.engine_cursors.insert(
+            (1, 1),
+            EventId {
+                log_index: 10,
+                ordinal: 0,
+            },
+        );
+
+        // Delisting a trading contract is refused.
+        assert_eq!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Delisted,
+                })
+                .outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidOrder
+            }
+        );
+
+        // Settling without a replicated settlement record is refused too.
+        assert_eq!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Settled,
+                })
+                .outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidOrder
+            }
+        );
+
+        state.settlements.insert(
+            1,
+            ExpirySettlement {
+                contract: 1,
+                epoch: 1,
+                settlement_price: Fixed::from_units(600),
+                settlement_ts: 1_800_000_100_000,
+                evidence: "settled".to_string(),
+                created_seq: 1,
+            },
+        );
+        // A settlement record alone is not enough while a position is open.
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Settling;
+        state.positions.insert((7, 1), position(7, 1, 0));
+        state.user_positions.insert((7, 1));
+        assert_eq!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Settled,
+                })
+                .outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidOrder
+            }
+        );
+
+        state.positions.clear();
+        state.user_positions.clear();
+        // A live order also blocks settlement.
+        state.orders.insert(13, intent(13, 7, OrderSide::Buy));
+        assert_eq!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Settled,
+                })
+                .outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidOrder
+            }
+        );
+        state.orders.remove(&13);
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Settled,
+                })
+                .outcome,
+            OptionOutcome::ContractStatus {
+                status: ContractStatus::Settled,
+                ..
+            }
+        ));
+        // The same order blocks the tombstone.
+        state.orders.insert(12, intent(12, 7, OrderSide::Buy));
+        assert_eq!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Delisted,
+                })
+                .outcome,
+            OptionOutcome::Rejected {
+                code: OptionErrorCode::InvalidOrder
+            }
+        );
+        state.orders.remove(&12);
+
+        state.engine_cursors.insert(
+            (1, 1),
+            EventId {
+                log_index: 10,
+                ordinal: 0,
+            },
+        );
+        state.settlement_cursor.insert(1, 7);
+        state
+            .reduce_reserved
+            .insert((7, 1, OrderSide::Buy), Fixed::from_units(1));
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Delisted,
+                })
+                .outcome,
+            OptionOutcome::ContractStatus {
+                status: ContractStatus::Delisted,
+                ..
+            }
+        ));
+        assert!(state.target_status.is_empty());
+        assert!(state.settlement_cursor.is_empty());
+        assert!(state.reduce_reserved.is_empty());
+        // The ingestor may still be draining; the cursor is removed with the
+        // terminal contract, not at delist.
+        assert_eq!(state.engine_cursors.len(), 1);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn a_late_fill_cannot_reopen_a_settled_contract() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        let mut contract = fee_spec(usd, qqq);
+        contract.status = ContractStatus::Settled;
+        state.contracts.insert(1, contract);
+        state.settlements.insert(
+            1,
+            ExpirySettlement {
+                contract: 1,
+                epoch: 1,
+                settlement_price: Fixed::from_units(600),
+                settlement_ts: 1_800_000_100_000,
+                evidence: "settled".to_string(),
+                created_seq: 1,
+            },
+        );
+        let mut order = intent(12, 7, OrderSide::Buy);
+        order.engine_sequence = Some(9);
+        state.orders.insert(12, order);
+        state.user_orders.entry(7).or_default().insert((1, 12));
+        state.sequence_orders.insert((1, 9), 12);
+        state.accounts.insert(
+            AccountKey::user(7, usd),
+            Buckets {
+                available: Fixed::from_units(100_000),
+                held: Fixed::ZERO,
+            },
+        );
+        let before = state.account_view(7, usd);
+        let response = state.apply(&OptionCommand::ApplyOptionEvents {
+            target: 1,
+            engine_id: 1,
+            events: std::sync::Arc::new(vec![OptionEvent {
+                event_id: EventId {
+                    log_index: 1,
+                    ordinal: 0,
+                },
+                kind: OptionEventKind::Fill,
+                order_sequence: 9,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: OrderSide::Buy,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                notional: Fixed::from_units(100),
+                taker_fee: Fixed::ZERO,
+                maker_fee: Fixed::ZERO,
+            }]),
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::Ingested {
+                applied: 0,
+                skipped: 1,
+                ..
+            }
+        ));
+        assert!(state.position(7, 1).is_none());
+        let after = state.account_view(7, usd);
+        assert_eq!(after.available, before.available);
+        assert_eq!(after.held, before.held);
+
+        // The same guard holds after the tombstone. The simulated late
+        // fill's order is terminal, so it does not block the tombstone.
+        if let Some(order) = state.orders.get_mut(&12) {
+            order.state = OrderState::Filled;
+        }
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Delisted,
+                })
+                .outcome,
+            OptionOutcome::ContractStatus {
+                status: ContractStatus::Delisted,
+                ..
+            }
+        ));
+        let response = state.apply(&OptionCommand::ApplyOptionEvents {
+            target: 1,
+            engine_id: 1,
+            events: std::sync::Arc::new(vec![OptionEvent {
+                event_id: EventId {
+                    log_index: 2,
+                    ordinal: 0,
+                },
+                kind: OptionEventKind::Fill,
+                order_sequence: 9,
+                counterparty_sequence: None,
+                previous_sequence: None,
+                side: OrderSide::Buy,
+                price: Fixed::from_units(100),
+                volume: Fixed::from_units(1),
+                notional: Fixed::from_units(100),
+                taker_fee: Fixed::ZERO,
+                maker_fee: Fixed::ZERO,
+            }]),
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::Ingested {
+                applied: 0,
+                skipped: 1,
+                ..
+            }
+        ));
+        assert!(state.position(7, 1).is_none());
+    }
+
+    #[test]
+    fn target_status_for_an_unknown_target_is_ignored() {
+        let mut state = OptionState::default();
+        let response = state.apply(&OptionCommand::SetTargetStatus {
+            target: 99,
+            close_only: true,
+            reason: "late gate".to_string(),
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::TargetStatus {
+                target: 99,
+                close_only: true
+            }
+        ));
+        assert!(state.target_status.is_empty());
+
+        state
+            .contracts
+            .insert(1, fee_spec(asset_id("USD"), asset_id("QQQ")));
+        state.apply(&OptionCommand::SetTargetStatus {
+            target: 1,
+            close_only: true,
+            reason: "expiry".to_string(),
+        });
+        assert!(state.target_status.contains_key(&1));
+
+        // After the tombstone, a stale worker cannot recreate the gate.
+        state.contracts.get_mut(&1).unwrap().status = ContractStatus::Settled;
+        state.settlements.insert(
+            1,
+            ExpirySettlement {
+                contract: 1,
+                epoch: 1,
+                settlement_price: Fixed::from_units(600),
+                settlement_ts: 1_800_000_100_000,
+                evidence: "settled".to_string(),
+                created_seq: 1,
+            },
+        );
+        assert!(matches!(
+            state
+                .apply(&OptionCommand::SetContractStatus {
+                    contract: 1,
+                    status: ContractStatus::Delisted,
+                })
+                .outcome,
+            OptionOutcome::ContractStatus {
+                status: ContractStatus::Delisted,
+                ..
+            }
+        ));
+        assert!(state.target_status.is_empty());
+        state.apply(&OptionCommand::SetTargetStatus {
+            target: 1,
+            close_only: true,
+            reason: "late gate".to_string(),
+        });
+        assert!(
+            state.target_status.is_empty(),
+            "a delisted target must not regain a gate"
+        );
+    }
+
+    #[test]
+    fn reduce_only_fill_never_opens_the_opposite_side() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        // The position was already closed by a non-reduce-only order; the
+        // stale reduce-only sell now fills on the engine.
+        let mut sell = intent(10, 7, OrderSide::Sell);
+        sell.reduce_only = true;
+        let applied = state
+            .apply_position_side(sell, Fixed::from_units(120), Fixed::from_units(1), false, 5)
+            .unwrap();
+        assert_eq!(applied, Fixed::ZERO);
+        assert!(state.position(7, 1).is_none());
+        assert_eq!(state.stats().reduce_only_excess_fills, 1);
+
+        // A reduce-only fill larger than the remaining position closes it and
+        // drops the excess instead of opening a short.
+        state.positions.insert((8, 1), position(8, 1, 0));
+        state.user_positions.insert((8, 1));
+        let mut sell = intent(11, 8, OrderSide::Sell);
+        sell.reduce_only = true;
+        let applied = state
+            .apply_position_side(sell, Fixed::from_units(120), Fixed::from_units(2), false, 6)
+            .unwrap();
+        assert_eq!(applied, Fixed::from_units(1));
+        assert!(state.position(8, 1).is_none());
+        assert_eq!(state.stats().reduce_only_excess_fills, 2);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn risk_checkpoint_ignores_unknown_and_terminal_marks() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        state.contracts.insert(1, fee_spec(usd, qqq));
+        let mut terminal = fee_spec(usd, qqq);
+        terminal.contract_id = 2;
+        terminal.target = 2;
+        terminal.status = ContractStatus::Delisted;
+        state.contracts.insert(2, terminal);
+        let mark = |contract| OptionMark {
+            contract,
+            mark: Fixed::from_units(2_000),
+            iv: Fixed::from_units(2) / Fixed::from_units(10),
+            stress_im_per_contract: Fixed::from_units(4_000_000),
+            stress_mm_per_contract: Fixed::from_units(3_000_000),
+        };
+        let response = state.apply(&OptionCommand::SetRiskCheckpoint {
+            checkpoint: OptionRiskCheckpoint {
+                underlying_id: qqq,
+                underlying_price: Fixed::from_units(500),
+                epoch: 1,
+                ts_ms: 1_000,
+                marks: vec![mark(1), mark(2), mark(99)],
+            },
+        });
+        assert!(matches!(
+            response.outcome,
+            OptionOutcome::RiskCheckpoint { contracts: 1, .. }
+        ));
+        assert_eq!(state.stats().ignored_marks, 2);
+        let stored = state.risk_checkpoints.get(&qqq).unwrap();
+        assert_eq!(stored.marks.len(), 1);
+        assert_eq!(stored.marks[0].contract, 1);
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn terminal_caps_prune_contracts_and_history_deterministically() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut state = OptionState::default();
+        for id in 1..=4u32 {
+            let mut spec = fee_spec(usd, qqq);
+            spec.contract_id = id;
+            spec.target = u64::from(id);
+            spec.expiry_ts = 1_000 + u64::from(id);
+            spec.status = if id == 4 {
+                ContractStatus::Trading
+            } else {
+                ContractStatus::Delisted
+            };
+            state.contracts.insert(id, spec);
+            if id < 4 {
+                state.settlements.insert(
+                    id,
+                    ExpirySettlement {
+                        contract: id,
+                        epoch: 1,
+                        settlement_price: Fixed::from_units(600),
+                        settlement_ts: 2_000 + u64::from(id),
+                        evidence: "settled".to_string(),
+                        created_seq: 1,
+                    },
+                );
+                state.settlement_records.insert(
+                    (id, 7),
+                    OptionSettlement {
+                        contract: id,
+                        user: 7,
+                        contracts: Fixed::from_units(1),
+                        settlement_price: Fixed::from_units(600),
+                        intrinsic: Fixed::from_units(10),
+                        value: Fixed::from_units(1_000),
+                        fee: Fixed::ZERO,
+                        shortfall: Fixed::ZERO,
+                        long: true,
+                        seq: 1,
+                    },
+                );
+                state.margin_decisions.insert(
+                    u128::from(id),
+                    MarginAdjustment {
+                        decision_id: u128::from(id),
+                        user: 7,
+                        contract: id,
+                        target_margin: Fixed::from_units(1),
+                        risk_epoch: 1,
+                        seq: 1,
+                    },
+                );
+            }
+        }
+        state.rebuild_derived();
+        state.trim_contracts_to(2);
+        // The two oldest terminal contracts are pruned; the newest terminal
+        // contract and the live contract are kept.
+        assert_eq!(state.contracts.len(), 2);
+        assert!(!state.contracts.contains_key(&1));
+        assert!(!state.contracts.contains_key(&2));
+        assert!(state.contracts.contains_key(&3));
+        assert!(state.contracts.contains_key(&4));
+        assert!(!state.settlements.contains_key(&1));
+        assert!(!state.settlements.contains_key(&2));
+        assert!(state.settlements.contains_key(&3));
+        assert!(state.settlement_records.keys().all(|(id, _)| *id == 3));
+        assert!(!state.margin_decisions.contains_key(&1));
+        assert!(!state.margin_decisions.contains_key(&2));
+        assert!(state.margin_decisions.contains_key(&3));
+        assert!(!state.margin_by_contract.contains_key(&1));
+        assert!(!state.margin_by_contract.contains_key(&2));
+
+        // History caps keep the smallest keys and prune the oldest records.
+        state.trim_settlement_records_to(1);
+        assert_eq!(state.settlement_records.len(), 1);
+        assert_eq!(
+            state.settlement_records.keys().next().copied(),
+            Some((3, 7))
+        );
+        state.trim_decisions_to(0, 0);
+        assert!(state.margin_decisions.is_empty());
+        assert!(state.margin_by_contract.is_empty());
+        state.transfers.insert(
+            1,
+            TransferRecord {
+                user: 7,
+                asset: usd,
+                amount: Fixed::from_units(1),
+                credit: true,
+            },
+        );
+        state.transfers.insert(
+            2,
+            TransferRecord {
+                user: 7,
+                asset: usd,
+                amount: Fixed::from_units(1),
+                credit: true,
+            },
+        );
+        state.trim_transfers_to(1);
+        assert_eq!(state.transfers.keys().next().copied(), Some(2));
+
+        let archived = state.take_pruned_archive();
+        assert!(archived.iter().any(
+            |record| matches!(record, ArchiveRecord::Contract { spec } if spec.contract_id == 1)
+        ));
+        assert!(archived.iter().any(|record| matches!(
+            record,
+            ArchiveRecord::Settlement { settlement } if settlement.contract == 1
+        )));
+        assert!(archived.iter().any(|record| matches!(
+            record,
+            ArchiveRecord::SettlementRecord { record } if record.contract == 1
+        )));
+        assert!(archived.iter().any(|record| matches!(
+            record,
+            ArchiveRecord::MarginDecision { decision } if decision.contract == 1
+        )));
+        assert!(
+            archived
+                .iter()
+                .any(|record| matches!(record, ArchiveRecord::Transfer { id: 1, .. }))
+        );
+        assert!(state.take_pruned_archive().is_empty());
+    }
+
+    #[test]
+    fn a_thirty_day_rotation_stays_bounded_and_deterministic() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let run = || {
+            let mut state = OptionState::default();
+            for day in 0..30u64 {
+                for strike in 0..9u64 {
+                    for (right, bit) in [(OptionRight::Call, 0u64), (OptionRight::Put, 1u64)] {
+                        let contract = (day as u32) * 1_000 + (strike as u32) * 2 + bit as u32 + 1;
+                        let mut spec = fee_spec(usd, qqq);
+                        spec.contract_id = contract;
+                        spec.target = u64::from(contract);
+                        spec.right = right;
+                        spec.expiry_ts = 1_000 + day * 10;
+                        spec.last_trade_ts = spec.expiry_ts;
+                        spec.settlement_ts = spec.expiry_ts + 1;
+                        state.apply(&OptionCommand::ConfigureContract { spec: spec.clone() });
+                        for user in 0..100u64 {
+                            let mut position = position(user, 1, 0);
+                            position.contract = contract;
+                            state.positions.insert((user, contract), position);
+                            state.user_positions.insert((user, contract));
+                        }
+                        state.apply(&OptionCommand::SettleExpiryBatch {
+                            contract,
+                            epoch: 1,
+                            settlement_price: Fixed::from_units(600),
+                            settlement_ts: spec.settlement_ts,
+                            evidence: "drill".to_string(),
+                            max_positions: 0,
+                        });
+                        state.apply(&OptionCommand::SetContractStatus {
+                            contract,
+                            status: ContractStatus::Delisted,
+                        });
+                    }
+                }
+            }
+            state
+        };
+        let first = run();
+        let second = run();
+        first.validate().unwrap();
+        assert_eq!(first.stats().positions, 0);
+        assert_eq!(first.stats().contracts, 540);
+        assert_eq!(first.stats().settlements, 540);
+        assert_eq!(first.stats().settlement_records, 54_000);
+        assert_eq!(first.state_hash(), second.state_hash());
+    }
+
+    #[test]
+    fn an_old_snapshot_trims_closed_positions_and_converges_the_hash() {
+        let usd = asset_id("USD");
+        let qqq = asset_id("QQQ");
+        let mut old = OptionState::default();
+        old.contracts.insert(1, fee_spec(usd, qqq));
+        old.seq = 7;
+        let mut closed = position(9, 0, 0);
+        closed.state = OptionPositionState::Closed;
+        old.positions.insert((9, 1), closed);
+        old.settlement_cursor.insert(1, 9);
+
+        let mut loaded = OptionState::from_canonical(old.canonical());
+        assert!(loaded.position(9, 1).is_some());
+        loaded.trim_terminal_on_load();
+        assert!(loaded.position(9, 1).is_none());
+        assert!(loaded.settlement_cursor.is_empty());
+
+        let mut expected = OptionState::default();
+        expected.contracts.insert(1, fee_spec(usd, qqq));
+        expected.seq = 7;
+        assert_eq!(loaded.state_hash(), expected.state_hash());
     }
 }

@@ -9,8 +9,8 @@ Implemented: public `ping`/`time`/`exchangeInfo`/`depth`/`trades`/`klines`/`mark
 `openInterest`/`exerciseHistory` and private `marginAccount`/`account`/`position`/order
 POST-DELETE-GET/`openOrders`/`historyOrders`/`userTrades`/`batchOrders`/`allOpenOrders`/
 `allOpenOrdersByUnderlying`/`commission`/`exerciseRecord`/`bill`/`listenKey`. Private
-`/private/stream` user-data WebSocket is the remaining follow-up (#49c); public
-`/market`/`/public` Binance stream names are a market-data-service alias follow-up. Kline history
+`/private/stream` user-data WebSocket and the public `/market`/`/public` aliases are designed in
+[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md) (#49c; implementation follows). Kline history
 delegates to `market_data_system` when the target config has `marketDataAddr`.
 
 **References:** Binance Developer Docs, Derivatives Trading Options (accessed 2026-12-09); the

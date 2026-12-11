@@ -2731,8 +2731,14 @@ impl EngineBackend {
 /// The demo server's engine targets. Each target is one symbol on one engine
 /// cluster. Every instance serves every user: the process is stateless with
 /// respect to users, so Kubernetes can load-balance across identical replicas.
+///
+/// The target set is reloadable: the operator mounts a dynamic options target
+/// file that is merged with the static `targets.json`, so a new daily date does
+/// not roll the BFF (#56/D2). In-flight requests keep their `Arc<EngineBackend>`.
 pub struct DemoApp {
-    targets: Vec<EngineBackend>,
+    targets: std::sync::RwLock<Vec<Arc<EngineBackend>>>,
+    default_mode: OrderEntryMode,
+    order_wait: Duration,
 }
 
 impl DemoApp {
@@ -2755,15 +2761,62 @@ impl DemoApp {
             "at least one engine target is required"
         );
         Self {
-            targets: targets
-                .into_iter()
-                .map(|target| EngineBackend::new_with_config(target, default_mode, order_wait))
-                .collect(),
+            targets: std::sync::RwLock::new(
+                targets
+                    .into_iter()
+                    .map(|target| {
+                        Arc::new(EngineBackend::new_with_config(
+                            target,
+                            default_mode,
+                            order_wait,
+                        ))
+                    })
+                    .collect(),
+            ),
+            default_mode,
+            order_wait,
         }
     }
 
+    /// Builds a new target set and swaps it atomically only after every
+    /// backend is constructed. Duplicate ids are rejected before the swap, so
+    /// an invalid dynamic file keeps the old set serving traffic.
+    pub fn reload_targets(&self, targets: Vec<TargetSpec>) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for target in &targets {
+            if target.id.trim().is_empty() {
+                return Err("each target needs a non-empty unique id".to_string());
+            }
+            if !seen.insert(target.id.clone()) {
+                return Err(format!("duplicate target id {}", target.id));
+            }
+            if target.engine.trim().is_empty() {
+                return Err(format!(
+                    "target {} needs a non-empty engine address",
+                    target.id
+                ));
+            }
+        }
+        let next: Vec<Arc<EngineBackend>> = targets
+            .into_iter()
+            .map(|target| {
+                Arc::new(EngineBackend::new_with_config(
+                    target,
+                    self.default_mode,
+                    self.order_wait,
+                ))
+            })
+            .collect();
+        *self
+            .targets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        Ok(())
+    }
+
     pub fn backends(&self) -> BackendsState {
-        let targets: Vec<BackendInfo> = self.targets.iter().map(EngineBackend::info).collect();
+        let current = self.targets();
+        let targets: Vec<BackendInfo> = current.iter().map(|target| target.info()).collect();
         BackendsState {
             spot: targets
                 .iter()
@@ -2781,14 +2834,17 @@ impl DemoApp {
         }
     }
 
-    pub(crate) fn targets(&self) -> &[EngineBackend] {
-        &self.targets
+    pub(crate) fn targets(&self) -> Vec<Arc<EngineBackend>> {
+        self.targets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Resolves a Binance spot `symbol` (for example `BTCUSDT` or `btc/usdt`)
     /// to the configured spot target id. The `/api/v3` surface is spot-only;
     /// perpetual entry uses `/demo/api` targets.
-    pub(crate) fn backend_by_symbol(&self, symbol: &str) -> Result<&EngineBackend, ApiError> {
+    pub(crate) fn backend_by_symbol(&self, symbol: &str) -> Result<Arc<EngineBackend>, ApiError> {
         let normalized = normalize_symbol(symbol);
         if normalized.is_empty() {
             return Err(ApiError::new(
@@ -2797,13 +2853,14 @@ impl DemoApp {
                 "Invalid symbol.",
             ));
         }
-        self.targets
+        self.targets()
             .iter()
             .filter(|target| target.product == Product::Spot)
             .find(|target| {
                 normalize_symbol(&target.id) == normalized
                     || normalize_symbol(&target.label) == normalized
             })
+            .cloned()
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::BAD_REQUEST,
@@ -2816,19 +2873,21 @@ impl DemoApp {
     /// Resolve an options target by its configured target id. An empty id
     /// selects the first options target so a single-contract demo does not
     /// need to repeat it on every request.
-    pub(crate) fn options_backend(&self, target: &str) -> Result<&EngineBackend, ApiError> {
-        let is_options = |backend: &&EngineBackend| backend.product == Product::Options;
+    pub(crate) fn options_backend(&self, target: &str) -> Result<Arc<EngineBackend>, ApiError> {
+        let is_options = |backend: &&Arc<EngineBackend>| backend.product == Product::Options;
+        let targets = self.targets();
         if target.trim().is_empty() {
-            return self
-                .targets
+            return targets
                 .iter()
                 .find(is_options)
+                .cloned()
                 .ok_or_else(|| ApiError::not_configured("no options target is configured"));
         }
-        self.targets
+        targets
             .iter()
             .filter(is_options)
             .find(|backend| backend.id == target)
+            .cloned()
             .ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -2842,9 +2901,9 @@ impl DemoApp {
     pub(crate) async fn options_backend_by_symbol(
         &self,
         symbol: &str,
-    ) -> Result<&EngineBackend, ApiError> {
-        for backend in self
-            .targets
+    ) -> Result<Arc<EngineBackend>, ApiError> {
+        let targets = self.targets();
+        for backend in targets
             .iter()
             .filter(|target| target.product == Product::Options)
         {
@@ -2857,7 +2916,7 @@ impl DemoApp {
             if crate::options_flow::parse_option_symbol(symbol, backend.options_underlying(), &spec)
                 .is_ok()
             {
-                return Ok(backend);
+                return Ok(backend.clone());
             }
         }
         Err(ApiError::new(
@@ -2867,20 +2926,22 @@ impl DemoApp {
         ))
     }
 
-    fn backend(&self, target: &str) -> Result<&EngineBackend, ApiError> {
+    fn backend(&self, target: &str) -> Result<Arc<EngineBackend>, ApiError> {
+        let targets = self.targets();
         if target.is_empty() {
-            return self
-                .targets
+            return targets
                 .first()
+                .cloned()
                 .ok_or_else(|| ApiError::not_configured("no order-system target is configured"));
         }
-        self.targets
+        targets
             .iter()
             .find(|backend| backend.id == target)
+            .cloned()
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
                     "unknown order-system target {target}; configured targets: {}",
-                    self.targets
+                    targets
                         .iter()
                         .map(|backend| backend.id.as_str())
                         .collect::<Vec<_>>()
@@ -2949,21 +3010,34 @@ impl DemoApp {
             (TransferAccount::Spot, TransferAccount::Perp)
             | (TransferAccount::Perp, TransferAccount::Spot) => {
                 let perp = self.transfer_backend(TransferAccount::Perp, &ticket.target)?;
-                self.single_perp_transfer(&ticket, perp, from, to, &client_transfer_id)
+                self.single_perp_transfer(&ticket, perp.as_ref(), from, to, &client_transfer_id)
                     .await
             }
             (TransferAccount::Spot, TransferAccount::Options)
             | (TransferAccount::Options, TransferAccount::Spot) => {
                 let options = self.transfer_backend(TransferAccount::Options, &ticket.target)?;
-                self.single_options_transfer(&ticket, options, from, to, &client_transfer_id)
-                    .await
+                self.single_options_transfer(
+                    &ticket,
+                    options.as_ref(),
+                    from,
+                    to,
+                    &client_transfer_id,
+                )
+                .await
             }
             (TransferAccount::Perp, TransferAccount::Options)
             | (TransferAccount::Options, TransferAccount::Perp) => {
                 let perp = self.transfer_backend(TransferAccount::Perp, &ticket.target)?;
                 let options = self.transfer_backend(TransferAccount::Options, &ticket.target)?;
-                self.hub_transfer(&ticket, perp, options, from, to, &client_transfer_id)
-                    .await
+                self.hub_transfer(
+                    &ticket,
+                    perp.as_ref(),
+                    options.as_ref(),
+                    from,
+                    to,
+                    &client_transfer_id,
+                )
+                .await
             }
             _ => Err(ApiError::bad_request("unsupported wallet transfer route")),
         }
@@ -3017,18 +3091,19 @@ impl DemoApp {
         &self,
         account: TransferAccount,
         preferred: &str,
-    ) -> Result<&EngineBackend, ApiError> {
+    ) -> Result<Arc<EngineBackend>, ApiError> {
+        let targets = self.targets();
         if !preferred.is_empty()
-            && let Some(backend) = self
-                .targets
+            && let Some(backend) = targets
                 .iter()
                 .find(|backend| backend.id == preferred && Self::matches_account(backend, account))
         {
-            return Ok(backend);
+            return Ok(backend.clone());
         }
-        self.targets
+        targets
             .iter()
             .find(|backend| Self::matches_account(backend, account))
+            .cloned()
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
                     "wallet transfer needs a configured {} account",
@@ -3379,7 +3454,7 @@ impl DemoApp {
     ) -> Result<Vec<WalletTransferRow>, ApiError> {
         let mut rows = Vec::new();
         if let Some(backend) = self
-            .targets
+            .targets()
             .iter()
             .find(|backend| backend.product == Product::Perpetual && backend.perp.is_some())
             && let Some(perp) = backend.perp.as_ref()
@@ -3408,7 +3483,7 @@ impl DemoApp {
             }
         }
         if let Some(backend) = self
-            .targets
+            .targets()
             .iter()
             .find(|backend| backend.product == Product::Options && backend.options.is_some())
             && let Some(options) = backend.options.as_ref()
@@ -3458,11 +3533,8 @@ impl DemoApp {
         // ledger client for both the selected pair (for example GBP/USD) and
         // the wallet pair (for example BTC/USDT). `enforced` stays false so the
         // ticket still reports that this symbol does not reserve funds.
-        let Some(wallet) = self
-            .targets
-            .iter()
-            .find(|candidate| candidate.ledger.is_some())
-        else {
+        let targets = self.targets();
+        let Some(wallet) = targets.iter().find(|candidate| candidate.ledger.is_some()) else {
             return Ok(state);
         };
         let wallet_state = wallet.assets(user_id).await?;
@@ -5070,6 +5142,31 @@ mod tests {
         assert_eq!("perpetual", perpetual.id);
         assert_eq!(2, perpetual.engine_id);
         assert_eq!("127.0.0.1:24402", perpetual.http_addr);
+    }
+
+    #[test]
+    fn dynamic_targets_reload_atomically_and_reject_duplicates() {
+        let app = DemoApp::new(vec![target("spot", Product::Spot, 1, "127.0.0.1:24401")]);
+        app.reload_targets(vec![
+            target("spot", Product::Spot, 1, "127.0.0.1:24401"),
+            target("qqq-261214-650-c", Product::Options, 2, "127.0.0.1:24402"),
+        ])
+        .unwrap();
+        assert_eq!(app.targets().len(), 2);
+        assert!(app.backend("qqq-261214-650-c").is_ok());
+
+        // A malformed dynamic file is rejected before the swap: the old set
+        // keeps serving requests.
+        assert!(
+            app.reload_targets(vec![
+                target("dup", Product::Options, 2, "127.0.0.1:24402"),
+                target("dup", Product::Options, 2, "127.0.0.1:24403"),
+            ])
+            .is_err()
+        );
+        assert_eq!(app.targets().len(), 2);
+        assert!(app.backend("qqq-261214-650-c").is_ok());
+        assert!(app.backend("dup").is_err());
     }
 
     #[test]

@@ -44,11 +44,11 @@ fill, or watch the book live in the operational console.
 | | ♾️ **Perpetual service** | 💱 **Spot service** | 📈 **Options service** |
 |---|---|---|---|
 | **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement | European cash-settled single-leg options; one single-symbol engine process per contract, reusing the spot supervisor mode to pack a chain into 3-pod family shards; QQQ/USD reference |
-| **Status** | **V1 complete and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live 82-contract QQQ supervisor chain and supervisor-managed risk/expiry workers; dynamic target catalog/rotation drills (S3–S5) remain |
+| **Status** | **V1 complete and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live 82-contract QQQ supervisor chain and supervisor-managed risk/expiry workers; the daily expiry/next-date rotation (#56 D0–D4/R0–R4) is complete, including date materialization, readiness/projections, zero-restart pickup, settlement/retirement and bounded retention; the private/public WebSocket design (#49c) is complete; dynamic target catalog/rotation drills (S3–S5) remain |
 | **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v2** |
 | **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk | Stress IM/MM, 5×/8× policy caps, close-only and forced liquidation |
-| **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | 500-strike windowed chain, chart/book, add-margin bridge, `OptionLedgerService`, contract-family discovery/listing lifecycle; live 82-contract full-chain supervisor shard; supervisor-managed risk/expiry workers; multi-book deferred |
+| **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | 500-strike windowed chain, chart/book, add-margin bridge, `OptionLedgerService`, contract-family discovery/listing lifecycle; live 82-contract full-chain supervisor shard; supervisor-managed risk/expiry workers; deterministic daily-chain planner preview with a read-only `/plan` endpoint; multi-book deferred |
 | **Start** | `./scripts/demo-perp-mvp.sh` or `./scripts/demo-local-mvp.sh` | `./scripts/demo-local-mvp.sh` or `./scripts/demo-pair.sh` | `kubectl apply -f k8s_control_plane/deploy/options-qqq.yaml`; `./scripts/options-orbstack-smoke.sh` |
 | **Next** | [#46g product depth](./TODO.md), user-range routing, D19 | #37g signed exchange API, #38 PostgreSQL projection, #40 auth/withdrawals, #43 scale | #49c private user-data WS, UI-4 strategy/IV surface, #53 live-contract billboard, #54 dynamic target catalog/rotation drills |
 
@@ -64,7 +64,22 @@ listing/expiry lifecycle, the packed supervisor family shard and risk/expiry wor
 (82 contracts in one 3-pod shard, two worker pods), and the chain-first terminal with a windowed
 500-strike chain, chart/book tab, WebSocket book/tape, add-margin flow and phone sheet. The
 strategy/IV builder (UI-4), the private user-data WebSocket (#49c) and the dynamic target
-catalog/rotation drills (S3–S5) remain. The spot service is the balance-owning foundation and the
+catalog/rotation drills (S3–S5) remain. The daily expiry/next-date rotation (#56) is complete and
+lab-verified: **R0** removes closed execution state; **D0/D1a** add the additive
+`spec.listing`/`status.chain` schema, the pure planner and the `/plan` preview, and materialize a
+date's expiry/series/symbol/deployment/route CRs with the `openTs` gate; **D1b** publishes the
+readiness chain (`ListingPartial`/`ChainReady`) and renders the pricer projection; **D2**
+hot-reloads the ledger bootstrap, dispatcher/ingestor target file and BFF targets so a new date
+needs no rollout; **D3** projects settlement from the ledger, accepts market-data/kline closing
+sources and retires settled dates after retention; **R1–R4** bound the ledger's terminal state,
+ignore stale marks, archive before prune and guard the reduce-only fill race. D4 is verified on the
+OrbStack quickstart: 40 contracts/11 expiries, `ChainReady`, and no pod restarts across a
+`liveExpiries` 2→10 rotation. The checked-in quickstart profile materializes three daily dates at
+one 650 strike each (26 contracts/4 expiries) in the same supervisor shard. The private/public
+WebSocket design (#49c) is in
+[`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md): one ledger event feed, a NATS
+JetStream KV listen key, a BFF fan-out hub and market-data `/market`/`/public` aliases, with no new
+pod or CRD. The spot service is the balance-owning foundation and the
 reference implementation of ledger-only order entry. See the
 [options system design](./docs/options/OPTIONS_SYSTEM_DESIGN.md) and
 [survey](./docs/options/OPTIONS_SYSTEM_SURVEY.md) for the component architecture, feature inventory,
@@ -558,8 +573,9 @@ BFF, market data and terminal, and the simulators keep both books moving.
 
 `./scripts/quickstart-orbstack.sh` deploys one small stack into the `match-quickstart` namespace:
 
-- one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract QQQ chain
-  (10 calls + 10 puts, strikes 600-690);
+- one spot market (GBP/USD), one perpetual (BTC/USDT) and a 20-contract static QQQ chain
+  (10 calls + 10 puts, strikes 600-690), plus the daily dates the control plane materializes from
+  `spec.listing`;
 - one-voter spot, perpetual and options ledgers, with three small voters per engine shard;
 - one NATS-fed market-data service, one order BFF and one terminal;
 - a live external perp mark (Binance + Bybit + Gate) and QQQ/USD index (Yahoo with a Nasdaq fallback)
@@ -567,8 +583,20 @@ BFF, market data and terminal, and the simulators keep both books moving.
 - a single-node TDengine history store so the terminal can load historical bars;
 - the manager and operator console, scoped to that namespace.
 
-The 20-contract ladder is 600-690, centred on the live QQQ index around 650.
-The full lab uses the wider 400-800 ladder.
+The 20-contract static ladder is 600-690, centred on the live QQQ index around 650.
+The full lab uses the wider 400-800 ladder. The quickstart `OptionLedgerService` enables
+`spec.listing`, so the operator materializes the next daily dates at one 650 strike each into the
+same supervisor shard; the checked-in profile starts with three dates (26 contracts/4 expiries)
+under a 64-child cap. The manager previews the plan without writing anything:
+
+```shell
+curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
+```
+
+The preview is read-only and resolves dates, strikes and deterministic contract ids. Materialization
+and the zero-restart projections are live; `capacity_exceeded`/`slot_conflict` are reported only
+when a plan no longer fits the shard. `./scripts/options-daily-rotation.sh live` adds a date and
+proves zero pod restarts.
 
 It needs OrbStack with Kubernetes and roughly 4 GiB of scheduled memory (8 GiB free recommended).
 Build the eight local images once, or after a source change, then start the stack:

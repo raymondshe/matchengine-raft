@@ -621,3 +621,70 @@ async fn startup_stops_orphans_from_a_killed_supervisor() {
     let _ = tokio::time::timeout(crate::common::wait_secs(10), second.wait()).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn retired_data_dirs_are_pruned_after_the_retention_window() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("processes.json");
+    let engine = script(&dir);
+    write_processes(&config, &[("live", 39201)]);
+    let addr = free_addr();
+
+    // `live-1` is active (id 1 + raftIdOffset 0). `retired-1` is old enough to
+    // prune; `recent-1` is a fresh orphan and must survive the startup pass.
+    for name in ["live-1", "retired-1", "recent-1"] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("marker"), name).unwrap();
+    }
+    tokio::process::Command::new("touch")
+        .arg("-t")
+        .arg("200001010000")
+        .arg(dir.join("retired-1"))
+        .status()
+        .await
+        .expect("backdate retired data dir");
+
+    let mut supervisor = start_supervisor(
+        &dir,
+        &config,
+        &engine,
+        &addr,
+        &["--data-retention-days", "1"],
+    )
+    .await;
+    let client = Client::builder()
+        .timeout(crate::common::wait_secs(2))
+        .build()
+        .unwrap();
+    assert!(
+        wait_for(&client, &addr, &["live"], crate::common::wait_secs(10)).await,
+        "live child did not start\n{}",
+        supervisor_logs(&dir)
+    );
+
+    let start = Instant::now();
+    while start.elapsed() < crate::common::wait_secs(10) && dir.join("retired-1").exists() {
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !dir.join("retired-1").exists(),
+        "retired data dir was not pruned\n{}",
+        supervisor_logs(&dir)
+    );
+    assert!(
+        dir.join("live-1").exists(),
+        "the active child's data dir must be kept"
+    );
+    assert!(
+        dir.join("recent-1").exists(),
+        "a fresh orphan is inside the retention window and must be kept"
+    );
+
+    unsafe {
+        libc::kill(supervisor.id().unwrap() as i32, libc::SIGTERM);
+    }
+    let _ = tokio::time::timeout(crate::common::wait_secs(10), supervisor.wait()).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

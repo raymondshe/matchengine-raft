@@ -42,6 +42,7 @@ use matchengine_options_ledger::types::OptionResponse;
 use matchengine_options_ledger::types::OptionRight;
 use matchengine_options_ledger::types::OptionRiskCheckpoint;
 use matchengine_options_ledger::types::OptionRiskPolicy;
+use matchengine_options_ledger::types::OptionRiskView;
 use matchengine_options_ledger::types::OptionSettlement;
 use matchengine_options_ledger::types::OrderSide;
 use matchengine_options_ledger::types::SettlementStyle;
@@ -1086,6 +1087,52 @@ async fn paged_expiry_settlement_draws_insurance_and_records_the_shortfall() {
         other => panic!("expected InvalidSettlementPrice, got {other:?}"),
     }
 
+    // Delisting is the tombstone after settlement. A duplicate settlement
+    // replay is still an idempotent `done` and must not regress it to
+    // `Settled`.
+    assert!(matches!(
+        submit(
+            &mut client,
+            OptionCommand::SetContractStatus {
+                contract: 1,
+                status: matchengine_options_ledger::types::ContractStatus::Delisted,
+            }
+        )
+        .await
+        .outcome,
+        OptionOutcome::ContractStatus {
+            status: matchengine_options_ledger::types::ContractStatus::Delisted,
+            ..
+        }
+    ));
+    let after_delist = submit(
+        &mut client,
+        OptionCommand::SettleExpiryBatch {
+            contract: 1,
+            epoch: 1,
+            settlement_price: Fixed::from_units(2_000),
+            settlement_ts: 1_800_000_100_000,
+            evidence: "paged call settlement".to_string(),
+            max_positions: 0,
+        },
+    )
+    .await
+    .outcome;
+    assert!(matches!(
+        after_delist,
+        OptionOutcome::ExpirySettled {
+            exercises: 0,
+            done: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        read::<OptionContractSpec>(&mut client, "contract:1")
+            .await
+            .status,
+        matchengine_options_ledger::types::ContractStatus::Delisted
+    );
+
     // Snapshot and reopen: the settlement records, shortfall, closed positions
     // and empty insurance pool survive.
     let mut builder = harness.state_machine.clone();
@@ -1103,7 +1150,7 @@ async fn paged_expiry_settlement_draws_insurance_and_records_the_shortfall() {
     );
     assert_eq!(
         reopened.contract_view(1).await.unwrap().status,
-        matchengine_options_ledger::types::ContractStatus::Settled
+        matchengine_options_ledger::types::ContractStatus::Delisted
     );
     assert!(reopened.position_view(7, 1).await.is_none());
     assert!(reopened.position_view(8, 1).await.is_none());
@@ -1586,6 +1633,35 @@ async fn reduce_only_guards_side_reservations_and_lifecycle_gates() {
         .await
         .is_ok()
     );
+
+    // Settlement owns every position once it starts; a late reduce-only order
+    // would race the settlement pages, so even reduction is refused.
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetContractStatus {
+                contract: 1,
+                status: matchengine_options_ledger::types::ContractStatus::Settling,
+            }
+        )
+        .await
+        .is_ok()
+    );
+    match submit(
+        &mut client,
+        place_reduce_only(33, 7, OrderSide::Sell, 34, 100, 1),
+    )
+    .await
+    .outcome
+    {
+        OptionOutcome::Rejected { code } => {
+            assert_eq!(
+                code,
+                matchengine_options_ledger::types::OptionErrorCode::ContractNotTrading
+            );
+        }
+        other => panic!("settling accepted a reduce-only order: {other:?}"),
+    }
 
     harness.api.shutdown().await;
     harness.raft.shutdown().await.unwrap();
@@ -3184,6 +3260,136 @@ async fn risk_close_liquidates_a_short_with_the_insurance_waterfall() {
         other => panic!("expected account close-only, got {other:?}"),
     }
 
+    let long = read::<OptionPositionView>(&mut client, "position:7:1").await;
+    let short = read::<OptionPositionView>(&mut client, "position:8:1").await;
+    let liquidation = |decision_id: u128,
+                       user: u64,
+                       position_seq: u64,
+                       mark_epoch: u64,
+                       execution_price: i128| {
+        OptionCommand::LiquidateOptionPosition {
+            decision_id,
+            user,
+            contract: 1,
+            position_seq,
+            mark_epoch,
+            execution_price: Fixed::from_units(execution_price),
+            reason: "guard".to_string(),
+            evidence: "guard".to_string(),
+            now_ms: NOW + 1_000,
+        }
+    };
+
+    // Liquidation guards: only an under-margined short at the current epoch
+    // and sequence, inside the execution band and without working orders, may
+    // be force-closed.
+    assert!(matches!(
+        submit(
+            &mut client,
+            liquidation(501, 7, long.position.updated_seq, 2, 2_000)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::UnknownPosition
+        }
+    ));
+    assert!(matches!(
+        submit(
+            &mut client,
+            liquidation(502, 8, short.position.updated_seq, 1, 2_000)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::StaleRisk
+        }
+    ));
+    assert!(matches!(
+        submit(
+            &mut client,
+            liquidation(503, 8, short.position.updated_seq + 1, 2, 2_000)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::DecisionConflict
+        }
+    ));
+    assert!(matches!(
+        submit(
+            &mut client,
+            liquidation(504, 8, short.position.updated_seq, 2, 2_200)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::InvalidOrder
+        }
+    ));
+
+    // A working order blocks the close until it is retired.
+    let mut working = place_reduce_only(40, 8, OrderSide::Buy, 42, 100, 1);
+    if let OptionCommand::PlaceOptionIntent {
+        expected_risk_epoch,
+        now_ms,
+        ..
+    } = &mut working
+    {
+        *expected_risk_epoch = 2;
+        *now_ms = NOW + 1_000;
+    }
+    assert!(matches!(
+        submit(&mut client, working).await.outcome,
+        OptionOutcome::Intent { .. } | OptionOutcome::Applied { .. }
+    ));
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::BindOptionOrder {
+                order_id: 40,
+                engine_id: 1,
+                engine_sequence: 3,
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(matches!(
+        submit(
+            &mut client,
+            liquidation(505, 8, short.position.updated_seq, 2, 2_000)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Rejected {
+            code: matchengine_options_ledger::types::OptionErrorCode::OpenOrdersRemain
+        }
+    ));
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::CancelOptionIntent { order_id: 40 }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![terminated(3, 3, OptionEventKind::Cancelled)]),
+            }
+        )
+        .await
+        .is_ok()
+    );
+    let still_open = read::<OptionPositionView>(&mut client, "position:8:1").await;
+    assert_eq!(still_open.position.size, short.position.size);
+    assert_eq!(still_open.position.margin, short.position.margin);
+
     // Seed half of the eventual waterfall.
     assert!(matches!(
         submit(
@@ -3200,7 +3406,6 @@ async fn risk_close_liquidates_a_short_with_the_insurance_waterfall() {
         OptionOutcome::InsuranceFunded { balance, .. } if balance == Fixed::from_units(50_000)
     ));
 
-    let short = read::<OptionPositionView>(&mut client, "position:8:1").await;
     let decision_id = 999_u128;
     let command = OptionCommand::LiquidateOptionPosition {
         decision_id,
@@ -3295,6 +3500,170 @@ async fn risk_close_liquidates_a_short_with_the_insurance_waterfall() {
         Fixed::from_units(40_000)
     );
     assert_eq!(reopened.account_view(8, quote).await.available, Fixed::ZERO);
+
+    harness.api.shutdown().await;
+    harness.raft.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_close_removes_execution_state_and_survives_a_snapshot() {
+    let harness = open().await;
+    let mut client = LedgerApiClient::connect(format!("http://{}", harness.api.addr))
+        .await
+        .unwrap();
+    let quote = asset_id("USD");
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskPolicy { policy: policy() }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::SetRiskCheckpoint {
+                checkpoint: checkpoint()
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::CreditCollateral {
+                transfer_id: 1,
+                user: 7,
+                asset: quote,
+                amount: Fixed::from_units(100_000),
+            },
+        )
+        .await
+        .is_ok()
+    );
+
+    // Buy one contract at 100 (premium 10,000) and bind/fill it.
+    assert!(matches!(
+        submit(&mut client, place(10, 7, OrderSide::Buy, 12, 100, 1))
+            .await
+            .outcome,
+        OptionOutcome::Intent { .. }
+    ));
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::BindOptionOrder {
+                order_id: 10,
+                engine_id: 1,
+                engine_sequence: 1,
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![fill_qty(1, 1, None, OrderSide::Buy, 1, 100)]),
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert_eq!(
+        read::<OptionPositionView>(&mut client, "position:7:1")
+            .await
+            .position
+            .size,
+        Fixed::from_units(1)
+    );
+
+    // A reduce-only sell closes the whole position. The row is removed rather
+    // than left as a zero-size tombstone.
+    assert!(matches!(
+        submit(
+            &mut client,
+            place_reduce_only(11, 7, OrderSide::Sell, 13, 100, 1)
+        )
+        .await
+        .outcome,
+        OptionOutcome::Intent { .. } | OptionOutcome::Applied { .. }
+    ));
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::BindOptionOrder {
+                order_id: 11,
+                engine_id: 1,
+                engine_sequence: 2,
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        submit(
+            &mut client,
+            OptionCommand::ApplyOptionEvents {
+                target: 1,
+                engine_id: 1,
+                events: Arc::new(vec![fill_qty(2, 2, None, OrderSide::Sell, 1, 100)]),
+            }
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        read::<Option<OptionPositionView>>(&mut client, "position:7:1")
+            .await
+            .is_none(),
+        "a fully closed position is removed"
+    );
+    let stats: matchengine_options_ledger::types::OptionStats = read(&mut client, "stats").await;
+    assert_eq!(stats.positions, 0);
+    assert!(
+        read::<Vec<OptionPositionView>>(&mut client, "positions:7")
+            .await
+            .is_empty()
+    );
+    assert!(
+        read::<Vec<OptionPositionView>>(&mut client, "positions_page:0:0:10")
+            .await
+            .is_empty(),
+        "the bounded risk sweep page omits the closed position"
+    );
+    let risk: OptionRiskView = read(&mut client, "contract_risk:1").await;
+    assert_eq!(risk.open_interest, Fixed::ZERO);
+    assert_eq!(risk.positions, 0);
+
+    // The live position map stays empty through a snapshot round trip.
+    let mut builder = harness.state_machine.clone();
+    builder.build_snapshot().await.unwrap();
+    let reopened = OptionStateMachine::open(harness.dir.join("snapshot")).unwrap();
+    assert_eq!(reopened.stats().await.positions, 0);
+    assert!(
+        reopened.position_view(7, 1).await.is_none(),
+        "the snapshot does not resurrect a closed position"
+    );
+    assert!(reopened.positions_view(7).await.is_empty());
+    assert!(reopened.positions_page(None, 10).await.is_empty());
+    assert_eq!(
+        reopened.contract_risk(1).await.unwrap().open_interest,
+        Fixed::ZERO
+    );
 
     harness.api.shutdown().await;
     harness.raft.shutdown().await.unwrap();

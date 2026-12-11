@@ -1007,14 +1007,16 @@ management cluster. The reference implementation currently installs fifteen kind
 `PerpLedgerService` is the perpetual-market contract. It references a `TradingSymbol` (which must run in a dedicated single-symbol `SymbolShard`) and a spot `LedgerService` for the escrow account. The operator renders a perp-ledger StatefulSet (API/Raft, one PVC per voter, PDB and NetworkPolicy), an instrument bootstrap ConfigMap mounted at `/etc/perp/instruments.json`, and optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments. Every voter waits until it is the Raft leader and then configures the declared instruments idempotently; `spec.markets[].symbol/target/instrument` resolve the engine leader Service from the catalog. The bridge carries a fixed `matching.io/perp-bridge=true` label so the spot ledger NetworkPolicy can admit the collateral worker, and the engine NetworkPolicy admits `match-perp-ledger` pods on the gRPC listener. The manager exposes `GET/POST /api/v1/perp-ledger-services`, detail/manifests/upgrade endpoints and `GET /api/v1/images?perpLedgerService={name}`; the **perpetual** GUI view lists markets, workers and the spot escrow.
 
 `OptionLedgerService` is the options-cell contract. It resolves each
-`OptionSeries` through its `OptionExpiry`/`OptionUnderlying` and a dedicated
-single-symbol engine shard today; #54 reuses the existing supervisor mode in a
-3-pod family shard (multi-book deferred) through an optional
-`spec.engine` block (`mode`, `shard`, `voters`, `maxContractsPerPod`, image/release and placement).
+`OptionSeries` through its `OptionExpiry`/`OptionUnderlying` and either a
+dedicated single-symbol engine shard or a packed 3-pod supervisor family shard
+(#54; multi-book deferred) through an optional `spec.engine` block (`mode`,
+`shard`, `voters`, `maxContractsPerPod`, image/release and placement). The QQQ
+reference cell uses the packed supervisor shard.
 It writes `contracts.json`/
 `risk-policy.json` into a bootstrap ConfigMap, and renders the options-ledger
 StatefulSet/Services/PDB/NetworkPolicy, optional dispatcher/ingestor/bridge
-workers and one expiry/risk worker per contract. Each contract also gets a `MarketDataRegistration`; the
+workers and expiry/risk workers either per contract or under one supervisor per component. Each
+contract also gets a `MarketDataRegistration`; the
 operator waits for the cell's discovery-enabled market-data service `/ready`
 before reporting the cell `Ready`. Discovery-only services keep one replica,
 and a dynamic symbol can pin its NATS publisher prefix on the `SymbolShard`.
@@ -1022,8 +1024,25 @@ The operator writes the `OptionExpiry`/`OptionSeries` listing phase
 (`Trading`/`CloseOnly`/`Expired`/`Settling`/`Settled`/`Delisted`) and mirrors
 it in `OptionLedgerService.status.listings`. The manager exposes
 `GET/POST /api/v1/option-ledger-services`, detail/edit/delete/scale/upgrade/
-rollback/manifests and `GET /api/v1/images?optionLedgerService={name}`; the
-**options** GUI view lists contracts, workers and phase. The QQQ/USD reference
+rollback/manifests, a read-only `GET /api/v1/option-ledger-services/{name}/plan`
+daily-chain preview (`nowMs`/`anchor`/`underlying` overrides) and
+`GET /api/v1/images?optionLedgerService={name}`; the **options** GUI view lists
+contracts, workers and phase. The plan endpoint reads the additive `spec.listing`
+block, resolves dates/strikes/ids and reports conflicts without writing. The
+operator materializes the generated expiry/series/symbol/deployment/route CRs,
+appends the ledger binding and publishes `status.chain` (revision, next listing,
+per-expiry ready/phase) with `ListingPartial`/`ChainReady`/`SettlementPending`
+conditions. It renders `<cell>-targets`, `<cell>-pricer` and
+`<system>-options-targets` from the resolved set; the ledger bootstrap,
+dispatcher/ingestor targets, pricer and BFF hot-reload them, so a daily date
+needs no rollout. Ledger-aware phase projection never invents `Settled`; after
+`Delisted` plus the retention window the operator retires the generated CRs and
+bindings, and the supervisor prunes the idle engine data directory. The
+private/public WebSocket design (#49c,
+[`OPTIONS_WEBSOCKETS.md`](./options/OPTIONS_WEBSOCKETS.md)) adds a NATS
+JetStream KV listen-key bucket and WebSocket routes but no new workload; the
+OrderSystem renderer will pass its NATS/WS flags and the market-data renderer its
+options mark source. The QQQ/USD reference
 is [`deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml).
 Risk and expiry workers use `options-worker-supervisor`: one pod per component loads a
 ConfigMap with one child per contract, so adding a strike does not add a worker pod. The live

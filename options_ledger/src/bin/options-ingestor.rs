@@ -4,6 +4,7 @@
 //! repeated `--ingest target=engine_addr=engine_id=contract` mapping.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -12,6 +13,8 @@ use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::ingest::EngineEvents;
 use matchengine_options_ledger::ingest::OptionIngestor;
 use matchengine_options_ledger::ingest::OptionIngestorSet;
+use matchengine_options_ledger::targets::OptionTargetEntry;
+use matchengine_options_ledger::targets::OptionTargetsFile;
 use matchengine_options_ledger::types::TargetId;
 
 #[derive(Parser, Debug)]
@@ -36,6 +39,14 @@ struct Opt {
     /// `target=engine_http_addr=engine_id=contract`.
     #[arg(long = "ingest", value_parser = parse_ingest)]
     ingest: Vec<(TargetId, String, u64, u32)>,
+    /// Dynamic target file rendered by the control plane. When set, it
+    /// replaces `--ingest` and is reconciled on a content hash so a new date
+    /// does not roll the Deployment.
+    #[arg(long)]
+    targets: Option<PathBuf>,
+    /// Target-file poll interval.
+    #[arg(long, default_value_t = 5_000)]
+    targets_reload_ms: u64,
     /// Event page size (1..=1000).
     #[arg(long, default_value_t = 500)]
     page_limit: usize,
@@ -78,6 +89,37 @@ fn parse_ingest(value: &str) -> Result<(TargetId, String, u64, u32), String> {
     Ok((target, http_addr, engine_id, contract))
 }
 
+async fn build_ingestor(
+    ledger: &OptionLedgerClient,
+    entry: &OptionTargetEntry,
+    page_limit: usize,
+    poll: Duration,
+    at_tail_if_empty: bool,
+) -> anyhow::Result<OptionIngestor> {
+    matchengine_options_ledger::ingest::verify_contract(ledger, entry.contract, entry.target)
+        .await
+        .with_context(|| {
+            format!(
+                "verify option contract {} target {}",
+                entry.contract, entry.target
+            )
+        })?;
+    let engine = EngineEvents::connect(&entry.engine).context("build engine event client")?;
+    let mut ingestor = OptionIngestor::new(
+        ledger.clone(),
+        engine,
+        entry.target,
+        entry.engine_id,
+        page_limit,
+        poll,
+    );
+    ingestor
+        .start(at_tail_if_empty)
+        .await
+        .with_context(|| format!("start option ingestor target {}", entry.target))?;
+    Ok(ingestor)
+}
+
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -92,6 +134,157 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(opt.max_inflight > 0, "--max-inflight must be positive");
     let ledger = OptionLedgerClient::connect_lazy_uri(&opt.ledger_addr)
         .context("build option ledger client")?;
+
+    if let Some(path) = &opt.targets {
+        if opt.engine.is_some() || !opt.ingest.is_empty() {
+            anyhow::bail!("use either --targets, --engine or repeated --ingest, not a mix");
+        }
+        let file = OptionTargetsFile::load(path).context("load option target file")?;
+        let mut ingestors = Vec::with_capacity(file.targets.len());
+        let mut current = std::collections::BTreeMap::new();
+        let mut pending: std::collections::BTreeMap<TargetId, OptionTargetEntry> =
+            std::collections::BTreeMap::new();
+        let poll = Duration::from_millis(opt.poll_ms);
+        for entry in &file.targets {
+            match build_ingestor(&ledger, entry, opt.page_limit, poll, !opt.start_at_oldest).await {
+                Ok(ingestor) => {
+                    current.insert(
+                        entry.target,
+                        (entry.engine.clone(), entry.engine_id, entry.contract),
+                    );
+                    ingestors.push(ingestor);
+                }
+                Err(error) => {
+                    pending.insert(entry.target, entry.clone());
+                    eprintln!(
+                        "option ingestor: target {} not ready yet: {error:#}",
+                        entry.target
+                    );
+                }
+            }
+        }
+        let mut set = OptionIngestorSet::new(ingestors).with_max_inflight(opt.max_inflight);
+        println!(
+            "option ingestor set: ledger={} targets={} cursors={:?}",
+            opt.ledger_addr,
+            set.len(),
+            set.cursors()
+        );
+        let shutdown = matchengine_options_ledger::shutdown_signal();
+        tokio::pin!(shutdown);
+        let mut reload = tokio::time::interval(Duration::from_millis(
+            opt.targets_reload_ms.clamp(500, 60_000),
+        ));
+        reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut observed_hash: Option<u64> = None;
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                _ = tick.tick() => set.tick_all().await,
+                _ = reload.tick() => {
+                    let bytes = match std::fs::read(path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            eprintln!(
+                                "option ingestor: cannot read targets {}: {error}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                    };
+                    let hash = u64::from_le_bytes(
+                        blake3::hash(&bytes).as_bytes()[..8]
+                            .try_into()
+                            .expect("8-byte hash"),
+                    );
+                    if observed_hash != Some(hash) {
+                        match OptionTargetsFile::load(path) {
+                            Ok(file) => {
+                                let desired: std::collections::BTreeMap<TargetId, (String, u64, u32)> = file
+                                    .targets
+                                    .iter()
+                                    .map(|entry| {
+                                        (
+                                            entry.target,
+                                            (entry.engine.clone(), entry.engine_id, entry.contract),
+                                        )
+                                    })
+                                    .collect();
+                                for target in set.targets() {
+                                    if !desired.contains_key(&target) {
+                                        set.remove(target);
+                                        pending.remove(&target);
+                                        current.remove(&target);
+                                        println!("option ingestor: retired target {target}");
+                                    }
+                                }
+                                pending.retain(|target, _| desired.contains_key(target));
+                                for entry in &file.targets {
+                                    let changed = current.get(&entry.target)
+                                        != Some(&(
+                                            entry.engine.clone(),
+                                            entry.engine_id,
+                                            entry.contract,
+                                        ));
+                                    if changed {
+                                        set.remove(entry.target);
+                                        pending.insert(entry.target, entry.clone());
+                                    }
+                                }
+                                observed_hash = Some(hash);
+                            }
+                            Err(error) => {
+                                eprintln!("option ingestor: target file rejected: {error}");
+                            }
+                        }
+                    }
+                    // Retry contracts that the ledger had not configured yet.
+                    // This runs on every reload tick, not only on a file hash
+                    // change, so a slow ledger bootstrap cannot strand a target.
+                    let retry: Vec<OptionTargetEntry> = pending.values().cloned().collect();
+                    for entry in retry {
+                        match build_ingestor(
+                            &ledger,
+                            &entry,
+                            opt.page_limit,
+                            poll,
+                            !opt.start_at_oldest,
+                        )
+                        .await
+                        {
+                            Ok(ingestor) => {
+                                pending.remove(&entry.target);
+                                current.insert(
+                                    entry.target,
+                                    (entry.engine.clone(), entry.engine_id, entry.contract),
+                                );
+                                println!("option ingestor: added target {}", entry.target);
+                                set.insert(ingestor);
+                            }
+                            Err(error) => eprintln!(
+                                "option ingestor: target {} not ready yet: {error:#}",
+                                entry.target
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        let stats = set.stats();
+        println!(
+            "option ingestor set stopped: pages={} events={} applied={} skipped={} failures={} unbound_retries={} halted={}",
+            stats.pages,
+            stats.events,
+            stats.applied,
+            stats.skipped,
+            stats.failures,
+            stats.unbound_retries,
+            stats.halted
+        );
+        return Ok(());
+    }
 
     if !opt.ingest.is_empty() {
         if opt.engine.is_some() {

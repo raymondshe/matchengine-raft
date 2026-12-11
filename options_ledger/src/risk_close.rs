@@ -223,6 +223,7 @@ impl RiskWorker {
                         crate::types::OptionErrorCode::AccountHealthy
                         | crate::types::OptionErrorCode::UnknownPosition
                         | crate::types::OptionErrorCode::StaleRisk
+                        | crate::types::OptionErrorCode::ContractNotTrading
                         | crate::types::OptionErrorCode::OpenOrdersRemain => {
                             stats.skipped += 1;
                         }
