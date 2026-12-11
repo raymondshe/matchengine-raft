@@ -24,8 +24,8 @@ work is the private/public user-data WebSocket (#49c, design complete), the #53 
 billboard implementation (design complete), #54 S3–S5 (dynamic target catalog and rotation/rollout
 drills) and the #50c liquidation-penalty accounting gap; #56 daily options expiry/rotation is
 complete (History), and multi-book remains deferred. The checked-in quickstart experience profile
-runs 26 contracts/4 expiries (20 static + three daily dates at one 650 strike) at 26/26 ready with
-zero engine-child restarts.
+runs 146 contracts/4 expiries (three 21-strike daily chains in per-date supervisor shards plus the
+20 static contracts) at 146/146 ready with zero engine-child restarts.
 
 All 20 Raft edge cases E01–E20 are implemented; the remaining matrix work is acceptance evidence,
 not implementation. The market-data audit blockers MDS-B01–B04, MDS-I01/I02/I18 and
@@ -652,6 +652,30 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-11 — live-index 21-strike ladders and one supervisor per expiry chain.** The listing
+  policy now runs `strike.anchor: live_index`, wants at least 20 strikes (`minStrikes`, default 20;
+  `eachSide` default 10) and freezes a date's ladder once it has a consistent binding, so a moving
+  index cannot shift contract ids across strikes. `placement.shardPerExpiry` clones the placement
+  supervisor template to `<shard>-<YYMMDD>`; each clone gets its own NATS subject suffix and stream
+  range, and the operator creates the generated `SymbolShard` before its deployments (RBAC now
+  allows shard create/delete). The live-index resolver also accepts an `OrderSystem.spec.
+  optionsDiscovery` pricer entry, so a discovery-only BFF no longer needs a static options target.
+  The OrbStack quickstart materialized 12-11/12-14/12-15 as 21-strike ladders (580–680 at 5-point
+  spacing, centered on the live QQQ index 627.92) in three new 3-pod supervisor shards:
+  `quick-options-261211`, `quick-options-261214`, `quick-options-261215`, each running 42 children
+  per pod. Together with the 20 static 12-25 contracts the BFF/terminal served 146 contracts/4
+  expiries, `status.chain` reached 146/146 ready and `ChainReady=True`, and a 12-11 630 call trade
+  filled at engine sequence 177. Old 585M contracts from the pre-enhancement ladder remain unbound
+  ledger history; the new block is 685M. Tests: live-index ladder centering/minimum, frozen
+  ladder, per-expiry shard/stream isolation, materialization idempotence, discovery anchor and
+  quickstart rendering.
+- **2026-12-11 — operator stops reconciling on its own status writes.** The CRD watches now keep a
+  per-stream `metadata.generation` map and only wake the reconciler for spec changes, deletes or
+  the initial sync; status-only updates no longer self-trigger. `OptionChainStatus.lastReconcileMs`
+  was removed because it changed on every pass, making the operator's own status write a wake-up
+  source. On the 26-contract lab the operator went from ~189m CPU and 27 reconciles/10s to ~1m and
+  the 5s resync cadence; after the 146-contract/384-workload expansion it is ~61m and 2
+  reconciles/10s. Tests: generation-filter status update and stable chain-status projection.
 - **2026-12-11 — quickstart daily-chain experience profile (26 contracts/4 expiries).** The
   checked-in `quickstart/platform.yaml` now enables three daily dates at one 650 strike each
   (`openTime: "00:00"`, `liveExpiries: 3`, `eachSide: 0`, `firstContractId: 500000000`) under

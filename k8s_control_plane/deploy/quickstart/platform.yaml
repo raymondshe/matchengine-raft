@@ -1332,8 +1332,8 @@ spec:
     httpBasePort: 21201
   packing:
     mode: supervisor
-    # 20 static contracts + three live daily dates at one strike each (6 children)
-    # with room for the retention window.
+    # Template for the static 20-contract chain and the per-date clones. A
+    # clone hosts 21 strikes x 2 rights = 42 children per pod.
     maxProcessesPerPod: 64
     resourcesSizedForAggregate: true
   raft:
@@ -1894,6 +1894,10 @@ spec:
         app.kubernetes.io/part-of: matchengine
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -2151,11 +2155,12 @@ spec:
   asset: USD
   walSync: false
   riskPolicy: qqq-policy
-  # #56 daily chain: the operator materializes the next trading date from the
-  # same long-lived supervisor shard. The 20 static 2026-12-25 contracts remain;
-  # the lab experience dates are one 650 strike (call+put each) opening at midnight ET;
-  # today's date trades immediately and the next dates stay Listed until their day.
-  # Production uses 09:30 ET and a wider ladder.
+  # #56 daily chain: the operator materializes the next trading dates from
+  # clones of the quick-options supervisor template. The 20 static 2026-12-25
+  # contracts remain in quick-options; each generated date gets its own
+  # quick-options-<YYMMDD> shard with a 21-strike ladder centered on the live
+  # QQQ index (one 650 strike before this enhancement). The lab opens at
+  # midnight ET; production uses 09:30 ET and the same live-index ladder.
   listing:
     enabled: true
     dryRun: false
@@ -2179,10 +2184,13 @@ spec:
         - "2026-12-25"
         - "2027-01-01"
     strike:
-      anchor: fixed
-      fixedAnchor: "650"
-      spacing: "10"
-      eachSide: 0
+      # Center the ladder on the live QQQ index reported by the pricer, not a
+      # stale fixed anchor. eachSide 10 with 5-point spacing gives 21 strikes
+      # (the planner's default minimum is 20).
+      anchor: live_index
+      spacing: "5"
+      eachSide: 10
+      minStrikes: 20
       maxStrikes: 41
     contract:
       multiplier: "100"
@@ -2205,8 +2213,14 @@ spec:
       maxSourceAgeMs: 300000
       overdueMs: 300000
     placement:
+      # The static 12-25 chain stays in quick-options. Each generated daily
+      # chain gets a clone (quick-options-<YYMMDD>) with its own 3 pods and
+      # 42-child budget, so one supervisor owns one expiry chain.
       shard: quick-options
-      firstContractId: 500000000
+      shardPerExpiry: true
+      # The 500M/585M block was the earlier one-strike experience chain; use a
+      # clean block so the enhanced ladder never collides with ledger history.
+      firstContractId: 600000000
       contractIdBlock: 4096
     retention:
       keepExpiredDays: 7
@@ -2396,6 +2410,10 @@ spec:
         app.kubernetes.io/part-of: matchengine-quickstart
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -2492,6 +2510,10 @@ spec:
         app.kubernetes.io/part-of: matchengine-quickstart
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -2591,6 +2613,10 @@ spec:
         app.kubernetes.io/part-of: matchengine-quickstart
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -2655,6 +2681,10 @@ spec:
         app.kubernetes.io/part-of: matchengine-quickstart
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -2921,6 +2951,10 @@ spec:
         app.kubernetes.io/part-of: matchengine-quickstart
     spec:
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -3094,6 +3128,10 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
+      # The options chain creates one Service per contract. Injecting every
+      # Service as a pod env var bloats the process environment and breaks
+      # envsubst-based entrypoints; none of these pods uses service links.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

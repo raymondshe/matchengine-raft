@@ -74,8 +74,9 @@ needs no rollout; **D3** projects settlement from the ledger, accepts market-dat
 sources and retires settled dates after retention; **R1–R4** bound the ledger's terminal state,
 ignore stale marks, archive before prune and guard the reduce-only fill race. D4 is verified on the
 OrbStack quickstart: 40 contracts/11 expiries, `ChainReady`, and no pod restarts across a
-`liveExpiries` 2→10 rotation. The checked-in quickstart profile materializes three daily dates at
-one 650 strike each (26 contracts/4 expiries) in the same supervisor shard. The private/public
+`liveExpiries` 2→10 rotation. The checked-in quickstart profile now materializes three daily dates
+with 21 strikes centered on the live QQQ index (42 contracts per date) in one supervisor shard per
+date; with the 20 static contracts that is 146 contracts/4 expiries. The private/public
 WebSocket design (#49c) is in
 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md): one ledger event feed, a NATS
 JetStream KV listen key, a BFF fan-out hub and market-data `/market`/`/public` aliases, with no new
@@ -138,11 +139,11 @@ deliberately later phases.
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell, contract-family/discovery gate, listing/expiry status and option backup |
 | Contract-family supervisor | Live for the QQQ chain: reuses the existing `supervisor` mode with one 3-pod shard per underlying/capacity bucket, one single-symbol engine child per contract per pod, and `processes.json` add/remove for daily expiry rotation; dedicated shards remain for hot/single contracts, and the dynamic target catalog/rotation drills (S3–S5) remain. Multi-book is deferred ([grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)). |
 
-![Options 500-strike virtualization stress view](./docs/options/trading-terminal-options-stress.jpg)
+![Live QQQ/USD options terminal](./docs/options/trading-terminal-options.jpg)
 
-*Vite dev stress view (`?optionsStress=500`): 500 synthetic QQQ strikes update every second; only 31 rows are mounted while the full 500-strike scroll height is preserved. This is a rendering/performance fixture, not live market data; the production page uses the live QQQ chain.*
+*Live QQQ/USD options terminal on the OrbStack quickstart: the 12-11 expiry shows 21 strikes centered on the live index, the 146-contract target set (three daily chains plus the static 12-25 chain), the chain/book switch, mark/Greeks strip and the ledger-backed ticket.*
 
-The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk and expiry run as two `options-worker-supervisor` pods with 82 children each, so a new strike only updates the rendered ConfigMap. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
+The production QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk and expiry run as two `options-worker-supervisor` pods with 82 children each, so a new strike only updates the rendered ConfigMap. The screenshot above is the quickstart lab: 21 strikes per daily expiry and 146 contracts across four expiries. The 500-strike `?optionsStress=500` fixture remains a dev-only rendering/performance view.
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
@@ -585,9 +586,10 @@ BFF, market data and terminal, and the simulators keep both books moving.
 
 The 20-contract static ladder is 600-690, centred on the live QQQ index around 650.
 The full lab uses the wider 400-800 ladder. The quickstart `OptionLedgerService` enables
-`spec.listing`, so the operator materializes the next daily dates at one 650 strike each into the
-same supervisor shard; the checked-in profile starts with three dates (26 contracts/4 expiries)
-under a 64-child cap. The manager previews the plan without writing anything:
+`spec.listing`, so the operator materializes the next daily dates with 21 strikes centered on the
+live QQQ index into one supervisor shard per date; the checked-in profile starts with three dates
+(42 contracts each, plus the 20 static contracts = 146 contracts/4 expiries) under a 64-child cap.
+The manager previews the plan without writing anything:
 
 ```shell
 curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq

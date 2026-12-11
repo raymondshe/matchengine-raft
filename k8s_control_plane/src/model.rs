@@ -3386,6 +3386,10 @@ pub struct OptionListingStrike {
     pub spacing: String,
     #[serde(default = "default_listing_each_side")]
     pub each_side: u32,
+    /// Never generate fewer than this many strikes. The default is 20 so a
+    /// daily chain is liquid enough to bracket the live index.
+    #[serde(default = "default_listing_min_strikes")]
+    pub min_strikes: u32,
     #[serde(default = "default_listing_max_strikes")]
     pub max_strikes: u32,
 }
@@ -3399,6 +3403,7 @@ impl Default for OptionListingStrike {
             max_anchor_age_ms: default_listing_anchor_age_ms(),
             spacing: default_listing_spacing(),
             each_side: default_listing_each_side(),
+            min_strikes: default_listing_min_strikes(),
             max_strikes: default_listing_max_strikes(),
         }
     }
@@ -3414,7 +3419,10 @@ fn default_listing_spacing() -> String {
     "10".to_string()
 }
 fn default_listing_each_side() -> u32 {
-    4
+    10
+}
+fn default_listing_min_strikes() -> u32 {
+    20
 }
 fn default_listing_max_strikes() -> u32 {
     41
@@ -3586,9 +3594,15 @@ fn default_listing_overdue_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionListingPlacement {
-    /// Long-lived packed supervisor shard that hosts every live date.
+    /// Supervisor shard that hosts the static chain. With `shardPerExpiry`
+    /// this is also the template cloned for each generated expiry date.
     #[serde(default)]
     pub shard: String,
+    /// Create one supervisor shard per expiry date (`<shard>-<YYMMDD>`) so each
+    /// chain gets its own pods and children instead of sharing one packed
+    /// shard. The shard is generated from the `shard` template.
+    #[serde(default)]
+    pub shard_per_expiry: bool,
     /// Per-underlying base id. Zero disables planning with a conflict.
     #[serde(default)]
     pub first_contract_id: u32,
@@ -3600,6 +3614,7 @@ impl Default for OptionListingPlacement {
     fn default() -> Self {
         Self {
             shard: String::new(),
+            shard_per_expiry: false,
             first_contract_id: 0,
             contract_id_block: default_contract_id_block(),
         }
@@ -3646,8 +3661,6 @@ pub struct OptionChainStatus {
     pub ready_contracts: u32,
     #[serde(default)]
     pub total_contracts: u32,
-    #[serde(default)]
-    pub last_reconcile_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

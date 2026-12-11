@@ -19,7 +19,8 @@ readiness/projections; D2 added zero-restart pickup; D3 added ledger-aware settl
 R1–R4 bound the ledger's terminal state, filter stale marks, archive before prune and guard the
 reduce-only fill race. D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod
 restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes three
-daily dates at one 650 strike each (26 contracts/4 expiries) in the same shard. The OrbStack
+daily dates with 21 strikes centered on the live index (42 contracts each, 146 total with the
+static chain) in one supervisor shard per date. The OrbStack
 `match-quickstart` lab runs the daily chain on images `0.0.35`; the listing and zero-restart
 evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
 The WebSocket follow-up (#49c) is designed in

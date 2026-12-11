@@ -59,10 +59,13 @@ OptionUnderlying QQQ
 Each contract group = {pod-0, pod-1, pod-2} = 3 voters
 ```
 
-The shard is per **underlying or capacity bucket**, not per expiry. All expiries of QQQ share the
-same 3 pods; a new daily expiry adds children, not pods. When the shard reaches
+By default the shard is per **underlying or capacity bucket**: all expiries of QQQ share the same
+3 pods, and a new daily expiry adds children, not pods. When the shard reaches
 `maxProcessesPerPod` contracts, the control plane creates another shard (for example
-`me-qqq-options-2`) and places the next expiry/strike bucket there. The chain catalog hides the
+`me-qqq-options-2`) and places the next expiry/strike bucket there. For a liquid daily chain with
+20+ strikes per date, set `OptionLedgerService.spec.listing.placement.shardPerExpiry: true`; the
+operator then clones the template to `<shard>-<YYMMDD>` so each expiry chain gets its own 3-pod
+supervisor, child budget, NATS subject suffix and stream range. The chain catalog still hides the
 physical shard from the terminal.
 
 ### 3.1 Control-plane shape
@@ -92,7 +95,8 @@ With `mode: dedicated` the current one-shard-per-series behavior is unchanged. W
 bucket and one `TradingSymbol`/`SymbolDeployment` per contract; users do not author the
 per-contract engine CRs. If several small underlyings must share a shard, add an optional
 `OptionEngineShard` object and reference it from each cell; the default remains one shard per
-underlying.
+underlying. `placement.shardPerExpiry` is the explicit per-date variant: the operator creates one
+clone per expiry, so a 21-strike daily chain uses its own 3-pod shard.
 
 The placement planner computes `ceil(contracts / maxContractsPerPod)` shards, fills free slots
 before creating a new shard, and rebalances only at expiry boundaries. A new daily expiry goes to

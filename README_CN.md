@@ -66,7 +66,8 @@ ingestor target 文件和 BFF targets，新日期无需滚动；**D3** 从 ledge
 收盘源，并在保留期后退役日期；**R1–R4** 限制 ledger 终态、忽略过期 mark、裁剪前归档并修复
 reduce-only 成交竞态。D4 已在 OrbStack quickstart 验证：40 合约/11 个到期日、`ChainReady`，
 且 `liveExpiries` 2→10 轮换期间无 pod 重启。仓库内置的 quickstart profile 在同一个
-supervisor shard 中物化三个每日日期，每个日期一个 650 行权价（26 合约/4 个到期日）。
+按每个日期一个 supervisor shard 物化三个每日日期；每个日期 21 个行权价、以实时 QQQ 指数为中心
+（42 合约），加上 20 个静态合约共 146 合约/4 个到期日。
 私有/公开 WebSocket 设计（#49c）见 [`OPTIONS_WEBSOCKETS.md`](./docs/options/OPTIONS_WEBSOCKETS.md)：
 一个账本事件流、NATS JetStream KV listen key、BFF fan-out hub 和行情 `/market`/`/public` 别名，不新增 pod 或 CRD。
 现货服务是资产基础，
@@ -119,11 +120,11 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | `OptionLedgerService` cell、合约族/发现门禁、上市/到期状态和期权备份 |
 | 合约族 supervisor | 已用于实盘 QQQ 链：复用现有 `supervisor` 模式，每个 underlying/容量桶一个 3-pod shard，每 pod 每合约一个单 symbol 引擎子进程，`processes.json` 支持每日到期轮换的增删；热/单合约仍可用 dedicated shard，动态 target catalog/轮换演练（S3–S5）待完成。multi-book 延后（[grouping note](./docs/options/OPTIONS_ENGINE_GROUPING.md)）。 |
 
-![期权 500 档窗口化压力视图](./docs/options/trading-terminal-options-stress.jpg)
+![实时 QQQ/USD 期权交易终端](./docs/options/trading-terminal-options.jpg)
 
-*Vite 开发压力视图（`?optionsStress=500`）：500 个合成 QQQ 行权价每秒更新，仅挂载 31 行，同时保留完整的 500 档滚动高度。这是渲染/性能测试夹具，不是实盘行情；生产页面使用实时 QQQ 链。*
+*OrbStack quickstart 上的实时 QQQ/USD 期权终端：12-11 到期日以实时指数为中心的 21 个行权价，146 个合约 target（三条每日链加静态 12-25 链），以及 chain/book 切换、mark/Greeks 和 ledger 保证金票据。*
 
-实盘 QQQ 参考 cell 列出完整的 **82 合约** `qqq-261225` 链（400–800，每 10 点一个行权价，call/put），运行在一个 3-pod supervisor shard 中，每个合约在每个 pod 一个引擎子进程。risk/expiry 各由一个 `options-worker-supervisor` pod 管理 82 个子进程，新行权价只更新渲染出的 ConfigMap。上图为 dev-only `?optionsStress=500` 夹具；实盘链为 41 个行权价。终端展示可交易 target。
+实盘 QQQ 参考 cell 列出完整的 **82 合约** `qqq-261225` 链（400–800，每 10 点一个行权价，call/put），运行在一个 3-pod supervisor shard 中，每个合约在每个 pod 一个引擎子进程。risk/expiry 各由一个 `options-worker-supervisor` pod 管理 82 个子进程，新行权价只更新渲染出的 ConfigMap。上图为 quickstart 实验室：每个每日到期日 21 个行权价，四个到期日共 146 个合约。500 档 `?optionsStress=500` 仍为 dev-only 渲染/性能视图。
 
 <a name="永续服务"></a>
 ## ♾️ 永续服务
@@ -522,8 +523,9 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 
 20 个静态合约链为 600-690，围绕约 650 的实时 QQQ 指数。
 完整实验室使用更宽的 400-800 行权价链。quickstart 的 `OptionLedgerService` 启用了
-`spec.listing`，operator 会在同一个 supervisor shard 中按每个日期一个 650 行权价物化下一批
-每日日期；内置 profile 从三个日期（26 合约/4 个到期日）开始，子进程上限为 64。控制平面可以
+`spec.listing`，operator 会为每个日期创建独立的 supervisor shard，并按实时指数中心生成 21 个
+行权价；内置 profile 从三个日期（每个日期 42 合约）开始，加上 20 个静态合约共
+146 合约/4 个到期日，子进程上限为 64。控制平面可以
 只读预览该计划：
 
 ```shell

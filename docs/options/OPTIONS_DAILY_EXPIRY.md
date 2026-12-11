@@ -237,8 +237,9 @@ spec:
       anchor: live_index            # live_index | previous_close | fixed
       fixedAnchor: ""              # used only when anchor = fixed
       maxAnchorAgeMs: 300000
-      spacing: "10"
-      eachSide: 4                  # nine strikes: ATM +/- four steps
+      spacing: "5"
+      eachSide: 10                 # 21 strikes: ATM +/- ten steps
+      minStrikes: 20               # fail closed below a 20-strike chain
       maxStrikes: 41
     contract:
       multiplier: "100"
@@ -273,7 +274,8 @@ spec:
       maxSourceAgeMs: 300000      # close publication window, not a 5 s live-quote window
       overdueMs: 300000
     placement:
-      shard: qqq-options           # existing long-lived packed supervisor shard
+      shard: qqq-options           # template/static-chain supervisor shard
+      shardPerExpiry: true         # clone to qqq-options-<YYMMDD> per date
       firstContractId: 100000000   # per-underlying u32 range
       contractIdBlock: 4096
     retention:
@@ -298,12 +300,18 @@ Notes:
   Production should require the source quorum.
 - `placement.shard` is required when `listing.enabled`; it must be a packed supervisor shard in
   the same cell. The shard's `packing.maxProcessesPerPod` is the authoritative capacity; the
-  listing policy does not duplicate it. The planner never creates a shard per date. A missing
-  shard is reported as `shard_missing`; a full shard as `capacity_exceeded` and an occupied supervisor slot as `slot_conflict`. The operator decides
-  whether to add one shard (once) or reduce the strike count.
+  listing policy does not duplicate it. With `shardPerExpiry: true` the operator clones the
+  template to `<shard>-<YYMMDD>` for each date; otherwise every date shares the template. A
+  missing template is reported as `shard_missing`; a full shard as `capacity_exceeded` and an
+  occupied supervisor slot as `slot_conflict`.
+- A generated date is centered on the live index **when it is first created**, then frozen. A
+  later index move does not re-center a bound date because contract ids are assigned by strike
+  index; re-centering would shift ids across strikes and collide with the ledger. Add a new date
+  or a new contract block to change the ladder.
 - Planner bounds (fail closed, not truncation): `liveExpiries` 1–32,
-  `listingLeadTradingDays` 0–30, `eachSide` ≤ 2048, and `underlying` must be a 1–32 character DNS
-  label. Anchors must be positive; holiday/early-close dates must be real calendar dates. These
+  `listingLeadTradingDays` 0–30, `eachSide` ≤ 2048, `minStrikes` ≤ `maxStrikes`, and `underlying`
+  must be a 1–32 character DNS label. The default `minStrikes` is 20, so an under-sized ladder is
+  rejected as `strike_ladder_too_small` instead of creating a thin chain. Anchors must be positive; holiday/early-close dates must be real calendar dates. These
   caps keep a malformed CR or a preview request from turning the manager into a long loop.
 - `retention.keepExpiredDays` bounds `spec.contracts` and the generated target files. The ledger
   keeps a separate, bounded terminal window (§13): removing a binding from `spec.contracts` does
@@ -332,7 +340,6 @@ status:
         phase: Listed              # pre-open gate; Trading at Monday 09:30 ET
     readyContracts: 36
     totalContracts: 36
-    lastReconcileMs: 1797028200000 # Friday 17:30 ET, after the next-date listing
   conditions:
     - type: ListingReady
       status: "True"
@@ -938,23 +945,28 @@ pricer projection cannot block every new short in the underlying.
 
 ### 11.1 One long-lived shard per underlying
 
-V1 uses one packed supervisor shard per underlying, for example `qqq-options` with 3 pods. Every
-contract is one child process per pod; each contract's Raft group has one voter on each pod. The
-shard is a host and a port/slot allocator, not a per-expiry unit.
+V1 supports two packing policies. The default keeps one packed supervisor shard per underlying, for
+example `qqq-options` with 3 pods. Every contract is one child process per pod; each contract's Raft
+group has one voter on each pod. The shard is a host and a port/slot allocator.
 
-Size the shard for:
+For a daily chain with a liquid ladder, set `placement.shardPerExpiry: true`. The operator clones
+the placement shard template to `<shard>-<YYMMDD>` for each generated date, gives the clone a unique
+NATS subject prefix and stream range, and places that date's ladder in it. Each expiry chain then
+gets its own 3-pod supervisor set and child budget instead of sharing capacity with every other
+date. The generated `SymbolDeployment` records the clone name as `shardRef`; no new CRD or
+multi-book engine is introduced.
+
+Size a per-date shard for:
 
 ```text
-children = strikes * 2 * liveExpiries + headroom
+children = strikes * 2 + headroom
 ```
 
-For nine strikes (18 contracts) and two live expiries: 36 children **per pod** on each of the three
-pods (108 processes total). The live QQQ lab already runs 82 children per pod with
-`packing.maxProcessesPerPod: 100`, so 36 is conservative. Keep the production default at 20 only if
-the chain is small; for a daily chain set the shard's `packing.maxProcessesPerPod` to the measured
-profile (for example 64) after the existing headroom test. V1 uses one `placement.shard`; a second
-long-lived shard needs an explicit `placement.shards`/bucket policy later. Do not add a shard per
-date.
+A 21-strike ladder is 42 children **per pod** on each of the three pods (126 processes per date).
+The quickstart template uses `packing.maxProcessesPerPod: 64`, so 42 fits with headroom. The
+single-shard policy still works for small/curated chains; size it by
+`strikes * 2 * liveExpiries + headroom`. Do not exceed the shard cap; split by date
+(`shardPerExpiry`) or by strike bucket when the chain outgrows one supervisor.
 
 ### 11.2 Remove the one-expiry-per-shard guard
 
@@ -1422,9 +1434,11 @@ D1a (landed 2026-12-11):
 D1b (landed 2026-12-11):
 
 - `OptionLedgerService.status.chain` is populated with a revision, `nextListingAtMs`, the sorted
-  expiry rows (contracts/ready/phase), `readyContracts`/`totalContracts` and `lastReconcileMs`.
+  expiry rows (contracts/ready/phase) and `readyContracts`/`totalContracts`.
   `ListingPartial`/`ChainReady`/`SettlementPending` conditions report the gate. Revision increments
-  only when the generated set or the ready/phase projection changes.
+  only when the generated set or the ready/phase projection changes. The status deliberately
+  carries no per-reconcile timestamp: a field that changes on every pass would make the operator's
+  own status write wake its CRD watch and busy-loop reconciliation.
 - Per-contract readiness checks the engine deployment (`ready` + `configured`), the market-data
   `/ready` symbol (or the registration fallback), the replicated ledger status (`Listed`/`Trading`)
   and, in supervisor mode, the `expiry-<id>`/`risk-<id>` worker processes from `/processes`.
@@ -1528,6 +1542,17 @@ the checked-in quickstart profile was reduced to three daily dates at one 650 st
 contracts/4 expiries: the 20 static contracts plus 12-11, 12-14 and 12-15). The operator reached
 26/26 ready with 26 engine children per pod (78 processes total) and zero pod restarts; only 12-11
 was `Trading`, while the future dates stayed `Listed` behind their `openTs` gate.
+
+The same lab profile was then expanded to the live-index, 20-plus-strike shape: `strike.anchor:
+live_index`, `spacing: "5"`, `eachSide: 10`, `minStrikes: 20` and `placement.shardPerExpiry: true`.
+The operator created `quick-options-261211`, `quick-options-261214` and `quick-options-261215`, each
+a clone of the supervisor template with 3 pods and 42 children per pod. The live QQQ index was
+627.92, so the 21 strikes covered 580–680 with 630 at the center. The lab reached **146
+contracts/4 expiries** (126 generated + 20 static), `status.chain` **146/146 ready** and
+`ChainReady=True`; the BFF and terminal served 146 rows, and a 12-11 630 call trade filled at engine
+sequence 177. The previous 585M contracts remain unbound history after the ladder reset; the
+enhanced chains use the 685M block. Generated dates are frozen after their first binding, so a
+later index move does not shift contract ids across strikes.
 
 The runtime pieces overlap the existing `#54` S3–S5 slices. This design's D2 provides a narrow
 dynamic target file that can land before the full `LiveContract` billboard (#53a/S3): it derives

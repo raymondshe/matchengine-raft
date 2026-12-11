@@ -223,7 +223,7 @@ the selected contract with ledger marks. The chain body is windowed: a
 task over 50 ms in Chromium, with the full scroll height preserved by spacer
 rows.
 
-![Options terminal with the QQQ/USD chain, windowed table and margin ticket](../docs/options/trading-terminal-options.jpg)
+![Live OrbStack quickstart options terminal with 146 targets, 21 strikes per daily expiry and the ledger-backed margin ticket](../docs/options/trading-terminal-options.jpg)
 
 ![Options chart and book tab with the contract/underlying chart, live book and trade tape](../docs/options/trading-terminal-options-chart.jpg)
 
@@ -231,7 +231,7 @@ rows.
 
 *The Vite dev-only `?optionsStress=500` fixture: 500 synthetic QQQ strikes, 31 mounted rows, ATM auto-scroll and a preserved 14.5k px scroll body. It is used for the long-task/performance proof and is not served live; the production page uses the live QQQ chain.*
 
-The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod packed supervisor shard, with one engine child per contract per pod and one BFF target per contract. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the live chain is 41 strikes. The terminal shows the tradeable targets.
+The production QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod packed supervisor shard, with one engine child per contract per pod and one BFF target per contract. The 500-strike image above is the dev-only `?optionsStress=500` fixture; the production reference chain is 41 strikes. The first screenshot is the quickstart lab: 146 target contracts across four expiries and 21 strikes per daily expiry.
 
 The QQQ/USD reference cell is
 [`k8s_control_plane/deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml);

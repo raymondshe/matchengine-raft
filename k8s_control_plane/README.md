@@ -197,7 +197,8 @@ delete/scale/upgrade/rollback/manifests endpoints,
 contracts, workers and phases. The read-only `/plan` endpoint previews the next
 daily dates, strikes and deterministic contract ids from the additive
 `spec.listing` block without writing. The operator materializes the generated
-expiry/series/symbol/deployment/route CRs, appends the ledger binding and
+expiry/series/symbol/deployment/route CRs (and, with `placement.shardPerExpiry`,
+one `<shard>-<YYMMDD>` supervisor shard per date), appends the ledger binding and
 publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
 `ListingPartial`/`ChainReady` conditions. Generated bindings use `engineId: 0`
 (a valid engine member ordinal and the dispatcher/ingestor cursor namespace);
@@ -265,9 +266,9 @@ Preview the daily chain after the manager is up:
 curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledger/plan?anchor=630.35' | jq
 ```
 
-The checked-in lab listing enables three daily dates at one 650 strike each (26 contracts/4
-expiries) under `maxProcessesPerPod: 64`, so the preview fits and the operator materializes it into
-the existing shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
+The checked-in lab listing enables three daily dates with 21 strikes centered on the live QQQ index
+(42 contracts each, 146 contracts/4 expiries including the static chain), one supervisor shard per
+date under `maxProcessesPerPod: 64`. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
 fits; `scripts/options-daily-rotation.sh live` adds a date and proves zero pod restarts.
 
 `deploy/quickstart/platform.yaml` is covered by `tests/quickstart.rs`, which validates the CR

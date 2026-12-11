@@ -26,6 +26,7 @@ use crate::model::RouteState;
 use crate::model::StpMode;
 use crate::model::SymbolDeployment;
 use crate::model::SymbolRoute;
+use crate::model::SymbolShard;
 use crate::model::TradingSymbol;
 use crate::model::TradingSymbolSpec;
 use crate::options_plan;
@@ -41,6 +42,8 @@ pub struct ChainMaterialization {
     pub expiries: Vec<OptionExpiry>,
     pub series: Vec<OptionSeries>,
     pub symbols: Vec<TradingSymbol>,
+    /// Per-expiry supervisor shards to create before their deployments.
+    pub shards: Vec<SymbolShard>,
     pub deployments: Vec<SymbolDeployment>,
     pub routes: Vec<SymbolRoute>,
     /// Full sorted binding union for the ledger service.
@@ -76,6 +79,7 @@ pub fn materialize(
         .shards
         .get(&listing.placement.shard)
         .ok_or_else(|| format!("unknown placement shard {}", listing.placement.shard))?;
+    let per_expiry = listing.placement.shard_per_expiry;
     let existing_slots: Vec<(u16, String)> = catalog
         .deployments
         .values()
@@ -91,6 +95,18 @@ pub fn materialize(
         })
         .collect();
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
+    // In per-expiry mode each date gets its own shard, so the planner's
+    // single-shard capacity/slot context would be wrong. Allocate per shard
+    // below after the date list and the shard templates are known.
+    let (shard_capacity, http_base_port, plan_slots) = if per_expiry {
+        (None, None, Vec::new())
+    } else {
+        (
+            Some(u32::from(shard.spec.packing.max_processes_per_pod)),
+            Some(shard.spec.network.http_base_port),
+            existing_slots.clone(),
+        )
+    };
     let plan = options_plan::plan_chain(
         listing,
         &PlanContext {
@@ -99,9 +115,9 @@ pub fn materialize(
             anchor,
             bindings: &service.spec.contracts,
             existing_series: &existing_series,
-            shard_capacity: Some(u32::from(shard.spec.packing.max_processes_per_pod)),
-            http_base_port: Some(shard.spec.network.http_base_port),
-            existing_slots: &existing_slots,
+            shard_capacity,
+            http_base_port,
+            existing_slots: &plan_slots,
         },
     );
     if !plan.conflicts.is_empty() {
@@ -114,26 +130,63 @@ pub fn materialize(
                 .join("; ")
         ));
     }
-    if plan
-        .expiries
-        .iter()
-        .all(|expiry| expiry.contracts.is_empty())
-    {
-        return Err("planner produced no contracts (missing anchor?)".to_string());
-    }
-
+    // An empty plan is a no-op: every live date may already be frozen by its
+    // bindings, or the calendar may have no upcoming session. Missing anchors
+    // are reported as planner conflicts above.
     let mut expiries = Vec::new();
     let mut series_objects = Vec::new();
     let mut symbols = Vec::new();
+    let mut shards = Vec::new();
     let mut deployments = Vec::new();
     let mut routes = Vec::new();
     let mut bindings = service.spec.contracts.clone();
     let mut changed = false;
+    let mut per_expiry_index = 0u16;
 
     for planned_expiry in &plan.expiries {
         if planned_expiry.contracts.is_empty() {
             continue;
         }
+        let shard_name = if per_expiry {
+            per_expiry_shard_name(
+                &listing.placement.shard,
+                &listing.underlying,
+                &planned_expiry.expiry,
+            )
+        } else {
+            listing.placement.shard.clone()
+        };
+        let (expiry_shard, shard_is_new) = match catalog.shards.get(&shard_name) {
+            Some(existing) => (existing.clone(), false),
+            None if per_expiry => (
+                per_expiry_shard(
+                    shard,
+                    service,
+                    &namespace,
+                    &shard_name,
+                    &planned_expiry.expiry,
+                    per_expiry_index,
+                )?,
+                true,
+            ),
+            None => {
+                return Err(format!("unknown placement shard {shard_name}"));
+            }
+        };
+        if shard_is_new {
+            shards.push(expiry_shard.clone());
+            changed = true;
+        }
+        let mut used_slots: BTreeSet<u16> = catalog
+            .deployments
+            .values()
+            .filter(|deployment| {
+                deployment.spec.shard_ref == expiry_shard.name
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            })
+            .map(|deployment| deployment.spec.placement.slot)
+            .collect();
+        let mut next_slot = 0u16;
         let expiry = OptionExpiry {
             name: planned_expiry.expiry.clone(),
             namespace: namespace.clone(),
@@ -169,6 +222,50 @@ pub fn materialize(
         }
 
         for contract in &planned_expiry.contracts {
+            let existing_deployment = catalog
+                .deployments
+                .values()
+                .find(|deployment| deployment.spec.symbol_ref == contract.series);
+            let (slot, http_port) = if per_expiry {
+                let slot = if let Some(existing) = existing_deployment {
+                    if existing.spec.shard_ref != expiry_shard.name {
+                        return Err(format!(
+                            "SymbolDeployment {} is attached to shard {}; delete it before moving the contract to {}",
+                            existing.name, existing.spec.shard_ref, expiry_shard.name
+                        ));
+                    }
+                    existing.spec.placement.slot
+                } else {
+                    while used_slots.contains(&next_slot) {
+                        next_slot = next_slot.saturating_add(1);
+                    }
+                    let slot = next_slot;
+                    next_slot = next_slot.saturating_add(1);
+                    slot
+                };
+                let http_port = expiry_shard
+                    .spec
+                    .network
+                    .http_base_port
+                    .checked_add(slot)
+                    .ok_or_else(|| {
+                        format!(
+                            "shard {} http port overflows for slot {slot}",
+                            expiry_shard.name
+                        )
+                    })?;
+                (slot, http_port)
+            } else {
+                (contract.slot, contract.http_port)
+            };
+            let capacity = expiry_shard.spec.packing.max_processes_per_pod;
+            if u32::from(slot) >= u32::from(capacity) {
+                return Err(format!(
+                    "shard {} hosts {capacity} children per pod; {} needs slot {slot}",
+                    expiry_shard.name, contract.series
+                ));
+            }
+            used_slots.insert(slot);
             let series = OptionSeries {
                 name: contract.series.clone(),
                 namespace: namespace.clone(),
@@ -266,11 +363,8 @@ pub fn materialize(
                 spec: DeploymentSpec {
                     symbol_ref: contract.series.clone(),
                     generation: 1,
-                    shard_ref: listing.placement.shard.clone(),
-                    placement: Placement {
-                        slot: contract.slot,
-                        http_port: contract.http_port,
-                    },
+                    shard_ref: expiry_shard.name.clone(),
+                    placement: Placement { slot, http_port },
                     raft_id_offset: 0,
                     image: None,
                     resources: None,
@@ -348,6 +442,9 @@ pub fn materialize(
                 changed = true;
             }
         }
+        if per_expiry {
+            per_expiry_index = per_expiry_index.saturating_add(1);
+        }
     }
 
     bindings.sort_by_key(|binding| binding.contract);
@@ -371,6 +468,7 @@ pub fn materialize(
         expiries,
         series: series_objects,
         symbols,
+        shards,
         deployments,
         routes,
         bindings,
@@ -387,6 +485,67 @@ fn service_namespace(catalog: &Catalog, service: &OptionLedgerService) -> String
         .get(&service.spec.cell)
         .map(|cell| cell.namespace.clone())
         .unwrap_or_default()
+}
+
+fn per_expiry_shard_name(base: &str, underlying: &str, expiry: &str) -> String {
+    let prefix = format!("{underlying}-");
+    let suffix = expiry.strip_prefix(&prefix).unwrap_or(expiry);
+    format!("{base}-{suffix}")
+}
+
+/// Clone the placement shard for one expiry date so the chain gets its own pod
+/// set and child budget. The clone keeps the template's replicas/resources but
+/// gets a unique NATS subject prefix and stream range; otherwise contracts at
+/// the same slot in different date shards would publish to the same subject.
+fn per_expiry_shard(
+    base: &SymbolShard,
+    service: &OptionLedgerService,
+    namespace: &str,
+    name: &str,
+    expiry: &str,
+    index: u16,
+) -> Result<SymbolShard, String> {
+    if base.spec.packing.mode != crate::model::PackingMode::Supervisor {
+        return Err(format!(
+            "placement shard {} is not a supervisor shard; shardPerExpiry needs a supervisor template",
+            base.name
+        ));
+    }
+    let mut shard = base.clone();
+    shard.name = name.to_string();
+    shard.namespace = namespace.to_string();
+    shard.status = Default::default();
+    let suffix = expiry
+        .rsplit_once('-')
+        .map(|(_, suffix)| suffix)
+        .unwrap_or(expiry);
+    if let Some(prefix) = base
+        .spec
+        .market_data_nats_subject_prefix
+        .as_deref()
+        .filter(|prefix| !prefix.trim().is_empty())
+    {
+        shard.spec.market_data_nats_subject_prefix =
+            Some(format!("{}.{}", prefix.trim_end_matches('.'), suffix));
+    } else {
+        shard.spec.market_data_nats_subject_prefix = Some(format!(
+            "md.{}.{}.{}",
+            service.spec.cell,
+            crate::model::dns_label(&service.name),
+            suffix
+        ));
+    }
+    let base_stream = u32::from(base.spec.market_data_stream_base.unwrap_or(2001));
+    let stream = base_stream
+        .checked_add(u32::from(index).saturating_add(1).saturating_mul(600))
+        .filter(|stream| *stream <= u32::from(u16::MAX))
+        .ok_or_else(|| {
+            format!(
+                "per-expiry shard stream base overflows u16 at index {index}; reduce liveExpiries or the template stream base"
+            )
+        })?;
+    shard.spec.market_data_stream_base = Some(stream as u16);
+    Ok(shard)
 }
 
 fn parse_asset_class(value: &str) -> Result<AssetClass, String> {
@@ -481,7 +640,8 @@ mod tests {
                         "anchor": "fixed",
                         "fixedAnchor": "650",
                         "spacing": "10",
-                        "eachSide": 0
+                        "eachSide": 0,
+                        "minStrikes": 1
                     },
                     "placement": {
                         "shard": "quick-options",
@@ -588,6 +748,62 @@ mod tests {
             4,
             "one binding per contract across both dates"
         );
+    }
+
+    #[test]
+    fn per_expiry_shards_isolate_dates_and_stream_ranges() {
+        let mut service = service();
+        let listing = service.spec.listing.as_mut().unwrap();
+        listing.session.live_expiries = 2;
+        listing.strike.each_side = 1;
+        listing.strike.min_strikes = 1;
+        listing.placement.shard_per_expiry = true;
+        let materialized = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        assert_eq!(materialized.shards.len(), 2);
+        assert_eq!(materialized.expiries.len(), 2);
+        assert_eq!(materialized.series.len(), 12);
+        assert_eq!(materialized.deployments.len(), 12);
+
+        let shard_names: BTreeSet<String> = materialized
+            .deployments
+            .iter()
+            .map(|deployment| deployment.spec.shard_ref.clone())
+            .collect();
+        assert_eq!(shard_names.len(), 2);
+        let expected_shards: BTreeSet<String> = materialized
+            .expiries
+            .iter()
+            .map(|expiry| {
+                let suffix = expiry
+                    .name
+                    .rsplit_once('-')
+                    .map(|(_, suffix)| suffix)
+                    .unwrap_or(&expiry.name);
+                format!("quick-options-{suffix}")
+            })
+            .collect();
+        assert_eq!(shard_names, expected_shards);
+        let prefixes: BTreeSet<_> = materialized
+            .shards
+            .iter()
+            .filter_map(|shard| shard.spec.market_data_nats_subject_prefix.clone())
+            .collect();
+        let streams: BTreeSet<_> = materialized
+            .shards
+            .iter()
+            .filter_map(|shard| shard.spec.market_data_stream_base)
+            .collect();
+        assert_eq!(prefixes.len(), 2);
+        assert_eq!(streams.len(), 2);
+        for shard in &materialized.shards {
+            let slots: BTreeSet<u16> = materialized
+                .deployments
+                .iter()
+                .filter(|deployment| deployment.spec.shard_ref == shard.name)
+                .map(|deployment| deployment.spec.placement.slot)
+                .collect();
+            assert_eq!(slots, BTreeSet::from([0, 1, 2, 3, 4, 5]));
+        }
     }
 
     #[test]

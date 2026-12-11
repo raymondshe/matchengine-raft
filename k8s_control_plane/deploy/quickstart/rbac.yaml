@@ -192,8 +192,10 @@ rules:
     verbs: ["get", "list", "watch", "patch", "update"]
   # Daily options chain planner: generated catalog objects only. Label
   # ownership is enforced in code; D1 materialization uses these verbs.
+  # per-expiry shards clone the placement template and need create/delete.
   - apiGroups: ["matching.io"]
     resources:
+      - symbolshards
       - tradingsymbols
       - symboldeployments
       - symbolroutes

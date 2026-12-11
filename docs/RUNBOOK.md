@@ -170,7 +170,8 @@ Separately, the minimal `match-quickstart` lab exposes the read-only daily-chain
 preview; it does not need the simulator or a running engine. It resolves the
 next dates/strikes/ids from the cell's `spec.listing` block and reports
 conflicts. The quickstart now runs the chain live (20 static contracts plus three
-daily dates at one strike each, 26 contracts/4 expiries under `maxProcessesPerPod: 64`), so the
+daily dates with 21 strikes centered on the live index (42 contracts each; 146 contracts/4 expiries
+including the static chain) under `maxProcessesPerPod: 64`, one shard per date), so the
 preview is a planner check rather than the deployed state:
 
 ```sh

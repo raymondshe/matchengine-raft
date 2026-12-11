@@ -340,16 +340,30 @@ fn spawn_watchers(client: Client, tx: mpsc::Sender<()>, namespace: Option<String
                     ),
                     None => Api::<DynamicObject>::all_with(client.clone(), &kind.api_resource()),
                 };
+                // Status subresource updates do not bump `metadata.generation`.
+                // Reconcile only on a generation change, a delete, or a full
+                // initial sync; otherwise the operator wakes itself on every
+                // status write and never goes idle.
+                let mut generations = WatchGenerations::default();
                 let mut stream = std::pin::pin!(watcher::watcher(api, watcher::Config::default()));
                 while let Some(event) = stream.next().await {
                     match event {
-                        Ok(Event::Apply(_))
-                        | Ok(Event::Delete(_))
-                        | Ok(Event::InitApply(_))
-                        | Ok(Event::InitDone)
-                        | Ok(Event::Init) => {
+                        Ok(Event::Apply(object)) => {
+                            if generations.observe(&object) {
+                                let _ = tx.try_send(());
+                            }
+                        }
+                        Ok(Event::Delete(object)) => {
+                            generations.forget(&object);
                             let _ = tx.try_send(());
                         }
+                        Ok(Event::InitApply(object)) => {
+                            generations.observe(&object);
+                        }
+                        Ok(Event::InitDone) => {
+                            let _ = tx.try_send(());
+                        }
+                        Ok(Event::Init) => {}
                         Err(error) => {
                             warn!(?kind, %error, "CRD watch failed; reconnecting");
                             break;
@@ -360,6 +374,45 @@ fn spawn_watchers(client: Client, tx: mpsc::Sender<()>, namespace: Option<String
             }
         });
     }
+}
+
+/// Generation cache for one CRD watch stream.
+///
+/// The API server bumps `metadata.generation` for spec writes when the CRD has
+/// a status subresource, but not for status or metadata-only writes. Using it
+/// as the watch predicate keeps the operator from reconciling on its own status
+/// updates while still reacting immediately to every spec change; the periodic
+/// resync catches metadata-only changes.
+#[derive(Default)]
+struct WatchGenerations {
+    seen: BTreeMap<String, i64>,
+}
+
+impl WatchGenerations {
+    /// Record an object and return whether its generation is new.
+    fn observe(&mut self, object: &DynamicObject) -> bool {
+        let generation = object.metadata.generation.unwrap_or(0);
+        let key = watch_key(object);
+        if self
+            .seen
+            .get(&key)
+            .is_some_and(|previous| generation <= *previous)
+        {
+            return false;
+        }
+        self.seen.insert(key, generation);
+        true
+    }
+
+    fn forget(&mut self, object: &DynamicObject) {
+        self.seen.remove(&watch_key(object));
+    }
+}
+
+fn watch_key(object: &DynamicObject) -> String {
+    let namespace = object.metadata.namespace.as_deref().unwrap_or("");
+    let name = object.metadata.name.as_deref().unwrap_or("");
+    format!("{namespace}/{name}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -668,6 +721,21 @@ async fn resolve_chain_anchor(
                             .is_some_and(|value| !value.trim().is_empty())
                 })
                 .and_then(|target| target.options_pricer_addr.clone())
+                .or_else(|| {
+                    // A discovery cell has no static options target; the
+                    // contracts and their targets are generated. Use the
+                    // discovery entry's pricer for the live-index anchor.
+                    catalog
+                        .order_systems
+                        .values()
+                        .flat_map(|system| system.spec.options_discovery.iter())
+                        .find(|discovery| {
+                            (discovery.ledger_service.is_empty()
+                                || discovery.ledger_service == service.name)
+                                && !discovery.pricer_addr.trim().is_empty()
+                        })
+                        .map(|discovery| discovery.pricer_addr.clone())
+                })
                 .ok_or_else(|| {
                     anyhow!("no options pricer target for underlying {code}; cannot resolve {code} anchor")
                 })?;
@@ -1059,6 +1127,19 @@ async fn materialize_option_chains(
         }
         let result: Result<usize> = async {
             let mut creates = 0;
+            for shard in &materialized.shards {
+                let labels = chain_labels(&service.name, &shard.name);
+                if apply_generated_object(
+                    client,
+                    CrdKind::Shard,
+                    crd::shard_object(shard, DEFAULT_NAMESPACE),
+                    labels,
+                )
+                .await?
+                {
+                    creates += 1;
+                }
+            }
             for expiry in &materialized.expiries {
                 let labels = chain_labels(&service.name, &expiry.name);
                 if apply_generated_object(
@@ -1170,6 +1251,11 @@ async fn materialize_option_chains(
             Ok(count) => {
                 creates += count;
                 changed = true;
+                for shard in &materialized.shards {
+                    planning_catalog
+                        .shards
+                        .insert(shard.name.clone(), shard.clone());
+                }
                 for expiry in &materialized.expiries {
                     planning_catalog
                         .option_expiries
@@ -5521,7 +5607,6 @@ fn option_chain_status(
         expiries,
         ready_contracts,
         total_contracts: service.spec.contracts.len() as u32,
-        last_reconcile_ms: now_ms,
     })
 }
 
@@ -6404,6 +6489,35 @@ mod tests {
             configured: true,
             config_locked: false,
         }
+    }
+
+    #[test]
+    fn watcher_generations_ignore_status_updates() {
+        let mut shard: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "matching.io/v1",
+            "kind": "SymbolShard",
+            "metadata": {
+                "name": "quick-options",
+                "namespace": "match-quickstart",
+                "generation": 3
+            }
+        }))
+        .unwrap();
+        let mut generations = WatchGenerations::default();
+
+        assert!(generations.observe(&shard));
+        // A status update changes resourceVersion but not generation.
+        shard.metadata.labels = Some(BTreeMap::from([(
+            "example".to_string(),
+            "status-only".to_string(),
+        )]));
+        assert!(!generations.observe(&shard));
+        // A spec update bumps generation and must wake the reconciler.
+        shard.metadata.generation = Some(4);
+        assert!(generations.observe(&shard));
+        // A recreated object with a lower generation must not stay suppressed.
+        generations.forget(&shard);
+        assert!(generations.observe(&shard));
     }
 
     #[test]
@@ -8287,6 +8401,12 @@ mod tests {
         assert_eq!(chain.ready_contracts, 1);
         assert_eq!(chain.expiries.len(), 1);
         assert!(chain.next_listing_at_ms > now);
+        // The status must be byte-identical across reconciles while the phase
+        // is unchanged; otherwise the operator's own status write re-triggers
+        // its CRD watch.
+        let later = option_chain_status(&catalog, &service, &observation, &deployments, now + 1)
+            .expect("chain block");
+        assert_eq!(chain, later);
         let status =
             option_ledger_service_status(&catalog, &service, &observation, &deployments, false);
         assert!(

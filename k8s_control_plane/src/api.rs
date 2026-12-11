@@ -3246,22 +3246,39 @@ async fn option_ledger_service_plan(
         .unwrap_or(&listing.underlying);
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
     let shard = catalog.shards.get(&listing.placement.shard);
-    let shard_capacity = shard.map(|shard| u32::from(shard.spec.packing.max_processes_per_pod));
-    let http_base_port = shard.map(|shard| shard.spec.network.http_base_port);
-    let existing_slots: Vec<(u16, String)> = catalog
-        .deployments
-        .values()
-        .filter(|deployment| {
-            deployment.spec.shard_ref == listing.placement.shard
-                && deployment.spec.desired_state != DeploymentState::Disabled
-        })
-        .map(|deployment| {
-            (
-                deployment.spec.placement.slot,
-                deployment.spec.symbol_ref.clone(),
-            )
-        })
-        .collect();
+    let shard_missing = shard.is_none();
+    // A per-expiry plan has one shard per date, so the single template's
+    // capacity/slot set cannot describe the result. The operator validates
+    // each generated shard when it materializes the plan.
+    let per_expiry = listing.placement.shard_per_expiry;
+    let shard_capacity = if per_expiry {
+        None
+    } else {
+        shard.map(|shard| u32::from(shard.spec.packing.max_processes_per_pod))
+    };
+    let http_base_port = if per_expiry {
+        None
+    } else {
+        shard.map(|shard| shard.spec.network.http_base_port)
+    };
+    let existing_slots: Vec<(u16, String)> = if per_expiry {
+        Vec::new()
+    } else {
+        catalog
+            .deployments
+            .values()
+            .filter(|deployment| {
+                deployment.spec.shard_ref == listing.placement.shard
+                    && deployment.spec.desired_state != DeploymentState::Disabled
+            })
+            .map(|deployment| {
+                (
+                    deployment.spec.placement.slot,
+                    deployment.spec.symbol_ref.clone(),
+                )
+            })
+            .collect()
+    };
     let now_ms = query
         .now_ms
         .unwrap_or_else(|| now_epoch().saturating_mul(1_000));
@@ -3278,7 +3295,7 @@ async fn option_ledger_service_plan(
             existing_slots: &existing_slots,
         },
     );
-    if !listing.placement.shard.trim().is_empty() && shard_capacity.is_none() {
+    if !listing.placement.shard.trim().is_empty() && shard_missing {
         plan.conflicts.push(options_plan::PlanConflict {
             code: "shard_missing".to_string(),
             message: format!(
@@ -6308,6 +6325,7 @@ mod tests {
                         "anchor": "live_index",
                         "spacing": "10",
                         "eachSide": 4,
+                        "minStrikes": 1,
                         "maxStrikes": 41
                     },
                     "placement": {

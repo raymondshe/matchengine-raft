@@ -133,6 +133,7 @@ rules:
   # label ownership is enforced in code because RBAC cannot scope by label.
   - apiGroups: ["matching.io"]
     resources:
+      - symbolshards
       - tradingsymbols
       - symboldeployments
       - symbolroutes

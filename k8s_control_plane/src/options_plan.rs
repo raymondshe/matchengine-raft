@@ -261,6 +261,7 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
             anchor,
             &listing.strike.spacing,
             listing.strike.each_side,
+            listing.strike.min_strikes,
             listing.strike.max_strikes,
             placement.contract_id_block,
         )
@@ -323,6 +324,20 @@ pub fn plan_chain(listing: &OptionListingSpec, context: &PlanContext<'_>) -> Cha
         };
         if last_trade_ts <= context.now_ms {
             // A stale date is never newly listed.
+            continue;
+        }
+        // A daily chain is centered on the live index when it is created, then
+        // frozen. Re-centering an already-bound date would shift contract ids
+        // relative to strikes and collide with the ledger. Only a consistent
+        // generated binding (target == contract) freezes the date; malformed
+        // bindings still go through conflict detection below.
+        if context.bindings.iter().any(|binding| {
+            u64::from(binding.contract) == binding.target
+                && binding
+                    .series
+                    .starts_with(&format!("{}-", expiry_plan.expiry))
+        }) {
+            plan.expiries.push(expiry_plan);
             continue;
         }
         if let Some(ladder) = &ladder {
@@ -944,6 +959,7 @@ fn strike_ladder(
     anchor: &str,
     spacing: &str,
     each_side: u32,
+    min_strikes: u32,
     max_strikes: u32,
     block: u32,
 ) -> Result<Vec<Strike>, (&'static str, String)> {
@@ -961,6 +977,12 @@ fn strike_ladder(
         return Err((
             "strike_ladder_too_large",
             format!("eachSide {each_side} exceeds the planner cap {MAX_LADDER_SIDE}"),
+        ));
+    }
+    if min_strikes > max_strikes {
+        return Err((
+            "invalid_min_strikes",
+            format!("minStrikes {min_strikes} exceeds maxStrikes {max_strikes}"),
         ));
     }
     let spacing = parse_scaled6(spacing).ok_or((
@@ -1000,6 +1022,15 @@ fn strike_ladder(
     }
     values.sort_unstable();
     values.dedup();
+    if values.len() < min_strikes as usize {
+        return Err((
+            "strike_ladder_too_small",
+            format!(
+                "{} strikes are below minStrikes {min_strikes}; increase eachSide or reduce spacing",
+                values.len()
+            ),
+        ));
+    }
     if values.len() > max_strikes as usize {
         return Err((
             "strike_ladder_too_large",
@@ -1047,6 +1078,7 @@ mod tests {
                 fixed_anchor: "630.35".to_string(),
                 spacing: "10".to_string(),
                 each_side: 4,
+                min_strikes: 1,
                 max_strikes: 41,
                 ..Default::default()
             },
@@ -1054,6 +1086,7 @@ mod tests {
             settlement: Default::default(),
             placement: crate::model::OptionListingPlacement {
                 shard: "qqq-options".to_string(),
+                shard_per_expiry: false,
                 first_contract_id: 100_000_000,
                 contract_id_block: 4096,
             },
@@ -1230,6 +1263,58 @@ mod tests {
             [
                 "590", "600", "610", "620", "630", "640", "650", "660", "670"
             ]
+        );
+    }
+
+    #[test]
+    fn twenty_one_strike_ladder_centers_the_live_anchor() {
+        let mut spec = listing();
+        spec.strike.anchor = "fixed".to_string();
+        spec.strike.fixed_anchor = "653".to_string();
+        spec.strike.spacing = "5".to_string();
+        spec.strike.each_side = 10;
+        spec.strike.min_strikes = 20;
+        let plan = plan_at(utc_ms(2026, 12, 11, 22, 0), &spec);
+        assert_eq!(plan.conflicts, Vec::new());
+        let strikes: Vec<_> = plan.expiries[0]
+            .contracts
+            .iter()
+            .filter(|contract| contract.right == "call")
+            .map(|contract| contract.strike.as_str())
+            .collect();
+        assert_eq!(strikes.len(), 21);
+        assert_eq!(strikes[0], "605");
+        assert_eq!(strikes[10], "655");
+        assert_eq!(strikes[20], "705");
+    }
+
+    #[test]
+    fn ladder_below_min_strikes_is_rejected() {
+        let mut spec = listing();
+        spec.strike.each_side = 0;
+        spec.strike.min_strikes = 20;
+        let plan = plan_at(utc_ms(2026, 12, 11, 22, 0), &spec);
+        assert!(conflict_codes(&plan).contains(&"strike_ladder_too_small"));
+    }
+
+    #[test]
+    fn an_already_bound_date_freezes_its_ladder() {
+        let mut series = BTreeSet::new();
+        series.insert("qqq-261214-650-c".to_string());
+        let bindings = vec![OptionContractBinding {
+            contract: 185_200_908,
+            target: 185_200_908,
+            series: "qqq-261214-650-c".to_string(),
+            engine_id: 0,
+        }];
+        let plan = plan_chain(
+            &listing(),
+            &context(utc_ms(2026, 12, 11, 22, 0), &bindings, &series, None),
+        );
+        assert!(plan.conflicts.is_empty());
+        assert!(
+            plan.expiries[0].contracts.is_empty(),
+            "an already-bound date must not be re-centered"
         );
     }
 
