@@ -99,6 +99,12 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 执行。公开期权 `/market`/`/public` 别名和私有 `/private/stream` user-data WS 已实现订单、成交、
 账户和持仓推送，以及 `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest`
 和私有 `GREEK_UPDATE`/`RISK_LEVEL_CHANGE`（#49c 完成）。组合单/RFQ、美式行权、实物交割和组合保证金明确放在后续阶段。
+每日日期会物化为 `<prefix>-<underlying>-<YYMMDD>` supervisor shard（静态 12-25 链为
+`quick-options-qqq-261225`，后续日期为 `quick-options-qqq-<YYMMDD>`）。`placement.templateShard`
+把克隆模板与生成前缀分开；`SymbolShard.spec.workloadName` 可固定原来的 Kubernetes workload 名，
+因此仅重命名 catalog 时会原地接管现有 StatefulSet、Service 和 PVC，不会重建每个合约的引擎状态。
+日期在 ledger 报告 `Delisted` 并超过保留期后，operator 会删除该日期的
+`TradingSymbol`/series/expiry/deployment CR 和 date shard；模板 shard 到期时只暂停。
 
 [期权账本 →](./options_ledger/README.md) ·
 [架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
@@ -124,7 +130,7 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 
 ![实时 QQQ/USD 期权交易终端](./docs/options/trading-terminal-options.jpg)
 
-*OrbStack quickstart 上的实时 QQQ/USD 期权终端：12-11 到期日以实时指数为中心的 21 个行权价，146 个合约 target（三条每日链加静态 12-25 链），以及 chain/book 切换、mark/Greeks 和 ledger 保证金票据。*
+*OrbStack quickstart 上的实时 QQQ/USD 期权终端：最近的每日到期日以实时指数为中心的 21 个行权价，146 个合约 target（三条每日链加静态 12-25 链），以及 chain/book 切换、mark/Greeks 和 ledger 保证金票据。*
 
 实盘 QQQ 参考 cell 列出完整的 **82 合约** `qqq-261225` 链（400–800，每 10 点一个行权价，call/put），运行在一个 3-pod supervisor shard 中，每个合约在每个 pod 一个引擎子进程。risk/expiry 各由一个 `options-worker-supervisor` pod 管理 82 个子进程，新行权价只更新渲染出的 ConfigMap；expiry 子进程缓存 contract spec 30 秒并在 settled 后短路，稳态轮询不再读取账本。上图为 quickstart 实验室：每个每日到期日 21 个行权价，四个到期日共 146 个合约。500 档 `?optionsStress=500` 仍为 dev-only 渲染/性能视图。
 
@@ -432,7 +438,7 @@ WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot 
   `OptionLedgerService`）、`MarketDataService`、`OrderSystem` 和 `TradingTerminal`；期望状态
   保存在 Kubernetes API server，绝不直接写 etcd。
 - Lease 选举 operator 应用/清理 workload、引导 Raft、应用 symbol 配置、在 quorum/release/capacity
-  门禁后逐 Pod 滚动、保留过期 PVC，并执行跨 shard cutover/rollback。
+  门禁后逐 Pod 滚动、在有限窗口内保留过期 PVC 后清理，并执行跨 shard cutover/rollback。
 - 永续 cell 获得专用引擎 shard、`PerpLedgerService` StatefulSet、dispatcher/ingestor/bridge
   Deployment、instrument bootstrap ConfigMap、HTTP 状态探针、可抓取的 `/metrics` 监听器和只读
   `/console/`；期权 cell 使用 `OptionLedgerService`，同样带探针/console、按合约的 worker 和
@@ -442,6 +448,10 @@ WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot 
   从管理器链接；只有现货控制台保留受保护的管理动作。
 - 签名备份/演练 bundle、管理 GUI、可观测栈（metrics-server、Prometheus bridge、Grafana、Loki）和
   参考验收矩阵均已就位。
+- 期权按日期 shard 命名为 `<prefix>-<underlying>-<YYMMDD>`，并可用 `spec.workloadName`
+  固定原 workload 名，使 `quick-options` → `quick-options-qqq-261225` 这类 catalog 重命名原地接管
+  StatefulSet/Service/PVC，不重置每个合约的引擎状态；已退市日期在 ledger 报告 `Delisted`
+  并超过保留期后，连同 symbol、CR 和 date shard 一起清理，模板 shard 只暂停。
 - 管理器通过 `/api/v1/catalog` 的 `symbolLabels` 把内部小写 CR/引擎名映射为统一的展示标签：
   现货 `GBP-USD`、永续 `BTC-USDT-PERP`、期权 `QQQ-261225-500-C`
   （`BASE-YYMMDD-STRIKE-C|P`）。
@@ -527,7 +537,9 @@ clearing worker 使用 gRPC；`MATCHENGINE_HTTP_WRITES=0` 可在客户端迁移�
 完整实验室使用更宽的 400-800 行权价链。quickstart 的 `OptionLedgerService` 启用了
 `spec.listing`，operator 会为每个日期创建独立的 supervisor shard，并按实时指数中心生成 21 个
 行权价；内置 profile 从三个日期（每个日期 42 合约）开始，加上 20 个静态合约共
-146 合约/4 个到期日，子进程上限为 64。控制平面可以
+146 合约/4 个到期日，子进程上限为 64。静态 12-25 链的 shard 为 `quick-options-qqq-261225`，
+通过 `workloadName: quick-options` 保持原 pods/PVC；新物化日期使用
+`quick-options-qqq-<YYMMDD>`，已有的 `quick-options-261214/15/16` 保留旧名以避免重建。控制平面可以
 只读预览该计划：
 
 ```shell

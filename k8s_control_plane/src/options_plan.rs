@@ -1089,6 +1089,7 @@ mod tests {
                 shard_per_expiry: false,
                 first_contract_id: 100_000_000,
                 contract_id_block: 4096,
+                ..Default::default()
             },
             retention: Default::default(),
         }

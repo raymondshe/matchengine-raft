@@ -1678,7 +1678,17 @@ pub async fn create_volume_snapshots(
         bail!("logical backups are not implemented; use volume snapshots or an engine replay");
     }
 
-    let selector = target_label_selector(options.target, &options.shard);
+    // A renamed catalog shard pins its previous workload name; its PVCs carry
+    // the pinned name in `matching.io/shard`.
+    let target_name = match options.target {
+        BackupTargetKind::Shard => catalog
+            .shards
+            .get(&options.shard)
+            .map(|shard| shard.workload_name())
+            .unwrap_or(&options.shard),
+        _ => &options.shard,
+    };
+    let selector = target_label_selector(options.target, target_name);
     let pvcs = list_target_pvcs(client, &options.namespace, &selector).await?;
     if pvcs.is_empty() {
         bail!("no PVCs with {selector} in namespace {}", options.namespace);

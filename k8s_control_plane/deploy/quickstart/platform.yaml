@@ -1307,7 +1307,7 @@ spec:
 apiVersion: matching.io/v1
 kind: SymbolShard
 metadata:
-  name: quick-options
+  name: quick-options-qqq-261225
   namespace: match-quickstart
 spec:
   cell: quickstart
@@ -1315,6 +1315,10 @@ spec:
   class: Packed
   image: matchengine-raft:0.0.35
   replicas: 3
+  # The catalog name carries the product, underlying and expiry date; the
+  # workload name stays `quick-options` so the StatefulSet, Services and PVCs
+  # created for this chain are adopted in place instead of recreated.
+  workloadName: quick-options
   httpWrites: false
   # Every contract is registered through MarketDataRegistration; the
   # supervisor appends the slot to the publisher prefix.
@@ -1363,7 +1367,7 @@ metadata:
 spec:
   symbolRef: qqq-600c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 0
     httpPort: 21201
@@ -1388,7 +1392,7 @@ metadata:
 spec:
   symbolRef: qqq-600p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 1
     httpPort: 21202
@@ -1413,7 +1417,7 @@ metadata:
 spec:
   symbolRef: qqq-610c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 2
     httpPort: 21203
@@ -1438,7 +1442,7 @@ metadata:
 spec:
   symbolRef: qqq-610p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 3
     httpPort: 21204
@@ -1463,7 +1467,7 @@ metadata:
 spec:
   symbolRef: qqq-620c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 4
     httpPort: 21205
@@ -1488,7 +1492,7 @@ metadata:
 spec:
   symbolRef: qqq-620p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 5
     httpPort: 21206
@@ -1513,7 +1517,7 @@ metadata:
 spec:
   symbolRef: qqq-630c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 6
     httpPort: 21207
@@ -1538,7 +1542,7 @@ metadata:
 spec:
   symbolRef: qqq-630p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 7
     httpPort: 21208
@@ -1563,7 +1567,7 @@ metadata:
 spec:
   symbolRef: qqq-640c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 8
     httpPort: 21209
@@ -1588,7 +1592,7 @@ metadata:
 spec:
   symbolRef: qqq-640p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 9
     httpPort: 21210
@@ -1613,7 +1617,7 @@ metadata:
 spec:
   symbolRef: qqq-650c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 10
     httpPort: 21211
@@ -1638,7 +1642,7 @@ metadata:
 spec:
   symbolRef: qqq-650p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 11
     httpPort: 21212
@@ -1663,7 +1667,7 @@ metadata:
 spec:
   symbolRef: qqq-660c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 12
     httpPort: 21213
@@ -1688,7 +1692,7 @@ metadata:
 spec:
   symbolRef: qqq-660p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 13
     httpPort: 21214
@@ -1713,7 +1717,7 @@ metadata:
 spec:
   symbolRef: qqq-670c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 14
     httpPort: 21215
@@ -1738,7 +1742,7 @@ metadata:
 spec:
   symbolRef: qqq-670p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 15
     httpPort: 21216
@@ -1763,7 +1767,7 @@ metadata:
 spec:
   symbolRef: qqq-680c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 16
     httpPort: 21217
@@ -1788,7 +1792,7 @@ metadata:
 spec:
   symbolRef: qqq-680p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 17
     httpPort: 21218
@@ -1813,7 +1817,7 @@ metadata:
 spec:
   symbolRef: qqq-690c
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 18
     httpPort: 21219
@@ -1838,7 +1842,7 @@ metadata:
 spec:
   symbolRef: qqq-690p
   generation: 1
-  shardRef: quick-options
+  shardRef: quick-options-qqq-261225
   placement:
     slot: 19
     httpPort: 21220
@@ -2172,10 +2176,10 @@ spec:
   riskPolicy: qqq-policy
   # #56 daily chain: the operator materializes the next trading dates from
   # clones of the quick-options supervisor template. The 20 static 2026-12-25
-  # contracts remain in quick-options; each generated date gets its own
-  # quick-options-<YYMMDD> shard with a 21-strike ladder centered on the live
-  # QQQ index (one 650 strike before this enhancement). The lab opens at
-  # midnight ET; production uses 09:30 ET and the same live-index ladder.
+  # contracts remain in quick-options-qqq-261225; each generated date gets its
+  # own quick-options-qqq-<YYMMDD> shard with a 21-strike ladder centered on
+  # the live QQQ index (one 650 strike before this enhancement). The lab opens
+  # at midnight ET; production uses 09:30 ET and the same live-index ladder.
   listing:
     enabled: true
     dryRun: false
@@ -2189,7 +2193,10 @@ spec:
       expiryTime: "16:00"
       cutoffMs: 300000
       settlementDelayMs: 60000
-      delistAfterMs: 86400000
+      # The quickstart is a lab, not a production settlement window: delist one
+      # minute after settlement so the generated date and its pods are retired
+      # promptly. Production keeps 24h (see docs/options/OPTIONS_DAILY_EXPIRY.md).
+      delistAfterMs: 60000
       listingLeadTradingDays: 1
       listingDelayMs: 3600000
       liveExpiries: 3
@@ -2221,24 +2228,32 @@ spec:
       settlementStyle: cash
     settlement:
       sources: []
-      # Lab fallback only; production daily dates use the source quorum.
+      # Lab fallback only; production daily dates use the source quorum. With
+      # no external sources the fallback is the one available source, so the
+      # minimum cannot exceed one.
       fallbackPrice: "650"
-      minSources: 2
+      minSources: 1
       quorumBps: 50
       maxSourceAgeMs: 300000
       overdueMs: 300000
     placement:
-      # The static 12-25 chain stays in quick-options. Each generated daily
-      # chain gets a clone (quick-options-<YYMMDD>) with its own 3 pods and
-      # 42-child budget, so one supervisor owns one expiry chain.
+      # `shard` is the generated-shard prefix: one date gets
+      # quick-options-qqq-<YYMMDD>. The static 2026-12-25 chain lives in
+      # quick-options-qqq-261225, which doubles as the clone template. Each
+      # generated date has its own 3 pods and 42-child budget, so one
+      # supervisor owns one expiry chain.
       shard: quick-options
+      templateShard: quick-options-qqq-261225
       shardPerExpiry: true
       # The 500M/585M block was the earlier one-strike experience chain; use a
       # clean block so the enhanced ladder never collides with ledger history.
       firstContractId: 600000000
       contractIdBlock: 4096
     retention:
-      keepExpiredDays: 7
+      # Lab cleanup: retire the generated date as soon as the ledger reports it
+      # delisted. Production keeps 7 days; the ledger settlement history is
+      # retained either way.
+      keepExpiredDays: 0
       keepDataDays: 7
   contracts:
     - contract: 1

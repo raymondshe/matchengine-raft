@@ -25,8 +25,12 @@ complete), #54 S3–S5 (dynamic target catalog and rotation/rollout drills) and 
 liquidation-penalty accounting gap; #56 daily options expiry/rotation is
 complete (History), and multi-book remains deferred. The checked-in quickstart experience profile
 runs 146 contracts/4 expiries (three 21-strike daily chains in per-date supervisor shards plus the
-20 static contracts) at 146/146 ready with zero engine-child restarts. Expiry children cache the
-replicated contract spec for 30 s (invalidated on every status write) and short-circuit once the
+20 static contracts) at 146/146 ready with zero engine-child restarts. Generated dates are named
+`<prefix>-<underlying>-<YYMMDD>`; the static chain is `quick-options-qqq-261225` with
+`workloadName: quick-options`, so its catalog rename adopted the live StatefulSet/PVCs instead of
+resetting per-contract engine state, and a delisted date past retention has its symbols, CRs and
+date shard removed automatically. Expiry children cache the replicated contract spec for 30 s
+(invalidated on every status write) and short-circuit once the
 contract is settled, so the supervisor's 250 ms per-contract cadence is a local timer check rather
 than a ledger read per contract per tick.
 
@@ -679,6 +683,36 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-12 — options shard naming with underlying/expiry and state-preserving rename (#56 follow-up).**
+  Generated date shards are named `<prefix>-<underlying>-<YYMMDD>`
+  (`quick-options-qqq-261225`), and `OptionListingPlacement.templateShard` lets the static chain keep
+  that name while `placement.shard` stays the generated-shard prefix. Renaming the live static
+  `quick-options` shard would normally recreate its StatefulSet/PVCs and discard 20 per-contract
+  engine logs, so `SymbolShard.spec.workloadName` pins the previous Kubernetes workload name: the
+  catalog name is `quick-options-qqq-261225`, but the StatefulSet `quick-options`, headless/slot
+  Services, pod DNS, labels, `data-quick-options-N` PVCs and retention selectors are adopted in
+  place. The renderer, operator observation/actuation/rollout/status, reconcile plans, console
+  proxy, image inventory, backup PVC selector and migration plans resolve Raft/DNS names through
+  the pinned workload; validation requires a DNS label ≤45 characters, unique across shards and not
+  shadowing another catalog shard. Generated date shards never inherit the pin. Retirement now
+  deletes each contract's generated `TradingSymbol` (previously left orphaned) and finds date
+  shards by their `matching.io/options-chain`/`-date` labels, so a date shard is still removed when
+  an earlier reconcile already pruned its deployments.
+  Live quickstart evidence: `quick-options-261211` finished with **42 `Delisted` contracts and 42
+  settlements** (`contracts_settled: 42`, `settlements: 42`, zero pending outbox), then its 42
+  `TradingSymbol` CRs, empty shard and 3 pods were removed (the PVCs were re-marked for deletion
+  after a 7-day window, now the lab operator default).
+  The rename of `quick-options` → `quick-options-qqq-261225` (operator paused, CR swapped, 20
+  `shardRef`s and `templateShard` updated) reconciled with `applied=384 pruned=0`: the StatefulSet
+  UID, all three pod UIDs, PVC UIDs and restart counts stayed identical, the shard reports
+  `Ready 20/20`, and a cancel intent on a pre-rename order (engine sequence 2) settled through the
+  ledger outbox → dispatcher → engine → ingestor with the hold released. The generated
+  `quick-options-261214/15/16` shards remained `3/3` Ready throughout. Operator/manager image:
+  `matchengine-k8s-control-plane:operator-workload2` (the image picker maps pinned workloads back to
+  catalog shard names). Tests: `k8s_control_plane` fmt, Clippy,
+  `cargo test --locked` (342 lib + integration), including the pinned-workload render and
+  validation cases and the quickstart manifest assertion. Design:
+  [`docs/options/OPTIONS_DAILY_EXPIRY.md`](./docs/options/OPTIONS_DAILY_EXPIRY.md) §11.1.
 - **2026-12-12 — expiry supervisor idle CPU (contract-spec cache and settled short-circuit).**
   The quickstart expiry supervisor ran 146 children at a 250 ms cadence, and each child read the
   full replicated `OptionContractSpec` on every tick (~584 ledger reads/s) even when its contract

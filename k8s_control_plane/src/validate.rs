@@ -170,6 +170,7 @@ pub fn validate_catalog(catalog: &Catalog) -> Report {
         validate_shard(shard, &shard_symbols, &deployments, &routes, &mut report);
     }
     validate_symbol_ids(catalog, &mut report);
+    validate_shard_workloads(catalog, &mut report);
     validate_market_data_services(catalog, &mut report);
     validate_order_systems(catalog, &mut report);
     validate_ledger_services(catalog, &mut report);
@@ -1436,6 +1437,16 @@ fn validate_shard(
     if dns_label(&shard.name) != shard.name {
         report.error("shard_name", object, "name must be a DNS-1123 label");
     }
+    if !shard.spec.workload_name.trim().is_empty() {
+        let workload = shard.spec.workload_name.trim();
+        if dns_label(workload) != workload || workload.len() > 45 {
+            report.error(
+                "shard_workload_name",
+                object,
+                "spec.workloadName must be a DNS-1123 label no longer than 45 characters (the StatefulSet appends pod ordinals to it)",
+            );
+        }
+    }
     if shard.spec.image.trim().is_empty() {
         report.error("image", object, "spec.image is required");
     } else if !shard.spec.image.contains("@sha256:") {
@@ -1832,6 +1843,36 @@ fn validate_resources(shard: &SymbolShard, object: &str, report: &mut Report) {
     }
 }
 
+fn validate_shard_workloads(catalog: &Catalog, report: &mut Report) {
+    // A renamed catalog shard pins its previous workload name; that name still
+    // owns a StatefulSet, Services, PVCs and pod DNS. Two shards must never
+    // resolve to the same workload, and a pinned workload must not shadow
+    // another catalog shard's own name.
+    let object_names: BTreeSet<&str> = catalog.shards.keys().map(String::as_str).collect();
+    let mut workloads: BTreeMap<&str, &str> = BTreeMap::new();
+    for shard in catalog.shards.values() {
+        let workload = shard.workload_name();
+        if let Some(other) = workloads.insert(workload, &shard.name) {
+            report.error(
+                "shard_workload_duplicate",
+                &shard.name,
+                format!(
+                    "workload name {workload} is already used by shard {other}; every shard must render a distinct StatefulSet"
+                ),
+            );
+        }
+        if workload != shard.name.as_str() && object_names.contains(workload) {
+            report.error(
+                "shard_workload_shadow",
+                &shard.name,
+                format!(
+                    "pinned workload {workload} would shadow catalog shard {workload}; rename or remove that shard first"
+                ),
+            );
+        }
+    }
+}
+
 fn validate_symbol_ids(catalog: &Catalog, report: &mut Report) {
     let mut seen: BTreeMap<(String, u32), &str> = BTreeMap::new();
     for symbol in catalog.symbols.values() {
@@ -2063,6 +2104,75 @@ mod tests {
         assert_eq!(parse_memory_bytes("1Gi").unwrap(), 1024u64.pow(3));
         assert!(parse_cpu_millis("").is_err());
         assert!(parse_memory_bytes("lots").is_err());
+    }
+
+    #[test]
+    fn shard_workload_names_must_be_unique_and_not_shadow_a_catalog_shard() {
+        let mut catalog = crate::store::demo_catalog();
+        // Pin a workload that another catalog shard already owns.
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("fx-eu-01")
+            .spec
+            .workload_name = "me-btcusdt".to_string();
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "shard_workload_duplicate"),
+            "{}",
+            report.to_text()
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "shard_workload_shadow"),
+            "{}",
+            report.to_text()
+        );
+
+        // Two different catalog shards must not share one pinned workload.
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("fx-eu-01")
+            .spec
+            .workload_name = "fx-legacy".to_string();
+        if let Some(other) = catalog.shards.get_mut("fx-eu-02") {
+            other.spec.workload_name = "fx-legacy".to_string();
+            let report = validate_catalog(&catalog);
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|issue| issue.code == "shard_workload_duplicate"),
+                "{}",
+                report.to_text()
+            );
+        }
+    }
+
+    #[test]
+    fn shard_workload_name_must_be_a_dns_label() {
+        let mut catalog = crate::store::demo_catalog();
+        catalog
+            .shards
+            .get_mut("fx-eu-01")
+            .expect("fx-eu-01")
+            .spec
+            .workload_name = "FX Legacy!".to_string();
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "shard_workload_name"),
+            "{}",
+            report.to_text()
+        );
     }
 
     #[test]

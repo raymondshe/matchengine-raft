@@ -40,7 +40,9 @@ first three plus an expandable `+N more of M` scroller. Its image picker lists e
 node-cached, running, or catalog-recorded order-system image. The matching-engine shard tabs are
 **overview**, **upgrade**, **backup**, **preview plan**, **manifests** and **objects**; the
 **backup** tab renders the status published by the scheduled backup Jobs (see below). The
-screenshot shows the live `fx-eu-01` shard with both spot symbols Ready.
+screenshot shows the live `quick-options-qqq-261225` shard with 20 option processes Ready,
+the generated `quick-options-261214/15/16` date shards, and the dedicated spot/perp shards in
+the catalog.
 
 The GUI displays one canonical, dash-separated label for every symbol while the underlying
 `TradingSymbol`/`SymbolDeployment` names stay lowercase and Kubernetes-safe: spot is `GBP-USD`,
@@ -198,17 +200,24 @@ contracts, workers and phases. The read-only `/plan` endpoint previews the next
 daily dates, strikes and deterministic contract ids from the additive
 `spec.listing` block without writing. The operator materializes the generated
 expiry/series/symbol/deployment/route CRs (and, with `placement.shardPerExpiry`,
-one `<shard>-<YYMMDD>` supervisor shard per date), appends the ledger binding and
-publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
-`ListingPartial`/`ChainReady` conditions. Generated bindings use `engineId: 0`
+one `<prefix>-<underlying>-<YYMMDD>` supervisor shard per date, where `prefix` is
+`placement.shard` and `placement.templateShard` names the clone template), appends the ledger
+binding and publishes `status.chain` (revision, next listing, per-expiry ready/phase) with
+`ListingPartial`/`ChainReady` conditions. The static 12-25 chain is
+`quick-options-qqq-261225`; `spec.workloadName: quick-options` pins its existing
+StatefulSet/Services/PVCs so the catalog rename adopted the live engine data in place, and
+generated dates never inherit the pin. Generated bindings use `engineId: 0`
 (a valid engine member ordinal and the dispatcher/ingestor cursor namespace);
 the replicated `target`/`contract` ids remain the routing keys. It renders `<cell>-targets`,
 `<cell>-pricer` and `<system>-options-targets` from the same resolved contract
 set; the ledger bootstrap, dispatcher/ingestor target file, pricer and BFF all
 reload on a content hash, so a new date needs no rollout. After the ledger
 reports `Delisted` and the retention window elapses, the operator deletes the
-generated CRs and removes the binding; the supervisor's
-`--data-retention-days` prunes the retired engine data directory. The private/public
+generated `TradingSymbol`/series/expiry/deployment CRs, removes the binding, and
+deletes the date shard found by its `matching.io/options-chain-date` label once
+its last deployment is gone (a retired template is paused instead). The
+supervisor's `--data-retention-days` prunes the retired engine data directory,
+and `--retention-seconds` bounds the retired date's PVC window. The private/public
 WebSocket design (#49c) is in
 [`docs/options/OPTIONS_WEBSOCKETS.md`](../docs/options/OPTIONS_WEBSOCKETS.md):
 it adds a JetStream KV listen-key bucket, BFF/market-data configuration and
@@ -268,7 +277,10 @@ curl -s 'http://127.0.0.1:8099/api/v1/option-ledger-services/quick-options-ledge
 
 The checked-in lab listing enables three daily dates with 21 strikes centered on the live QQQ index
 (42 contracts each, 146 contracts/4 expiries including the static chain), one supervisor shard per
-date under `maxProcessesPerPod: 64`. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
+date under `maxProcessesPerPod: 64`. The static chain is `quick-options-qqq-261225` and keeps the
+workload name `quick-options`; dates materialized after the naming change get
+`quick-options-qqq-<YYMMDD>` names, while the existing `quick-options-261214/15/16` shards keep their
+legacy names so their StatefulSets/PVCs are not recreated. The preview fits and the operator materializes each shard. `capacity_exceeded`/`slot_conflict` are reported only when a plan no longer
 fits; `scripts/options-daily-rotation.sh live` adds a date and proves zero pod restarts.
 
 `deploy/quickstart/platform.yaml` is covered by `tests/quickstart.rs`, which validates the CR
@@ -586,8 +598,9 @@ The operator also drives the engine lifecycle once the workload exists:
 - **Fast termination** — the engine binary handles SIGTERM/SIGINT as PID 1, so a containers-mode
   pod drains immediately instead of waiting for Kubernetes' 60-second grace period and SIGKILL.
 - **Retention** — orphaned shard PVCs are labeled and annotated with
-  `matching.io/retain-until`; the operator deletes them after `--retention-seconds` (or marks
-  `manual` when zero) and clears the marker if the shard returns.
+  `matching.io/retain-until`; the operator deletes them after `--retention-seconds` (the quickstart
+  uses `604800`, seven days, for its daily option date shards, or marks `manual` when zero) and
+  clears the marker if the shard returns.
 - **PVC labels** — the StatefulSet's `volumeClaimTemplates` deliberately carries no labels because
   that field is immutable on an existing StatefulSet; the operator labels each shard PVC after
   creation with `matching.io/shard`, `matching.io/cell` and the placement labels used by retention

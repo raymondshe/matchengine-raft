@@ -160,11 +160,29 @@ fn quickstart_catalog_is_valid_and_renders() {
     assert_eq!(history.database, "market_bars");
     assert_eq!(history.replica, 1);
 
-    for name in ["quick-spot", "quick-perp", "quick-options"] {
+    for name in ["quick-spot", "quick-perp", "quick-options-qqq-261225"] {
         let objects = render_shard(&catalog, name, &Default::default())
             .unwrap_or_else(|error| panic!("render {name}: {error:?}"));
         assert!(objects.iter().any(|object| object["kind"] == "StatefulSet"));
     }
+
+    // The static chain keeps the workload names created before the shard was
+    // renamed; recreating `quick-options-*` would reset every engine's log.
+    let options = catalog
+        .shards
+        .get("quick-options-qqq-261225")
+        .expect("static option shard");
+    assert_eq!(options.workload_name(), "quick-options");
+    let objects = render_shard(&catalog, "quick-options-qqq-261225", &Default::default()).unwrap();
+    let stateful_set = objects
+        .iter()
+        .find(|object| object["kind"] == "StatefulSet")
+        .expect("static option shard StatefulSet");
+    assert_eq!(stateful_set["metadata"]["name"], "quick-options");
+    assert_eq!(
+        stateful_set["spec"]["serviceName"],
+        "quick-options-headless"
+    );
 
     for (name, objects) in [
         (

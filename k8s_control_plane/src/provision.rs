@@ -902,12 +902,14 @@ pub fn migrate_symbol(
         ),
     );
 
+    let source_workload = catalog
+        .shards
+        .get(&source.spec.shard_ref)
+        .map(|shard| shard.workload_name().to_string())
+        .unwrap_or_else(|| source.spec.shard_ref.clone());
     let source_addr = format!(
         "{}-0.{}-headless.{}:{}",
-        source.spec.shard_ref,
-        source.spec.shard_ref,
-        source.namespace,
-        source.spec.placement.http_port
+        source_workload, source_workload, source.namespace, source.spec.placement.http_port
     );
     let target_ids: Vec<u64> = (0..target.spec.replicas)
         .map(|pod| raft_id_offset + u64::from(pod))
@@ -1422,7 +1424,7 @@ pub fn drop_shard(
         "containers"
     };
     let pvcs: Vec<String> = (0..shard.spec.replicas)
-        .map(|pod| format!("data-{}-{pod}", shard.name))
+        .map(|pod| format!("data-{}-{pod}", shard.workload_name()))
         .collect();
     let removed_deployments: Vec<String> = deployments
         .iter()
@@ -1653,11 +1655,12 @@ fn class_name(shard: &SymbolShard) -> &'static str {
 }
 
 fn target_voters(shard: &SymbolShard, http_port: u16) -> Vec<String> {
+    let workload = shard.workload_name();
     (0..shard.spec.replicas)
         .map(|pod| {
             format!(
-                "{}-{pod}.{}-headless.{}:{http_port}",
-                shard.name, shard.name, shard.namespace
+                "{workload}-{pod}.{workload}-headless.{}:{http_port}",
+                shard.namespace
             )
         })
         .collect()

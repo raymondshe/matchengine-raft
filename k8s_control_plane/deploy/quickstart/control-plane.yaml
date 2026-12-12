@@ -146,8 +146,11 @@ spec:
             # immediately through the CRD watches.
             - --resync-seconds
             - "60"
+            # Daily option date shards retire every session; keep their PVCs
+            # for seven days so a late inspection stays possible, then prune
+            # them automatically instead of marking them `manual` forever.
             - --retention-seconds
-            - "0"
+            - "604800"
           ports:
             - name: metrics
               containerPort: 9091

@@ -75,16 +75,17 @@ pub fn materialize(
     let underlying = catalog
         .option_underlying(&listing.underlying)
         .ok_or_else(|| format!("unknown option underlying {}", listing.underlying))?;
+    let template_shard_name = listing.placement.template_shard_name();
     let shard = catalog
         .shards
-        .get(&listing.placement.shard)
-        .ok_or_else(|| format!("unknown placement shard {}", listing.placement.shard))?;
+        .get(template_shard_name)
+        .ok_or_else(|| format!("unknown placement shard {template_shard_name}"))?;
     let per_expiry = listing.placement.shard_per_expiry;
     let existing_slots: Vec<(u16, String)> = catalog
         .deployments
         .values()
         .filter(|deployment| {
-            deployment.spec.shard_ref == shard.name
+            deployment.spec.shard_ref == template_shard_name
                 && deployment.spec.desired_state != DeploymentState::Disabled
         })
         .map(|deployment| {
@@ -147,15 +148,47 @@ pub fn materialize(
         if planned_expiry.contracts.is_empty() {
             continue;
         }
-        let shard_name = if per_expiry {
-            per_expiry_shard_name(
-                &listing.placement.shard,
-                &listing.underlying,
-                &planned_expiry.expiry,
-            )
+        // A date created before the current naming policy keeps its existing
+        // shard: renaming a generated shard would recreate its StatefulSet and
+        // discard the per-contract order books. New dates use the deterministic
+        // `<shard>-<underlying>-<YYMMDD>` name.
+        let existing_shard = if per_expiry {
+            let planned: BTreeSet<&str> = planned_expiry
+                .contracts
+                .iter()
+                .map(|contract| contract.series.as_str())
+                .collect();
+            let mut refs: BTreeSet<String> = catalog
+                .deployments
+                .values()
+                .filter(|deployment| {
+                    planned.contains(deployment.spec.symbol_ref.as_str())
+                        && deployment.spec.desired_state != DeploymentState::Disabled
+                })
+                .map(|deployment| deployment.spec.shard_ref.clone())
+                .collect();
+            if refs.len() > 1 {
+                return Err(format!(
+                    "expiry {} is split across shards {}",
+                    planned_expiry.expiry,
+                    refs.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            refs.pop_first()
         } else {
-            listing.placement.shard.clone()
+            None
         };
+        let shard_name = existing_shard.unwrap_or_else(|| {
+            if per_expiry {
+                per_expiry_shard_name(
+                    &listing.placement.shard,
+                    &listing.underlying,
+                    &planned_expiry.expiry,
+                )
+            } else {
+                template_shard_name.to_string()
+            }
+        });
         let (expiry_shard, shard_is_new) = match catalog.shards.get(&shard_name) {
             Some(existing) => (existing.clone(), false),
             None if per_expiry => (
@@ -200,7 +233,15 @@ pub fn materialize(
                 delist_after_ms: listing.session.delist_after_ms,
                 settlement_sources: listing.settlement.sources.clone(),
                 settlement_price: listing.settlement.fallback_price.clone(),
-                min_sources: listing.settlement.min_sources,
+                // The fallback price is one settlement source. A lab policy
+                // with no external sources must not require a quorum it can
+                // never satisfy; keep the generated CR inside the configured
+                // source budget.
+                min_sources: {
+                    let available = listing.settlement.sources.len()
+                        + usize::from(!listing.settlement.fallback_price.trim().is_empty());
+                    listing.settlement.min_sources.clamp(1, available.max(1))
+                },
                 quorum_bps: f64::from(listing.settlement.quorum_bps),
                 max_source_age_ms: listing.settlement.max_source_age_ms,
                 auto_exercise: true,
@@ -487,10 +528,16 @@ fn service_namespace(catalog: &Catalog, service: &OptionLedgerService) -> String
         .unwrap_or_default()
 }
 
+/// Deterministic supervisor shard name for one expiry date:
+/// `<shard>-<underlying>-<YYMMDD>`. The underlying keeps shards for different
+/// product families distinct even when they share a prefix.
 fn per_expiry_shard_name(base: &str, underlying: &str, expiry: &str) -> String {
-    let prefix = format!("{underlying}-");
-    let suffix = expiry.strip_prefix(&prefix).unwrap_or(expiry);
-    format!("{base}-{suffix}")
+    let suffix = expiry.rsplit_once('-').map_or(expiry, |(_, suffix)| suffix);
+    format!(
+        "{}-{}-{suffix}",
+        base.trim_end_matches('-'),
+        crate::model::dns_label(underlying)
+    )
 }
 
 /// Clone the placement shard for one expiry date so the chain gets its own pod
@@ -515,6 +562,12 @@ fn per_expiry_shard(
     shard.name = name.to_string();
     shard.namespace = namespace.to_string();
     shard.status = Default::default();
+    // The template may be scaled down to zero after its own date retires; a
+    // generated chain always runs with the template's replica count.
+    shard.spec.paused = false;
+    // A pinned workload name belongs to the template's own StatefulSet; every
+    // generated date must render its own workload names.
+    shard.spec.workload_name.clear();
     let suffix = expiry
         .rsplit_once('-')
         .map(|(_, suffix)| suffix)
@@ -779,7 +832,7 @@ mod tests {
                     .rsplit_once('-')
                     .map(|(_, suffix)| suffix)
                     .unwrap_or(&expiry.name);
-                format!("quick-options-{suffix}")
+                format!("quick-options-qqq-{suffix}")
             })
             .collect();
         assert_eq!(shard_names, expected_shards);
@@ -804,6 +857,112 @@ mod tests {
                 .collect();
             assert_eq!(slots, BTreeSet::from([0, 1, 2, 3, 4, 5]));
         }
+    }
+
+    #[test]
+    fn legacy_generated_shard_names_are_preserved() {
+        let mut service = service();
+        let listing = service.spec.listing.as_mut().unwrap();
+        listing.session.live_expiries = 2;
+        listing.strike.each_side = 1;
+        listing.strike.min_strikes = 1;
+        listing.placement.shard_per_expiry = true;
+        let first = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+
+        let mut catalog = test_catalog();
+        let mut legacy_by_new = BTreeMap::new();
+        for expiry in &first.expiries {
+            let suffix = expiry
+                .name
+                .rsplit_once('-')
+                .map(|(_, suffix)| suffix)
+                .unwrap_or(&expiry.name);
+            let legacy = format!("quick-options-{suffix}");
+            let mut shard = catalog.shards.get("quick-options").unwrap().clone();
+            shard.name = legacy.clone();
+            catalog.shards.insert(legacy.clone(), shard);
+            legacy_by_new.insert(format!("quick-options-qqq-{suffix}"), legacy);
+            catalog
+                .option_expiries
+                .insert(expiry.name.clone(), expiry.clone());
+        }
+        for series in &first.series {
+            catalog
+                .option_series
+                .insert(series.name.clone(), series.clone());
+        }
+        for symbol in &first.symbols {
+            catalog.symbols.insert(symbol.name.clone(), symbol.clone());
+        }
+        for deployment in &first.deployments {
+            let mut deployment = deployment.clone();
+            deployment.spec.shard_ref = legacy_by_new[&deployment.spec.shard_ref].clone();
+            catalog
+                .deployments
+                .insert(deployment.name.clone(), deployment);
+        }
+        for route in &first.routes {
+            catalog.routes.insert(route.name.clone(), route.clone());
+        }
+        service.spec.contracts = first.bindings.clone();
+        let second = materialize(&catalog, &service, now(), Some("650")).unwrap();
+        assert!(!second.changed);
+        assert!(second.shards.is_empty());
+        assert!(second.deployments.is_empty());
+        assert_eq!(second.bindings, first.bindings);
+    }
+
+    #[test]
+    fn per_expiry_shard_name_uses_underlying_and_date() {
+        assert_eq!(
+            per_expiry_shard_name("quick-options", "qqq", "qqq-261225"),
+            "quick-options-qqq-261225"
+        );
+        assert_eq!(
+            per_expiry_shard_name("quick-options-", "QQQ", "qqq-261225"),
+            "quick-options-qqq-261225"
+        );
+    }
+
+    #[test]
+    fn template_shard_keeps_the_generated_prefix_flat() {
+        let mut catalog = test_catalog();
+        let mut template = catalog.shards.get("quick-options").unwrap().clone();
+        template.name = "quick-options-qqq-261225".to_string();
+        catalog.shards.insert(template.name.clone(), template);
+        let mut service = service();
+        let listing = service.spec.listing.as_mut().unwrap();
+        listing.session.live_expiries = 2;
+        listing.strike.each_side = 1;
+        listing.strike.min_strikes = 1;
+        listing.placement.shard_per_expiry = true;
+        listing.placement.template_shard = "quick-options-qqq-261225".to_string();
+        let materialized = materialize(&catalog, &service, now(), Some("650")).unwrap();
+        assert_eq!(materialized.shards.len(), 2);
+        for shard in &materialized.shards {
+            assert!(
+                shard.name.starts_with("quick-options-qqq-2"),
+                "unexpected generated shard {}",
+                shard.name
+            );
+            assert!(
+                !shard.name.contains("261225-qqq"),
+                "template date leaked into {}",
+                shard.name
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_only_settlement_clamps_min_sources() {
+        let mut service = service();
+        let listing = service.spec.listing.as_mut().unwrap();
+        listing.settlement.fallback_price = "650".to_string();
+        listing.settlement.sources.clear();
+        listing.settlement.min_sources = 2;
+        let materialized = materialize(&test_catalog(), &service, now(), Some("650")).unwrap();
+        assert_eq!(materialized.expiries[0].spec.min_sources, 1);
+        assert_eq!(materialized.expiries[0].spec.settlement_price, "650");
     }
 
     #[test]

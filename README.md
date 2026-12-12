@@ -117,7 +117,14 @@ two-sided call/put chain, a contract/underlying chart, a WebSocket book/tape wit
 margin/leverage ticket, add-margin/collateral flow, positions/orders/exercise history and a phone
 bottom sheet. The `OptionLedgerService` control-plane cell renders the ledger, workers, discovery
 registration and listing lifecycle. Pricing, IV/Greeks and marks stay off-ledger; expiry,
-auto-exercise and cash settlement are deterministic ledger operations. The public options
+auto-exercise and cash settlement are deterministic ledger operations. Daily dates are materialized
+as `<prefix>-<underlying>-<YYMMDD>` supervisor shards (`quick-options-qqq-261225` for the static
+12-25 chain plus `quick-options-qqq-<YYMMDD>` for generated dates); `placement.templateShard`
+separates the clone template from the generated prefix, and `SymbolShard.spec.workloadName` pins a
+previous Kubernetes workload so a catalog rename adopts the existing StatefulSet, Services and PVCs
+instead of recreating per-contract engine state. After a date is delisted and its retention window
+elapses, the operator removes its symbol/series/expiry/deployment CRs and its date shard; a retired
+template is paused. The public options
 `/market`/`/public` aliases and the private `/private/stream` user-data WS are implemented, along
 with `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest` and the
 private `GREEK_UPDATE`/`RISK_LEVEL_CHANGE` events (#49c complete). Combos/RFQ, American exercise, physical delivery and portfolio
@@ -147,7 +154,7 @@ margin are deliberately later phases.
 
 ![Live QQQ/USD options terminal](./docs/options/trading-terminal-options.jpg)
 
-*Live QQQ/USD options terminal on the OrbStack quickstart: the 12-11 expiry shows 21 strikes centered on the live index, the 146-contract target set (three daily chains plus the static 12-25 chain), the chain/book switch, mark/Greeks strip and the ledger-backed ticket.*
+*Live QQQ/USD options terminal on the OrbStack quickstart: the nearest generated expiry shows 21 strikes centered on the live index, the 146-contract target set (three daily chains plus the static 12-25 chain), the chain/book switch, mark/Greeks strip and the ledger-backed ticket.*
 
 The production QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk and expiry run as two `options-worker-supervisor` pods with 82 children each, so a new strike only updates the rendered ConfigMap. Each expiry child caches the contract spec for 30 s and short-circuits once settled, so the steady-state poll is a local timer check rather than a ledger read. The screenshot above is the quickstart lab: 21 strikes per daily expiry and 146 contracts across four expiries. The 500-strike `?optionsStress=500` fixture remains a dev-only rendering/performance view.
 
@@ -487,8 +494,8 @@ view. Order entry goes through the BFF; the browser never calls engine `/write`.
   `MarketDataService`, `OrderSystem` and `TradingTerminal`; desired state lives in the Kubernetes
   API server, never in etcd directly.
 - A Lease-elected operator applies/prunes workloads, bootstraps Raft, applies symbol config, rolls
-  one pod at a time behind quorum/release/capacity gates, retains expired PVCs and performs
-  cross-shard cutover/rollback.
+  one pod at a time behind quorum/release/capacity gates, retains expired PVCs for a bounded
+  window, and performs cross-shard cutover/rollback.
 - Perp cells get a dedicated engine shard, a `PerpLedgerService` StatefulSet, dispatcher/ingestor/
   bridge Deployments, an instrument bootstrap ConfigMap, HTTP status probes, a scraped `/metrics`
   listener and a read-only `/console/`; options cells get an `OptionLedgerService` with the same
@@ -499,6 +506,11 @@ view. Order entry goes through the BFF; the browser never calls engine `/write`.
   guarded admin actions.
 - Signed backup/drill bundles, a manager GUI, the observability stack (metrics-server, Prometheus
   bridge, Grafana, Loki) and the reference acceptance matrix are in place.
+- Per-expiry options shards are named `<prefix>-<underlying>-<YYMMDD>` and may pin
+  `spec.workloadName`, so a catalog rename such as `quick-options` → `quick-options-qqq-261225`
+  keeps the live StatefulSet, Services and PVCs and does not reset per-contract engine state;
+  expired dates are retired with their symbols and date shard after the ledger reports `Delisted`
+  and the retention window elapses.
 - The manager maps internal lowercase CR/engine names to canonical display labels through
   `symbolLabels` on `/api/v1/catalog`: spot `GBP-USD`, perpetual `BTC-USDT-PERP`, and options
   `QQQ-261225-500-C` (`BASE-YYMMDD-STRIKE-C|P`).

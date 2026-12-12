@@ -64,9 +64,9 @@ By default the shard is per **underlying or capacity bucket**: all expiries of Q
 `maxProcessesPerPod` contracts, the control plane creates another shard (for example
 `me-qqq-options-2`) and places the next expiry/strike bucket there. For a liquid daily chain with
 20+ strikes per date, set `OptionLedgerService.spec.listing.placement.shardPerExpiry: true`; the
-operator then clones the template to `<shard>-<YYMMDD>` so each expiry chain gets its own 3-pod
-supervisor, child budget, NATS subject suffix and stream range. The chain catalog still hides the
-physical shard from the terminal.
+operator then clones the template to `<shard>-<underlying>-<YYMMDD>` so each expiry chain gets its
+own 3-pod supervisor, child budget, NATS subject suffix and stream range. The chain catalog still
+hides the physical shard from the terminal.
 
 ### 3.1 Control-plane shape
 

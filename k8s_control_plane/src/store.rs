@@ -95,6 +95,14 @@ impl Catalog {
         self.deployments.get(name)
     }
 
+    /// The shard whose rendered Kubernetes workload carries this name.
+    /// Equal to the catalog name unless `spec.workloadName` pins a previous one.
+    pub fn shard_by_workload(&self, workload: &str) -> Option<&SymbolShard> {
+        self.shards
+            .values()
+            .find(|shard| shard.workload_name() == workload)
+    }
+
     pub fn option_underlying(&self, name: &str) -> Option<&OptionUnderlying> {
         self.option_underlyings.get(name)
     }
@@ -471,21 +479,22 @@ impl Store {
     /// references with a warning instead of failing the GUI.
     pub async fn available_images(&self, shard: Option<&str>) -> Result<ImageInventory, ApiError> {
         let catalog = self.snapshot();
+        let mut workload = None;
         let current = match shard {
-            Some(name) => Some(
-                catalog
-                    .shards
-                    .get(name)
-                    .ok_or_else(|| {
-                        ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
-                    })?
-                    .spec
-                    .image
-                    .clone(),
-            ),
+            Some(name) => {
+                let shard = catalog.shards.get(name).ok_or_else(|| {
+                    ApiError::not_found("shard_not_found", format!("unknown shard {name}"))
+                })?;
+                workload = Some(shard.workload_name().to_string());
+                Some(shard.spec.image.clone())
+            }
             None => None,
         };
-        self.available_images_for(&catalog, current, shard).await
+        // Running engine pods carry the rendered workload name in
+        // `matching.io/cluster`, which can differ from the catalog name after a
+        // `spec.workloadName` rename.
+        self.available_images_for(&catalog, current, workload.as_deref())
+            .await
     }
 
     /// Market-data images available for an update. The current image is the service's configured
@@ -633,6 +642,18 @@ impl Store {
         }
         let mut items: Vec<ImageChoice> = entries.into_values().collect();
         crate::images::annotate(&mut items, current.as_deref(), key);
+        // Pods carry the rendered workload name; report the catalog shard name
+        // so a shard renamed with `spec.workloadName` is not listed under its
+        // previous name in the image picker.
+        for image in &mut items {
+            for running in &mut image.running_shards {
+                if let Some(shard) = catalog.shard_by_workload(running) {
+                    *running = shard.name.clone();
+                }
+            }
+            image.running_shards.sort();
+            image.running_shards.dedup();
+        }
         Ok(ImageInventory {
             items,
             current,

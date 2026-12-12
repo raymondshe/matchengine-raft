@@ -1083,7 +1083,7 @@ impl ScenarioQuery {
 fn engine_console_url(shard: &SymbolShard, pod: u8, http_port: u16) -> String {
     format!(
         "http://{name}-{pod}.{name}-headless.{namespace}.svc.cluster.local:{http_port}/console/",
-        name = shard.name,
+        name = shard.workload_name(),
         namespace = shard.namespace,
     )
 }
@@ -1155,8 +1155,9 @@ async fn proxy_console(
     }
     let upstream_path = console_upstream_path(path)?;
     let host = options.host.clone().unwrap_or_else(|| {
+        let workload = shard.workload_name();
         format!(
-            "{shard_name}-{pod}.{shard_name}-headless.{}.svc.cluster.local",
+            "{workload}-{pod}.{workload}-headless.{}.svc.cluster.local",
             shard.namespace
         )
     });
@@ -3245,7 +3246,8 @@ async fn option_ledger_service_plan(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or(&listing.underlying);
     let existing_series: BTreeSet<String> = catalog.option_series.keys().cloned().collect();
-    let shard = catalog.shards.get(&listing.placement.shard);
+    let template_shard_name = listing.placement.template_shard_name();
+    let shard = catalog.shards.get(template_shard_name);
     let shard_missing = shard.is_none();
     // A per-expiry plan has one shard per date, so the single template's
     // capacity/slot set cannot describe the result. The operator validates
@@ -3268,7 +3270,7 @@ async fn option_ledger_service_plan(
             .deployments
             .values()
             .filter(|deployment| {
-                deployment.spec.shard_ref == listing.placement.shard
+                deployment.spec.shard_ref == template_shard_name
                     && deployment.spec.desired_state != DeploymentState::Disabled
             })
             .map(|deployment| {
@@ -3295,13 +3297,10 @@ async fn option_ledger_service_plan(
             existing_slots: &existing_slots,
         },
     );
-    if !listing.placement.shard.trim().is_empty() && shard_missing {
+    if !template_shard_name.trim().is_empty() && shard_missing {
         plan.conflicts.push(options_plan::PlanConflict {
             code: "shard_missing".to_string(),
-            message: format!(
-                "placement shard {} is not in the catalog",
-                listing.placement.shard
-            ),
+            message: format!("placement shard {template_shard_name} is not in the catalog"),
         });
     }
     Ok(Json(json!(plan)))

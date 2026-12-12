@@ -20,7 +20,12 @@ R1–R4 bound the ledger's terminal state, filter stale marks, archive before pr
 reduce-only fill race. D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod
 restarts across a `liveExpiries` 2→10 rotation); the checked-in quickstart profile materializes three
 daily dates with 21 strikes centered on the live index (42 contracts each, 146 total with the
-static chain) in one supervisor shard per date. The OrbStack
+static chain) in one supervisor shard per date. Date shards are named
+`<prefix>-<underlying>-<YYMMDD>`; the static 12-25 chain is `quick-options-qqq-261225` and pins
+`spec.workloadName: quick-options`, so the catalog rename adopted its existing StatefulSet, Services
+and PVCs instead of recreating per-contract engine state. Retirement deletes a date's generated
+`TradingSymbol`/series/expiry/deployment CRs and its shard once the ledger reports `Delisted` and
+the retention window elapses (a retired template is paused). The OrbStack
 `match-quickstart` lab runs the daily chain on images `0.0.35`; the listing and zero-restart
 evidence is recorded in `OPTIONS_DAILY_EXPIRY.md`.
 The #49c WebSocket surface is implemented in

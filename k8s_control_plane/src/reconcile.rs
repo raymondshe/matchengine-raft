@@ -339,10 +339,10 @@ fn pod_name(shard: &str, pod: u8) -> String {
 }
 
 fn endpoint(shard: &SymbolShard, namespace: &str, pod: u8, port: u16) -> String {
+    let workload = shard.workload_name();
     format!(
-        "{}.{}-headless.{namespace}.svc.cluster.local:{port}",
-        pod_name(&shard.name, pod),
-        shard.name
+        "{}.{workload}-headless.{namespace}.svc.cluster.local:{port}",
+        pod_name(workload, pod),
     )
 }
 
@@ -383,10 +383,10 @@ fn build_plan(
     let mut wait_steps = Vec::new();
     for process in processes {
         for pod in 0..shard.spec.replicas {
-            let name = pod_name(&shard.name, pod);
+            let name = pod_name(shard.workload_name(), pod);
             match observation.process(&process.symbol.name, pod) {
                 None => {
-                    wait_steps.push(pod_name(&shard.name, pod));
+                    wait_steps.push(pod_name(shard.workload_name(), pod));
                     plan.blocked.push(format!(
                         "process {} has no observation on pod {name}",
                         process.symbol.name
@@ -709,13 +709,13 @@ fn rolling_steps(
                 voters: Vec::new(),
                 detail: format!(
                     "transfer leadership off pod {} before restarting it",
-                    pod_name(&shard.name, pod)
+                    pod_name(shard.workload_name(), pod)
                 ),
             });
         }
         plan.steps.push(PlanStep {
             action: Action::RestartPod,
-            target: pod_name(&shard.name, pod),
+            target: pod_name(shard.workload_name(), pod),
             endpoint: String::new(),
             voters: Vec::new(),
             detail: format!(
@@ -792,7 +792,7 @@ fn stop_the_world_steps(
     for pod in 0..shard.spec.replicas {
         plan.steps.push(PlanStep {
             action: Action::RestartPod,
-            target: pod_name(&shard.name, pod),
+            target: pod_name(shard.workload_name(), pod),
             endpoint: String::new(),
             voters: Vec::new(),
             detail: format!(
@@ -1629,7 +1629,7 @@ pub fn apply_observed_routes(catalog: &mut Catalog, observation: &ShardObservati
             .get_mut(&route.spec.active_deployment_ref)
         {
             deployment.status.leader_addr = Some(addr.clone());
-            deployment.status.leader_pod = Some(pod_name(&shard.name, leader.pod));
+            deployment.status.leader_pod = Some(pod_name(shard.workload_name(), leader.pod));
             deployment.status.ready = true;
             deployment.status.phase = crate::model::Phase::Ready;
         }

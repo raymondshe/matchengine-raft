@@ -96,8 +96,23 @@ impl<'a> Ctx<'a> {
         self.opts.profile == Profile::Local
     }
 
+    /// Kubernetes workload name; a renamed catalog shard can pin the previous
+    /// workload so its StatefulSet, Services, PVCs and pod DNS are adopted
+    /// rather than recreated.
+    fn workload(&self) -> &str {
+        self.shard.workload_name()
+    }
+
     fn replicas(&self) -> u8 {
-        self.opts.replicas.unwrap_or(self.shard.spec.replicas)
+        if self.shard.spec.paused && self.deployments.is_empty() {
+            // A paused template keeps its spec for future per-expiry clones but
+            // must not keep empty supervisor pods running. A paused shard with
+            // deployments keeps its configured replica count; `paused` only
+            // suppresses the rollout in that case.
+            0
+        } else {
+            self.opts.replicas.unwrap_or(self.shard.spec.replicas)
+        }
     }
 
     fn non_root(&self) -> bool {
@@ -158,14 +173,17 @@ impl<'a> Ctx<'a> {
         );
         labels.insert(
             "app.kubernetes.io/instance".to_string(),
-            self.shard.name.clone(),
+            self.workload().to_string(),
         );
         labels.insert(
             "app.kubernetes.io/managed-by".to_string(),
             MANAGED_BY.to_string(),
         );
-        labels.insert("matching.io/shard".to_string(), self.shard.name.clone());
-        labels.insert("matching.io/cluster".to_string(), self.shard.name.clone());
+        labels.insert("matching.io/shard".to_string(), self.workload().to_string());
+        labels.insert(
+            "matching.io/cluster".to_string(),
+            self.workload().to_string(),
+        );
         labels.insert("matching.io/cell".to_string(), self.shard.spec.cell.clone());
         labels.insert(
             "matching.io/cluster-id".to_string(),
@@ -184,7 +202,10 @@ impl<'a> Ctx<'a> {
             "app.kubernetes.io/name".to_string(),
             "match-engine".to_string(),
         );
-        labels.insert("matching.io/cluster".to_string(), self.shard.name.clone());
+        labels.insert(
+            "matching.io/cluster".to_string(),
+            self.workload().to_string(),
+        );
         labels
     }
 
@@ -534,7 +555,22 @@ pub fn render_shard(
                 .spec
                 .listing
                 .as_ref()
-                .filter(|listing| listing.enabled && listing.placement.shard == shard.name)
+                .filter(|listing| {
+                    listing.enabled
+                        && (listing.placement.shard == shard.name
+                            || listing.placement.template_shard_name() == shard.name
+                            || catalog
+                                .shard_deployments(&shard.name)
+                                .iter()
+                                .any(|deployment| {
+                                    catalog
+                                        .option_series
+                                        .get(&deployment.spec.symbol_ref)
+                                        .is_some_and(|series| {
+                                            series.spec.underlying == listing.underlying
+                                        })
+                                }))
+                })
                 .map(|listing| listing.retention.keep_data_days)
         })
         .min()
@@ -607,7 +643,7 @@ fn config_map(ctx: &Ctx<'_>) -> Value {
         })
         .collect();
     let body = serde_json::to_string_pretty(&json!({
-        "shard": ctx.shard.name,
+        "shard": ctx.workload(),
         "cell": ctx.shard.spec.cell,
         "processes": slots,
     }))
@@ -653,7 +689,7 @@ fn config_map(ctx: &Ctx<'_>) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "metadata": metadata(ctx, &format!("{}-shard", ctx.shard.name), &ctx.labels()),
+        "metadata": metadata(ctx, &format!("{}-shard", ctx.workload()), &ctx.labels()),
         "data": {
             "slots.json": body,
             "processes.json": supervisor_body,
@@ -700,7 +736,7 @@ fn headless_service(ctx: &Ctx<'_>) -> Value {
         "kind": "Service",
         "metadata": metadata(
             ctx,
-            &format!("{}-headless", ctx.shard.name),
+            &format!("{}-headless", ctx.workload()),
             &ctx.labels(),
         ),
         "spec": {
@@ -731,7 +767,7 @@ fn metrics_service(ctx: &Ctx<'_>) -> Value {
         "kind": "Service",
         "metadata": metadata(
             ctx,
-            &format!("{}-metrics", ctx.shard.name),
+            &format!("{}-metrics", ctx.workload()),
             &ctx.labels(),
         ),
         "spec": {
@@ -753,7 +789,7 @@ fn slot_service(ctx: &Ctx<'_>, deployment: &SymbolDeployment) -> Value {
         "kind": "Service",
         "metadata": metadata(
             ctx,
-            &slot_service_name(&ctx.shard.name, slot),
+            &slot_service_name(ctx.workload(), slot),
             &labels,
         ),
         "spec": {
@@ -789,7 +825,7 @@ fn leader_service(ctx: &Ctx<'_>) -> Value {
         "kind": "Service",
         "metadata": metadata(
             ctx,
-            &format!("{}-leader", ctx.shard.name),
+            &format!("{}-leader", ctx.workload()),
             &ctx.labels(),
         ),
         "spec": {
@@ -818,7 +854,7 @@ fn pod_disruption_budget(ctx: &Ctx<'_>) -> Value {
     json!({
         "apiVersion": "policy/v1",
         "kind": "PodDisruptionBudget",
-        "metadata": metadata(ctx, &ctx.shard.name, &ctx.labels()),
+        "metadata": metadata(ctx, ctx.workload(), &ctx.labels()),
         "spec": {
             "minAvailable": min_available,
             "selector": { "matchLabels": labels_value(&ctx.selector_labels()) },
@@ -848,13 +884,13 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
     let mut policy = json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
-        "metadata": metadata(ctx, &ctx.shard.name, &ctx.labels()),
+        "metadata": metadata(ctx, ctx.workload(), &ctx.labels()),
         "spec": {
             "podSelector": { "matchLabels": labels_value(&ctx.selector_labels()) },
             "policyTypes": ["Ingress", "Egress"],
             "ingress": [
                 {
-                    "from": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.shard.name } } }],
+                    "from": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.workload() } } }],
                     "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
                 },
                 {
@@ -866,7 +902,7 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
                     "ports": [{ "protocol": "TCP", "port": http_first, "endPort": http_last }],
                 },
                 {
-                    "from": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.shard.name } } }],
+                    "from": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.workload() } } }],
                     "ports": [{ "protocol": "TCP", "port": http_first, "endPort": http_last }],
                 },
                 {
@@ -917,7 +953,7 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
             ],
             "egress": [
                 {
-                    "to": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.shard.name } } }],
+                    "to": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.workload() } } }],
                     "ports": [{ "protocol": "TCP", "port": raft_first, "endPort": raft_last }],
                 },
                 {
@@ -932,7 +968,7 @@ fn network_policy(ctx: &Ctx<'_>) -> Value {
                     ],
                 },
                 {
-                    "to": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.shard.name } } }],
+                    "to": [{ "podSelector": { "matchLabels": { "matching.io/cluster": ctx.workload() } } }],
                     "ports": [{ "protocol": "TCP", "port": http_first, "endPort": http_last }],
                 },
                 {
@@ -1068,9 +1104,9 @@ fn stateful_set(ctx: &Ctx<'_>) -> Value {
     json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
-        "metadata": metadata(ctx, &ctx.shard.name, &ctx.labels()),
+        "metadata": metadata(ctx, ctx.workload(), &ctx.labels()),
         "spec": {
-            "serviceName": format!("{}-headless", ctx.shard.name),
+            "serviceName": format!("{}-headless", ctx.workload()),
             "replicas": ctx.replicas(),
             "podManagementPolicy": "Parallel",
             "updateStrategy": { "type": "OnDelete" },
@@ -1148,7 +1184,7 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
     }
 
     let snapshot_ms = u64::from(ctx.shard.spec.raft.snapshot.every_minutes) * 60_000;
-    let service = format!("{}-headless", ctx.shard.name);
+    let service = format!("{}-headless", ctx.workload());
     let mut env = vec![
         json!({ "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } }),
         json!({ "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } }),
@@ -1267,7 +1303,7 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
         json!({
             "name": "config",
             "configMap": {
-                "name": format!("{}-shard", ctx.shard.name),
+                "name": format!("{}-shard", ctx.workload()),
                 "items": [{ "key": "processes.json", "path": "processes.json" }],
             },
         }),
@@ -1318,9 +1354,9 @@ fn supervisor_stateful_set(ctx: &Ctx<'_>) -> Value {
     json!({
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
-        "metadata": metadata(ctx, &ctx.shard.name, &ctx.labels()),
+        "metadata": metadata(ctx, ctx.workload(), &ctx.labels()),
         "spec": {
-            "serviceName": format!("{}-headless", ctx.shard.name),
+            "serviceName": format!("{}-headless", ctx.workload()),
             "replicas": ctx.replicas(),
             "podManagementPolicy": "Parallel",
             "updateStrategy": { "type": "OnDelete" },
@@ -1381,7 +1417,7 @@ fn container(ctx: &Ctx<'_>, deployment: &SymbolDeployment, symbol: &TradingSymbo
     let http_port = deployment.spec.placement.http_port;
     let snapshot_ms = u64::from(ctx.shard.spec.raft.snapshot.every_minutes) * 60_000;
     let resources = ctx.resources(deployment);
-    let service = format!("{}-headless", ctx.shard.name);
+    let service = format!("{}-headless", ctx.workload());
     let mut env = vec![
         json!({ "name": "POD_NAME", "valueFrom": { "fieldRef": { "fieldPath": "metadata.name" } } }),
         json!({ "name": "POD_NAMESPACE", "valueFrom": { "fieldRef": { "fieldPath": "metadata.namespace" } } }),
@@ -3074,7 +3110,7 @@ fn order_system_options_targets(
                 && shard.spec.packing.mode == PackingMode::Supervisor;
             let engine = if supervisor {
                 slot_service_addr(
-                    &shard.name,
+                    shard.workload_name(),
                     deployment.spec.placement.slot,
                     shard_namespace,
                     deployment.spec.placement.http_port,
@@ -3082,7 +3118,7 @@ fn order_system_options_targets(
             } else {
                 format!(
                     "{}-leader.{}.svc.cluster.local:{}",
-                    dns_label(&shard.name),
+                    dns_label(shard.workload_name()),
                     shard_namespace,
                     deployment.spec.placement.http_port
                 )
@@ -3096,9 +3132,9 @@ fn order_system_options_targets(
                             deployment.spec.raft_id_offset + u64::from(ordinal),
                             format!(
                                 "{}-{}.{}-headless.{}.svc.cluster.local:{}",
-                                shard.name,
+                                shard.workload_name(),
                                 ordinal,
-                                shard.name,
+                                shard.workload_name(),
                                 shard_namespace,
                                 deployment.spec.placement.http_port
                             ),
@@ -3712,7 +3748,10 @@ pub fn render_order_system(
         };
         let engine = format!(
             "http://{}-0.{}-headless.{}.svc.cluster.local:{}",
-            shard.name, shard.name, ns, deployment.spec.placement.http_port
+            shard.workload_name(),
+            shard.workload_name(),
+            ns,
+            deployment.spec.placement.http_port
         );
         // Enumerate every Raft member so the order-system client can discover
         // the current leader from `GET /metrics` if its target pod is down.
@@ -3724,7 +3763,11 @@ pub fn render_order_system(
                     deployment.spec.raft_id_offset + ordinal as u64,
                     format!(
                         "{}-{}.{}-headless.{}.svc.cluster.local:{}",
-                        shard.name, ordinal, shard.name, ns, deployment.spec.placement.http_port
+                        shard.workload_name(),
+                        ordinal,
+                        shard.workload_name(),
+                        ns,
+                        deployment.spec.placement.http_port
                     ),
                 )
             })
@@ -5521,7 +5564,7 @@ pub fn render_perp_ledger_service(
         }
         let engine_addr = format!(
             "{}-leader.{}.svc.cluster.local:{}",
-            dns_label(&shard.name),
+            dns_label(shard.workload_name()),
             shard_namespace,
             deployment.spec.placement.http_port
         );
@@ -7025,6 +7068,21 @@ pub fn render_option_ledger_service(
                 ),
             ));
         }
+        let available_settlement_sources = expiry.spec.settlement_sources.len()
+            + usize::from(!expiry.spec.settlement_price.trim().is_empty());
+        if service.spec.workers.expiry
+            && (expiry.spec.min_sources == 0
+                || expiry.spec.min_sources > available_settlement_sources)
+        {
+            return Err(market_data_error(
+                "option_ledger_service_expiry",
+                name,
+                format!(
+                    "expiry {} requires {} settlement source(s) but only {} is/are configured",
+                    expiry.name, expiry.spec.min_sources, available_settlement_sources
+                ),
+            ));
+        }
         let symbol = catalog.symbols.get(&series.spec.symbol).ok_or_else(|| {
             market_data_error(
                 "option_ledger_service_symbol",
@@ -7104,7 +7162,7 @@ pub fn render_option_ledger_service(
         }
         let engine_addr = if supervisor {
             slot_service_addr(
-                &shard.name,
+                shard.workload_name(),
                 deployment.spec.placement.slot,
                 &shard_namespace,
                 deployment.spec.placement.http_port,
@@ -7112,7 +7170,7 @@ pub fn render_option_ledger_service(
         } else {
             format!(
                 "{}-leader.{}.svc.cluster.local:{}",
-                dns_label(&shard.name),
+                dns_label(shard.workload_name()),
                 shard_namespace,
                 deployment.spec.placement.http_port
             )
@@ -7123,7 +7181,7 @@ pub fn render_option_ledger_service(
             expiry: expiry.clone(),
             underlying: underlying.clone(),
             engine_addr,
-            engine_name: shard.name.clone(),
+            engine_name: shard.workload_name().to_string(),
             engine_release: shard.spec.image.clone(),
             engine_wire_version: shard.spec.release.wire_version,
             engine_id: binding.engine_id,
@@ -8179,6 +8237,47 @@ mod tests {
             .find(|entry| entry["name"] == "MATCHENGINE_HTTP_WRITES")
             .expect("http write guard");
         assert_eq!(guard["value"], "0");
+    }
+
+    #[test]
+    fn pinned_workload_name_keeps_existing_kubernetes_names() {
+        let mut catalog = demo_catalog();
+        let mut shard = catalog.shards.remove("me-btcusdt").expect("shard");
+        shard.name = "me-btcusdt-261225".to_string();
+        shard.spec.workload_name = "me-btcusdt".to_string();
+        catalog.shards.insert(shard.name.clone(), shard);
+        // Catalog references must follow the rename; the workload name stays.
+        for deployment in catalog.deployments.values_mut() {
+            if deployment.spec.shard_ref == "me-btcusdt" {
+                deployment.spec.shard_ref = "me-btcusdt-261225".to_string();
+            }
+        }
+        let objects =
+            render_shard(&catalog, "me-btcusdt-261225", &RenderOptions::default()).unwrap();
+        let sts = object(&objects, "StatefulSet");
+        assert_eq!(sts["metadata"]["name"], "me-btcusdt");
+        assert_eq!(sts["spec"]["serviceName"], "me-btcusdt-headless");
+        assert_eq!(
+            sts["spec"]["template"]["metadata"]["labels"]["matching.io/shard"],
+            "me-btcusdt"
+        );
+        let names: Vec<&str> = objects
+            .iter()
+            .filter_map(|o| o["metadata"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"me-btcusdt-headless"));
+        assert!(names.contains(&"me-btcusdt-leader"));
+        assert!(!names.iter().any(|name| name.contains("261225")));
+        // The supervisor's ConfigMap identifies the workload it runs, matching
+        // the StatefulSet and pod names.
+        let config = object(&objects, "ConfigMap");
+        let slots: Value = serde_json::from_str(
+            config["data"]["slots.json"]
+                .as_str()
+                .expect("slots.json body"),
+        )
+        .unwrap();
+        assert_eq!(slots["shard"], "me-btcusdt");
     }
 
     #[test]

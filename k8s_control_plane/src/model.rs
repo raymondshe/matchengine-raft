@@ -275,6 +275,20 @@ pub struct SymbolShard {
     pub status: ShardStatus,
 }
 
+impl SymbolShard {
+    /// Kubernetes workload name for this shard. A catalog rename can pin the
+    /// previous workload name so pods, Services and PVCs are adopted in place
+    /// instead of recreated.
+    pub fn workload_name(&self) -> &str {
+        let pinned = self.spec.workload_name.trim();
+        if pinned.is_empty() {
+            &self.name
+        } else {
+            pinned
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShardSpec {
@@ -321,6 +335,11 @@ pub struct ShardSpec {
     pub market_data_stream_base: Option<u16>,
     #[serde(default)]
     pub paused: bool,
+    /// Optional Kubernetes workload name. Renaming a catalog shard (for example
+    /// adding an expiry date) keeps the existing StatefulSet, PVC and pod DNS
+    /// names by pinning the old name here. Empty uses the catalog name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workload_name: String,
 }
 
 fn default_environment() -> String {
@@ -353,6 +372,7 @@ impl Default for ShardSpec {
             market_data_nats_subject_prefix: None,
             market_data_stream_base: None,
             paused: false,
+            workload_name: String::new(),
         }
     }
 }
@@ -3629,13 +3649,21 @@ fn default_listing_overdue_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionListingPlacement {
-    /// Supervisor shard that hosts the static chain. With `shardPerExpiry`
-    /// this is also the template cloned for each generated expiry date.
+    /// Supervisor shard that hosts the static chain and the naming prefix for
+    /// generated dates. With `shardPerExpiry` a generated shard is named
+    /// `<shard>-<underlying>-<YYMMDD>`.
     #[serde(default)]
     pub shard: String,
-    /// Create one supervisor shard per expiry date (`<shard>-<YYMMDD>`) so each
-    /// chain gets its own pods and children instead of sharing one packed
-    /// shard. The shard is generated from the `shard` template.
+    /// Optional supervisor shard cloned for each generated expiry date.
+    /// Defaults to `shard`. Set this when the static chain already has its own
+    /// date/underlying shard name (for example
+    /// `quick-options-qqq-261225`) so generated names keep the plain `shard`
+    /// prefix instead of nesting another expiry.
+    #[serde(default)]
+    pub template_shard: String,
+    /// Create one supervisor shard per expiry date so each chain gets its own
+    /// pods and children instead of sharing one packed shard. The shard is
+    /// generated from the template named by [`Self::template_shard_name`].
     #[serde(default)]
     pub shard_per_expiry: bool,
     /// Per-underlying base id. Zero disables planning with a conflict.
@@ -3645,10 +3673,23 @@ pub struct OptionListingPlacement {
     pub contract_id_block: u32,
 }
 
+impl OptionListingPlacement {
+    /// Supervisor shard cloned for generated dates: `templateShard` when set,
+    /// otherwise the `shard` prefix itself.
+    pub fn template_shard_name(&self) -> &str {
+        if self.template_shard.trim().is_empty() {
+            &self.shard
+        } else {
+            &self.template_shard
+        }
+    }
+}
+
 impl Default for OptionListingPlacement {
     fn default() -> Self {
         Self {
             shard: String::new(),
+            template_shard: String::new(),
             shard_per_expiry: false,
             first_contract_id: 0,
             contract_id_block: default_contract_id_block(),

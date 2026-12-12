@@ -973,16 +973,60 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
         if retire.is_empty() {
             continue;
         }
+        // Dates in this batch. Shard CRs are labelled with the service and the
+        // date when they are generated, so a date shard can be found even when
+        // its deployments were pruned in an earlier reconcile.
+        let retired_dates: BTreeSet<String> = retire
+            .iter()
+            .filter_map(|binding| catalog.option_series.get(&binding.series))
+            .filter_map(|series| catalog.option_expiry(&series.spec.expiry))
+            .map(|expiry| {
+                expiry
+                    .name
+                    .rsplit_once('-')
+                    .map_or_else(|| expiry.name.clone(), |(_, date)| date.to_string())
+            })
+            .collect();
         let result: Result<bool> = async {
             let mut deleted = false;
+            let mut retired_shards: BTreeSet<String> = BTreeSet::new();
+            let shard_api = Api::<DynamicObject>::namespaced_with(
+                client.clone(),
+                namespace,
+                &CrdKind::Shard.api_resource(),
+            );
+            for date in &retired_dates {
+                let selector = format!(
+                    "matching.io/options-chain={},matching.io/options-chain-date={date}",
+                    service.name
+                );
+                match shard_api
+                    .list(&ListParams::default().labels(&selector))
+                    .await
+                {
+                    Ok(list) => {
+                        for shard in list.items {
+                            if let Some(name) = shard.metadata.name {
+                                retired_shards.insert(name);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("list generated option shards for date {date}")
+                        });
+                    }
+                }
+            }
             for binding in &retire {
-                let deployments: Vec<String> = catalog
+                let deployments: Vec<(String, String)> = catalog
                     .deployments
                     .values()
                     .filter(|deployment| deployment.spec.symbol_ref == binding.series)
-                    .map(|deployment| deployment.name.clone())
+                    .map(|deployment| (deployment.name.clone(), deployment.spec.shard_ref.clone()))
                     .collect();
-                for deployment in deployments {
+                for (deployment, shard_ref) in deployments {
+                    retired_shards.insert(shard_ref);
                     deleted |= delete_generated_object(
                         client,
                         namespace,
@@ -1004,6 +1048,16 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
                 let Some(series) = catalog.option_series.get(&binding.series) else {
                     continue;
                 };
+                // The generated trading symbol is referenced only by the date's
+                // deployments; leaving it behind would keep the manager catalog
+                // and the options chain inventory listing a retired contract.
+                deleted |= delete_generated_object(
+                    client,
+                    namespace,
+                    CrdKind::Symbol,
+                    &series.spec.symbol,
+                )
+                .await?;
                 let expiry_name = &series.spec.expiry;
                 let still_referenced = service.spec.contracts.iter().any(|other| {
                     !retire
@@ -1022,6 +1076,53 @@ async fn retire_option_chains(client: &Client, catalog: &Catalog) -> (bool, BTre
                         expiry_name,
                     )
                     .await?;
+                }
+            }
+            if listing.placement.shard_per_expiry {
+                // A date's shard has no further use once its last deployment is
+                // retired. The template shard is kept (future clones read its
+                // spec) but paused so an empty static chain does not leave
+                // supervisor pods running.
+                let template = listing.placement.template_shard_name().to_string();
+                retired_shards.insert(template.clone());
+                for shard_name in retired_shards {
+                    let in_use = catalog.deployments.values().any(|deployment| {
+                        deployment.spec.shard_ref == shard_name
+                            && deployment.spec.desired_state != DeploymentState::Disabled
+                            && !retire
+                                .iter()
+                                .any(|retired| retired.series == deployment.spec.symbol_ref)
+                    });
+                    if in_use {
+                        continue;
+                    }
+                    if shard_name == template {
+                        let api = Api::<DynamicObject>::namespaced_with(
+                            client.clone(),
+                            namespace,
+                            &CrdKind::Shard.api_resource(),
+                        );
+                        match api
+                            .patch(
+                                &shard_name,
+                                &PatchParams::default(),
+                                &Patch::Merge(json!({ "spec": { "paused": true } })),
+                            )
+                            .await
+                        {
+                            Ok(_) => deleted = true,
+                            Err(kube::Error::Api(error)) if error.code == 404 => {}
+                            Err(error) => {
+                                return Err(error).with_context(|| {
+                                    format!("pause option shard template {shard_name}")
+                                });
+                            }
+                        }
+                    } else {
+                        deleted |=
+                            delete_generated_object(client, namespace, CrdKind::Shard, &shard_name)
+                                .await?;
+                    }
                 }
             }
             let remaining: Vec<crate::model::OptionContractBinding> = service
@@ -1530,10 +1631,17 @@ async fn reconcile_once(
         if full_apply {
             apply_cache.last_full = Some(Instant::now());
         }
+        // Workload objects are labelled with the rendered workload name, which
+        // can differ from the catalog name after a `spec.workloadName` rename.
+        let failed_workloads: BTreeSet<String> = failed_shards
+            .iter()
+            .filter_map(|name| view.catalog.shards.get(name))
+            .map(|shard| shard.workload_name().to_string())
+            .collect();
         stats.pruned = prune_objects(
             client,
             &desired,
-            &failed_shards,
+            &failed_workloads,
             &failed_market_data,
             &failed_order_systems,
             &failed_ledger_services,
@@ -1628,7 +1736,8 @@ async fn reconcile_once(
             &failed_option_ledger_services,
         )
         .await?;
-        stats.status_writes += write_option_reference_statuses(client, &view).await?;
+        stats.status_writes +=
+            write_option_reference_statuses(client, &view, &option_ledger_observations).await?;
         stats.status_writes += write_trading_terminal_statuses(
             client,
             &view,
@@ -1701,7 +1810,7 @@ fn is_validation_error(error: &kube::Error) -> bool {
 async fn prune_objects(
     client: &Client,
     desired: &BTreeMap<WorkloadKey, Value>,
-    failed_shards: &BTreeSet<String>,
+    failed_workloads: &BTreeSet<String>,
     failed_market_data: &BTreeSet<String>,
     failed_order_systems: &BTreeSet<String>,
     failed_ledger_services: &BTreeSet<String>,
@@ -1764,7 +1873,7 @@ async fn prune_objects(
                 .labels
                 .as_ref()
                 .and_then(|labels| labels.get("matching.io/shard"))
-                .is_some_and(|shard| failed_shards.contains(shard))
+                .is_some_and(|shard| failed_workloads.contains(shard))
             {
                 continue;
             }
@@ -2256,9 +2365,10 @@ async fn observe_pod(
     timeout: Duration,
 ) -> PodObservation {
     let namespace = namespace_or_default(&shard.namespace);
+    let workload = shard.workload_name();
     let base = format!(
-        "http://{}-{pod}.{}-headless.{namespace}.svc.cluster.local:{}",
-        shard.name, shard.name, deployment.spec.placement.http_port
+        "http://{workload}-{pod}.{workload}-headless.{namespace}.svc.cluster.local:{}",
+        deployment.spec.placement.http_port
     );
     let health_url = format!("{base}/health");
     let metrics_url = format!("{base}/metrics");
@@ -2344,11 +2454,10 @@ pub fn deployment_observation(
                 .map(|pod| pod.pod)
         });
     let leader = leader_pod.and_then(|leader| pods.iter().find(|pod| pod.pod == leader));
+    let workload = shard.workload_name();
     let leader_addr = leader_pod.map(|pod| {
         format!(
-            "{}-{pod}.{}-headless.{}.svc.cluster.local:{}",
-            shard.name,
-            shard.name,
+            "{workload}-{pod}.{workload}-headless.{}.svc.cluster.local:{}",
             namespace_or_default(&shard.namespace),
             deployment.spec.placement.http_port
         )
@@ -2393,7 +2502,7 @@ pub fn deployment_observation(
     DeploymentObservation {
         pods,
         leader_pod,
-        leader_pod_name: leader_pod.map(|pod| format!("{}-{pod}", shard.name)),
+        leader_pod_name: leader_pod.map(|pod| format!("{workload}-{pod}")),
         leader_addr,
         ready,
         phase,
@@ -2415,10 +2524,9 @@ struct ActuationStats {
 }
 
 fn process_url(shard: &SymbolShard, deployment: &SymbolDeployment, pod: u8, path: &str) -> String {
+    let workload = shard.workload_name();
     format!(
-        "http://{}-{pod}.{}-headless.{}.svc.cluster.local:{}/{path}",
-        shard.name,
-        shard.name,
+        "http://{workload}-{pod}.{workload}-headless.{}.svc.cluster.local:{}/{path}",
         namespace_or_default(&shard.namespace),
         deployment.spec.placement.http_port
     )
@@ -2426,14 +2534,13 @@ fn process_url(shard: &SymbolShard, deployment: &SymbolDeployment, pod: u8, path
 
 fn voter_endpoints(shard: &SymbolShard, deployment: &SymbolDeployment) -> Vec<(u64, String)> {
     let offset = deployment.spec.raft_id_offset;
+    let workload = shard.workload_name();
     (0..shard.spec.replicas)
         .map(|pod| {
             (
                 offset.saturating_add(u64::from(pod)),
                 format!(
-                    "{}-{pod}.{}-headless.{}.svc.cluster.local:{}",
-                    shard.name,
-                    shard.name,
+                    "{workload}-{pod}.{workload}-headless.{}.svc.cluster.local:{}",
                     namespace_or_default(&shard.namespace),
                     deployment.spec.placement.http_port
                 ),
@@ -3301,18 +3408,22 @@ async fn label_shard_pvcs(client: &Client, view: &CrdView) -> Result<usize> {
             .get(&shard.spec.cell)
             .map(|cell| cell.spec.cluster_id.clone())
             .unwrap_or_default();
+        let workload = shard.workload_name();
         let desired = BTreeMap::from([
             (
                 "app.kubernetes.io/name".to_string(),
                 "match-engine".to_string(),
             ),
-            ("app.kubernetes.io/instance".to_string(), shard.name.clone()),
+            (
+                "app.kubernetes.io/instance".to_string(),
+                workload.to_string(),
+            ),
             (
                 "app.kubernetes.io/managed-by".to_string(),
                 MANAGED_BY.to_string(),
             ),
-            ("matching.io/shard".to_string(), shard.name.clone()),
-            ("matching.io/cluster".to_string(), shard.name.clone()),
+            ("matching.io/shard".to_string(), workload.to_string()),
+            ("matching.io/cluster".to_string(), workload.to_string()),
             ("matching.io/cell".to_string(), shard.spec.cell.clone()),
             ("matching.io/cluster-id".to_string(), cluster_id),
             (
@@ -3321,7 +3432,7 @@ async fn label_shard_pvcs(client: &Client, view: &CrdView) -> Result<usize> {
             ),
         ]);
         for pod in 0..shard.spec.replicas {
-            let name = format!("data-{}-{pod}", shard.name);
+            let name = format!("data-{workload}-{pod}");
             let pvc = match api.get(&name).await {
                 Ok(pvc) => pvc,
                 Err(kube::Error::Api(error)) if error.code == 404 => continue,
@@ -3389,7 +3500,9 @@ async fn reconcile_retention(
         let annotations = pvc.metadata.annotations.as_ref();
         let retained = annotations.and_then(|values| values.get(RETAIN_UNTIL_ANNOTATION));
 
-        if view.catalog.shards.contains_key(shard) {
+        // The PVC label carries the rendered workload name, which differs from
+        // the catalog name when a shard was renamed with `spec.workloadName`.
+        if view.catalog.shard_by_workload(shard).is_some() {
             if retained.is_some() {
                 let patch = json!({
                     "metadata": {
@@ -3847,7 +3960,8 @@ async fn rollout_shards(
         }
         let namespace = namespace_or_default(&shard.namespace);
         let api = Api::<StatefulSet>::namespaced(client.clone(), namespace);
-        let stateful_set = match api.get(&shard.name).await {
+        let workload = shard.workload_name();
+        let stateful_set = match api.get(workload).await {
             Ok(stateful_set) => stateful_set,
             Err(kube::Error::Api(error)) if error.code == 404 => continue,
             Err(error) => return Err(error).context("get StatefulSet for rollout"),
@@ -3864,7 +3978,7 @@ async fn rollout_shards(
         // revision while every pod still runs the previous template. The pod revision/image
         // comparison below is the authoritative check.
         let pods = Api::<Pod>::namespaced(client.clone(), namespace)
-            .list(&ListParams::default().labels(&format!("matching.io/cluster={}", shard.name)))
+            .list(&ListParams::default().labels(&format!("matching.io/cluster={workload}")))
             .await
             .with_context(|| format!("list pods for rollout {}", shard.name))?;
         if pods.items.is_empty() {
@@ -4268,7 +4382,9 @@ async fn transfer_leaders(
         let Some(follower) = observation
             .pods
             .iter()
-            .find(|pod| pod.ready && format!("{}-{}", shard.name, pod.pod) != candidate_name)
+            .find(|pod| {
+                pod.ready && format!("{}-{}", shard.workload_name(), pod.pod) != candidate_name
+            })
             .map(|pod| pod.pod)
         else {
             warn!(
@@ -4410,15 +4526,13 @@ async fn rollout_statuses(
     for shard in catalog.shards.values() {
         let namespace = namespace_or_default(&shard.namespace);
         let api = Api::<StatefulSet>::namespaced(client.clone(), namespace);
-        let stateful_set = match api.get(&shard.name).await {
+        let workload = shard.workload_name();
+        let stateful_set = match api.get(workload).await {
             Ok(stateful_set) => stateful_set,
             Err(kube::Error::Api(error)) if error.code == 404 => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!(
-                        "get StatefulSet {namespace}/{} for rollout status",
-                        shard.name
-                    )
+                    format!("get StatefulSet {namespace}/{workload} for rollout status")
                 });
             }
         };
@@ -4488,7 +4602,7 @@ fn shard_status(
                 leader_pod: observation.and_then(|observation| {
                     observation
                         .leader_pod
-                        .map(|pod| format!("{}-{pod}", shard.name))
+                        .map(|pod| format!("{}-{pod}", shard.workload_name()))
                 }),
                 leader_addr: observation.and_then(|observation| observation.leader_addr.clone()),
                 ready: observation
@@ -4503,7 +4617,7 @@ fn shard_status(
 
     let nodes: Vec<ShardNodeStatus> = (0..shard.spec.replicas)
         .map(|pod| ShardNodeStatus {
-            name: format!("{}-{pod}", shard.name),
+            name: format!("{}-{pod}", shard.workload_name()),
             id: pod,
             ready: !active.is_empty()
                 && active.iter().all(|deployment| {
@@ -5528,6 +5642,59 @@ fn ledger_aware_phase(
     }
 }
 
+/// Aggregate the replicated ledger phases for every contract on one expiry
+/// date. `None` means a contract is missing from the ledger summary (or the
+/// ledger is unreachable), in which case a calendar `Settled` must not be
+/// projected as final.
+fn option_expiry_ledger_phase(
+    catalog: &Catalog,
+    observations: &BTreeMap<String, OptionLedgerObservation>,
+    expiry_name: &str,
+) -> Option<Phase> {
+    let mut found = false;
+    let mut phase: Option<Phase> = None;
+    for service in catalog.option_ledger_services.values() {
+        for binding in &service.spec.contracts {
+            let Some(series) = catalog.option_series.get(&binding.series) else {
+                continue;
+            };
+            if series.spec.expiry != expiry_name {
+                continue;
+            }
+            found = true;
+            let observation = observations.get(&service.name)?;
+            let next = observation
+                .ledger_contracts
+                .get(&binding.contract)
+                .and_then(|status| ledger_contract_phase(status))?;
+            phase = Some(match phase {
+                Some(current) if phase_rank(current) <= phase_rank(next) => current,
+                _ => next,
+            });
+        }
+    }
+    if found { phase } else { None }
+}
+
+fn option_series_ledger_phase(
+    catalog: &Catalog,
+    observations: &BTreeMap<String, OptionLedgerObservation>,
+    series_name: &str,
+) -> Option<Phase> {
+    for service in catalog.option_ledger_services.values() {
+        for binding in &service.spec.contracts {
+            if binding.series == series_name {
+                let observation = observations.get(&service.name)?;
+                return observation
+                    .ledger_contracts
+                    .get(&binding.contract)
+                    .and_then(|status| ledger_contract_phase(status));
+            }
+        }
+    }
+    None
+}
+
 fn option_listing_statuses(
     catalog: &Catalog,
     service: &crate::model::OptionLedgerService,
@@ -5845,13 +6012,20 @@ async fn write_option_ledger_service_statuses(
 
 /// Write the listing/expiry calendar statuses for the option reference-data
 /// CRDs. The ledger remains authoritative for risk; these statuses drive the
-/// manager calendar, alerts and the terminal contract header.
-async fn write_option_reference_statuses(client: &Client, view: &CrdView) -> Result<usize> {
+/// manager calendar, alerts and the terminal contract header. A calendar
+/// `Settled` is only published after the replicated ledger agrees.
+async fn write_option_reference_statuses(
+    client: &Client,
+    view: &CrdView,
+    observations: &BTreeMap<String, OptionLedgerObservation>,
+) -> Result<usize> {
     let catalog = &view.catalog;
     let now = now_ms();
     let mut writes = 0;
     for expiry in catalog.option_expiries.values() {
-        let (phase, message) = option_expiry_phase(&expiry.spec, now);
+        let (calendar, message) = option_expiry_phase(&expiry.spec, now);
+        let ledger = option_expiry_ledger_phase(catalog, observations, &expiry.name);
+        let (phase, message) = ledger_aware_phase(calendar, ledger, message);
         writes += write_status(
             client,
             view,
@@ -5863,23 +6037,22 @@ async fn write_option_reference_statuses(client: &Client, view: &CrdView) -> Res
         .await?;
     }
     for series in catalog.option_series.values() {
-        let status = match catalog.option_expiry(&series.spec.expiry) {
-            Some(expiry) => {
-                let (phase, message) = option_expiry_phase(&expiry.spec, now);
-                PhaseStatus { phase, message }
-            }
-            None => PhaseStatus {
-                phase: Phase::Pending,
-                message: format!("expiry {} is not in the catalog", series.spec.expiry),
-            },
+        let (calendar, message) = match catalog.option_expiry(&series.spec.expiry) {
+            Some(expiry) => option_expiry_phase(&expiry.spec, now),
+            None => (
+                Phase::Pending,
+                format!("expiry {} is not in the catalog", series.spec.expiry),
+            ),
         };
+        let ledger = option_series_ledger_phase(catalog, observations, &series.name);
+        let (phase, message) = ledger_aware_phase(calendar, ledger, message);
         writes += write_status(
             client,
             view,
             CrdKind::OptionSeries,
             &series.namespace,
             &series.name,
-            &status,
+            &PhaseStatus { phase, message },
         )
         .await?;
     }
@@ -6489,15 +6662,16 @@ async fn label_leaders(
             continue;
         }
         let deployments = catalog.shard_deployments(&shard.name);
+        let workload = shard.workload_name();
         let leader_pod = deployments
             .first()
             .and_then(|deployment| observations.get(&deployment.name))
             .and_then(|observation| observation.leader_pod)
-            .map(|pod| format!("{}-{pod}", shard.name));
+            .map(|pod| format!("{workload}-{pod}"));
         let namespace = namespace_or_default(&shard.namespace);
         let api = Api::<Pod>::namespaced(client.clone(), namespace);
         let pods = api
-            .list(&ListParams::default().labels(&format!("matching.io/cluster={}", shard.name)))
+            .list(&ListParams::default().labels(&format!("matching.io/cluster={workload}")))
             .await
             .with_context(|| format!("list pods for shard {}", shard.name))?;
         for pod in pods.items {
@@ -8276,6 +8450,26 @@ mod tests {
         delisted.ledger_contracts.insert(1, "Delisted".to_string());
         let listings = option_listing_statuses(&catalog, &service, &delisted, 1_220_000);
         assert_eq!(listings[0].phase, Phase::Delisted);
+
+        let mut observations = BTreeMap::new();
+        let mut halted = OptionLedgerObservation::default();
+        halted.ledger_contracts.insert(1, "ExpiryHalt".to_string());
+        observations.insert("options-qqq".to_string(), halted);
+        catalog
+            .option_ledger_services
+            .insert(service.name.clone(), service.clone());
+        assert_eq!(
+            option_expiry_ledger_phase(&catalog, &observations, "qqq-expiry"),
+            Some(Phase::Expired)
+        );
+        assert_eq!(
+            option_series_ledger_phase(&catalog, &observations, "qqq-series"),
+            Some(Phase::Expired)
+        );
+        assert_eq!(
+            ledger_aware_phase(Phase::Settled, Some(Phase::Expired), String::new()).0,
+            Phase::Settling
+        );
     }
 
     #[test]

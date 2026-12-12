@@ -385,6 +385,15 @@ me-<symbol-slug>-<env>[-<generation>]
 e.g. me-eurusd-prod, me-btcusdt-prod, me-aaa...-prod-g2
 ```
 
+A catalog name can be changed without recreating the workload by pinning
+`SymbolShard.spec.workloadName`. When it is set, the StatefulSet, Services, pod DNS, PVC prefixes
+(`data-<workloadName>-<ordinal>`), labels and retention selectors keep the pinned name; only
+catalog references (`SymbolDeployment.spec.shardRef`, `OptionListingPlacement.templateShard` and
+manager/API lookups) use the new catalog name. This is how a static options chain can be renamed to
+`<base>-<underlying>-<YYMMDD>` without discarding its engine logs. The pinned name must be a DNS
+label of at most 45 characters, must be unique across shards, and must not equal another catalog
+shard's name; generated per-expiry shards never inherit it.
+
 Labels used by every object:
 
 ```yaml
@@ -1036,8 +1045,11 @@ conditions. It renders `<cell>-targets`, `<cell>-pricer` and
 `<system>-options-targets` from the resolved set; the ledger bootstrap,
 dispatcher/ingestor targets, pricer and BFF hot-reload them, so a daily date
 needs no rollout. Ledger-aware phase projection never invents `Settled`; after
-`Delisted` plus the retention window the operator retires the generated CRs and
-bindings, and the supervisor prunes the idle engine data directory. The
+`Delisted` plus the retention window the operator retires the generated
+`TradingSymbol`/series/expiry/deployment CRs, removes the binding, and deletes the
+date shard found by its `matching.io/options-chain-date` label (a retired
+template is paused); the supervisor prunes the idle engine data directory, and
+the date's PVCs follow the operator's `--retention-seconds` window. The
 private/public WebSocket design (#49c,
 [`OPTIONS_WEBSOCKETS.md`](./options/OPTIONS_WEBSOCKETS.md)) adds a NATS
 JetStream KV listen-key bucket and WebSocket routes but no new workload; the
