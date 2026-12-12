@@ -9,6 +9,7 @@
 //! id; a missed decision is simply re-proposed on the next scan.
 
 use std::fmt;
+use std::sync::Arc;
 
 use matchengine_raft::order_book::Fixed;
 use serde::Serialize;
@@ -80,9 +81,15 @@ impl Default for RiskConfig {
     }
 }
 
+/// The contract spec is immutable for risk purposes (the ledger re-validates
+/// the contract phase and band on every decision). One read per worker per
+/// 30s avoids a per-tick contract round trip across a large chain.
+const SPEC_REFRESH_MS: u64 = 30_000;
+
 pub struct RiskWorker {
     client: OptionLedgerClient,
     config: RiskConfig,
+    spec_cache: Option<(Arc<OptionContractSpec>, u64)>,
 }
 
 impl RiskWorker {
@@ -93,19 +100,35 @@ impl RiskWorker {
         if config.max_decisions == 0 {
             return Err(RiskError::Config("max_decisions must be positive".into()));
         }
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            spec_cache: None,
+        })
     }
 
     pub fn contract(&self) -> ContractId {
         self.config.contract
     }
 
+    async fn cached_spec(&mut self, now_ms: u64) -> Result<Arc<OptionContractSpec>, RiskError> {
+        if let Some((spec, fetched_ms)) = &self.spec_cache
+            && now_ms.saturating_sub(*fetched_ms) < SPEC_REFRESH_MS
+        {
+            return Ok(spec.clone());
+        }
+        let spec = Arc::new(
+            self.client
+                .contract(self.config.contract)
+                .await?
+                .ok_or_else(|| RiskError::Config("contract is not configured".into()))?,
+        );
+        self.spec_cache = Some((spec.clone(), now_ms));
+        Ok(spec)
+    }
+
     pub async fn tick(&mut self, now_ms: u64) -> Result<RiskStats, RiskError> {
-        let spec = self
-            .client
-            .contract(self.config.contract)
-            .await?
-            .ok_or_else(|| RiskError::Config("contract is not configured".into()))?;
+        let spec = self.cached_spec(now_ms).await?;
         let mark = self
             .client
             .contract_risk(self.config.contract)

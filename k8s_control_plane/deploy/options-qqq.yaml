@@ -6902,18 +6902,18 @@ spec:
     expiry: true
     risk: true
     pageLimit: 128
-    pollMs: 250
-    riskIntervalMs: 1000
+    pollMs: 1000
+    riskIntervalMs: 2000
     riskMaxDecisions: 32
     expiryMaxPositions: 1000
     mode: supervisor
     supervisorResources:
       requests:
-        cpu: 50m
-        memory: 128Mi
+        cpu: 100m
+        memory: 256Mi
       limits:
-        cpu: '1'
-        memory: 3Gi
+        cpu: "1"
+        memory: 2Gi
   paused: false
 ---
 # The BFF reads public option klines from the dedicated discovery market-data

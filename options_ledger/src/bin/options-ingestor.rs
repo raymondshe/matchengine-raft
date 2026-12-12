@@ -202,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
                     if observed_hash != Some(hash) {
                         match OptionTargetsFile::load(path) {
                             Ok(file) => {
+                                let revision = file.catalog_revision;
                                 let desired: std::collections::BTreeMap<TargetId, (String, u64, u32)> = file
                                     .targets
                                     .iter()
@@ -234,6 +235,10 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                 }
                                 observed_hash = Some(hash);
+                                println!(
+                                    "option ingestor: reloaded {} targets (catalog revision {revision})",
+                                    desired.len()
+                                );
                             }
                             Err(error) => {
                                 eprintln!("option ingestor: target file rejected: {error}");

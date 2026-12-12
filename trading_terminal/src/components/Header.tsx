@@ -26,11 +26,17 @@ export function Header({
 
   const info = symbols.find((entry) => entry.symbol === symbol);
   const targetById = new Map(targets.map((target) => [target.id, target]));
-  const productOf = (entry: { symbol: string }) => targetById.get(entry.symbol)?.product ?? "spot";
-  const spotSymbols = symbols.filter(
-    (entry) => productOf(entry) !== "perpetual" && productOf(entry) !== "options",
+  // Only symbols with a matching desk target are tradeable. The feed also
+  // carries synthetic option streams (`!index`, `!optionSymbol`) and the
+  // underlying (`qqq`) that have no BFF target; including them made the spot
+  // page poll `/demo/api/*` and klines with `target=!index` (400).
+  const spotSymbols = symbols.filter((entry) => {
+    const target = targetById.get(entry.symbol);
+    return target !== undefined && target.product !== "perpetual" && target.product !== "options";
+  });
+  const perpSymbols = symbols.filter(
+    (entry) => targetById.get(entry.symbol)?.product === "perpetual",
   );
-  const perpSymbols = symbols.filter((entry) => productOf(entry) === "perpetual");
   const optionsTargets = targets.filter((target) => target.product === "options");
   const optionsUnderlying = optionsTargets[0]?.options_underlying?.trim() || "OPTIONS";
   const symbolReady = ready?.symbols?.[symbol ?? ""]?.ready ?? ready?.ready ?? false;

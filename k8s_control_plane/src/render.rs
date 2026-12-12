@@ -13,12 +13,13 @@ use serde_json::{Value, json};
 use crate::bundle::ShardBundle;
 use crate::error::ApiError;
 use crate::model::{
-    Cell, DeploymentState, LedgerService, MarketDataService, MarketDataTransportMode,
-    OptionContractBinding, OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying,
-    OptionWorkerMode, OptionsRiskPolicy, OrderSystem, OrderSystemProduct, PackingMode,
-    PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources, ShardClass, SymbolDeployment,
-    SymbolShard, TradingSymbol, TradingTerminal, aeron_channel_endpoint, dns_label, fingerprint,
-    is_multicast_ipv4, option_expiry_phase, port_name,
+    Cell, DeploymentState, LedgerService, LiveContract, LiveProduct, MarketDataService,
+    MarketDataTransportMode, OptionContractBinding, OptionExpiry, OptionLedgerService,
+    OptionSeries, OptionUnderlying, OptionWorkerMode, OptionsRiskPolicy, OrderSystem,
+    OrderSystemProduct, PackingMode, PerpLedgerService, Phase, RAFT_PORT_OFFSET, Resources,
+    ShardClass, SymbolDeployment, SymbolShard, TradingSymbol, TradingTerminal,
+    aeron_channel_endpoint, dns_label, fingerprint, is_multicast_ipv4, option_expiry_phase,
+    port_name,
 };
 use crate::store::Catalog;
 use crate::validate::validate_bundle;
@@ -2889,6 +2890,9 @@ struct OrderSystemTargetResolved {
     market_data_addr: Option<String>,
     market_data_symbol: Option<String>,
     options_underlying: Option<String>,
+    /// LiveContract phase/revision projection (empty/0 when not yet available).
+    phase: String,
+    chain_revision: u64,
 }
 
 struct OrderSystemCtx<'a> {
@@ -2987,6 +2991,12 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     if let Some(underlying) = &target.options_underlying {
         entry["optionsUnderlying"] = json!(underlying);
     }
+    if !target.phase.is_empty() {
+        entry["phase"] = json!(target.phase);
+    }
+    if target.chain_revision > 0 {
+        entry["chainRevision"] = json!(target.chain_revision);
+    }
     entry
 }
 
@@ -3003,6 +3013,7 @@ fn order_system_options_targets(
     catalog: &Catalog,
     system: &OrderSystem,
     namespace: &str,
+    live_contracts: &BTreeMap<String, LiveContract>,
 ) -> Result<Vec<OrderSystemTargetResolved>, ApiError> {
     let mut targets = Vec::new();
     for discovery in &system.spec.options_discovery {
@@ -3142,6 +3153,12 @@ fn order_system_options_targets(
                     })
                     .collect()
             };
+            let live = live_contracts.values().find(|live| {
+                live.spec.product == LiveProduct::Option
+                    && live.spec.ledger.as_ref().is_some_and(|ledger| {
+                        ledger.contract == binding.contract && ledger.target == binding.target
+                    })
+            });
             targets.push(OrderSystemTargetResolved {
                 id: symbol.name.clone(),
                 label: format!(
@@ -3157,6 +3174,8 @@ fn order_system_options_targets(
                 ),
                 engine,
                 engine_id: binding.engine_id,
+                phase: live.map_or_else(String::new, |live| live.status.phase.as_str().to_string()),
+                chain_revision: live.map_or(0, |live| live.status.chain_revision),
                 product: OrderSystemProduct::Options,
                 engine_members,
                 ledger_addr: None,
@@ -3185,7 +3204,16 @@ fn order_system_options_config_map(
     options: &[OrderSystemTargetResolved],
 ) -> Value {
     let targets: Vec<Value> = options.iter().map(order_system_target_value).collect();
-    let body = serde_json::to_string_pretty(&json!({ "targets": targets })).unwrap_or_default();
+    let catalog_revision = options
+        .iter()
+        .map(|target| target.chain_revision)
+        .max()
+        .unwrap_or(0);
+    let body = serde_json::to_string_pretty(&json!({
+        "catalogRevision": catalog_revision,
+        "targets": targets,
+    }))
+    .unwrap_or_default();
     json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
@@ -3498,6 +3526,16 @@ pub fn render_order_system(
     name: &str,
     namespace: Option<&str>,
 ) -> Result<Vec<Value>, ApiError> {
+    render_order_system_with_live(catalog, name, namespace, &BTreeMap::new())
+}
+
+/// Render an order system with the operator's current LiveContract projection.
+pub fn render_order_system_with_live(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+    live_contracts: &BTreeMap<String, LiveContract>,
+) -> Result<Vec<Value>, ApiError> {
     let system = catalog.order_systems.get(name).ok_or_else(|| {
         ApiError::not_found(
             "order_system_not_found",
@@ -3779,6 +3817,8 @@ pub fn render_order_system(
             } else {
                 target.label.clone()
             },
+            phase: "trading".to_string(),
+            chain_revision: 0,
             engine,
             engine_id: deployment.spec.raft_id_offset,
             product: target.product,
@@ -3819,7 +3859,8 @@ pub fn render_order_system(
             "spec.requireLedger is true; spot targets need ledgerAddr/ledgerTarget, perpetual targets need perpLedgerAddr and options targets need optionsLedgerAddr",
         ));
     }
-    let options_targets = order_system_options_targets(catalog, system, &namespace)?;
+    let options_targets =
+        order_system_options_targets(catalog, system, &namespace, live_contracts)?;
     if targets.is_empty() && options_targets.is_empty() {
         return Err(market_data_error(
             "order_system_targets",
@@ -4064,6 +4105,14 @@ fn ledger_service_objects(ctx: &LedgerCtx<'_>) -> Vec<Value> {
                         // role label so the policy does not depend on the
                         // perp-cell name.
                         "from": [{ "podSelector": { "matchLabels": { "matching.io/perp-bridge": "true" } } }],
+                        "ports": [{ "port": api, "protocol": "TCP" }],
+                    },
+                    {
+                        // The options collateral bridge (a child of the
+                        // combined options worker supervisor) uses the same
+                        // spot escrow account and shares the options-ledger
+                        // pod labels.
+                        "from": [{ "podSelector": { "matchLabels": { "app.kubernetes.io/name": "match-options-ledger" } } }],
                         "ports": [{ "port": api, "protocol": "TCP" }],
                     },
                     {
@@ -5623,6 +5672,7 @@ struct OptionLedgerCtx<'a> {
     spot_addr: String,
     contracts: Vec<ResolvedOptionContract>,
     policy: Option<&'a OptionsRiskPolicy>,
+    live_contracts: &'a BTreeMap<String, LiveContract>,
 }
 
 struct ResolvedOptionContract {
@@ -5916,7 +5966,7 @@ fn option_ledger_network_policy(ctx: &OptionLedgerCtx<'_>) -> Value {
                             "matchExpressions": [{
                                 "key": "matching.io/option-role",
                                 "operator": "In",
-                                "values": ["dispatcher", "ingestor", "bridge", "expiry", "risk"],
+                                "values": ["dispatcher", "ingestor", "bridge", "expiry", "risk", "workers"],
                             }]
                         }
                     }],
@@ -5981,21 +6031,57 @@ fn option_ledger_bootstrap_config(ctx: &OptionLedgerCtx<'_>) -> Value {
     })
 }
 
-fn option_target_json(contract: &ResolvedOptionContract) -> Value {
-    json!({
+fn option_target_json(contract: &ResolvedOptionContract, live: Option<&LiveContract>) -> Value {
+    let mut entry = json!({
         "target": contract.binding.target,
         "contract": contract.binding.contract,
+        // The binding is the current catalog resolution; the LiveContract only
+        // annotates phase/revision so a stale projection cannot move a lane.
         "engine": contract.engine_addr,
+        // Keep the binding's engine id: generated bindings use it as the
+        // dispatcher/ingestor cursor namespace, not the Raft member ordinal.
         "engineId": contract.engine_id,
-    })
+    });
+    if let Some(live) = live {
+        entry["phase"] = json!(live.status.phase.as_str());
+        entry["chainRevision"] = json!(live.status.chain_revision);
+        entry["liveRevision"] = json!(live.status.revision);
+    }
+    entry
 }
 
 /// Reloadable dispatcher/ingestor target projection. The file is deliberately
 /// not part of the worker pod-template hash, so a new date only updates this
 /// ConfigMap and the running workers reconcile it (#56/D2).
 fn option_ledger_targets_config(ctx: &OptionLedgerCtx<'_>) -> Value {
-    let targets: Vec<Value> = ctx.contracts.iter().map(option_target_json).collect();
-    let body = serde_json::to_string_pretty(&json!({ "targets": targets })).unwrap_or_default();
+    let mut catalog_revision = ctx
+        .service
+        .status
+        .chain
+        .as_ref()
+        .map_or(0, |chain| chain.revision);
+    let targets: Vec<Value> = ctx
+        .contracts
+        .iter()
+        .map(|contract| {
+            let live = ctx.live_contracts.values().find(|live| {
+                live.spec.product == LiveProduct::Option
+                    && live.spec.ledger.as_ref().is_some_and(|ledger| {
+                        ledger.contract == contract.binding.contract
+                            && ledger.target == contract.binding.target
+                    })
+            });
+            if let Some(live) = live {
+                catalog_revision = catalog_revision.max(live.status.chain_revision);
+            }
+            option_target_json(contract, live)
+        })
+        .collect();
+    let body = serde_json::to_string_pretty(&json!({
+        "catalogRevision": catalog_revision,
+        "targets": targets,
+    }))
+    .unwrap_or_default();
     let mut labels = option_ledger_meta_labels(ctx);
     labels.insert(
         "app.kubernetes.io/component".to_string(),
@@ -6466,20 +6552,25 @@ fn option_expiry_worker_args(
     args
 }
 
+const OPTION_SUPERVISOR_MAX_PROCESSES: usize = 1024;
+
 fn option_worker_supervisor_config(
     ctx: &OptionLedgerCtx<'_>,
-    role: &str,
-    specs: &[(String, Vec<Value>)],
+    specs: &[(String, String, Vec<Value>)],
 ) -> Value {
     let body = serde_json::to_string_pretty(&json!({
         "workers": specs
             .iter()
-            .map(|(name, args)| json!({ "name": name, "args": args }))
+            .map(|(name, binary, args)| json!({
+                "name": name,
+                "binary": binary,
+                "args": args,
+            }))
             .collect::<Vec<_>>(),
     }))
     .unwrap_or_default();
     let mut labels = option_ledger_meta_labels(ctx);
-    labels.insert("matching.io/option-role".to_string(), role.to_string());
+    labels.insert("matching.io/option-role".to_string(), "workers".to_string());
     labels.insert(
         "matching.io/option-worker-mode".to_string(),
         "supervisor".to_string(),
@@ -6488,7 +6579,7 @@ fn option_worker_supervisor_config(
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
-            "name": format!("{}-{}-workers", ctx.name(), role),
+            "name": format!("{}-workers", ctx.name()),
             "namespace": ctx.namespace,
             "labels": labels_value(&labels),
         },
@@ -6496,15 +6587,16 @@ fn option_worker_supervisor_config(
     })
 }
 
+/// One supervisor pod per options cell. It hosts every stateless worker
+/// (dispatcher, ingestor, bridge) plus one expiry/risk child per contract, so a
+/// new date or strike changes only the mounted ConfigMap. The pod template and
+/// child cap stay fixed, which keeps daily rotation at zero rollouts.
 fn option_worker_supervisor_deployment(
     ctx: &OptionLedgerCtx<'_>,
-    role: &str,
-    binary: &str,
     workers: &crate::model::OptionLedgerWorkers,
-    process_count: usize,
 ) -> Value {
     let mut labels = option_ledger_labels(ctx);
-    labels.insert("matching.io/option-role".to_string(), role.to_string());
+    labels.insert("matching.io/option-role".to_string(), "workers".to_string());
     labels.insert(
         "matching.io/option-worker-mode".to_string(),
         "supervisor".to_string(),
@@ -6517,15 +6609,12 @@ fn option_worker_supervisor_deployment(
     let resources = workers
         .supervisor_resources
         .clone()
-        .unwrap_or_else(|| Resources::new("100m", "128Mi", "1", "1Gi"));
-    // Keep the ceiling above the current contract count so a new strike only
-    // changes the ConfigMap; the validator caps a family shard at 128.
-    let max_processes = process_count.clamp(128, 1024);
+        .unwrap_or_else(|| Resources::new("100m", "256Mi", "1", "1Gi"));
     json!({
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": {
-            "name": format!("{}-{}-supervisor", ctx.name(), role),
+            "name": format!("{}-worker-supervisor", ctx.name()),
             "namespace": ctx.namespace,
             "labels": labels_value(&meta),
         },
@@ -6536,6 +6625,7 @@ fn option_worker_supervisor_deployment(
                 "metadata": { "labels": labels_value(&labels) },
                 "spec": {
                     "automountServiceAccountToken": false,
+                    "terminationGracePeriodSeconds": 60,
                     "securityContext": {
                         "runAsNonRoot": true,
                         "runAsUser": 10001,
@@ -6543,19 +6633,17 @@ fn option_worker_supervisor_deployment(
                         "seccompProfile": { "type": "RuntimeDefault" },
                     },
                     "containers": [{
-                        "name": role,
+                        "name": "workers",
                         "image": ctx.service.spec.image,
                         "imagePullPolicy": "IfNotPresent",
                         "command": ["/usr/local/bin/options-worker-supervisor"],
                         "args": [
                             "--config",
                             "/etc/options/workers.json",
-                            "--binary",
-                            format!("/usr/local/bin/{binary}"),
                             "--supervisor-addr",
                             "0.0.0.0:9090",
                             "--max-processes",
-                            max_processes.to_string(),
+                            OPTION_SUPERVISOR_MAX_PROCESSES.to_string(),
                             "--ready-grace-ms",
                             "2000",
                         ],
@@ -6591,7 +6679,7 @@ fn option_worker_supervisor_deployment(
                         },
                     }],
                     "volumes": [
-                        { "name": "config", "configMap": { "name": format!("{}-{}-workers", ctx.name(), role) } },
+                        { "name": "config", "configMap": { "name": format!("{}-workers", ctx.name()) } },
                         { "name": "tmp", "emptyDir": {} }
                     ],
                 },
@@ -6600,17 +6688,17 @@ fn option_worker_supervisor_deployment(
     })
 }
 
-/// Adds the reloadable `<cell>-targets` ConfigMap to a worker Deployment. The
-/// mount is part of the pod template (one-time change); the file content is
-/// not hashed, so a new date does not roll the Deployment.
-fn with_option_target_mount(mut deployment: Value, config_map: &str) -> Value {
+/// Adds a reloadable target ConfigMap to a worker Deployment. The mount is
+/// part of the pod template (one-time change); the file content is not hashed,
+/// so a new date does not roll the Deployment.
+fn with_option_targets_mount(mut deployment: Value, config_map: &str, mount_path: &str) -> Value {
     if let Some(containers) = deployment["spec"]["template"]["spec"]["containers"].as_array_mut()
         && let Some(container) = containers.first_mut()
         && let Some(mounts) = container["volumeMounts"].as_array_mut()
     {
         mounts.push(json!({
             "name": "targets",
-            "mountPath": "/etc/options",
+            "mountPath": mount_path,
             "readOnly": true,
         }));
     }
@@ -6621,6 +6709,64 @@ fn with_option_target_mount(mut deployment: Value, config_map: &str) -> Value {
         }));
     }
     deployment
+}
+
+fn with_option_target_mount(deployment: Value, config_map: &str) -> Value {
+    with_option_targets_mount(deployment, config_map, "/etc/options")
+}
+
+fn option_dispatcher_args(
+    ledger_addr: &str,
+    workers: &crate::model::OptionLedgerWorkers,
+    targets: &str,
+) -> Vec<Value> {
+    vec![
+        json!("--ledger-addr"),
+        json!(ledger_addr),
+        json!("--page-limit"),
+        json!(workers.page_limit.to_string()),
+        json!("--poll-ms"),
+        json!(workers.poll_ms.to_string()),
+        json!("--targets"),
+        json!(targets),
+    ]
+}
+
+fn option_ingestor_args(
+    ledger_addr: &str,
+    workers: &crate::model::OptionLedgerWorkers,
+    targets: &str,
+) -> Vec<Value> {
+    vec![
+        json!("--ledger-addr"),
+        json!(ledger_addr),
+        json!("--page-limit"),
+        json!(workers.page_limit.to_string()),
+        json!("--poll-ms"),
+        json!(workers.poll_ms.to_string()),
+        json!("--targets"),
+        json!(targets),
+    ]
+}
+
+fn option_bridge_args(
+    ctx: &OptionLedgerCtx<'_>,
+    ledger_addr: &str,
+    workers: &crate::model::OptionLedgerWorkers,
+) -> Vec<Value> {
+    vec![
+        json!("--options-addr"),
+        json!(ledger_addr),
+        json!("--spot-addr"),
+        json!(ctx.spot_addr),
+        json!("--escrow-user"),
+        json!(ctx.service.spec.escrow_user.to_string()),
+        json!("--asset"),
+        json!(ctx.service.spec.asset),
+        json!("--poll-ms"),
+        json!(workers.poll_ms.to_string()),
+        json!("run"),
+    ]
 }
 
 fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
@@ -6637,138 +6783,118 @@ fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
     );
     let targets_config = format!("{}-targets", ctx.name());
     let mut objects = Vec::new();
+
+    if workers.mode == OptionWorkerMode::Supervisor {
+        // One pod hosts every stateless worker, so the options ledger cell
+        // needs one supervisor pod rather than one pod per component plus two
+        // workers per contract. The ConfigMap changes on listing rotation; the
+        // pod template and the child cap do not.
+        let targets_path = "/etc/options-targets/targets.json";
+        let mut specs: Vec<(String, String, Vec<Value>)> = Vec::new();
+        if workers.dispatcher {
+            specs.push((
+                "dispatcher".to_string(),
+                "/usr/local/bin/options-dispatcher".to_string(),
+                option_dispatcher_args(&ledger_addr, workers, targets_path),
+            ));
+        }
+        if workers.ingestor {
+            specs.push((
+                "ingestor".to_string(),
+                "/usr/local/bin/options-ingestor".to_string(),
+                option_ingestor_args(&ledger_addr, workers, targets_path),
+            ));
+        }
+        if workers.bridge {
+            specs.push((
+                "bridge".to_string(),
+                "/usr/local/bin/options-bridge".to_string(),
+                option_bridge_args(ctx, &ledger_addr, workers),
+            ));
+        }
+        if workers.expiry {
+            for contract in &ctx.contracts {
+                specs.push((
+                    format!("expiry-{}", contract.binding.contract),
+                    "/usr/local/bin/options-expiry".to_string(),
+                    option_expiry_worker_args(&ledger_addr, contract, workers),
+                ));
+            }
+        }
+        if workers.risk {
+            for contract in &ctx.contracts {
+                specs.push((
+                    format!("risk-{}", contract.binding.contract),
+                    "/usr/local/bin/options-risk".to_string(),
+                    option_risk_worker_args(&ledger_addr, contract, workers),
+                ));
+            }
+        }
+        objects.push(option_worker_supervisor_config(ctx, &specs));
+        objects.push(with_option_targets_mount(
+            option_worker_supervisor_deployment(ctx, workers),
+            &targets_config,
+            "/etc/options-targets",
+        ));
+        return objects;
+    }
+
     if workers.dispatcher {
-        let args = vec![
-            json!("--ledger-addr"),
-            json!(ledger_addr),
-            json!("--page-limit"),
-            json!(workers.page_limit.to_string()),
-            json!("--poll-ms"),
-            json!(workers.poll_ms.to_string()),
-            json!("--targets"),
-            json!("/etc/options/targets.json"),
-        ];
         objects.push(with_option_target_mount(
             option_ledger_worker_deployment(
                 ctx,
                 &format!("{}-dispatcher", ctx.name()),
                 "dispatcher",
                 "options-dispatcher",
-                args,
+                option_dispatcher_args(&ledger_addr, workers, "/etc/options/targets.json"),
                 None,
             ),
             &targets_config,
         ));
     }
     if workers.ingestor {
-        let args = vec![
-            json!("--ledger-addr"),
-            json!(ledger_addr),
-            json!("--page-limit"),
-            json!(workers.page_limit.to_string()),
-            json!("--poll-ms"),
-            json!(workers.poll_ms.to_string()),
-            json!("--targets"),
-            json!("/etc/options/targets.json"),
-        ];
         objects.push(with_option_target_mount(
             option_ledger_worker_deployment(
                 ctx,
                 &format!("{}-ingestor", ctx.name()),
                 "ingestor",
                 "options-ingestor",
-                args,
+                option_ingestor_args(&ledger_addr, workers, "/etc/options/targets.json"),
                 None,
             ),
             &targets_config,
         ));
     }
     if workers.bridge {
-        let args = vec![
-            json!("--options-addr"),
-            json!(ledger_addr),
-            json!("--spot-addr"),
-            json!(ctx.spot_addr),
-            json!("--escrow-user"),
-            json!(spec.escrow_user.to_string()),
-            json!("--asset"),
-            json!(spec.asset),
-            json!("--poll-ms"),
-            json!(workers.poll_ms.to_string()),
-            json!("run"),
-        ];
         objects.push(option_ledger_worker_deployment(
             ctx,
             &format!("{}-bridge", ctx.name()),
             "bridge",
             "options-bridge",
-            args,
+            option_bridge_args(ctx, &ledger_addr, workers),
             None,
         ));
     }
-    if workers.mode == OptionWorkerMode::Supervisor {
+    for contract in &ctx.contracts {
         if workers.expiry {
-            let specs: Vec<(String, Vec<Value>)> = ctx
-                .contracts
-                .iter()
-                .map(|contract| {
-                    (
-                        format!("expiry-{}", contract.binding.contract),
-                        option_expiry_worker_args(&ledger_addr, contract, workers),
-                    )
-                })
-                .collect();
-            objects.push(option_worker_supervisor_config(ctx, "expiry", &specs));
-            objects.push(option_worker_supervisor_deployment(
+            objects.push(option_ledger_worker_deployment(
                 ctx,
+                &format!("{}-expiry-{}", ctx.name(), contract.binding.contract),
                 "expiry",
                 "options-expiry",
-                workers,
-                specs.len(),
+                option_expiry_worker_args(&ledger_addr, contract, workers),
+                Some(contract.binding.contract),
             ));
         }
         if workers.risk {
-            let specs: Vec<(String, Vec<Value>)> = ctx
-                .contracts
-                .iter()
-                .map(|contract| {
-                    (
-                        format!("risk-{}", contract.binding.contract),
-                        option_risk_worker_args(&ledger_addr, contract, workers),
-                    )
-                })
-                .collect();
-            objects.push(option_worker_supervisor_config(ctx, "risk", &specs));
-            objects.push(option_worker_supervisor_deployment(
+            objects.push(option_ledger_worker_deployment(
                 ctx,
+                &format!("{}-risk-{}", ctx.name(), contract.binding.contract),
                 "risk",
                 "options-risk",
-                workers,
-                specs.len(),
+                option_risk_worker_args(&ledger_addr, contract, workers),
+                Some(contract.binding.contract),
             ));
-        }
-    } else {
-        for contract in &ctx.contracts {
-            if workers.expiry {
-                objects.push(option_ledger_worker_deployment(
-                    ctx,
-                    &format!("{}-expiry-{}", ctx.name(), contract.binding.contract),
-                    "expiry",
-                    "options-expiry",
-                    option_expiry_worker_args(&ledger_addr, contract, workers),
-                    Some(contract.binding.contract),
-                ));
-            }
-            if workers.risk {
-                objects.push(option_ledger_worker_deployment(
-                    ctx,
-                    &format!("{}-risk-{}", ctx.name(), contract.binding.contract),
-                    "risk",
-                    "options-risk",
-                    option_risk_worker_args(&ledger_addr, contract, workers),
-                    Some(contract.binding.contract),
-                ));
-            }
         }
     }
     objects
@@ -6847,6 +6973,18 @@ pub fn render_option_ledger_service(
     catalog: &Catalog,
     name: &str,
     namespace: Option<&str>,
+) -> Result<Vec<Value>, ApiError> {
+    render_option_ledger_service_with_live(catalog, name, namespace, &BTreeMap::new())
+}
+
+/// Render an options cell with the operator's current LiveContract projection.
+/// The dynamic target files annotate each target with its phase/chain revision
+/// and carry a catalog revision; the file remains reloadable without a rollout.
+pub fn render_option_ledger_service_with_live(
+    catalog: &Catalog,
+    name: &str,
+    namespace: Option<&str>,
+    live_contracts: &BTreeMap<String, LiveContract>,
 ) -> Result<Vec<Value>, ApiError> {
     let service = catalog.option_ledger_services.get(name).ok_or_else(|| {
         ApiError::not_found(
@@ -6934,6 +7072,23 @@ pub fn render_option_ledger_service(
             name,
             "worker bounds are invalid",
         ));
+    }
+    if service.spec.workers.mode == OptionWorkerMode::Supervisor {
+        let workers = &service.spec.workers;
+        let per_contract = usize::from(workers.expiry) + usize::from(workers.risk);
+        let singleton = usize::from(workers.dispatcher)
+            + usize::from(workers.ingestor)
+            + usize::from(workers.bridge);
+        let children = service.spec.contracts.len() * per_contract + singleton;
+        if children > OPTION_SUPERVISOR_MAX_PROCESSES {
+            return Err(market_data_error(
+                "option_ledger_service_workers",
+                name,
+                format!(
+                    "one combined worker-supervisor pod hosts at most {OPTION_SUPERVISOR_MAX_PROCESSES} children; {children} are configured, so split the cell into multiple OptionLedgerServices or use per_contract mode"
+                ),
+            ));
+        }
     }
     let namespace = namespace
         .map(str::to_string)
@@ -7233,6 +7388,7 @@ pub fn render_option_ledger_service(
         spot_addr,
         contracts,
         policy,
+        live_contracts,
     };
     let mut objects = option_ledger_services(&ctx);
     objects.push(option_ledger_pdb(&ctx));
@@ -10812,80 +10968,129 @@ mod tests {
                 .iter()
                 .filter(|object| object["kind"] == "Deployment")
                 .count(),
-            5,
-            "dispatcher, ingestor, bridge and the risk/expiry supervisors"
+            1,
+            "one combined worker-supervisor pod"
         );
-        for name in [
+        let deployment = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "Deployment"
+                    && object["metadata"]["name"] == "options-qqq-worker-supervisor"
+            })
+            .expect("worker supervisor");
+        let container = &deployment["spec"]["template"]["spec"]["containers"][0];
+        let args = container["args"].as_array().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--max-processes" && pair[1] == "1024"),
+            "{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--binary"),
+            "per-worker binaries replace the default: {args:?}"
+        );
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        assert!(
+            mounts
+                .iter()
+                .any(|mount| mount["mountPath"] == "/etc/options-targets"),
+            "{mounts:?}"
+        );
+        let env = container["env"].as_array().unwrap();
+        assert!(
+            env.iter().any(|row| row["name"] == "RUST_LOG"
+                && row["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains("options_risk=error")),
+            "{env:?}"
+        );
+        let config = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["metadata"]["name"] == "options-qqq-workers"
+            })
+            .expect("combined workers ConfigMap");
+        let workers: Value =
+            serde_json::from_str(config["data"]["workers.json"].as_str().unwrap()).unwrap();
+        let rows = workers["workers"].as_array().unwrap();
+        assert_eq!(82 * 2 + 3, rows.len());
+        let mut names = BTreeSet::new();
+        let mut binaries = BTreeSet::new();
+        for worker in rows {
+            assert!(names.insert(worker["name"].as_str().unwrap().to_string()));
+            binaries.insert(worker["binary"].as_str().unwrap().to_string());
+        }
+        assert_eq!(82 * 2 + 3, names.len());
+        assert_eq!(
+            82,
+            rows.iter()
+                .filter(|worker| worker["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("expiry-")))
+                .count()
+        );
+        assert_eq!(
+            82,
+            rows.iter()
+                .filter(|worker| worker["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("risk-")))
+                .count()
+        );
+        for binary in [
+            "/usr/local/bin/options-dispatcher",
+            "/usr/local/bin/options-ingestor",
+            "/usr/local/bin/options-bridge",
+            "/usr/local/bin/options-risk",
+            "/usr/local/bin/options-expiry",
+        ] {
+            assert!(binaries.contains(binary), "missing {binary}: {binaries:?}");
+        }
+        for name in ["dispatcher", "ingestor", "bridge"] {
+            assert!(names.contains(name), "missing {name}: {names:?}");
+        }
+        let expiry = rows
+            .iter()
+            .find(|worker| {
+                worker["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("expiry-"))
+            })
+            .expect("expiry child");
+        assert!(
+            expiry["args"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair[0] == "--contract"),
+            "{expiry}"
+        );
+        let dispatcher = rows
+            .iter()
+            .find(|worker| worker["name"] == "dispatcher")
+            .expect("dispatcher child");
+        assert!(
+            dispatcher["args"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| {
+                    pair[0] == "--targets" && pair[1] == "/etc/options-targets/targets.json"
+                }),
+            "{dispatcher}"
+        );
+        for absent in [
             "options-qqq-risk-supervisor",
             "options-qqq-expiry-supervisor",
+            "options-qqq-risk-workers",
+            "options-qqq-expiry-workers",
         ] {
             assert!(
-                objects
+                !objects
                     .iter()
-                    .any(|object| object["kind"] == "Deployment"
-                        && object["metadata"]["name"] == name),
-                "missing {name}"
-            );
-        }
-        for name in ["options-qqq-risk-workers", "options-qqq-expiry-workers"] {
-            assert!(
-                objects
-                    .iter()
-                    .any(|object| object["kind"] == "ConfigMap"
-                        && object["metadata"]["name"] == name),
-                "missing {name}"
-            );
-        }
-        for (role, binary) in [("risk", "options-risk"), ("expiry", "options-expiry")] {
-            let name = format!("options-qqq-{role}-workers");
-            let config = objects
-                .iter()
-                .find(|object| object["kind"] == "ConfigMap" && object["metadata"]["name"] == name)
-                .unwrap_or_else(|| panic!("missing {name}"));
-            let workers: Value =
-                serde_json::from_str(config["data"]["workers.json"].as_str().unwrap()).unwrap();
-            let rows = workers["workers"].as_array().unwrap();
-            assert_eq!(82, rows.len());
-            let mut names = BTreeSet::new();
-            for worker in rows {
-                assert!(names.insert(worker["name"].as_str().unwrap().to_string()));
-                assert!(
-                    worker["args"]
-                        .as_array()
-                        .unwrap()
-                        .windows(2)
-                        .any(|pair| pair[0] == "--contract"),
-                    "{worker}"
-                );
-            }
-            assert_eq!(82, names.len());
-            let deployment = objects
-                .iter()
-                .find(|object| {
-                    object["kind"] == "Deployment"
-                        && object["metadata"]["name"] == format!("options-qqq-{role}-supervisor")
-                })
-                .unwrap_or_else(|| panic!("missing {role} supervisor"));
-            let container = &deployment["spec"]["template"]["spec"]["containers"][0];
-            let args = container["args"].as_array().unwrap();
-            assert!(
-                args.iter()
-                    .any(|arg| arg.as_str().is_some_and(|arg| arg.ends_with(binary))),
-                "{args:?}"
-            );
-            assert!(
-                args.windows(2)
-                    .any(|pair| pair[0] == "--max-processes" && pair[1] == "128"),
-                "{args:?}"
-            );
-            let env = container["env"].as_array().unwrap();
-            assert!(
-                env.iter().any(|row| row["name"] == "RUST_LOG"
-                    && row["value"]
-                        .as_str()
-                        .unwrap()
-                        .contains("options_risk=error")),
-                "{env:?}"
+                    .any(|object| object["metadata"]["name"] == absent),
+                "unexpected {absent}"
             );
         }
         let registrations: Vec<&Value> = objects
@@ -10932,21 +11137,35 @@ mod tests {
         for contract in 1..=82 {
             assert!(bootstrap.contains(&format!("\"contract\": {contract}")));
         }
-        let dispatcher = objects
+        let workers = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap" && object["metadata"]["name"] == "options-qqq-workers"
+            })
+            .and_then(|object| object["data"]["workers.json"].as_str())
+            .expect("workers config");
+        let workers: Value = serde_json::from_str(workers).unwrap();
+        let dispatcher = workers["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|worker| worker["name"] == "dispatcher")
+            .expect("dispatcher child");
+        let args = dispatcher["args"].as_array().unwrap();
+        assert!(
+            args.windows(2).any(
+                |pair| pair[0] == "--targets" && pair[1] == "/etc/options-targets/targets.json"
+            ),
+            "{args:?}"
+        );
+        let supervisor = objects
             .iter()
             .find(|object| {
                 object["kind"] == "Deployment"
-                    && object["metadata"]["name"] == "options-qqq-dispatcher"
+                    && object["metadata"]["name"] == "options-qqq-worker-supervisor"
             })
-            .expect("dispatcher");
-        let args = dispatcher["spec"]["template"]["spec"]["containers"][0]["args"]
-            .as_array()
-            .unwrap();
-        assert!(
-            args.windows(2)
-                .any(|pair| pair[0] == "--targets" && pair[1] == "/etc/options/targets.json"),
-            "{args:?}"
-        );
+            .expect("worker supervisor");
+        assert_eq!(supervisor["spec"]["replicas"], 1);
         let targets = objects
             .iter()
             .find(|object| {

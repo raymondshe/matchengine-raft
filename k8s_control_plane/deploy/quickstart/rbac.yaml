@@ -58,6 +58,7 @@ rules:
       - optionsriskpolicies
       - option-ledgerservices
       - tradingterminals
+      - livecontracts
       - marketdataregistrations
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
@@ -189,6 +190,7 @@ rules:
       - optionsriskpolicies
       - option-ledgerservices
       - tradingterminals
+      - livecontracts
     verbs: ["get", "list", "watch", "patch", "update"]
   # Daily options chain planner: generated catalog objects only. Label
   # ownership is enforced in code; D1 materialization uses these verbs.
@@ -201,6 +203,7 @@ rules:
       - symbolroutes
       - optionexpiries
       - optionseries
+      - livecontracts
     verbs: ["create", "delete"]
   - apiGroups: ["matching.io"]
     resources: ["marketdataregistrations"]
@@ -222,6 +225,7 @@ rules:
       - optionsriskpolicies/status
       - option-ledgerservices/status
       - tradingterminals/status
+      - livecontracts/status
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["pods", "persistentvolumeclaims", "services", "configmaps", "serviceaccounts"]

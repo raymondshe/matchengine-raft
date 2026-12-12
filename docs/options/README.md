@@ -40,10 +40,11 @@ The
 **supervisor family shard is live**: the production QQQ cell runs the 82-contract chain in one
 3-pod packed supervisor shard, with one single-symbol engine child per contract per pod and
 `processes.json` add/remove for daily expiry rotation; the quickstart lab runs 146 contracts
-across four expiries. Risk and expiry run under one `options-worker-supervisor` pod per component
-(82 children each in the production reference, 146 each in the lab), so the chain uses two worker
-pods instead of 164. Each expiry child caches the contract spec for 30 s and short-circuits a
-settled contract, so the 250 ms cadence does not read the ledger on every tick. A multi-book engine
+across four expiries. Risk and expiry, together with the dispatcher, ingestor and bridge, run as
+children of one combined `options-worker-supervisor` pod per options cell (167 children in the
+production reference, 295 in the lab), so the chain uses one worker pod instead of 164 or one pod
+per component. Each expiry child caches the contract spec for 30 s and short-circuits a
+settled contract, so the idle poll cadence (1 s by default) does not read the ledger on every tick. A multi-book engine
 group is documented as
 a deferred alternative if the live chain outgrows process packing
 ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). Contract/feed registration is mapped in

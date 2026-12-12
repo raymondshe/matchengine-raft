@@ -63,16 +63,24 @@ export function App() {
   // active product, including when a shared link opens spot/perp directly.
   useEffect(() => {
     if (!feed.symbol || targets.length === 0) return;
-    const product = targets.find((target) => target.id === feed.symbol)?.product;
-    const firstOf = (wanted: string) =>
-      feed.symbols.find(
-        (entry) => targets.find((target) => target.id === entry.symbol)?.product === wanted,
-      );
-    if (view === "spot" && product === "perpetual") {
-      const next = firstOf("spot");
+    const targetOf = (id: string) => targets.find((target) => target.id === id);
+    const product = targetOf(feed.symbol)?.product;
+    // A symbol with no desk target (the `!index`/`!optionSymbol` synthetic
+    // streams and the option underlying `qqq`) is never a spot or perp
+    // selection; switch instead of polling the BFF with an unknown target.
+    const validSpot =
+      product !== undefined && product !== "perpetual" && product !== "options";
+    const validPerp = product === "perpetual";
+    if (view === "spot" && !validSpot) {
+      const next = feed.symbols.find((entry) => {
+        const candidate = targetOf(entry.symbol)?.product;
+        return candidate !== undefined && candidate !== "perpetual" && candidate !== "options";
+      });
       if (next) feed.setSymbol(next.symbol);
-    } else if (view === "perp" && product !== "perpetual") {
-      const next = firstOf("perpetual");
+    } else if (view === "perp" && !validPerp) {
+      const next = feed.symbols.find(
+        (entry) => targetOf(entry.symbol)?.product === "perpetual",
+      );
       if (next) feed.setSymbol(next.symbol);
     }
   }, [view, feed.symbol, feed.symbols, feed.setSymbol, targets]);

@@ -169,14 +169,17 @@ renderer emits:
 - a bootstrap ConfigMap with `contracts.json` and `risk-policy.json`; the
   elected leader applies both idempotently (`--bootstrap-contracts` and
   `--bootstrap-risk-policy`);
-- optional `options-dispatcher`, `options-ingestor` and `options-bridge`
-  Deployments, plus optional risk/expiry workers. `workers.mode: supervisor`
-  renders one ConfigMap and one `options-worker-supervisor` Deployment per
-  component; the supervisor runs one child per contract, starts/stops children
-  when the ConfigMap changes, and restarts failures with bounded backoff.
-  `per_contract` remains the fallback (one `options-expiry`/`options-risk`
-  Deployment per contract). Settlement sources come from the `OptionExpiry`;
-  risk-close limits come from `OptionLedgerService.spec.workers`;
+- one combined `options-worker-supervisor` Deployment in `workers.mode: supervisor`.
+  It mounts a ConfigMap with one expiry and one risk child per contract plus the
+  `dispatcher`, `ingestor` and `bridge` children; each entry names its own binary,
+  and the supervisor starts/stops children when the ConfigMap changes and
+  restarts failures with bounded backoff. This replaces the former
+  per-component supervisor pods and the standalone dispatcher/ingestor/bridge
+  Deployments, so an options cell has one worker pod (plus the pricer). The
+  child count is `2 × contracts + 3` and is capped at 1,024; `per_contract`
+  remains the fallback (one `options-expiry`/`options-risk` Deployment per
+  contract plus the singleton workers). Settlement sources come from the
+  `OptionExpiry`; risk-close limits come from `OptionLedgerService.spec.workers`;
 - one `MarketDataRegistration` per contract. The operator derives the feed
   from the cell's `discovery.k8s` market-data service, watches `/ready` on that
   service and only reports the cell `Ready` once every contract is registered
@@ -378,15 +381,17 @@ single-dnode `emptyDir` profile. Backup Secrets are templated as `*.yaml.example
 The manager has two persistence backends behind the `CatalogStore` abstraction:
 
 - **JSON/memory** (default): `serve` or `serve --state <file>` for the offline demo.
-- **CRD**: `serve --crd --crd-namespace <ns>` writes the fifteen catalog CRs
+- **CRD**: `serve --crd --crd-namespace <ns>` writes the fifteen desired-state catalog CRs
   (`Cell`, `SymbolShard`, `TradingSymbol`, `SymbolDeployment`, `SymbolRoute`,
   `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
   `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
   `OptionLedgerService`, `TradingTerminal`) through the Kubernetes API server. The
-  operator additionally writes `MarketDataRegistration`. etcd stores them underneath, but
+  operator additionally writes `MarketDataRegistration` and the `LiveContract` read model
+  (`#53a`); the manager never writes those derived objects. etcd stores them underneath, but
   the manager never opens an etcd connection. The concrete key layout, live inventory and
-  size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md); the normalized
-  `LiveContract` proposal is in [`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
+  size/write guidance are in [`docs/ETCD_STORAGE.md`](../docs/ETCD_STORAGE.md); the
+  `LiveContract` design and B1 details are in
+  [`docs/CONTRACT_BILLBOARD.md`](../docs/CONTRACT_BILLBOARD.md).
 
 `MarketDataService` is rendered by the operator as a Deployment, Service, PDB, NetworkPolicy,
 ConfigMap, optional Ingress and `autoscaling/v2` HPA. The HPA defaults to **minReplicas 1**, maxReplicas from
@@ -459,7 +464,7 @@ manifests, event data or engine payloads in CRs.
 
 ### Backup and restore
 
-`backup` writes one self-verifying bundle: `catalog.json` (all fifteen catalog CRDs), `backup.json`
+`backup` writes one self-verifying bundle: `catalog.json` (all fifteen desired-state catalog CRDs; the derived `LiveContract` read model is not included), `backup.json`
 (snapshot names, per-file SHA-256 checksums, restore tests), `SHA256SUMS`, and an optional
 externally produced etcd snapshot. It creates a CSI `VolumeGroupSnapshot`, or one `VolumeSnapshot`
 per PVC with `--mode volume`, then restores each snapshot into a temporary PVC and hashes every
@@ -533,7 +538,7 @@ for installation and the HPA scale verification.
 
 ## ☸️ Cell operator
 
-`match-operator` is the Lease-elected reconciler for a cell. It watches the fifteen catalog CRDs, renders
+`match-operator` is the Lease-elected reconciler for a cell. It watches the sixteen control-plane CRDs, projects the `LiveContract` read model from the catalog and observations, renders
 each shard with the same deterministic renderer as the manager, and reconciles the result:
 
 - **Lease election** — `coordination.k8s.io/v1` Lease, default
@@ -646,8 +651,9 @@ service-account token and renders a read-only Role/RoleBinding plus the API-serv
 (`discovery.apiCidr`/`apiPorts`, default `0.0.0.0/0:443` on this lab CNI). `deploy/crds.yaml`
 defines the CRD; `deploy/rbac.yaml` has the shared-lab read Role and gives the operator identity
 create/update/delete on registrations for the operations plan, while `match-marketdata` stays
-read-only. The registration is currently options-only; extending it to spot/perp and the normalized
-`LiveContract` projection is the [#53 billboard design](../docs/CONTRACT_BILLBOARD.md). Deleting a CR retires the live feed and
+read-only. The registration is currently options-only; extending it to spot/perp is #53b. The
+normalized `LiveContract` projection is the [#53 billboard](../docs/CONTRACT_BILLBOARD.md)
+(B1/#53a, landed); the operator writes it, and #53b–#53d add the remaining consumers/gates. Deleting a CR retires the live feed and
 keeps its history/read model. The manager console's **live symbols** tab reads the service's own
 `/discovery/status` and `/ready` through `GET /api/v1/market-data-services/{name}/symbols`, so it
 shows discovered contracts that are not yet reflected in the CR status.
@@ -787,7 +793,8 @@ option chain: one 3-pod packed shard hosts one single-symbol engine process per 
 one voter per contract group per pod, and `processes.json` for dynamic strike add/remove. The shard
 has per-contract slot/port/`raftIdOffset` allocation and a member-set target for the
 BFF/dispatcher/ingestor. The 82-contract `qqq-261225` chain runs in one shard; the dynamic target
-catalog (S3) and rotation/rollout drills (S4/S5) remain. Dedicated shards stay available for
+catalog (S3) is live and carries a LiveContract-derived `catalogRevision` plus per-target
+phase/chain revision, while rotation/rollout drills (S4/S5) remain. Dedicated shards stay available for
 hot/single contracts and multi-book is deferred. Design:
 [`OPTIONS_SYSTEM_DESIGN.md`](../docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2 and
 [`OPTIONS_ENGINE_GROUPING.md`](../docs/options/OPTIONS_ENGINE_GROUPING.md).

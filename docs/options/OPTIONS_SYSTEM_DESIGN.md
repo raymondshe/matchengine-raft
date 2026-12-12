@@ -24,8 +24,9 @@ future work. **Design revision (2026-12-09):** the options engine placement reus
 per underlying/capacity bucket runs one single-symbol engine child per contract per pod; each
 contract group has one voter per pod. Adding/removing a daily-expiry contract updates
 `processes.json` and starts/stops one child per pod, with no pod restart and no multi-book engine
-change. Dedicated shards remain for hot/single contracts. S1/S2 and the risk/expiry worker
-supervisors are implemented and live; S3–S5 remain (§2.2 and `TODO.md`). The live QQQ chain runs
+change. Dedicated shards remain for hot/single contracts. S1/S2, the risk/expiry worker
+supervisors and the S3 LiveContract-driven target catalog are implemented and live; S4/S5 remain
+(§2.2 and `TODO.md`). The live QQQ chain runs
 82 contracts in one 3-pod family shard. The full comparison is in
 [`OPTIONS_ENGINE_GROUPING.md`](./OPTIONS_ENGINE_GROUPING.md).
 The product survey and
@@ -180,17 +181,47 @@ hot contract or expiry.
   (zero-restart pickup), D3 (ledger-aware settlement/retirement) and R1–R4 (bounded state, mark
   filtering, archive, reduce-only guard) are landed; D4 is verified on the OrbStack quickstart (40 contracts/11 expiries, zero pod restarts across a `liveExpiries` 2→10 rotation).
 
-#### Worker supervisors
+#### Worker supervisors and pod allocation
 
-`options-risk` and `options-expiry` are stateless per-contract loops. The control plane can
-render one `options-worker-supervisor` pod per component per cell instead of one Deployment per
-contract: the pod mounts a ConfigMap listing one child per contract, starts/stops children as the
-list changes, and restarts failed children with bounded backoff. The supervisor exposes
-`/health`, `/ready` and `/processes`; adding a new strike updates only the ConfigMap. The production
-QQQ reference runs 82 risk and 82 expiry children under two supervisor pods (not 164 pods); the
-quickstart lab runs 146 each. The per-contract Deployment mode remains the compatibility fallback.
+`options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and `options-bridge` are
+stateless loops. The control plane renders **one** `options-worker-supervisor` pod per
+`OptionLedgerService`, not one pod per component and not one Deployment per contract. The pod
+mounts a single `workers.json`; each entry names its own binary, so the expiry/risk children and the
+three singleton workers share one supervisor process. The supervisor starts/stops children as the
+list changes, restarts failures with bounded backoff and exposes `/health`, `/ready` and
+`/processes`. Adding a date or strike updates only the ConfigMap; the pod template, the 1,024-child
+cap and the resource requests stay fixed, so daily rotation is still a zero-rollout operation. The
+per-contract Deployment mode remains the compatibility fallback.
+
+Pod allocation per options cell (one `OptionLedgerService` per underlying; the ledger reference is
+`deploy/options-qqq.yaml` and the lab profile is `deploy/quickstart/platform.yaml`):
+
+| Workload | Pods | Contents | CPU request / limit | Memory request / limit |
+|---|---|---|---|---|
+| `options-ledger` | 1 lab / 3 production | Raft voters + status console | `spec.resources` (lab `50m` / `500m`) | `spec.resources` (lab `96Mi` / `384Mi`) |
+| `options-worker-supervisor` | **1** | `2 × contracts` expiry/risk children + dispatcher + ingestor + bridge | `100m` / `1` (quickstart `200m` / `1`) | `256Mi` / `1Gi` (quickstart `512Mi` / `1Gi`) |
+| `options-pricer` | 1 | off-ledger pricer + index-feed sidecar | `10m` / `250m` | `32Mi` / `128Mi` |
+
+The engine family shard scales with contracts; the worker tier does not. The combined child count is
+`2 × contracts + 3` (one expiry and one risk child per contract plus the three singleton workers).
+The measured quickstart cell with 146 contracts (295 children) runs in one pod at about **50m CPU
+/ 390Mi memory** after the 2026-12-12 cadence tuning (it was ~117m before), inside the 200m/512Mi
+request and 1 CPU/1Gi limit. The idle cadence is deliberately coarse: `workers.pollMs` defaults to
+1 s (expiry sweep and the engine `Events` long-poll re-issue; the long-poll still returns as soon
+as the event log advances, so fills are not delayed) and `workers.riskIntervalMs` defaults to 2 s.
+A risk child caches the immutable contract spec for 30 s (the ledger re-validates the phase, band
+and mark on every decision). The supervisor also replaces a running child when its args/binary
+change, not only when it is added or removed, so a cadence/target edit applies without rolling the
+pod. At the old 250 ms/1 s settings the same cell spent ~120-150m CPU; the 146 expiry children and
+146 risk children each waking 4x/s or 1x/s were the cost, not the supervisor process itself.
+The 82-contract production reference (167 children) uses the `100m`/`256Mi` request with a
+`1`/`2Gi` limit. The renderer rejects a `supervisor` cell above 1,024 children and asks for another
+`OptionLedgerService` (or per-contract mode) instead of silently truncating workers. The supervisor
+signals all children in parallel on shutdown and the pod uses a 60 s termination grace period. The
+`workers` role is admitted to the options ledger API, and the spot ledger policy admits the
+options-bridge child to the escrow API.
 Each expiry child caches the
-replicated contract spec for 30 s and invalidates it on every status write, so a 250 ms poll does
+replicated contract spec for 30 s and invalidates it on every status write, so a 1 s poll does
 not turn into one ledger read per contract per tick; it logs a line on phase changes and while
 cancelling/settling rather than on every poll. On the 146-contract quickstart this moved the expiry
 supervisor from ~115m to ~34m and the options ledger from ~131m to ~36m (60 s averages), and a
@@ -220,8 +251,17 @@ per-contract member set and follow the leader. The live QQQ `qqq-261225` chain r
 contracts (400..800, 10-point strikes, calls and puts) in one 3-pod shard with 82 child processes
 per pod. The remaining slices are:
 
-- **S3** `LiveContract`-driven dynamic target catalog so a new strike does not require a BFF
-  target-file reload; group/chain revision and family-shard status.
+- **S3 (implemented 2026-12-12)** — `LiveContract`-driven dynamic target catalog. The operator
+  annotates the reloadable `<cell>-targets` and `<system>-options-targets` files with a root
+  `catalogRevision` and per-target `phase`, `chainRevision` and `liveRevision` from the
+  LiveContract projection. The BFF/dispatcher/ingestor parse the revision and keep reloading by
+  content hash, so a new strike hot-adds without a rollout. `LiveContract.status.chain_revision`
+  is sourced from `OptionLedgerService.status.chain.revision`, and `status.family_shard` carries
+  the supervisor shard name, phase, readiness, replica count and per-pod child count.
+  Live evidence (2026-12-12): 146/146 targets annotated at `catalogRevision` 364 across four
+  family shards; the BFF, dispatcher and ingestor each logged exactly one revision-364 reload and
+  no reload on idle reconciles, so an unchanged projection costs nothing and a new contract only
+  changes the file. The add/remove/drain drill remains S4.
 - **S4** family-shard readiness, add/remove/drain and upgrade drills (the operator's supervisor
   rollout gate must continue while a new child group is still unformed).
 - **S5** live multi-expiry QQQ rotation and failure/rollback evidence.
@@ -569,7 +609,7 @@ order, not the current working ranks.
    (`Trading → CloseOnly → Expired → Settling → Settled → Delisted`) and the cell status mirrors
    each contract phase. Gate: create/load/settle a contract; invalid terms rejected; replay
    identical.
-2. **Contract-family supervisor (S1/S2 implemented and live; S3–S5 open)** — the control plane
+2. **Contract-family supervisor (S1/S2 implemented and live; S3 implemented; S4/S5 open)** — the control plane
    resolves each `OptionSeries` to a single-symbol `TradingSymbol`/`SymbolShard` and supports both
    dedicated shards and the packed family shard; it rejects duplicate contract/target/series and
    renders the options cell/workers and bootstraps the contract/risk policy. The family shard keeps
@@ -585,7 +625,7 @@ order, not the current working ranks.
    Gate: add/remove a strike without restarting other children; all contracts survive one pod
    loss with 2/3 quorum; registration + ready ack; graceful child SIGTERM; matching smoke tests
    pass with no engine state-machine change. **S1/S2 and the risk/expiry worker supervisors are
-   live; S3–S5 remain** and are tracked in §2.2 and `TODO.md`.
+   live; S3 is implemented; S4/S5 remain** and are tracked in §2.2 and `TODO.md`.
 3. **Market-data discovery** — register/retire protocol, dynamic symbol runtime, feed/WS catalogue,
    history child tables and writer Lease, ready ack and quarantine. Gate: add a contract without a
    restart; first trade/depth/bar captured; service restart rediscovers; retire keeps history.

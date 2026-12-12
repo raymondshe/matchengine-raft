@@ -113,7 +113,7 @@ existing `match-operator` binary. It runs under the existing Lease and is gated 
 | `match-operator` | 1 existing pod | same pod, extra reconcile module | no |
 | family engine shard | 3 existing pods per underlying | same 3 pods; `processes.json` add/remove | no |
 | options ledger | existing voter pods | same pods; bootstrap file hot-reloads (implemented) | no |
-| `options-worker-supervisor` (risk/expiry) | 2 existing pods | same pods; `workers.json` add/remove | no |
+| `options-worker-supervisor` (workers) | 1 existing pod | same pod; `workers.json` add/remove | no |
 | `options-pricer` | existing pod | same pod; contract file reload | no |
 | order BFF | existing pods | same pods; dynamic target file reload (implemented) | no |
 | options dispatcher/ingestor | existing pods | same pods; target file reload (implemented) | no |
@@ -662,8 +662,9 @@ A contract is `ready` only when all of the following are observed:
 3. `MarketDataRegistration` exists and the market-data `/ready` symbol entry is `true` (history
    ready is required if the cell declares a history writer).
 4. The options ledger status summary contains the contract with status `Listed` or `Trading`.
-5. The worker supervisor `/processes` includes `expiry-<contract>` and `risk-<contract>` (or the
-   per-contract Deployments are Ready in compatibility mode).
+5. The worker supervisor `/processes` includes `expiry-<contract>` and `risk-<contract>` (plus the
+   singleton `dispatcher`, `ingestor` and `bridge` children; or the per-contract Deployments are
+   Ready in compatibility mode).
 6. The pricer chain includes the contract (optional but recommended; a missing pricer blocks chain
    display, not ledger operations).
 
@@ -832,8 +833,13 @@ instead of a second hand-maintained list.
 ### 9.4 Worker supervisors
 
 `options-worker-supervisor` polls `workers.json` every second, starts/stops children and restarts
-failures with backoff. The operator renders new `expiry-<contract>`/`risk-<contract>` entries when
-the binding list changes. No Deployment roll and no new pod.
+failures with backoff. One supervisor pod per options cell hosts every stateless worker: one
+`expiry-<contract>` and one `risk-<contract>` child per contract, plus the singleton
+`dispatcher`, `ingestor` and `bridge` children. Each worker entry names its binary, so no separate
+Deployment per component or per contract is needed. The operator rewrites the list when the binding
+set changes; no Deployment roll and no new pod. The combined child count is `2 × contracts + 3`;
+the renderer rejects a cell above 1,024 children rather than truncating, and the pod allocation
+scheme is in [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md#worker-supervisors-and-pod-allocation).
 
 ### 9.5 BFF, dispatcher and ingestor
 

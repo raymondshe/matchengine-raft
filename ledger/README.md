@@ -164,12 +164,12 @@ the postings, so a crash cannot advance the cursor without settling the page.
 - **Blocked, not skipped.** An unknown fill sequence, an overflowed notional/fee, an unfunded
   hold (the owner has no available balance for the shortfall), or a cursor older than the retained
   engine window stops the page and is retried. The cursor does not advance, so the fill cannot be
-  lost. An unknown sequence gets a short (5 s) bind grace first: the dispatcher binds the engine
-  sequence in a separate ledger entry just after the engine write (the inline migration path does
-  the same from the BFF), so the ingestor can observe the fill first; a normal late bind retries
-  successfully instead of closing the symbol. The first retry backs off 10 ms (exponential
-  thereafter), so the normal fill-before-bind race does not add a 100 ms tail. Any fatal page
-  error that remains after that grace (unknown fill still unbound, expired cursor, overflow,
+  lost. An unknown sequence, or a fill racing a pending amend (`amend_pending`), gets a short
+  (5 s) retry grace first: the dispatcher/BFF binds or confirms in a separate ledger entry just
+  after the engine write, so the ingestor can observe the fill first; a normal bind/confirm race
+  retries successfully instead of closing the symbol. The first retry backs off 10 ms (exponential
+  thereafter), so the normal race does not add a 100 ms tail. Any fatal page error that remains
+  after that grace (unknown fill still unbound, a still-pending amend, expired cursor, overflow,
   invalid event, or an unexpected ledger response) writes the replicated close-only gate for that
   target, so new places/amends fail with `target_closed` while cancels continue; `ledger-cli
   open-target` reopens it only after reconciliation. A reconciler/dispatcher must bind the missing

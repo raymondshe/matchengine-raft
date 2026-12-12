@@ -547,12 +547,13 @@ pub struct IngestConfig {
     pub idle_wait_ms: u64,
     pub retry_initial: Duration,
     pub retry_max: Duration,
-    /// How long an `UnknownSequence` page may be retried before the target is
-    /// closed. The inline BFF binds the engine sequence in a separate ledger
-    /// entry immediately after the engine write, so the ingestor can observe a
-    /// fill before that bind lands. A short grace turns that normal race into a
-    /// retry instead of a close-only incident; a genuinely unbound fill still
-    /// closes the target once the grace expires.
+    /// How long a transient page rejection (`UnknownSequence` or
+    /// `AmendPending`) may be retried before the target is closed. The inline
+    /// BFF binds/confirms in a separate ledger entry immediately after the
+    /// engine write, so the ingestor can observe a fill before that entry
+    /// lands. A short grace turns the normal race into a retry instead of a
+    /// close-only incident; a genuinely stuck page still closes the target once
+    /// the grace expires.
     pub unknown_sequence_grace: Duration,
 }
 
@@ -606,6 +607,11 @@ pub struct Ingestor<S, L> {
     /// bind makes the next retry succeed before the grace expires.
     unknown_sequence_anchor: Option<Option<EventId>>,
     unknown_sequence_since: Option<Instant>,
+    /// The same page-retry state for a transient `AmendPending` rejection. A
+    /// fill can race the dispatcher/BFF `ConfirmAmend`; the page must be retried
+    /// instead of closing the target on the first observation.
+    amend_pending_anchor: Option<Option<EventId>>,
+    amend_pending_since: Option<Instant>,
 }
 
 impl<S, L> Ingestor<S, L>
@@ -625,6 +631,8 @@ where
             close_only_marked_at: None,
             unknown_sequence_anchor: None,
             unknown_sequence_since: None,
+            amend_pending_anchor: None,
+            amend_pending_since: None,
         })
     }
 
@@ -707,6 +715,8 @@ where
             self.stats.pages = self.stats.pages.saturating_add(1);
             self.unknown_sequence_anchor = None;
             self.unknown_sequence_since = None;
+            self.amend_pending_anchor = None;
+            self.amend_pending_since = None;
             if let Some(next) = page.next_after
                 && self.cursor.is_none_or(|cursor| next > cursor)
             {
@@ -777,9 +787,29 @@ where
                     if expired || self.config.unknown_sequence_grace.is_zero() {
                         self.mark_close_only(&error.to_string()).await;
                     }
+                } else if code == LedgerErrorCode::AmendPending {
+                    // A fill can arrive while an amend is pending. The ledger
+                    // rejects that page until the dispatcher/BFF confirms the
+                    // amend; retry the same page for the same grace instead of
+                    // closing a healthy target on the first race.
+                    let now = Instant::now();
+                    let expired = if self.amend_pending_anchor == Some(after) {
+                        self.amend_pending_since.is_some_and(|since| {
+                            since.elapsed() >= self.config.unknown_sequence_grace
+                        })
+                    } else {
+                        self.amend_pending_anchor = Some(after);
+                        self.amend_pending_since = Some(now);
+                        false
+                    };
+                    if expired || self.config.unknown_sequence_grace.is_zero() {
+                        self.mark_close_only(&error.to_string()).await;
+                    }
                 } else {
                     self.unknown_sequence_anchor = None;
                     self.unknown_sequence_since = None;
+                    self.amend_pending_anchor = None;
+                    self.amend_pending_since = None;
                     self.mark_close_only(&error.to_string()).await;
                 }
                 return Err(error);
@@ -795,6 +825,8 @@ where
         self.cursor = Some(cursor);
         self.unknown_sequence_anchor = None;
         self.unknown_sequence_since = None;
+        self.amend_pending_anchor = None;
+        self.amend_pending_since = None;
         self.stats.pages = self.stats.pages.saturating_add(1);
         self.stats.events = self.stats.events.saturating_add(page.events.len() as u64);
         self.stats.applied = self.stats.applied.saturating_add(u64::from(applied));
@@ -1349,6 +1381,60 @@ mod tests {
             .expect("an expired grace closes the target");
         assert!(status.close_only);
         assert!(status.reason.contains("unknown_sequence"));
+    }
+
+    #[tokio::test]
+    async fn amend_pending_waits_for_confirm_grace_then_closes() {
+        let mut state = seeded_state();
+        let amend = state.apply(&LedgerCommand::AmendIntent {
+            order_id: 100,
+            new_price: Fixed::from_units(101),
+            new_volume: Fixed::from_units(10),
+            new_hold_amount: Fixed::from_units(1_010),
+        });
+        assert!(amend.is_ok(), "{amend}");
+        let sink = FakeSink { state };
+        let source = FakeSource {
+            page: page(vec![fill_event(1, 0, 10, 20)]),
+            last_after: None,
+        };
+        let mut config = IngestConfig::new(1, 7);
+        config.unknown_sequence_grace = Duration::from_millis(50);
+        let mut ingestor = Ingestor::new(source, sink, config).await.unwrap();
+
+        // A fill racing the dispatcher's ConfirmAmend is transient: the first
+        // rejection must not close the target.
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::AmendPending)
+        ));
+        assert_eq!(ingestor.cursor(), None);
+        assert!(
+            !ingestor
+                .ledger
+                .state
+                .target_status()
+                .get(&1)
+                .is_some_and(|status| status.close_only),
+            "the amend grace must keep the target open"
+        );
+
+        // A pending amend that never confirms still closes after the grace.
+        sleep(Duration::from_millis(80)).await;
+        let error = ingestor.run_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            IngestError::Rejected(LedgerErrorCode::AmendPending)
+        ));
+        let status = ingestor
+            .ledger
+            .state
+            .target_status()
+            .get(&1)
+            .expect("an expired grace closes the target");
+        assert!(status.close_only);
+        assert!(status.reason.contains("amend_pending"));
     }
 
     #[tokio::test]

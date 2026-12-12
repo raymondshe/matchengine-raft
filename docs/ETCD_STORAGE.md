@@ -5,9 +5,10 @@ deployment and the per-product registration objects. It is a logical map of what
 Kubernetes API server persists; the manager, operator, market-data service, ledgers, workers
 and terminal never open an etcd client.
 
-**Status:** current for the fifteen catalog CRDs, the auxiliary `MarketDataRegistration`
-CRD and the built-in workloads (2026-12-09). The proposed normalized live-contract
-projection is in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
+**Status:** current for the fifteen desired-state catalog CRDs, the operator-written
+`LiveContract` read model, the auxiliary `MarketDataRegistration` CRD and the built-in
+workloads (2026-12-12). The billboard design and B1 details are in
+[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 ---
 
@@ -15,8 +16,9 @@ projection is in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 The control plane has one source of truth for desired state:
 
-- the fifteen `matching.io/v1` catalog custom resources stored by the Kubernetes API server
-  in etcd;
+- the fifteen desired-state `matching.io/v1` catalog custom resources stored by the Kubernetes
+  API server in etcd;
+- one operator-written `LiveContract` read-model CR per spot, perpetual and option contract;
 - the auxiliary `MarketDataRegistration` CR used by dynamic market-data discovery;
 - Kubernetes built-in objects (`Deployment`, `StatefulSet`, `Service`, `ConfigMap`, `PDB`,
   `NetworkPolicy`, `Pod`, `PVC`, `Lease`, RBAC) that the manager, operator and kubelet use;
@@ -35,9 +37,10 @@ The paths below use Kubernetes' default etcd prefix `/registry`. A cluster can c
 with `--etcd-prefix`, and the API server may encode values as protobuf rather than JSON. Treat these
 paths as an operational map, not a stable API.
 
-The system is **federated today**: each product has its own registration objects, and the
-normalized live-contract projection is a design proposal, not yet implemented. See
-[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md) for the target design and the current gaps.
+The desired-state inputs are still **federated**: each product has its own catalog objects. The
+operator projects them into one `LiveContract` read model per contract (B1/**#53a**, landed
+2026-12-12); spot/perp feed registration, group/chain revision and settlement gates remain
+B2–B5. See [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 
 ## 2. CRD definitions
 
@@ -61,6 +64,7 @@ The catalog CRDs are cluster-scoped definitions stored at
 | `OptionsRiskPolicy` | `optionsriskpolicies` | Per-underlying margin/leverage policy |
 | `OptionLedgerService` | `option-ledgerservices` | Options ledger cell and contract bootstrap |
 | `TradingTerminal` | `tradingterminals` | Terminal deployment/ingress/upstreams |
+| `LiveContract` | `livecontracts` | Operator-written read model: terms, engine, feed, ledger, grouping, phase, revision |
 
 The auxiliary discovery CRD is:
 
@@ -311,13 +315,16 @@ alternative are in [`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md).
 Short version:
 
 - etcd is already the storage via the API server; do not add direct etcd clients.
-- Add one read-model object per contract (`LiveContract`/`ContractBillboard` CRD) written only by
-  the operator.
-- Project terms/engine/feed/ledger/risk/grouping/phase/settlement from the existing CRDs and
-  ledger/worker status.
-- Market data, BFF, terminal, dispatcher/ingestor and expiry/risk workers watch the projection and
-  gate on its revision.
-- Reuse `MarketDataRegistration` for the feed block; extend it to spot/perp as part of the rollout.
+- **B1 implemented:** the operator writes one `LiveContract` per spot, perpetual and option
+  contract. The object name is `<product>-<contract_id>`; `spec` holds immutable terms and
+  engine/feed/ledger/grouping references, `status` holds phase/readiness/leader/revision.
+  Unchanged reconciles are not written, so `status.revision` is stable and increments only on a
+  projected change.
+- The operator loads existing `LiveContract` objects during its normal catalog load; the manager's
+  CRD catalog store ignores the derived kind. The API server still owns watch/RBAC/status.
+- **Remaining slices:** spot/perp feed registration and the `LiveContract` feed block (#53b),
+  group/chain revision and reader refresh (#53c), risk/settlement/tombstone gates (#53d), and the
+  optional direct-etcd service for non-Kubernetes deployments (#53e).
 - Keep the ledger authoritative for balances/positions and settlement; the billboard references,
   never duplicates, the immutable ledger record.
 

@@ -71,7 +71,7 @@ enum Command {
         #[arg(long, default_value = "match-control", env = "BACKUP_STATUS_NAMESPACE")]
         backup_status_namespace: String,
     },
-    /// Print the fifteen catalog CustomResourceDefinitions as YAML.
+    /// Print the sixteen control-plane CustomResourceDefinitions as YAML.
     Crds {
         /// Write here instead of stdout.
         #[arg(long)]

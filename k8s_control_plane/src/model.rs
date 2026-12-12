@@ -3124,8 +3124,11 @@ impl OptionLedgerRelease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionWorkerMode {
+    /// Legacy compatibility mode: one Deployment per expiry/risk process.
     #[default]
     PerContract,
+    /// One combined supervisor pod for expiry/risk children and the
+    /// dispatcher/ingestor/bridge singletons.
     Supervisor,
 }
 
@@ -3154,8 +3157,8 @@ pub struct OptionLedgerWorkers {
     pub expiry_max_positions: u32,
     #[serde(default)]
     pub risk_execution_bps: u32,
-    /// Risk/expiry placement: one Deployment per contract (legacy) or one
-    /// supervisor pod with one child per contract.
+    /// Worker placement: one Deployment per contract (legacy) or one combined
+    /// supervisor pod hosting expiry/risk children plus dispatcher/ingestor/bridge.
     #[serde(default)]
     pub mode: OptionWorkerMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3173,8 +3176,13 @@ impl Default for OptionLedgerWorkers {
             expiry: true,
             risk: true,
             page_limit: 128,
-            poll_ms: 250,
-            risk_interval_ms: 1_000,
+            // Idle worker/long-poll cadence. Engine event long-polls still
+            // return as soon as the event log advances, so this bounds idle
+            // polling rather than fill delivery.
+            poll_ms: 1_000,
+            // One risk scan per two marks; the replicated mark/checkpoint
+            // cadence is 1s and the ledger re-validates every decision.
+            risk_interval_ms: 2_000,
             risk_max_decisions: 32,
             expiry_max_positions: 1_000,
             risk_execution_bps: 0,
@@ -3189,10 +3197,10 @@ fn default_option_page_limit() -> usize {
     128
 }
 fn default_option_poll_ms() -> u64 {
-    250
+    1_000
 }
 fn default_option_risk_interval_ms() -> u64 {
-    1_000
+    2_000
 }
 fn default_option_risk_max_decisions() -> usize {
     32
@@ -3812,6 +3820,359 @@ pub fn option_expiry_phase(spec: &OptionExpirySpec, now_ms: u64) -> (Phase, Stri
             ),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// LiveContract read model (#53a)
+// ---------------------------------------------------------------------------
+
+/// Product a [`LiveContract`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveProduct {
+    #[default]
+    Spot,
+    Perp,
+    Option,
+}
+
+impl LiveProduct {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Perp => "perp",
+            Self::Option => "option",
+        }
+    }
+}
+
+/// Normalized lifecycle phase from the contract billboard design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveContractPhase {
+    #[default]
+    Announced,
+    Initializing,
+    FeedPending,
+    Ready,
+    Trading,
+    CloseOnly,
+    Expired,
+    Settling,
+    Settled,
+    Delisted,
+    Failed,
+}
+
+impl LiveContractPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Announced => "announced",
+            Self::Initializing => "initializing",
+            Self::FeedPending => "feed_pending",
+            Self::Ready => "ready",
+            Self::Trading => "trading",
+            Self::CloseOnly => "close_only",
+            Self::Expired => "expired",
+            Self::Settling => "settling",
+            Self::Settled => "settled",
+            Self::Delisted => "delisted",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One operator-written read model per live contract.
+///
+/// `spec` is the immutable identity/terms/reference block; `status` is the
+/// mutable projection. Consumers watch this object instead of joining the
+/// product-specific CRDs and ledger status themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContract {
+    pub name: String,
+    #[serde(default)]
+    pub namespace: String,
+    pub spec: LiveContractSpec,
+    #[serde(default)]
+    pub status: LiveContractStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractSpec {
+    #[serde(default = "default_live_contract_schema")]
+    pub schema: u32,
+    pub cell: String,
+    pub product: LiveProduct,
+    pub contract_id: String,
+    pub symbol: String,
+    pub symbol_id: u32,
+    #[serde(default)]
+    pub family: String,
+    #[serde(default = "default_generation")]
+    pub generation: u32,
+    #[serde(default)]
+    pub contract_hash: String,
+    pub terms: LiveContractTerms,
+    pub engine: LiveContractEngine,
+    pub feed: LiveContractFeed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LiveContractLedger>,
+    pub grouping: LiveContractGrouping,
+    #[serde(default)]
+    pub source: LiveContractSource,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+fn default_live_contract_schema() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractTerms {
+    #[serde(default)]
+    pub asset_class: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<String>,
+    #[serde(default)]
+    pub tick: String,
+    #[serde(default)]
+    pub lot: String,
+    #[serde(default)]
+    pub min_order: String,
+    #[serde(default)]
+    pub max_order: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_position: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exercise_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trade_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_ts: Option<u64>,
+    #[serde(default)]
+    pub fee: LiveContractFee,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_band_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_leverage: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_margin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_asset_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_unit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractFee {
+    #[serde(default)]
+    pub maker: String,
+    #[serde(default)]
+    pub taker: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractEngine {
+    #[serde(default)]
+    pub engine_id: String,
+    /// Numeric Raft node/member id of the engine process.
+    #[serde(default)]
+    pub raft_id: u64,
+    #[serde(default)]
+    pub shard: String,
+    #[serde(default)]
+    pub packing: String,
+    #[serde(default)]
+    pub http_addr: String,
+    #[serde(default)]
+    pub grpc_addr: String,
+    #[serde(default)]
+    pub members: Vec<LiveContractEngineMember>,
+    #[serde(default)]
+    pub symbol_id: u32,
+    #[serde(default)]
+    pub release: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractEngineMember {
+    #[serde(default)]
+    pub pod: String,
+    /// Numeric Raft id of this member.
+    #[serde(default)]
+    pub raft_id: u64,
+    #[serde(default)]
+    pub http_addr: String,
+    #[serde(default)]
+    pub raft_addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractFeed {
+    #[serde(default)]
+    pub registration: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub subject_prefix: String,
+    #[serde(default)]
+    pub stream_base: u16,
+    #[serde(default)]
+    pub wire_version: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractLedger {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub target: u64,
+    #[serde(default)]
+    pub contract: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractGrouping {
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub underlying: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_ts: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractSource {
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub observed_generation: u32,
+    #[serde(default)]
+    pub projected_from: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractStatus {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub observed_revision: u64,
+    #[serde(default)]
+    pub phase: LiveContractPhase,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub close_only: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub engine_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+    #[serde(default)]
+    pub feed_ready: bool,
+    #[serde(default)]
+    pub history_ready: bool,
+    #[serde(default)]
+    pub feed_observed_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_applied_seq: Option<u64>,
+    #[serde(default)]
+    pub contract_applied: bool,
+    #[serde(default)]
+    pub chain_revision: u64,
+    /// Options family supervisor shard status (None for dedicated shards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_shard: Option<LiveContractFamilyShard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<LiveContractRisk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<LiveContractSettlement>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractFamilyShard {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub replicas: u8,
+    #[serde(default)]
+    pub children: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractRisk {
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default)]
+    pub checkpoint_epoch: u64,
+    #[serde(default)]
+    pub checkpoint_ts_ms: u64,
+    #[serde(default)]
+    pub underlying_price: String,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub max_age_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContractSettlement {
+    #[serde(default)]
+    pub price: String,
+    #[serde(default)]
+    pub ts_ms: u64,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub quorum_bps: u32,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub ledger_seq: u64,
 }
 
 #[cfg(test)]

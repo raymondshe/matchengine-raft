@@ -508,9 +508,13 @@ Rules for the hot path:
 - A fill for an unknown order sequence is parked/quarantined, never guessed. Unbound lifecycle
   events (`Rested`, `Triggered`, `Rejected`, `Cancelled`, `Expired`, `Amended`) carry no postings
   and are ignored, so a legacy engine order cannot stall the target.
-- A cursor older than the engine's retained window is fatal and never skipped. Any fatal page
-  error (expired cursor, unknown fill, overflow, invalid event or unexpected ledger response) also
-  writes a replicated `SetTargetStatus { close_only: true }` gate in the same retry cycle; new
+- A cursor older than the engine's retained window is fatal and never skipped. An unknown fill
+  sequence or a fill racing a pending amend (`amend_pending`) is retried for a 5 s grace first,
+  because the dispatcher/BFF bind or confirm lands just after the engine write; a normal race
+  therefore recovers instead of closing the target. Any fatal page error that remains after the
+  grace (unknown fill still unbound, still-pending amend, expired cursor, overflow, invalid event
+  or unexpected ledger response) also writes a replicated
+  `SetTargetStatus { close_only: true }` gate in the same retry cycle; new
   `PlaceIntent`/`AmendIntent` commands then fail with `target_closed`, while `CancelIntent` still
   works. The gate is retried every 30 s if an operator reopens it before the cause is repaired.
   `ledger-cli close-target/open-target` and the console `target-status` action are the operator

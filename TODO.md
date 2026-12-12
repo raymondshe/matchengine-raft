@@ -19,17 +19,20 @@ the OrbStack lab still uses the legacy `match-terminal` Deployment. Options V1 i
 options ledger, #47 dynamic market-data discovery, #48 the off-ledger pricer/risk service, #49a/#49b
 the options BFF/Binance-compatible REST surface, #50 the expiry/risk-close workers, #51a–#51c the
 options control plane/family discovery/listing lifecycle, #52a–#52c the chain-first terminal and
-#54's supervisor family shard plus risk/expiry worker supervisors are landed. The remaining options
-work is the #53 live-contract billboard implementation (design
-complete), #54 S3–S5 (dynamic target catalog and rotation/rollout drills) and the #50c
-liquidation-penalty accounting gap; #56 daily options expiry/rotation is
+#54's supervisor family shard plus risk/expiry worker supervisors are landed. The #53a
+`LiveContract` read model is landed (one operator-written object per contract, monotonic
+revision); the remaining #53 slices are #53b–#53d. The remaining options
+work is #54 S4/S5 (rotation/rollout drills), the #50c
+liquidation-penalty accounting gap and the UI-4 strategy/IV surface; #56 daily options expiry/rotation is
 complete (History), and multi-book remains deferred. The checked-in quickstart experience profile
 runs 146 contracts/4 expiries (three 21-strike daily chains in per-date supervisor shards plus the
 20 static contracts) at 146/146 ready with zero engine-child restarts. Generated dates are named
 `<prefix>-<underlying>-<YYMMDD>`; the static chain is `quick-options-qqq-261225` with
 `workloadName: quick-options`, so its catalog rename adopted the live StatefulSet/PVCs instead of
 resetting per-contract engine state, and a delisted date past retention has its symbols, CRs and
-date shard removed automatically. Expiry children cache the replicated contract spec for 30 s
+date shard removed automatically. All stateless options workers (expiry, risk, dispatcher,
+ingestor and bridge) run as children of one `options-worker-supervisor` pod per cell (295 children
+on the quickstart). Expiry children cache the replicated contract spec for 30 s
 (invalidated on every status write) and short-circuit once the
 contract is settled, so the supervisor's 250 ms per-contract cadence is a local timer check rather
 than a ledger read per contract per tick.
@@ -132,8 +135,9 @@ stress-IM reservation, the submit/cancel/amend outbox with replicated leases, th
 `bridge_not_backed` gate, signed positions and margin accounting, margin quotes/account risk and
 paged deterministic expiry settlement with insurance/shortfall accounting, plus the
 `options-expiry`/`options-risk` phase and risk-close workers. The workers run per contract or under
-one `options-worker-supervisor` pod per component (up to 146 children each on the quickstart chain;
-82 in the production QQQ reference). Each expiry child caches the contract spec for 30 s and stops
+one combined `options-worker-supervisor` pod per cell with the dispatcher, ingestor and bridge as
+child processes (295 children on the quickstart chain; 167 in the production QQQ reference). Each
+expiry child caches the contract spec for 30 s and stops
 polling a settled contract, so the 250 ms cadence does not issue one ledger read per child per tick. The
 `options_e2e`, `options_pipeline` (real engine), `options_ha`, `options_bridge`, `workers` and
 `status` tests pass. #51a/#51b/#51c (the control plane, family discovery/ready gate and listing
@@ -142,7 +146,7 @@ mobile sheet) are complete. #47 dynamic market-data discovery (D0–D3; D4 is a 
 off-ledger pricer/risk service, #49a/#49b the options BFF/Binance-compatible REST surface and #50
 the expiry/risk workers are also complete, and the #49c WebSocket surface (public aliases,
 private user-data stream, marks/index/lifecycle/ticker/OI and Greeks/risk) is complete; the #53
-billboard implementation and #54 S3–S5 remain.
+billboard implementation remain.
 
 **Perpetual baseline (2026-12-06).** The perpetual V1 layer is landed, and options V1 is also
 landed ([design](./docs/options/OPTIONS_SYSTEM_DESIGN.md)). The
@@ -168,12 +172,12 @@ are recorded at MVP scope, D2 is isolated v1, D20 remains a recommendation and D
 
 **Working order (2026-12-10, post options supervisor).** The platform is the base. Options V1,
 including the chain-first terminal and the 82-contract supervisor family shard, is live; #53's
-billboard design is complete and #54 S3–S5 remain. The round order is:
+billboard B1 and #54 S3 are landed and #54 S4/S5 remain. The round order is:
 
 1. finish the near-done security/rollout gates (#7a, #14a, #20a, #7b–#7c) and the feed-correctness
    gates (#13a, #13c, #13d);
-2. land the `LiveContract` read model (#53a), the dynamic target catalog (#54 S3) and spot/perp
-   feed registration (#53b);
+2. consume the landed `LiveContract` read model (#53a) in spot/perp feed registration (#53b) and
+   then the #54 S4/S5 rotation drills;
 3. land the PostgreSQL projection (#38a) and ledger service auth (#40a), then #38b–#38e/#40c/#39c;
 4. close multi-node NATS (#8), HPA/soak evidence (#39b/#18a) and perp
    product depth (#46g);
@@ -258,16 +262,15 @@ Deferred pieces:
 ## Ranked queue (authoritative)
 
 **Priority review (2026-12-11, post options liquidation review).** #47–#52 are complete except
-#50c, a new P1 options liquidation-penalty accounting gap; their detail remains below and in
-History. #54's supervisor family shard and risk/expiry
-worker supervisors are live, so only its S3–S5 pieces remain. The queue now starts with the
+#50c, a new P1 options liquidation-penalty accounting gap, and the P2 UI-4 strategy/IV surface;
+their detail remains below and in History. #54's supervisor family shard and risk/expiry
+worker supervisors are live, and S3 is landed, so only its S4/S5 pieces remain. The queue now starts with the
 near-done platform security/rollout gates and feed-correctness items, then the `LiveContract`
-billboard read model, the dynamic target catalog, the PostgreSQL projection
+billboard read model, the PostgreSQL projection
 and ledger service auth. #53 is split into B1–B5
 so the read model can land without waiting for the whole billboard. The billboard is a read model,
 so it follows its producer: #56 (complete, History) already derives dynamic targets from the
-`OptionLedgerService` contract set, so #53a can switch the same projection to `LiveContract`
-without changing the loader.
+`OptionLedgerService` contract set, and #53a now projects `LiveContract` from the same facts.
 P0 internal-security gates are listed separately because they are only partly reproducible on one
 host.
 
@@ -300,8 +303,8 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 6 | #13d | #13 | P1 | Feed/Correctness | 5–30 s watchdog without restart loops | open | yes | A stalled feed alerts/restarts exactly once; no restart storm. |
 | 7 | #7b | #7 | P1 | Security | Restricted/default-deny namespaces and TDengine policy | open | yes | An unlisted namespace must not reach the services; finish the default-deny matrix and add the TDengine policy, paired with #7c. |
 | 8 | #7c | #7 | P1 | Security | Namespace-scoped bridge/backup RBAC | open | yes | Bridge/backup tokens must not read unrelated namespaces; namespace-scoped RBAC plus a negative probe. |
-| 9 | #53a | #53 | P1 | Functional/Ops | B1 `LiveContract` read-model projection | open | yes | One operator-written object per contract; terms, engine, feed, ledger, risk, grouping, phase and settlement, with a monotonic revision. Unblocks #53b–#53d and #54-S3. Design [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). |
-| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | blocked on B1 | yes | The 146-contract quickstart chain is live with 146 risk and 146 expiry children under two worker supervisors (the production QQQ reference is 82). A new strike still needs a BFF target-file reconcile/restart; consume the `LiveContract` revision so the BFF/dispatcher/ingestor hot-add a contract. S4/S5 follow. |
+| 9 | #53a | #53 | P1 | Functional/Ops | B1 `LiveContract` read-model projection | done | yes | One operator-written object per contract; terms, engine, feed, ledger, risk, grouping, phase and settlement, with a monotonic revision. Landed 2026-12-12 (History); unblocks #53b–#53d and #54-S3. Design [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). |
+| 10 | #54-S3 | #54 | P1 | Functional/Ops | Dynamic target catalog for the live chain | done | yes | The 146-contract quickstart chain is live with 295 expiry/risk/dispatcher/ingestor/bridge children under one combined worker supervisor (the production QQQ reference is 82 contracts/167 children). The target files now carry a LiveContract-derived `catalogRevision` plus per-target phase/chain revision; the BFF/dispatcher/ingestor log it and hot-add by content hash. Landed 2026-12-12 (History); S4/S5 follow. |
 | 11 | #53b | #53 | P1 | Functional/Ops | B2 spot/perp `MarketDataRegistration` | blocked on B1 | yes | Extend the existing options-only per-contract registration to spot/perp; remove the static-feed restart. |
 | 12 | #38a | #38 | P1 | Scale/Projection | PostgreSQL schema and projector checkpoint | open | partial | Schema/migrations plus projector batch and checkpoint; committed ledger batches project exactly once. Full production verification remains a gate. |
 | 13 | #40a | #40 | P1 | Security | Ledger service mTLS/auth and permission bits | open | partial | Service-to-service authorization for submit/settle/read/admin; every ledger API rejects an unpermitted caller. |
@@ -314,14 +317,15 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 20 | #23 | — | P2 | Functional | Market-data multi-instance parity and `/metrics` runbook | open | yes | Start two service instances on identical frames and assert identical payloads; document operator verification signals. |
 | 21 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. |
 | 22 | #2 | — | P2 | Functional | Live TDengine 3.3.6.13 acceptance | open | partial | Remaining: `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
+| 23 | UI-4 | #52 | P2 | Functional | Options terminal strategy/IV surface | open | yes | Payoff/strategy builder and IV surface on the chain-first terminal; the current page has the chain, chart/book, ticket, payoff and positions. |
 
-The table is **15 P1 and 7 P2** items. Ranks 1–6 are the current security/feed-correctness round;
+The table is **15 P1 and 8 P2** items. Ranks 1–6 are the current security/feed-correctness round;
 ranks 7–8 finish the namespace/RBAC gate; ranks 9–11 are the billboard read model, the dynamic target
 catalog and the spot/perp registration extension; ranks 12–15 are the remaining P1 gates (#38a, #40a, #8 multi-node
-NATS and #50c options liquidation penalty); ranks 16–22 are the P2 evidence/product-depth track.
+NATS and #50c options liquidation penalty); ranks 16–23 are the P2 evidence/product-depth track.
 Behind them, once their dependencies land:
 **#20b/#20c** (P1) after #20a; **#38b–#38e** (P1) after #38a; **#40c** (P1) after #40a;
-**#39c** (P1) after #38; **#53b** (P1) and **#53c/#53d** (P2) after #53a; **#54-S4/S5**
+**#39c** (P1) after #38; **#53b** (P1) and **#53c/#53d** (P2) after B1 (#53a, landed); **#54-S4/S5**
 (P2) after the S3 catalog. The remaining P2 items not ranked above are #13b (single-node
 multi-subscriber), #21 (docs synchronization), #41c (zero-copy/runtime),
 #42 (read-offload measurement), #15 (observability integration), #17 (archive importer),
@@ -375,7 +379,7 @@ Every row carries the same P0–P3 priority used in the ranked queue.
 
 Large parents are split into pieces that can close in one working round. The ranked table remains
 the portfolio and priority view; these pieces are the execution units, and a parent closes when
-every piece closes. Completed parents (#45, #47–#52, #55) are in History; the #37c
+every piece closes. Completed parents (#45, #47–#51, #52a–#52c, #55) are in History; the #37c
 live 202-handoff/zero-sum probe is also in History. Pieces
 whose completion needs
 evidence the single-host lab cannot fully produce are production gates even though they remain
@@ -417,9 +421,10 @@ later policy slice, and compliance/KYC residuals are postponed with user managem
   deferred with #43e, and compliance is postponed with user management. The spot ledger remains
   independently rollable.
 
-**Options V1 vertical slices (completed #47–#52, plus #55 and #56, are in History)**
+**Options V1 vertical slices (completed #47–#51 and #52a–#52c, plus #55 and #56, are in History)**
 The ledger, discovery, BFF, control plane, workers and terminal are landed. The active options
-items are #47 D4, #50c, #53 and #54 S3–S5; #56 daily expiry/rotation and #49c are complete (History).
+items are #47 D4, #50c, #53, #54 S4/S5 and the UI-4 strategy/IV surface; #56 daily expiry/rotation and
+#49c are complete (History).
 The design, API, margin and UI documents are in [`docs/options/`](./docs/options/README.md).
 
 **#47 D4 — discovery registry HA (P2; open)** — durable/HA registry, multi-replica ready quorum
@@ -497,11 +502,12 @@ an etcd client; the direct-etcd alternative is a dedicated billboard service onl
 non-Kubernetes deployments. The current registration map is in
 [`docs/ETCD_STORAGE.md`](./docs/ETCD_STORAGE.md); discovery is in
 [`docs/MARKET_DATA_DISCOVERY.md`](./docs/MARKET_DATA_DISCOVERY.md).
-- **#53a (P1; design/B1)** — Operator-written `LiveContract` read-model CRD, one object per
-  contract, with the canonical terms/engine/feed/ledger/risk/grouping/phase/settlement fields and a
-  monotonic revision. B0 documentation is complete. This unblocks #53b–#53d and the #54 S3 dynamic
-  target catalog.
-- **#53b (P1; blocked on B1)** — Extend `MarketDataRegistration` to spot/perp symbols and consume
+- **#53a (P1; B1 complete 2026-12-12)** — Operator-written `LiveContract` read-model CRD, one
+  object per contract, with the canonical terms/engine/feed/ledger/grouping/phase fields and a
+  monotonic per-contract revision. The operator projects spot, perpetual and option contracts,
+  writes only changed documents, and leaves risk/settlement/chain revision to #53c/#53d. This
+  unblocks #53b–#53d and the #54 S3 dynamic target catalog.
+- **#53b (P1; unblocked by B1)** — Extend `MarketDataRegistration` to spot/perp symbols and consume
   the `LiveContract` feed block; remove the static-feed restart.
 - **#53c (P2; blocked on B1)** — Group/chain revision and phase projection; terminal, market data
   and workers refresh only on the group revision.
@@ -510,7 +516,7 @@ non-Kubernetes deployments. The current registration map is in
 - **#53e (P3; deferred)** — Optional direct-etcd billboard service for non-Kubernetes
   deployments; no product component gets an etcd client.
 
-**#54 — options supervisor family shard (P1; S1/S2 and worker supervisors live for QQQ; S3–S5 open — 2026-12-10)**
+**#54 — options supervisor family shard (P1; S1/S2, workers and S3 live for QQQ; S4/S5 open — 2026-12-10)**
 Design: [`OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2,
 [`OPTIONS_ENGINE_GROUPING.md`](./docs/options/OPTIONS_ENGINE_GROUPING.md) and
 [`CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md) §7.4. The revised target reuses the
@@ -618,10 +624,11 @@ are recorded in History.
    incompatible-upgrade drill, #7a supply-chain pins/SBOM, #7b/#7c namespace/RBAC/default-deny and
    #13a/#13c/#13d feed race/readiness/watchdog. These are the near-done P1 gates; #1a/#1c/#1d/#1e
    remain P0 production gates and cannot be fully verified on one host. The #54 supervisor family
-   shard and risk/expiry worker supervisors are already live; its S3 dynamic catalog follows #53a.
-2. **Options close-out and billboard** — #53a `LiveContract` read model, then #54 S3 dynamic target
-   catalog and #53b spot/perp registrations. The read model
-   is the next cross-product automation step.
+   shard and risk/expiry worker supervisors are already live; its S3 dynamic catalog follows the
+   landed #53a read model.
+2. **Options close-out and billboard** — consume the landed #53a `LiveContract` read model in #54 S3
+   (now landed) and #53b (spot/perp registrations); #53c/#53d follow the same model. The remaining #54
+   work is the S4/S5 rotation and rollout drills.
 3. **Projection and service auth** — #38a PostgreSQL schema/projector, #40a ledger service auth,
    then #38b–#38e and #40c. #39c follows #38.
 4. **Multi-node/feed evidence** — #8 multi-node NATS, #23 multi-instance parity, #33 Aeron
@@ -638,14 +645,14 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## Caveats and deferral decisions
 
-- **Options priority (#47–#54; #49c complete, #53/#54 S3–S5 open):** options remains the top product
+- **Options priority (#47–#54; #49c complete, #53 open, #54 S4/S5 open):** options remains the top product
   track. The ledger, discovery, pricer, BFF/REST, expiry/risk workers, control plane, terminal,
   supervisor family shard and risk/expiry worker supervisors are live. The P0/P1 security,
   feed-correctness and rollout gates in the ranked queue run first; within product work, do not
   start the deferred ledger-scale implementation (#43c/#43e), user management or optional
   perp-depth work ahead of the remaining options slices. A P0 correctness/security defect
-  preempts everything. The remaining pieces are the `LiveContract` billboard (#53a–#53d), the
-  dynamic target catalog (#54 S3), the readiness/rotation drills (#54 S4/S5) and #47 D4
+  preempts everything. The remaining pieces are the `LiveContract` consumers and later slices (#53b–#53d), the
+  readiness/rotation drills (#54 S4/S5) and #47 D4
   (durable/HA registry).
 - **Gateway (#12):** no public gateway is built until a secured public edge (service TLS and, when
   user management exists, user authentication), packaging, a second non-Rust client or automated
@@ -683,6 +690,115 @@ P0 defect priority; the historical-bar work (#2/#17 active; #3/#16 done in Histo
 
 ## History
 
+- **2026-12-12 — spot `gbpusd` close-only incident.**
+  Target 1 (`gbpusd`) was closed at 10:25:50 with reason `ledger rejected ingest: amend_pending`.
+  The page was a fill racing a pending amend; the amend confirmed and the ingestor later applied
+  the page (cursor 38), but the close-only gate stayed because only an operator can reopen it.
+  `ledger-cli reconcile --target 1` was clean (1 engine order, 1 ledger intent, no mismatches), so
+  the target was reopened at seq 4636; a post-only GBP/USD buy bound at engine sequence 46 and a
+  cancel completed, and the book/ledger match again. Root fix: the ingestor now retries an
+  `AmendPending` rejection for the same 5 s grace as an unknown sequence before closing the target
+  (`ConfirmAmend` lands just after the engine write; a stuck amend still closes after the grace).
+  Unit test `amend_pending_waits_for_confirm_grace_then_closes` covers it; the live ingestor rolled
+  to `matchengine-ledger:amend-grace`, target status is open, `ledger_targets_close_only=0`, and a
+  follow-up spot order dispatched and cancelled normally.
+- **2026-12-12 — local terminal private-stream 403.**
+  The terminal nginx forwarded `Host: $host`, which drops the port; behind the `127.0.0.1:8080`
+  port-forward the BFF's same-origin check saw `Origin: http://127.0.0.1:8080` against host
+  `127.0.0.1` and rejected `/private/stream` with 403. The BFF locations now send
+  `Host: $http_host`; the handshake reaches the key check and the options page private stream
+  connects with no console errors.
+- **2026-12-12 — spot terminal `!index` 400s.**
+  `/md/info` lists the synthetic option streams `!index` and `!optionSymbol` before tradeable
+  symbols. The shared feed seeded from the first entry, the spot selector classified unknown
+  symbols as spot, and `?view=spot` therefore polled `/demo/api/state|assets|events` and
+  `/md/klines` with `target=!index`; the BFF and history service rejected each with 400. The feed
+  now seeds from the first non-synthetic symbol, the spot/perp selectors only list symbols with a
+  matching desk target, and the App switches to a valid target when the active view's symbol has
+  none. Live terminal `spot-target`: a fresh `?view=spot` load has zero failed requests and the
+  GBP/USD book/trades render.
+- **2026-12-12 — options worker-supervisor idle CPU.**
+  Root cause was not the supervisor process (about 1m): the combined 295-child pod ran one expiry
+  child per contract at 250 ms and one risk child per contract at 1 s, all against one 1-core
+  cgroup. The 146 risk children each read the contract, the contract risk row and a **global**
+  `positions_page` on every tick (~438 ledger reads/s); the expiry children woke 4x/s even though
+  the spec cache skipped the ledger read; the ingestor re-issued 146 engine event long-polls every
+  250 ms. The pod averaged ~117m CPU and showed cgroup throttling during aligned bursts. Fix: idle
+  defaults are now `pollMs: 1000` (event long-polls still return as soon as the event log advances,
+  so fill delivery is unchanged) and `riskIntervalMs: 2000`; the risk child caches the immutable
+  contract spec for 30 s; the supervisor now replaces a running child when its args/binary change
+  instead of waiting for a pod restart. Live: 146 contracts / 295 children dropped from ~117m to
+  ~47m CPU (60 s cgroup average; top samples 46-63m) with 295/295 children ready and the ledger
+  chain 146/146. The risk child also caches the contract spec for 30 s (risk CPU ~27m → ~21m). A
+  live `riskIntervalMs` 2000 → 2500 → 2000 edit replaced only the 146 risk children with the
+  supervisor pod UID unchanged (15 s and 75 s ConfigMap propagation), proving the changed-spec
+  restart. Follow-up: a contract-scoped `positions_by_contract` read/index so a risk child
+  does not page the global position table (latent cost at 1M positions), and an optional batched
+  risk process.
+- **2026-12-12 — #54-S3 LiveContract-driven dynamic target catalog.**
+  The operator now renders the reloadable options target files from the `LiveContract`
+  projection: `<cell>-targets` (`targets.json`) and `<system>-options-targets`
+  (`options-targets.json`) carry a root `catalogRevision` plus per-target `phase`, `chainRevision`
+  and `liveRevision`. `LiveContract.status.chain_revision` is sourced from
+  `OptionLedgerService.status.chain.revision`, and `status.family_shard`
+  (name/phase/ready/replicas/children) exposes the supervisor shard. `LiveContractEngine` and each
+  engine member carry the numeric `raft_id`. The BFF, `options-dispatcher` and `options-ingestor`
+  parse the revision and log it on reload while still swapping the target set only on a content
+  hash, so a new strike or expiry hot-adds without a rollout and an unchanged revision costs no
+  reload. Tests cover the projection fields, the annotated cell/system target files and the
+  revision parsing in both workers. Live: 146/146 targets annotated at `catalogRevision` 364,
+  `LiveContract.status.chain_revision` 364, family shards `quick-options-qqq-261225` +
+  `quick-options-261214/15/16`; the BFF, dispatcher and ingestor each logged one revision-364
+  reload and no idle reload; a post-only 600C buy bound and cancelled with the hold released.
+- **2026-12-12 — #53a `LiveContract` read-model projection.**
+  Added the namespaced `LiveContract` CRD (`livecontracts.matching.io`, status subresource) and an
+  operator-only projector that joins the catalog and engine/market-data/ledger observations into
+  one document per contract. Spot, perpetual and options contracts are named
+  `<product>-<contract_id>`; `spec` holds terms, engine placement/member set, feed identity, the
+  options ledger reference, grouping and the audit source list; `status` holds the phase,
+  readiness, leader, contract-applied flag and a monotonic per-contract `revision`. The projector
+  writes only changed documents; unchanged reconciles leave `status.revision` and timestamps alone.
+  Options phase follows the replicated ledger status when present and the listing calendar
+  otherwise. B1 leaves `risk`, `settlement`, `chain_revision` and spot/perp ledger status for
+  #53c/#53d/#53b. The operator loads existing objects during `load_view`, and the manager's CRD
+  catalog store ignores the derived kind.
+  Live quickstart evidence: the CRD/RBAC were applied, then the `live-contract3` operator image
+  created **148 objects** (146 option + spot GBP/USD + perp BTC/USDT) with
+  `live_contracts=148` on the first reconcile and `live_contracts=0` on idle reconciles; the
+  static 261225 call is `phase=trading`, a generated 261214 call is `phase=ready`, and
+  spot/perp are `phase=trading`. `status.revision` stayed 1 with an unchanged `updatedAtMs` across
+  idle reconciles. A follow-up projection fix for the static spot/perp feed prefix rewrote only
+  those two objects (`live_contracts=2`, revision 2) while every option stayed at revision 1,
+  demonstrating the per-contract diff path. The projected documents carry terms, the
+  supervisor/dedicated engine and member set, feed registration/prefix/readiness, the options
+  ledger ref, grouping and status.
+  Tests: `k8s_control_plane` fmt/clippy/`cargo test --locked`, including the CRD round trip and a
+  quickstart projection/revision test (23 contracts, stable no-op, one revision bump on a ledger
+  phase change). Design:
+  [`docs/CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md) §7.1.1.
+- **2026-12-12 — one options worker-supervisor pod per cell.**
+  `options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and `options-bridge` now
+  run as children of one `options-worker-supervisor` pod per options cell. The supervisor's
+  `workers.json` entries carry an optional per-worker `binary`, so the renderer emits one
+  `<name>-workers` ConfigMap and one `<name>-worker-supervisor` Deployment instead of two
+  per-component supervisor pods plus three singleton Deployments. The child count is
+  `2 × contracts + 3`; the cap is 1,024 and cells above it are rejected instead of truncated. The
+  pod template and child cap do not change on daily rotation, shutdown signals all children in
+  parallel under a 60 s grace period, and the combined `workers` role is admitted to the options
+  ledger API while the spot ledger policy admits the options-bridge child to the escrow API. The
+  quickstart sizes the pod at 200m/512Mi requests and 1 CPU/1Gi limits; the 82-contract reference
+  uses 100m/256Mi and 1 CPU/2Gi. The pod allocation scheme is in
+  [`docs/options/OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md#worker-supervisors-and-pod-allocation).
+  Live quickstart evidence: the five worker pods became one
+  `quick-options-ledger-worker-supervisor` pod with **295/295 children and 0 rejected**, measuring
+  **~150m CPU / ~390Mi memory** (request budget fell from 430m/1120Mi to 200m/512Mi); `status.chain`
+  stayed **146/146** after the operator's worker selector learned the `workers` role, and a
+  post-only buy bound at engine sequence 4 and cancelled through the combined dispatcher/ingestor
+  with the hold released. The pricer index-feed memory limit was raised from 32Mi to 128Mi: its
+  OOM crash-loop left the pricer Service endpoint-less and blocked the operator's chain-anchor
+  lookup, which in turn skipped the options render. Tests: `options_ledger` fmt/clippy/test;
+  `k8s_control_plane` fmt/clippy/`cargo test --locked`, including combined-supervisor ConfigMap,
+  NetworkPolicy and quickstart assertions.
 - **2026-12-12 — options shard naming with underlying/expiry and state-preserving rename (#56 follow-up).**
   Generated date shards are named `<prefix>-<underlying>-<YYMMDD>`
   (`quick-options-qqq-261225`), and `OptionListingPlacement.templateShard` lets the static chain keep

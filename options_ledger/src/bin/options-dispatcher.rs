@@ -158,18 +158,21 @@ async fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 match OptionTargetsFile::load(path) {
-                    Ok(file) => match dispatcher.set_targets(file.engines().into_iter().collect()) {
+                    Ok(file) => {
+                        let revision = file.catalog_revision;
+                        match dispatcher.set_targets(file.engines().into_iter().collect()) {
                         Ok(()) => {
                             observed_hash = Some(hash);
                             println!(
-                                "option dispatcher: reloaded {} targets",
+                                "option dispatcher: reloaded {} targets (catalog revision {revision})",
                                 dispatcher.targets().count()
                             );
                         }
                         Err(error) => eprintln!(
                             "option dispatcher: target reload rejected: {error}"
                         ),
-                    },
+                        }
+                    }
                     Err(error) => eprintln!(
                         "option dispatcher: target file rejected: {error}"
                     ),

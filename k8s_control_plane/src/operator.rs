@@ -32,7 +32,7 @@ use crate::api::{format_bytes, format_cpu};
 use crate::crd::{self, CrdKind, DEFAULT_NAMESPACE, ObjectKey};
 use crate::metrics::Metrics;
 use crate::model::{
-    CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus,
+    CapacityBlock, Condition, DeploymentState, DeploymentStatus, LedgerServiceStatus, LiveContract,
     MarketDataService, MarketDataSymbolStatus, OptionChainExpiry, OptionChainStatus,
     OptionLedgerServiceStatus, OptionListingStatus, OrderSystemProduct, OrderSystemShardStatus,
     OrderSystemStatus, PackingMode, PerpLedgerServiceStatus, Phase, PhaseStatus, Release,
@@ -46,8 +46,9 @@ use crate::reconcile::MarketDataObservation;
 use crate::render::{
     LEDGER_SERVICE_LABEL, MANAGED_BY, MARKET_DATA_LABEL, OPTION_LEDGER_SERVICE_LABEL,
     ORDER_SYSTEM_LABEL, PERP_LEDGER_SERVICE_LABEL, Profile, RenderOptions, TRADING_TERMINAL_LABEL,
-    render_ledger_service, render_market_data_service, render_option_ledger_service,
-    render_order_system, render_perp_ledger_service, render_shard, render_trading_terminal,
+    render_ledger_service, render_market_data_service, render_option_ledger_service_with_live,
+    render_order_system_with_live, render_perp_ledger_service, render_shard,
+    render_trading_terminal,
 };
 use crate::store::Catalog;
 use crate::validate::{parse_cpu_millis, parse_memory_bytes, per_pod_totals};
@@ -167,6 +168,7 @@ pub async fn run(client: Client, options: OperatorOptions, metrics: Arc<Metrics>
                     pvc_labels = stats.pvc_labels,
                     migration_actions = stats.migration_actions,
                     action_failures = stats.action_failures,
+                    live_contracts = stats.live_contracts,
                     "reconcile complete"
                 );
             }
@@ -625,11 +627,13 @@ struct ReconcileStats {
     pvc_labels: usize,
     migration_actions: usize,
     action_failures: usize,
+    live_contracts: usize,
 }
 
 struct CrdView {
     catalog: Catalog,
     objects: BTreeMap<ObjectKey, DynamicObject>,
+    live_contracts: BTreeMap<String, LiveContract>,
 }
 
 impl CrdView {
@@ -660,6 +664,14 @@ async fn load_view(client: &Client, namespace: Option<&str>) -> Result<CrdView> 
         objects.extend(list.items);
     }
     let catalog = crd::catalog_from_objects(objects.iter().cloned(), DEFAULT_NAMESPACE);
+    let mut live_contracts = BTreeMap::new();
+    for object in &objects {
+        if crd::object_kind(object) == Some(CrdKind::LiveContract)
+            && let Some(contract) = crd::live_contract_from_object(object)
+        {
+            live_contracts.insert(contract.name.clone(), contract);
+        }
+    }
     let mut by_key = BTreeMap::new();
     for object in objects {
         let Some(kind) = crd::object_kind(&object) else {
@@ -672,6 +684,7 @@ async fn load_view(client: &Client, namespace: Option<&str>) -> Result<CrdView> 
     Ok(CrdView {
         catalog,
         objects: by_key,
+        live_contracts,
     })
 }
 
@@ -1514,7 +1527,8 @@ async fn reconcile_once(
         }
     }
     for system in view.catalog.order_systems.values() {
-        match render_order_system(&view.catalog, &system.name, None) {
+        match render_order_system_with_live(&view.catalog, &system.name, None, &view.live_contracts)
+        {
             Ok(objects) => {
                 for object in objects.into_iter().filter(|object| !object.is_null()) {
                     let key = workload_key(&object)?;
@@ -1571,7 +1585,12 @@ async fn reconcile_once(
         if failed_option_ledger_services.contains(&service.name) {
             continue;
         }
-        match render_option_ledger_service(&view.catalog, &service.name, None) {
+        match render_option_ledger_service_with_live(
+            &view.catalog,
+            &service.name,
+            None,
+            &view.live_contracts,
+        ) {
             Ok(objects) => {
                 for object in objects.into_iter().filter(|object| !object.is_null()) {
                     let key = workload_key(&object)?;
@@ -1738,6 +1757,22 @@ async fn reconcile_once(
         .await?;
         stats.status_writes +=
             write_option_reference_statuses(client, &view, &option_ledger_observations).await?;
+        match project_live_contracts(
+            client,
+            &view,
+            &observations,
+            &market_data_observations,
+            &option_ledger_observations,
+        )
+        .await
+        {
+            Ok(contracts) => stats.live_contracts = contracts,
+            // The read model must not block the desired-state reconcile.
+            Err(error) => warn!(
+                error = %format!("{error:#}"),
+                "cannot project live contracts"
+            ),
+        }
         stats.status_writes += write_trading_terminal_statuses(
             client,
             &view,
@@ -1758,6 +1793,64 @@ async fn reconcile_once(
         );
     }
     Ok(stats)
+}
+
+/// Project the operator-written `LiveContract` read model (#53a).
+///
+/// Only changed documents are written. Specs are stable; a phase/readiness
+/// change bumps `status.revision`, and the status subresource is patched
+/// separately from the spec.
+async fn project_live_contracts(
+    client: &Client,
+    view: &CrdView,
+    observations: &Observations,
+    market_data: &BTreeMap<String, MarketDataObservation>,
+    option_ledger: &BTreeMap<String, OptionLedgerObservation>,
+) -> Result<usize> {
+    let now_ms = crate::store::now_epoch().saturating_mul(1_000);
+    let updates = crate::billboard::project(
+        &view.catalog,
+        observations,
+        market_data,
+        option_ledger,
+        &view.live_contracts,
+        now_ms,
+    );
+    let mut writes = 0;
+    for update in updates {
+        let namespace = namespace_or_default(&update.contract.namespace);
+        let api = Api::<DynamicObject>::namespaced_with(
+            client.clone(),
+            namespace,
+            &CrdKind::LiveContract.api_resource(),
+        );
+        if update.created {
+            api.create(
+                &PostParams::default(),
+                &crd::live_contract_object(&update.contract, namespace),
+            )
+            .await
+            .with_context(|| format!("create LiveContract {namespace}/{}", update.contract.name))?;
+        } else if update.spec_changed {
+            api.patch(
+                &update.contract.name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({ "spec": update.contract.spec })),
+            )
+            .await
+            .with_context(|| format!("patch LiveContract {} spec", update.contract.name))?;
+        }
+        // CRD status is a subresource; write it explicitly even after create.
+        api.patch_status(
+            &update.contract.name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": update.contract.status })),
+        )
+        .await
+        .with_context(|| format!("patch LiveContract {} status", update.contract.name))?;
+        writes += 1;
+    }
+    Ok(writes)
 }
 
 async fn apply_object(client: &Client, key: &WorkloadKey, object: &Value) -> Result<()> {
@@ -5357,23 +5450,23 @@ async fn fetch_option_ledger_statuses(
 }
 
 #[derive(Debug, Clone, Default)]
-struct OptionLedgerObservation {
-    replicas: u16,
-    ready_replicas: u16,
-    registered_contracts: u16,
-    discovery_ready: bool,
-    discovery_message: String,
+pub struct OptionLedgerObservation {
+    pub replicas: u16,
+    pub ready_replicas: u16,
+    pub registered_contracts: u16,
+    pub discovery_ready: bool,
+    pub discovery_message: String,
     /// Per-symbol market-data readiness from `/ready` (or the registration
     /// fallback when the cell has no active market-data service).
-    symbol_ready: std::collections::BTreeMap<String, bool>,
+    pub symbol_ready: std::collections::BTreeMap<String, bool>,
     /// Replicated contract status from the ledger console summary.
-    ledger_contracts: std::collections::BTreeMap<u32, String>,
+    pub ledger_contracts: std::collections::BTreeMap<u32, String>,
     /// Running worker supervisor process names (`expiry-<id>`, `risk-<id>`).
-    worker_processes: std::collections::BTreeSet<String>,
+    pub worker_processes: std::collections::BTreeSet<String>,
     /// True when at least one worker supervisor answered; false means the
     /// worker readiness check is skipped (no supervisors rendered).
-    workers_observed: bool,
-    error: Option<String>,
+    pub workers_observed: bool,
+    pub error: Option<String>,
 }
 
 async fn observe_option_ledger_services(
@@ -5426,7 +5519,7 @@ async fn observe_option_ledger_services(
         // The operator reaches them over the pod network; no Service is added.
         let pod_api = Api::<Pod>::namespaced(client.clone(), namespace);
         let worker_selector = format!(
-            "app.kubernetes.io/instance={},matching.io/option-role in (expiry,risk)",
+            "app.kubernetes.io/instance={},matching.io/option-role in (expiry,risk,workers)",
             service.name
         );
         if let Ok(list) = pod_api
@@ -8111,6 +8204,7 @@ mod tests {
         let view = CrdView {
             catalog,
             objects: BTreeMap::new(),
+            live_contracts: BTreeMap::new(),
         };
 
         // No service observes a ready feed yet: cutover must wait.

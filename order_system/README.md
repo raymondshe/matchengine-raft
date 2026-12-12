@@ -175,7 +175,10 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
 ```
 
 Generated options targets from `OptionLedgerService` set `engineId: 0` (a valid member ordinal used
-as the initial leader hint); `optionsTarget`/`optionsContract` carry the replicated ids.
+as the initial leader hint); `optionsTarget`/`optionsContract` carry the replicated ids. Dynamic
+options targets also carry a root `catalogRevision` and per-target `phase`/`chainRevision`/
+`liveRevision` from the operator's `LiveContract` projection; the reload log prints the catalog
+revision, and the target set still swaps only on a content change.
 
 Every target is an independent engine process/cluster with its own symbol and book. The trading
 pair selector in the WebUI lists all targets; changing it switches the book, events, orders and

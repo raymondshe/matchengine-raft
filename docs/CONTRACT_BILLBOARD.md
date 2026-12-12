@@ -1,10 +1,14 @@
 # Live contract billboard (etcd-backed)
 
-**Status:** design proposal, 2026-12-09. The Kubernetes control plane already stores its desired
-state in etcd and exposes it through the API server. Options already register every contract with
-the market-data service through `MarketDataRegistration` CRs. What is missing is one normalized,
-watchable **live-contract billboard** shared by spot, perpetual and options components. This
-document defines that design; implementation is deferred.
+**Status:** B1 (`#53a`) implemented 2026-12-12. The operator now projects one
+`LiveContract` CRD object per spot, perpetual and option contract. The B2–B5
+slices (spot/perp feed registration, group/chain revision, settlement/tombstone
+gates and the optional direct-etcd service) remain design. The Kubernetes
+control plane already stores its desired state in etcd and exposes it through
+the API server; options already register every contract with the market-data
+service through `MarketDataRegistration` CRs. The billboard is the normalized,
+watchable **live-contract** read model shared by spot, perpetual and options
+components.
 
 **Related documents:** [`ETCD_STORAGE.md`](./ETCD_STORAGE.md) (current etcd keyspace),
 [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md) (feed registration),
@@ -293,7 +297,7 @@ omitted; options fill the derivation/expiry blocks.
 | `grouping` | Chain/family key and the revision of the strike/expiry set |
 | `status.phase` | See the lifecycle below |
 | `settlement` | Null until settled; then an immutable record (price, timestamp, sources/quorum, evidence, ledger seq) |
-| `revision` | Monotonic per cell/product; status/phase changes also bump it |
+| `revision` | Monotonic per contract; B1 increments it only when the projected spec/status changes (unchanged reconciles are not written). Group/chain revision is #53c. |
 | `source` | Audit trail: owner, observed generation and the objects projected into this record |
 
 ### 5.2 Lifecycle
@@ -377,6 +381,53 @@ Do **not** replace the existing CRDs in the first phase. `TradingSymbol`, `Symbo
 `OptionSeries`, `OptionExpiry`, `OptionLedgerService`, `MarketDataRegistration` and the ledger
 bootstrap remain the inputs. The billboard is the normalized projection.
 
+#### 7.1.1 B1 implementation (2026-12-12)
+
+`LiveContract` is a namespaced `matching.io/v1` CRD (`livecontracts`) with the
+status subresource enabled. The operator is the only writer; it lists the
+existing objects during its normal catalog load and projects the current
+catalog plus engine/market-data/ledger observations once per reconcile.
+
+- Object name: `<product>-<contract_id>` (for example
+  `option-qqq-261225-500-c`, `spot-gbpusd`, `perp-btcusdt-perp`), always a DNS
+  label.
+- `spec` holds the immutable identity and terms (`contract_id`, `symbol`,
+  `symbol_id`, `family`, `generation`, `contract_hash`), engine placement and
+  member set, feed identity, the optional product ledger reference, grouping
+  and the audit `source` list.
+- `status` holds `revision`, `observed_revision`, `phase`, `ready`,
+  `close_only`, `message`, engine/feed readiness, leader, `contract_applied`,
+  `ledger_applied_seq`, optional risk/settlement blocks and timestamps.
+- Labels: `matching.io/live-contract=true`, `matching.io/product`,
+  `matching.io/cell` and `matching.io/contract-family` for options.
+- `status.revision` starts at 1 and increments only when the projected
+  spec/status changes; an unchanged reconcile writes nothing. `created_at_ms`
+  is preserved and `updated_at_ms`/`feed_observed_at_ms` move only with a
+  change.
+- B1 populates terms, engine (including the per-contract member set), feed
+  identity/readiness, the options ledger reference, grouping and phase for
+  spot, perpetual and options. Options phase follows the replicated ledger
+  status when available and the listing calendar otherwise. `risk`,
+  `settlement` and the spot/perp ledger status are schema-ready but remain
+  `null` until #53d/#53b wire the checkpoints/settlement facts. S3 populates
+  `status.chain_revision` from `OptionLedgerService.status.chain.revision` and
+  adds `status.family_shard` (name/phase/ready/replicas/children, where
+  `children` is engine processes per pod); a per-family group object remains
+  #53c.
+- S3 (2026-12-12) annotates the reloadable `<cell>-targets` and
+  `<system>-options-targets` files with a root `catalogRevision` and per-target
+  `phase`, `chainRevision` and `liveRevision`. The BFF, options-dispatcher and
+  options-ingestor log the revision and keep reloading by content hash, so a
+  new contract hot-adds without a rollout. Live: 146/146 targets annotated at
+  revision 364, one reload per process, four family shards (3 replicas,
+  20/42 per-pod children); idle reconciles produce no file change.
+- Retirement/tombstones and stale-object pruning remain #53d. B1 only creates
+  and updates current contracts; a deleted source contract leaves its last
+  read model until the tombstone slice lands.
+- Deployment order: apply `deploy/crds.yaml` (which adds `livecontracts.matching.io`)
+  before rolling the operator image, because the operator lists every
+  control-plane CRD during `load_view`.
+
 ### 7.2 Projection inputs
 
 | Billboard field | Source |
@@ -458,6 +509,13 @@ A terminal or market-data service watches the group revision and re-fetches the 
 changes. A new strike/expiry increments `chain_revision`; a phase change (`close_only`/`settling`)
 is also a group revision so all consumers see it in one place. Do not put hundreds of full contract
 documents in one group object; store IDs or a strike window.
+
+**Current S3 shape:** the operator reuses the existing
+`OptionLedgerService.status.chain.revision` as the cell-wide options chain
+revision and copies it into every option `LiveContract.status.chain_revision`.
+The live target files carry that revision and each target's phase. A dedicated
+per-family group object and a consumer watch (instead of the reloadable file)
+remain #53c.
 
 ### 7.7 Settlement and expiry
 

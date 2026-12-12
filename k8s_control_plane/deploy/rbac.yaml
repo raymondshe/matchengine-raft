@@ -35,6 +35,10 @@ rules:
       - option-ledgerservices
       - tradingterminals
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The LiveContract read model is operator-written; the manager only lists it\n  # for its CRD cache/read views.
+  - apiGroups: ["matching.io"]
+    resources: ["livecontracts"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["matching.io"]
     resources:
       - cells/status
@@ -127,6 +131,7 @@ rules:
       - optionsriskpolicies
       - option-ledgerservices
       - tradingterminals
+      - livecontracts
     verbs: ["get", "list", "watch", "patch", "update"]
   # Daily options chain planner. It creates the generated date/contract objects
   # and deletes only objects carrying its `matching.io/options-chain` label;
@@ -139,6 +144,7 @@ rules:
       - symbolroutes
       - optionexpiries
       - optionseries
+      - livecontracts
     verbs: ["create", "delete"]
   # The operations plan/contract-family supervisor writes registrations. The
   # market-data service identity stays read-only (match-marketdata-registrations).
@@ -162,6 +168,7 @@ rules:
       - optionsriskpolicies/status
       - option-ledgerservices/status
       - tradingterminals/status
+      - livecontracts/status
     verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["pods"]

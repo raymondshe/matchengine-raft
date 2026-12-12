@@ -241,7 +241,12 @@ fn normalize_symbol(symbol: &str) -> String {
 
 /// JSON file accepted by `--targets`: one entry per engine/symbol target.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TargetsFile {
+    /// Monotonic catalog revision from the operator's LiveContract projection.
+    /// The file content hash still decides whether to reload.
+    #[serde(default)]
+    pub catalog_revision: u64,
     pub targets: Vec<TargetSpec>,
 }
 

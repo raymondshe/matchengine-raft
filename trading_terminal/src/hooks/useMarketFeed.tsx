@@ -129,7 +129,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         if (parsed.symbols.length > 0) {
           setInfo(parsed);
-          setSymbolState((current) => current ?? parsed.symbols[0].symbol);
+          // `/md/info` lists synthetic option streams (`!index`,
+          // `!optionSymbol`) before tradeable symbols. Seed from the first
+          // tradeable entry; the App effect then picks the active product.
+          const seed =
+            parsed.symbols.find((entry) => !entry.symbol.startsWith("!")) ??
+            parsed.symbols[0];
+          setSymbolState((current) => current ?? seed.symbol);
           setConnDetail("");
         } else {
           retry = setTimeout(loadInfo, 1000);

@@ -423,6 +423,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 match serde_json::from_slice::<TargetsFile>(&bytes) {
                     Ok(file) => {
+                        let revision = file.catalog_revision;
                         let mut merged = static_targets.clone();
                         let mut duplicate = None;
                         for target in file.targets {
@@ -442,7 +443,7 @@ async fn main() -> anyhow::Result<()> {
                             Ok(()) => {
                                 observed = Some(hash);
                                 println!(
-                                    "order system: reloaded {} targets",
+                                    "order system: reloaded {} targets (catalog revision {revision})",
                                     app.backends().targets.len()
                                 );
                             }

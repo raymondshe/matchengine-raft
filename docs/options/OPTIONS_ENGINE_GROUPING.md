@@ -154,9 +154,10 @@ process and one Raft group per contract, not one pod set.
   family gateway can reduce connection count later without changing the ledger contract.
 - **Dynamic target catalog:** a `LiveContract` billboard (or the options ledger contract list)
   hot-adds the target/member set so a new strike does not restart the BFF, dispatcher or ingestor.
-- **Workers:** `options-risk` and `options-expiry` run under one `options-worker-supervisor` per
-  component per cell (one child per contract; 82 children each in the live QQQ chain), so the
-  chain uses two worker pods instead of 164. Per-contract Deployments remain the compatibility
+- **Workers:** `options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and
+  `options-bridge` run as children of one `options-worker-supervisor` per cell (one expiry and one
+  risk child per contract plus the three singletons; 167 children in the live QQQ chain), so the
+  chain uses one worker pod instead of 164. Per-contract Deployments remain the compatibility
   fallback; that is independent of engine placement.
 
 The options preflight (`render.rs`) accepts both `class: dedicated` and

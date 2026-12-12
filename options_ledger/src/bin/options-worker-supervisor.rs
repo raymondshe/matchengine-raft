@@ -1,10 +1,12 @@
-//! Supervisor for the stateless options risk/expiry workers.
+//! Supervisor for the stateless options workers.
 //!
-//! One pod runs one supervisor process and one long-lived child per contract.
+//! One pod runs one supervisor process and one long-lived child per worker.
 //! The child list is rendered into a ConfigMap; adding/removing a contract
-//! starts/stops one child without changing the pod template. The supervisor
-//! restarts failed children with bounded backoff and exposes `/health`,
-//! `/ready` and `/processes` for Kubernetes probes and diagnostics.
+//! starts/stops one child without changing the pod template. A child may name
+//! its own binary, so the same supervisor hosts expiry, risk, dispatcher,
+//! ingestor and bridge children. The supervisor restarts failed children with
+//! bounded backoff and exposes `/health`, `/ready` and `/processes` for
+//! Kubernetes probes and diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Stdio;
@@ -26,15 +28,16 @@ use tracing::{info, warn};
 #[derive(Debug, Parser)]
 #[command(
     name = "options-worker-supervisor",
-    about = "Supervisor for options risk/expiry worker children"
+    about = "Supervisor for stateless options workers"
 )]
 struct Opt {
     /// Rendered worker list (mounted from the options ConfigMap).
     #[arg(long, default_value = "/etc/options/workers.json")]
     config: std::path::PathBuf,
-    /// Worker binary to run, e.g. /usr/local/bin/options-risk.
+    /// Default worker binary when a worker entry does not name one, e.g.
+    /// /usr/local/bin/options-risk.
     #[arg(long)]
-    binary: std::path::PathBuf,
+    binary: Option<std::path::PathBuf>,
     /// HTTP listen address for health/readiness/diagnostics.
     #[arg(long, default_value = "0.0.0.0:9090")]
     supervisor_addr: String,
@@ -62,8 +65,20 @@ struct Opt {
 #[serde(rename_all = "camelCase")]
 struct WorkerSpec {
     name: String,
+    /// Optional per-worker binary; falls back to `--binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binary: Option<std::path::PathBuf>,
     #[serde(default)]
     args: Vec<String>,
+}
+
+impl WorkerSpec {
+    fn resolved_binary<'a>(
+        &'a self,
+        default: Option<&'a std::path::Path>,
+    ) -> Option<&'a std::path::Path> {
+        self.binary.as_deref().or(default)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -106,6 +121,7 @@ struct Rejected {
 #[serde(rename_all = "camelCase")]
 struct RunningView {
     name: String,
+    binary: Option<String>,
     args: Vec<String>,
     pid: u32,
     uptime_secs: u64,
@@ -131,6 +147,11 @@ impl SupervisorState {
                 .values()
                 .map(|managed| RunningView {
                     name: managed.spec.name.clone(),
+                    binary: managed
+                        .spec
+                        .binary
+                        .as_ref()
+                        .map(|binary| binary.display().to_string()),
                     args: managed.spec.args.clone(),
                     pid: managed.child.id().unwrap_or_default(),
                     uptime_secs: managed.started.elapsed().as_secs(),
@@ -277,6 +298,13 @@ async fn reconcile(opt: &Opt, state: &Arc<Mutex<SupervisorState>>) {
                 });
                 continue;
             }
+            if spec.resolved_binary(opt.binary.as_deref()).is_none() {
+                rejected.push(Rejected {
+                    name: spec.name,
+                    reason: "no binary configured (worker.binary or --binary)".to_string(),
+                });
+                continue;
+            }
             desired.push(spec);
         }
         for spec in desired.iter().skip(opt.max_processes) {
@@ -295,7 +323,34 @@ async fn reconcile(opt: &Opt, state: &Arc<Mutex<SupervisorState>>) {
 
     reap_exited(&mut state, opt).await;
     stop_removed(&mut state).await;
+    stop_changed(&mut state).await;
     start_missing(&mut state, opt).await;
+}
+
+/// True when `name` is still desired but its binary/args changed. A changed
+/// worker must be replaced; otherwise a `workers.json` update (interval,
+/// contract, target) only takes effect after the supervisor pod restarts.
+fn spec_changed(desired: &[WorkerSpec], name: &str, running: &WorkerSpec) -> bool {
+    desired
+        .iter()
+        .find(|spec| spec.name == name)
+        .is_some_and(|spec| spec != running)
+}
+
+async fn stop_changed(state: &mut SupervisorState) {
+    let changed: Vec<String> = state
+        .running
+        .iter()
+        .filter(|(name, managed)| spec_changed(&state.desired, name, &managed.spec))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in changed {
+        if let Some(mut managed) = state.running.remove(&name) {
+            info!(worker = %name, "stopping changed worker");
+            terminate(&mut managed.child).await;
+        }
+        state.failures.remove(&name);
+    }
 }
 
 async fn reap_exited(state: &mut SupervisorState, opt: &Opt) {
@@ -377,7 +432,11 @@ async fn start_missing(state: &mut SupervisorState, opt: &Opt) {
         {
             continue;
         }
-        let mut command = Command::new(&opt.binary);
+        let Some(binary) = spec.resolved_binary(opt.binary.as_deref()) else {
+            warn!(worker = %spec.name, "no binary configured; worker cannot start");
+            continue;
+        };
+        let mut command = Command::new(binary);
         command
             .args(&spec.args)
             .stdin(Stdio::null())
@@ -428,13 +487,17 @@ fn restart_delay(opt: &Opt, failures: u32) -> Duration {
 
 async fn stop_all(state: &Arc<Mutex<SupervisorState>>) {
     let mut state = state.lock().await;
-    let names: Vec<String> = state.running.keys().cloned().collect();
-    for name in names {
-        if let Some(mut managed) = state.running.remove(&name) {
-            info!(worker = %name, "stopping worker");
+    // A combined pod can host hundreds of children. Signal them all at once so
+    // a slow child cannot consume the pod's termination grace period before
+    // the others receive SIGTERM.
+    let running = std::mem::take(&mut state.running);
+    let stops = running.into_values().map(|mut managed| {
+        info!(worker = %managed.spec.name, "stopping worker");
+        async move {
             terminate(&mut managed.child).await;
         }
-    }
+    });
+    futures::future::join_all(stops).await;
 }
 
 async fn terminate(child: &mut Child) {
@@ -451,5 +514,61 @@ async fn terminate(child: &mut Child) {
     {
         let _ = child.start_kill();
         let _ = child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_spec_accepts_a_per_worker_binary() {
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "name": "dispatcher",
+            "binary": "/usr/local/bin/options-dispatcher",
+            "args": ["--ledger-addr", "ledger:7400"]
+        }))
+        .unwrap();
+        assert_eq!(
+            spec.resolved_binary(Some(std::path::Path::new("/bin/default"))),
+            Some(std::path::Path::new("/usr/local/bin/options-dispatcher"))
+        );
+    }
+
+    #[test]
+    fn supervisor_replaces_a_worker_whose_spec_changed() {
+        let desired = vec![WorkerSpec {
+            name: "risk-1".to_string(),
+            binary: None,
+            args: vec![
+                "--contract".to_string(),
+                "1".to_string(),
+                "--interval-ms".to_string(),
+                "2000".to_string(),
+            ],
+        }];
+        assert!(!spec_changed(&desired, "risk-1", &desired[0]));
+        let mut stale = desired[0].clone();
+        stale.args[3] = "1000".to_string();
+        assert!(spec_changed(&desired, "risk-1", &stale));
+        let removed = WorkerSpec {
+            name: "risk-2".to_string(),
+            ..desired[0].clone()
+        };
+        assert!(!spec_changed(&desired, "risk-2", &removed));
+    }
+
+    #[test]
+    fn worker_spec_falls_back_to_the_default_binary() {
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "name": "risk-1",
+            "args": ["--contract", "1"]
+        }))
+        .unwrap();
+        assert_eq!(
+            spec.resolved_binary(Some(std::path::Path::new("/usr/local/bin/options-risk"))),
+            Some(std::path::Path::new("/usr/local/bin/options-risk"))
+        );
+        assert_eq!(spec.resolved_binary(None), None);
     }
 }

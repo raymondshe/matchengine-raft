@@ -1,6 +1,6 @@
 //! CRD-backed desired state.
 //!
-//! The manager never talks to etcd. It writes the fifteen catalog CRDs through the Kubernetes API
+//! The manager never talks to etcd. It writes the sixteen catalog CRDs through the Kubernetes API
 //! server, bootstraps its cache from list calls and keeps it fresh with one watcher per kind.
 //! Status is written through the CRD status subresource and is rate-limited; audit history stays
 //! in memory (an external append-only store in production) and is never persisted in etcd.
@@ -23,9 +23,9 @@ use tracing::{debug, warn};
 
 use crate::error::ApiError;
 use crate::model::{
-    Cell, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService, OptionSeries,
-    OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService, SymbolDeployment,
-    SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
+    Cell, LedgerService, LiveContract, MarketDataService, OptionExpiry, OptionLedgerService,
+    OptionSeries, OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService,
+    SymbolDeployment, SymbolRoute, SymbolShard, TradingSymbol, TradingTerminal,
 };
 use crate::store::{Catalog, CatalogStore};
 
@@ -34,7 +34,8 @@ pub const GROUP: &str = "matching.io";
 pub const VERSION: &str = "v1";
 pub const DEFAULT_NAMESPACE: &str = "match-eu-1";
 
-/// One of the fifteen catalog CRDs.
+/// One of the control-plane CRD kinds. Fifteen are desired-state catalog
+/// CRDs; `LiveContract` is the operator-written read model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CrdKind {
     Cell,
@@ -52,10 +53,11 @@ pub enum CrdKind {
     OptionsRiskPolicy,
     OptionLedgerService,
     TradingTerminal,
+    LiveContract,
 }
 
 impl CrdKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Cell,
         Self::Shard,
         Self::Symbol,
@@ -71,6 +73,7 @@ impl CrdKind {
         Self::OptionsRiskPolicy,
         Self::OptionLedgerService,
         Self::TradingTerminal,
+        Self::LiveContract,
     ];
 
     pub fn kind(self) -> &'static str {
@@ -90,6 +93,7 @@ impl CrdKind {
             Self::OptionsRiskPolicy => "OptionsRiskPolicy",
             Self::OptionLedgerService => "OptionLedgerService",
             Self::TradingTerminal => "TradingTerminal",
+            Self::LiveContract => "LiveContract",
         }
     }
 
@@ -110,6 +114,7 @@ impl CrdKind {
             Self::OptionsRiskPolicy => "optionsriskpolicies",
             Self::OptionLedgerService => "option-ledgerservices",
             Self::TradingTerminal => "tradingterminals",
+            Self::LiveContract => "livecontracts",
         }
     }
 
@@ -130,6 +135,7 @@ impl CrdKind {
             Self::OptionsRiskPolicy => "optionsriskpolicy",
             Self::OptionLedgerService => "option-ledgerservice",
             Self::TradingTerminal => "tradingterminal",
+            Self::LiveContract => "livecontract",
         }
     }
 
@@ -158,7 +164,7 @@ pub fn object_kind(object: &DynamicObject) -> Option<CrdKind> {
         .and_then(|types| CrdKind::from_kind(&types.kind))
 }
 
-/// Generate the fifteen catalog CustomResourceDefinition manifests.
+/// Generate the sixteen control-plane CustomResourceDefinition manifests.
 ///
 /// The schema deliberately preserves unknown fields inside `spec`/`status`: the manager already
 /// validates the catalog before writing it, and the exact typed CRD schema is a follow-up. The
@@ -512,6 +518,33 @@ pub fn trading_terminal_object(
     )
 }
 
+/// Build the CRD object for one projected live contract. Labels let readers
+/// watch a product/cell/family slice without parsing every status.
+pub fn live_contract_object(contract: &LiveContract, default_namespace: &str) -> DynamicObject {
+    let mut object = object_with_spec_status(
+        CrdKind::LiveContract,
+        &contract.name,
+        &contract.namespace,
+        &contract.spec,
+        Some(&contract.status),
+        default_namespace,
+    );
+    let labels = object.metadata.labels.get_or_insert_with(BTreeMap::new);
+    labels.insert("matching.io/live-contract".to_string(), "true".to_string());
+    labels.insert(
+        "matching.io/product".to_string(),
+        contract.spec.product.as_str().to_string(),
+    );
+    labels.insert("matching.io/cell".to_string(), contract.spec.cell.clone());
+    if !contract.spec.family.is_empty() {
+        labels.insert(
+            "matching.io/contract-family".to_string(),
+            contract.spec.family.clone(),
+        );
+    }
+    object
+}
+
 fn metadata_namespace(object: &DynamicObject, default_namespace: &str) -> String {
     object
         .metadata
@@ -671,7 +704,16 @@ pub fn trading_terminal_from_object(object: &DynamicObject) -> Option<TradingTer
     })
 }
 
-/// Convert a catalog to the fifteen CRD object sets, used for CRD/etcd backup and restore tests.
+pub fn live_contract_from_object(object: &DynamicObject) -> Option<LiveContract> {
+    Some(LiveContract {
+        name: parse_name(object)?,
+        namespace: metadata_namespace(object, DEFAULT_NAMESPACE),
+        spec: parse_spec(object)?,
+        status: parse_status(object),
+    })
+}
+
+/// Convert a catalog to its fifteen desired-state CRD object sets, used for CRD/etcd backup and restore tests.
 pub fn catalog_to_objects(catalog: &Catalog, default_namespace: &str) -> Vec<DynamicObject> {
     let mut objects = Vec::new();
     objects.extend(
@@ -898,6 +940,9 @@ fn upsert_object(
                     .insert(terminal.name.clone(), terminal);
             }
         }
+        // The LiveContract read model is projected by the operator and is not
+        // part of the desired-state catalog.
+        CrdKind::LiveContract => {}
     }
     debug!(?kind, name = ?object.metadata.name, namespace, "catalog cache upsert");
 }
@@ -952,6 +997,7 @@ fn remove_object(catalog: &mut Catalog, kind: CrdKind, object: &DynamicObject) {
         CrdKind::TradingTerminal => {
             catalog.trading_terminals.remove(name);
         }
+        CrdKind::LiveContract => {}
     }
 }
 
@@ -972,6 +1018,7 @@ fn remove_kind(catalog: &mut Catalog, kind: CrdKind) {
         CrdKind::OptionsRiskPolicy => catalog.options_risk_policies.clear(),
         CrdKind::OptionLedgerService => catalog.option_ledger_services.clear(),
         CrdKind::TradingTerminal => catalog.trading_terminals.clear(),
+        CrdKind::LiveContract => {}
     }
 }
 
@@ -1621,6 +1668,110 @@ mod tests {
             catalog.trading_terminals.get("eu-1-terminal"),
             Some(&terminal)
         );
+    }
+
+    #[test]
+    fn live_contract_round_trips_through_a_crd_object() {
+        let contract: LiveContract = serde_json::from_value(json!({
+            "name": "option-qqq-261225-600-c",
+            "namespace": "match-eu-1",
+            "spec": {
+                "schema": 1,
+                "cell": "eu-1",
+                "product": "option",
+                "contractId": "qqq-261225-600-c",
+                "symbol": "qqq-600c",
+                "symbolId": 3,
+                "family": "QQQ-261225",
+                "generation": 1,
+                "contractHash": "blake3:abc",
+                "terms": {
+                    "assetClass": "etf",
+                    "base": "QQQ",
+                    "quote": "USD",
+                    "settlement": "USD",
+                    "tick": "0.01",
+                    "lot": "1",
+                    "minOrder": "1",
+                    "maxOrder": "1000",
+                    "strike": "600",
+                    "right": "call",
+                    "expiryTs": 1798156800000_u64,
+                    "fee": { "maker": "0", "taker": "0" }
+                },
+                "engine": {
+                    "engineId": "qqq-600c-q1",
+                    "shard": "quick-options-qqq-261225",
+                    "packing": "supervisor",
+                    "httpAddr": "quick-options-slot-0.match-quickstart.svc.cluster.local:21201",
+                    "grpcAddr": "quick-options-slot-0.match-quickstart.svc.cluster.local:22201",
+                    "members": [],
+                    "symbolId": 3,
+                    "release": "matchengine-raft:0.0.35"
+                },
+                "feed": {
+                    "registration": "option-quick-options-ledger-1",
+                    "transport": "nats",
+                    "subjectPrefix": "md.quickstart.quickstart-marketdata.0",
+                    "streamBase": 2001,
+                    "wireVersion": 7
+                },
+                "ledger": {
+                    "kind": "option",
+                    "service": "quick-options-ledger",
+                    "addr": "quick-options-ledger.match-quickstart.svc.cluster.local:7400",
+                    "target": 1,
+                    "contract": 1
+                },
+                "grouping": {
+                    "group": "QQQ-261225",
+                    "underlying": "QQQ",
+                    "expiryTs": 1798156800000_u64
+                },
+                "source": {
+                    "owner": "match-operator",
+                    "observedGeneration": 1,
+                    "projectedFrom": ["OptionSeries/qqq-261225-600-c"]
+                },
+                "createdAtMs": 1
+            },
+            "status": {
+                "revision": 1,
+                "observedRevision": 1,
+                "phase": "trading",
+                "ready": true,
+                "feedReady": true,
+                "feedObservedAtMs": 1,
+                "contractApplied": true,
+                "updatedAtMs": 1
+            }
+        }))
+        .unwrap();
+        let object = live_contract_object(&contract, DEFAULT_NAMESPACE);
+        assert_eq!(
+            object.types.as_ref().map(|types| types.kind.as_str()),
+            Some("LiveContract")
+        );
+        assert_eq!(
+            object
+                .metadata
+                .labels
+                .as_ref()
+                .unwrap()
+                .get("matching.io/product"),
+            Some(&"option".to_string())
+        );
+        assert_eq!(
+            object
+                .metadata
+                .labels
+                .as_ref()
+                .unwrap()
+                .get("matching.io/contract-family"),
+            Some(&"QQQ-261225".to_string())
+        );
+        let restored = live_contract_from_object(&object).expect("round trip");
+        assert_eq!(restored, contract);
     }
 
     #[test]

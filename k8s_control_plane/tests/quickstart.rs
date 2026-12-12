@@ -5,11 +5,19 @@
 //! inconsistent port/target and an invalid ledger/worker combination before a
 //! user ever runs `kubectl apply`.
 
+use std::collections::BTreeMap;
+
+use matchengine_k8s_control_plane::billboard;
 use matchengine_k8s_control_plane::model::{
-    Cell, LedgerService, MarketDataService, OptionExpiry, OptionLedgerService, OptionSeries,
-    OptionUnderlying, OptionsRiskPolicy, OrderSystem, PerpLedgerService, SymbolDeployment,
-    SymbolRoute, SymbolShard, TradingSymbol,
+    Cell, LedgerService, LiveContractPhase, LiveProduct, MarketDataService, MarketDataSymbolStatus,
+    OptionExpiry, OptionLedgerService, OptionSeries, OptionUnderlying, OptionsRiskPolicy,
+    OrderSystem, PerpLedgerService, Phase, SymbolDeployment, SymbolRoute, SymbolShard,
+    TradingSymbol,
 };
+use matchengine_k8s_control_plane::operator::{
+    DeploymentObservation, Observations, OptionLedgerObservation,
+};
+use matchengine_k8s_control_plane::reconcile::MarketDataObservation;
 use matchengine_k8s_control_plane::render::{
     render_ledger_service, render_market_data_service, render_option_ledger_service,
     render_order_system, render_perp_ledger_service, render_shard,
@@ -212,6 +220,117 @@ fn quickstart_catalog_is_valid_and_renders() {
 }
 
 #[test]
+fn quickstart_options_workers_share_one_supervisor_pod() {
+    let catalog = catalog();
+    let objects = render_option_ledger_service(&catalog, "quick-options-ledger", None).unwrap();
+    let supervisors: Vec<&Value> = objects
+        .iter()
+        .filter(|object| {
+            object["kind"] == "Deployment"
+                && object["metadata"]["labels"]["matching.io/option-worker-mode"] == "supervisor"
+        })
+        .collect();
+    assert_eq!(
+        supervisors.len(),
+        1,
+        "one worker-supervisor pod hosts every stateless options worker"
+    );
+    let supervisor = supervisors[0];
+    assert_eq!(
+        supervisor["metadata"]["name"],
+        "quick-options-ledger-worker-supervisor"
+    );
+    let container = &supervisor["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["resources"]["requests"]["memory"], "512Mi");
+    assert_eq!(container["resources"]["limits"]["memory"], "1Gi");
+    let mounts = container["volumeMounts"].as_array().unwrap();
+    assert!(
+        mounts
+            .iter()
+            .any(|mount| mount["mountPath"] == "/etc/options-targets"),
+        "{mounts:?}"
+    );
+    let policy = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "NetworkPolicy"
+                && object["metadata"]["name"] == "quick-options-ledger"
+        })
+        .expect("options ledger NetworkPolicy");
+    let roles: Vec<&str> = policy["spec"]["ingress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|rule| rule["from"].as_array())
+        .flatten()
+        .filter_map(|from| from["podSelector"]["matchExpressions"].as_array())
+        .flatten()
+        .filter(|expression| expression["key"] == "matching.io/option-role")
+        .filter_map(|expression| expression["values"].as_array())
+        .flatten()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(roles.contains(&"workers"), "{roles:?}");
+    let spot_objects = render_ledger_service(&catalog, "quick-spot-ledger", None).unwrap();
+    let spot_policy = spot_objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "NetworkPolicy" && object["metadata"]["name"] == "quick-spot-ledger"
+        })
+        .expect("spot ledger NetworkPolicy");
+    let bridge_allowed = spot_policy["spec"]["ingress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|rule| rule["from"].as_array())
+        .flatten()
+        .any(|from| {
+            from["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "match-options-ledger"
+        });
+    assert!(
+        bridge_allowed,
+        "the spot escrow must admit the options bridge"
+    );
+    let config = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap"
+                && object["metadata"]["name"] == "quick-options-ledger-workers"
+        })
+        .expect("combined workers ConfigMap");
+    let workers: Value =
+        serde_json::from_str(config["data"]["workers.json"].as_str().unwrap()).unwrap();
+    let rows = workers["workers"].as_array().unwrap();
+    let contracts = catalog
+        .option_ledger_services
+        .get("quick-options-ledger")
+        .expect("quickstart options ledger")
+        .spec
+        .contracts
+        .len();
+    assert_eq!(contracts * 2 + 3, rows.len());
+    assert!(
+        rows.iter().all(|row| row["binary"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())),
+        "every child names its binary"
+    );
+    for absent in [
+        "quick-options-ledger-expiry-supervisor",
+        "quick-options-ledger-risk-supervisor",
+        "quick-options-ledger-expiry-workers",
+        "quick-options-ledger-risk-workers",
+    ] {
+        assert!(
+            !objects
+                .iter()
+                .any(|object| object["metadata"]["name"] == absent),
+            "unexpected {absent}"
+        );
+    }
+}
+
+#[test]
 fn quickstart_option_pricer_uses_the_external_index_feed() {
     let text = include_str!("../deploy/quickstart/platform.yaml");
     assert!(
@@ -296,4 +415,336 @@ fn quickstart_images_match_the_repository_version() {
             }
         }
     }
+}
+
+#[test]
+fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
+    let mut catalog = catalog();
+    let now_ms = 1_797_038_691_000_u64;
+    let mut observations = Observations::new();
+    for deployment in catalog.deployments.values() {
+        let Some(shard) = catalog.shards.get(&deployment.spec.shard_ref) else {
+            continue;
+        };
+        let workload = shard.workload_name();
+        observations.insert(
+            deployment.name.clone(),
+            DeploymentObservation {
+                pods: Vec::new(),
+                leader_pod: Some(0),
+                leader_pod_name: Some(format!("{workload}-0")),
+                leader_addr: Some(format!(
+                    "{workload}-0.{workload}-headless.match-quickstart.svc.cluster.local:{}",
+                    deployment.spec.placement.http_port
+                )),
+                ready: true,
+                phase: Phase::Ready,
+                applied_index: Some(1),
+                lag: Some(0),
+                voters: (0..u64::from(shard.spec.replicas)).collect(),
+                learners: Vec::new(),
+                configured: true,
+                config_locked: true,
+            },
+        );
+    }
+    let symbols: Vec<MarketDataSymbolStatus> = catalog
+        .symbols
+        .keys()
+        .map(|name| MarketDataSymbolStatus {
+            name: name.clone(),
+            ready: true,
+            ..MarketDataSymbolStatus::default()
+        })
+        .collect();
+    let market_data = BTreeMap::from([(
+        "quickstart-marketdata".to_string(),
+        MarketDataObservation {
+            service: "quickstart-marketdata".to_string(),
+            cell: "quickstart".to_string(),
+            replicas: 1,
+            ready_replicas: 1,
+            available: true,
+            deployment_exists: true,
+            feed_ready: true,
+            symbols,
+            ..MarketDataObservation::default()
+        },
+    )]);
+    let service = catalog
+        .option_ledger_services
+        .get("quick-options-ledger")
+        .expect("quickstart options ledger");
+    let mut ledger = OptionLedgerObservation {
+        discovery_ready: true,
+        ..OptionLedgerObservation::default()
+    };
+    for binding in &service.spec.contracts {
+        let series = catalog
+            .option_series
+            .get(&binding.series)
+            .expect("option series");
+        ledger.symbol_ready.insert(series.spec.symbol.clone(), true);
+        ledger
+            .ledger_contracts
+            .insert(binding.contract, "Trading".to_string());
+    }
+    let option_ledger = BTreeMap::from([("quick-options-ledger".to_string(), ledger)]);
+
+    catalog
+        .option_ledger_services
+        .get_mut("quick-options-ledger")
+        .expect("quickstart options ledger")
+        .status
+        .chain = Some(matchengine_k8s_control_plane::model::OptionChainStatus {
+        revision: 7,
+        ready_contracts: 20,
+        total_contracts: 20,
+        ..Default::default()
+    });
+
+    let updates = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &option_ledger,
+        &BTreeMap::new(),
+        now_ms,
+    );
+    let contracts: BTreeMap<String, _> = updates
+        .into_iter()
+        .map(|update| (update.contract.name.clone(), update))
+        .collect();
+    assert_eq!(22, contracts.len(), "{:?}", contracts.keys());
+
+    let option = contracts
+        .get("option-qqq-261225-600-c")
+        .expect("600 call")
+        .contract
+        .clone();
+    assert_eq!(option.spec.product, LiveProduct::Option);
+    assert_eq!(option.spec.terms.strike.as_deref(), Some("600"));
+    assert_eq!(
+        option
+            .spec
+            .terms
+            .right
+            .as_deref()
+            .map(str::to_ascii_lowercase),
+        Some("call".to_string())
+    );
+    assert_eq!(option.spec.engine.packing, "supervisor");
+    assert!(
+        option
+            .spec
+            .engine
+            .http_addr
+            .contains("quick-options-slot-0")
+    );
+    assert_eq!(
+        option.spec.engine.members.len(),
+        usize::from(
+            catalog
+                .shards
+                .get("quick-options-qqq-261225")
+                .expect("static options shard")
+                .spec
+                .replicas
+        )
+    );
+    assert_eq!(option.spec.feed.registration, "quick-options-ledger-1");
+    assert_eq!(
+        option.spec.ledger.as_ref().unwrap().service,
+        "quick-options-ledger"
+    );
+    assert_eq!(option.spec.ledger.as_ref().unwrap().contract, 1);
+    assert_eq!(option.spec.grouping.group, "QQQ-261225");
+    assert_eq!(option.status.phase, LiveContractPhase::Trading);
+    assert!(option.status.ready);
+    assert_eq!(option.status.revision, 1);
+    assert_eq!(option.status.chain_revision, 7);
+    assert_eq!(
+        option
+            .status
+            .family_shard
+            .as_ref()
+            .map(|shard| shard.name.as_str()),
+        Some("quick-options-qqq-261225")
+    );
+    assert!(
+        option
+            .status
+            .family_shard
+            .as_ref()
+            .is_some_and(|shard| shard.children >= 20)
+    );
+    assert_eq!(
+        option
+            .spec
+            .engine
+            .members
+            .first()
+            .map(|member| member.raft_id),
+        Some(option.spec.engine.raft_id)
+    );
+    assert_eq!(option.spec.engine.members.len(), 3);
+    assert!(option.spec.contract_hash.starts_with("blake3:"));
+
+    let spot = contracts
+        .get("spot-gbpusd")
+        .expect("spot gbpusd")
+        .contract
+        .clone();
+    assert_eq!(spot.spec.product, LiveProduct::Spot);
+    assert_eq!(spot.spec.terms.base, "GBP");
+    assert_eq!(spot.spec.terms.quote, "USD");
+    assert_eq!(
+        spot.spec.feed.subject_prefix,
+        "md.quickstart.quickstart-marketdata"
+    );
+    assert_eq!(spot.status.phase, LiveContractPhase::Trading);
+    assert!(spot.spec.ledger.is_none());
+
+    let perp = contracts
+        .get("perp-btcusdt-perp")
+        .expect("perp btcusdt")
+        .contract
+        .clone();
+    assert_eq!(perp.spec.product, LiveProduct::Perp);
+    assert!(perp.spec.terms.max_leverage.is_some());
+    assert!(perp.spec.ledger.is_none());
+
+    // An unchanged projection writes nothing.
+    let existing: BTreeMap<String, _> = contracts
+        .iter()
+        .map(|(name, update)| (name.clone(), update.contract.clone()))
+        .collect();
+    let unchanged = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &option_ledger,
+        &existing,
+        now_ms + 1_000,
+    );
+    assert!(unchanged.is_empty(), "{} updates", unchanged.len());
+
+    // A ledger phase change bumps only that contract's revision.
+    let mut moved = option_ledger.clone();
+    moved
+        .get_mut("quick-options-ledger")
+        .unwrap()
+        .ledger_contracts
+        .insert(1, "Settling".to_string());
+    let changed = billboard::project(
+        &catalog,
+        &observations,
+        &market_data,
+        &moved,
+        &existing,
+        now_ms + 2_000,
+    );
+    assert_eq!(1, changed.len(), "{changed:?}");
+    let change = &changed[0];
+    assert_eq!(change.contract.name, "option-qqq-261225-600-c");
+    assert_eq!(change.contract.status.phase, LiveContractPhase::Settling);
+    assert_eq!(change.contract.status.revision, 2);
+    assert!(!change.created);
+
+    // The dynamic target files consume the LiveContract phase/chain revision
+    // so BFF/dispatcher/ingestor reloads are revision-aware and hot-add a new
+    // contract without a rollout.
+    let objects = matchengine_k8s_control_plane::render::render_option_ledger_service_with_live(
+        &catalog,
+        "quick-options-ledger",
+        None,
+        &existing,
+    )
+    .unwrap();
+    let targets = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap"
+                && object["metadata"]["name"] == "quick-options-ledger-targets"
+        })
+        .and_then(|object| object["data"]["targets.json"].as_str())
+        .expect("options targets");
+    let targets: Value = serde_json::from_str(targets).unwrap();
+    assert_eq!(targets["catalogRevision"], 7);
+    let contract = targets["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["contract"] == 1)
+        .expect("contract 1 target");
+    assert_eq!(contract["phase"], "trading");
+    assert_eq!(contract["chainRevision"], 7);
+
+    // A contract that is in the cell spec but not yet in the LiveContract
+    // projection is still emitted with its binding fallback, so a newly
+    // materialized strike hot-adds in the same reconcile that adds it.
+    let objects = matchengine_k8s_control_plane::render::render_option_ledger_service_with_live(
+        &catalog,
+        "quick-options-ledger",
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let targets: Value = serde_json::from_str(
+        objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "ConfigMap"
+                    && object["metadata"]["name"] == "quick-options-ledger-targets"
+            })
+            .and_then(|object| object["data"]["targets.json"].as_str())
+            .expect("options targets"),
+    )
+    .unwrap();
+    assert_eq!(targets["catalogRevision"], 7);
+    assert_eq!(
+        targets["targets"].as_array().unwrap().len(),
+        catalog
+            .option_ledger_services
+            .get("quick-options-ledger")
+            .unwrap()
+            .spec
+            .contracts
+            .len()
+    );
+    let unprojected = targets["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["contract"] == 1)
+        .expect("contract 1 target");
+    assert!(unprojected.get("phase").is_none());
+    assert!(unprojected.get("chainRevision").is_none());
+    assert_eq!(unprojected["engineId"], contract["engineId"]);
+
+    let objects = matchengine_k8s_control_plane::render::render_order_system_with_live(
+        &catalog,
+        "quick-orders",
+        None,
+        &existing,
+    )
+    .unwrap();
+    let targets = objects
+        .iter()
+        .find(|object| {
+            object["kind"] == "ConfigMap"
+                && object["metadata"]["name"] == "quick-orders-options-targets"
+        })
+        .and_then(|object| object["data"]["options-targets.json"].as_str())
+        .expect("order-system options targets");
+    let targets: Value = serde_json::from_str(targets).unwrap();
+    assert_eq!(targets["catalogRevision"], 7);
+    let contract = targets["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["optionsContract"] == 1)
+        .expect("contract 1 target");
+    assert_eq!(contract["phase"], "trading");
+    assert_eq!(contract["chainRevision"], 7);
 }

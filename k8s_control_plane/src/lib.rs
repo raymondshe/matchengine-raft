@@ -18,6 +18,7 @@
 
 pub mod api;
 pub mod backup;
+pub mod billboard;
 pub mod bundle;
 pub mod crd;
 pub mod error;

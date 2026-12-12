@@ -24,8 +24,8 @@ risk policy/checkpoint/mark, collateral and the spot bridge, premium/IM reservat
 submit/cancel/amend outbox with leases, the dispatcher (sole engine writer) and ordered ingestor,
 fills into signed positions with premium/margin accounting, margin quotes and account risk,
 paged deterministic expiry settlement with insurance/shortfall accounting, and the
-`options-expiry`/`options-risk` phase and risk-close workers, deployed per contract or under one
-`options-worker-supervisor` pod per component with one child per contract. The **off-ledger
+`options-expiry`/`options-risk` phase and risk-close workers, deployed per contract or as children
+of one combined `options-worker-supervisor` pod per cell. The **off-ledger
 `options-pricer`/risk service** is part of the stack: Black-Scholes marks, IV/Greeks, the stress
 checkpoint, source quorum/staleness/deviation guards, NATS mark publication and the HTTP chain
 read model. The status listener also serves a read-only `/console/` (accounts, positions, orders,
@@ -50,10 +50,11 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 10-point steps, calls and puts) in one 3-pod packed supervisor shard (`me-qqq-options`), with one
 engine child per contract per pod. The 500-strike image above is the dev-only `?optionsStress=500`
 fixture; the quickstart lab runs 146 contracts across four expiries (three 21-strike daily chains
-plus the 20 static contracts). Risk and expiry run as two supervisor pods (82 children each in the
-reference cell) with one ConfigMap per component; adding a strike updates the ConfigMap and the
+plus the 20 static contracts). Risk/expiry and the dispatcher, ingestor and bridge run as children
+of one combined `options-worker-supervisor` pod (167 children in the reference cell: 82 expiry, 82
+risk and 3 singletons) from a single `workers.json`; adding a strike updates the ConfigMap and the
 supervisor starts the child without a pod restart. Each expiry child caches the contract spec for
-30 s and short-circuits once settled, so the 250 ms per-contract cadence is a local timer check
+30 s and short-circuits once settled, so the idle per-contract cadence (1 s by default) is a local timer check
 rather than a ledger read.
 
 ## 🗺️ Service map
@@ -68,7 +69,7 @@ rather than a ledger read.
 | **`options-pricer`** | Off-ledger marks/IV/Greeks, stress checkpoint (`SetRiskCheckpoint`), NATS mark view and HTTP chain/surface read model | this README |
 | **`options-expiry`** | Close-only cutoff, expiry halt, working-order cancellation, source-quorum settlement price, paged `SettleExpiryBatch`, optional delist | this README |
 | **`options-risk`** | Bounded health sweep, stale-mark gate, working-order cancellation and forced `LiquidateOptionPosition` with the insurance/shortfall waterfall | this README |
-| **`options-worker-supervisor`** | Runs the stateless risk/expiry workers: one pod per component, one child per contract from a rendered `workers.json`, start/stop on config change, bounded restart backoff and `/health`/`/ready`/`/processes` | this README |
+| **`options-worker-supervisor`** | Runs the stateless options workers: one expiry and one risk child per contract plus the dispatcher/ingestor/bridge singletons from one rendered `workers.json` in a single pod per cell; start/stop on config change, bounded restart backoff and `/health`/`/ready`/`/processes` | this README |
 | **Matching engine** | Executes the option order as a normal limit/market engine order; one unchanged engine/Raft group per contract | [`match_engine/`](../match_engine/README.md) |
 | **Spot ledger** | Source of collateral; `Deposit`/`Withdraw` move USDT through the bridge escrow user | [`ledger/`](../ledger/README.md) |
 | **Order entry BFF** | Reserves premium/IM with `PlaceOptionIntent`, returns a durable intent, then the dispatcher submits it | [`order_system/`](../order_system/README.md) |
@@ -276,30 +277,34 @@ options-risk --ledger-addr 127.0.0.1:7200 --contract 1 \
   --interval-ms 1000 --max-decisions 32
 ```
 
-For a chain, run one supervisor per component instead of one process per contract. The supervisor
-re-reads the list, starts/stops children as entries appear or disappear, and restarts a failed child
-with 1 s → 30 s backoff:
+For a chain, run one supervisor instead of one process per contract. The supervisor re-reads the
+list, starts/stops children as entries appear or disappear, restarts a failed child with 1 s → 30 s
+backoff, replaces a running child whose binary/args changed, and each entry may name its own binary:
 
 ```bash
-cat >/tmp/risk-workers.json <<'JSON'
+cat >/tmp/workers.json <<'JSON'
 {"workers":[
-  {"name":"risk-1","args":["--ledger-addr","127.0.0.1:7200","--contract","1"]},
-  {"name":"risk-2","args":["--ledger-addr","127.0.0.1:7200","--contract","2"]}
+  {"name":"dispatcher","binary":"/usr/local/bin/options-dispatcher","args":["--ledger-addr","127.0.0.1:7200","--targets","/etc/options/targets.json"]},
+  {"name":"risk-1","binary":"/usr/local/bin/options-risk","args":["--ledger-addr","127.0.0.1:7200","--contract","1"]},
+  {"name":"expiry-1","binary":"/usr/local/bin/options-expiry","args":["--ledger-addr","127.0.0.1:7200","--contract","1"]}
 ]}
 JSON
 
-options-worker-supervisor --config /tmp/risk-workers.json \
-  --binary /usr/local/bin/options-risk --supervisor-addr 0.0.0.0:9090
+options-worker-supervisor --config /tmp/workers.json \
+  --supervisor-addr 0.0.0.0:9090
 ```
 
 `GET /health`, `GET /ready` and `GET /processes` expose liveness, all-children-running readiness and
-the desired/running/rejected child list. The control plane renders the pair for the live QQQ chain
-(`options-qqq-risk-supervisor`, `options-qqq-expiry-supervisor`), 82 children each; a new strike only
-updates the ConfigMap. Each expiry child caches the replicated contract spec for 30 s and drops the
-cache on every status write, so a supervisor's 250 ms poll does not issue one ledger read per
-contract per tick; it logs on phase changes and while cancelling/settling instead of every poll.
-On the 146-contract quickstart chain that moved the expiry supervisor from ~115m to ~34m and the
-options ledger from ~131m to ~36m (60 s averages).
+the desired/running/rejected child list. The control plane renders one combined pod for the live QQQ
+chain (`options-qqq-worker-supervisor`) with 164 expiry/risk children plus 3 singleton workers; a
+new strike only updates the ConfigMap. Each expiry child caches the replicated contract spec for
+30 s and drops the cache on every status write; each risk child caches the immutable contract spec
+for 30 s (the ledger still validates phase/band/mark on every decision) and scans every 2 s. The
+default idle cadence is 1 s (`workers.pollMs`) instead of 250 ms: the ingestor uses that value as
+the engine `Events` long-poll wait, so an event still returns immediately and only idle re-issues
+slow down. On the 146-contract quickstart chain the combined 295-child pod fell from ~117m to
+~50m CPU (60 s cgroup average) after the cadence/spec-cache change; the expiry supervisor alone
+moved from ~115m to ~34m and the options ledger from ~131m to ~36m in the earlier cache pass.
 
 Run the write/apply workers against one engine target:
 
@@ -313,10 +318,12 @@ options-ingestor --ledger-addr 127.0.0.1:7200 \
 
 The control plane renders a reloadable `targets.json` and passes `--targets
 /etc/options/targets.json` to both workers. They reconcile it on a content hash, so a new daily
-date adds a lane without rolling either Deployment; a removed target stops its lane. The ingestor
-also retries a target whose contract has not been bootstrapped yet on every reload tick, so a slow
-ledger bootstrap does not strand the date. Generated entries use `engineId: 0`; the cursor is keyed
-by `(target, engineId)`, so every target still has an independent cursor.
+date adds a lane without rolling either Deployment; a removed target stops its lane. The operator
+annotates the file with a root `catalogRevision` and per-target `phase`, `chainRevision` and
+`liveRevision` from its `LiveContract` projection; the reload log prints the catalog revision. The
+ingestor also retries a target whose contract has not been bootstrapped yet on every reload tick,
+so a slow ledger bootstrap does not strand the date. Generated entries use `engineId: 0`; the
+cursor is keyed by `(target, engineId)`, so every target still has an independent cursor.
 
 Move collateral through the spot bridge (defaults: spot ledger `127.0.0.1:7000`, option ledger
 `127.0.0.1:7200`, escrow user `u64::MAX`, asset `USDT`):

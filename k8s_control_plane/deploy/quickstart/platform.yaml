@@ -2343,16 +2343,16 @@ spec:
     expiry: true
     risk: true
     mode: supervisor
-    pollMs: 250
+    pollMs: 1000
     pageLimit: 128
-    riskIntervalMs: 1000
+    riskIntervalMs: 2000
     supervisorResources:
       requests:
-        cpu: 50m
-        memory: 128Mi
-      limits:
-        cpu: 500m
+        cpu: 200m
         memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
     resources:
       requests:
         cpu: 10m
@@ -3089,10 +3089,10 @@ spec:
           resources:
             requests:
               cpu: 5m
-              memory: 16Mi
+              memory: 32Mi
             limits:
               cpu: 50m
-              memory: 32Mi
+              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -26,6 +26,15 @@ pub struct OptionTargetEntry {
     /// Raft node id of the engine at `engine`.
     #[serde(default = "default_engine_id")]
     pub engine_id: u64,
+    /// LiveContract phase at projection time (`trading`, `close_only`, ...).
+    #[serde(default)]
+    pub phase: String,
+    /// LiveContract chain revision at projection time.
+    #[serde(default)]
+    pub chain_revision: u64,
+    /// LiveContract per-contract revision at projection time.
+    #[serde(default)]
+    pub live_revision: u64,
 }
 
 fn default_engine_id() -> u64 {
@@ -34,7 +43,12 @@ fn default_engine_id() -> u64 {
 
 /// JSON document mounted as `/etc/options/targets.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OptionTargetsFile {
+    /// Monotonic catalog revision from the LiveContract projection (0 on
+    /// older files). The content hash still decides whether to reload.
+    #[serde(default)]
+    pub catalog_revision: u64,
     #[serde(default)]
     pub targets: Vec<OptionTargetEntry>,
 }
@@ -107,7 +121,7 @@ mod tests {
         let file: OptionTargetsFile = serde_json::from_str(
             r#"{
                 "targets": [
-                    {"target": 31, "contract": 300000000, "engine": "engine:21201", "engineId": 4},
+                    {"target": 31, "contract": 300000000, "engine": "engine:21201", "engineId": 4, "phase": "trading", "chainRevision": 9},
                     {"target": 32, "contract": 300000001, "engine": "engine:21202"}
                 ]
             }"#,
@@ -116,6 +130,15 @@ mod tests {
         file.validate().unwrap();
         let engines = file.engines();
         assert_eq!(engines.len(), 2);
+        let revised: OptionTargetsFile = serde_json::from_str(
+            r#"{"catalogRevision": 7, "targets": [
+                {"target": 1, "contract": 2, "engine": "engine:1", "phase": "close_only", "chainRevision": 7}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(revised.catalog_revision, 7);
+        assert_eq!(revised.targets[0].phase, "close_only");
+        assert_eq!(revised.targets[0].chain_revision, 7);
         assert_eq!(engines[&31].http_addr, "engine:21201");
         assert_eq!(engines[&31].engine_id, 4);
         assert_eq!(engines[&32].engine_id, 1);

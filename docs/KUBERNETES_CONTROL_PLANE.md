@@ -994,7 +994,8 @@ For dynamic add/remove and denser packing, the reference supervisor
   above `maxProcessesPerPod` (the lab validator ceiling is 128). The BFF/options-dispatcher/
   options-ingestor consume per-contract member sets, because different contracts in the same pod can
   have different leaders. The live QQQ cell runs the 82-contract `qqq-261225` chain in one shard;
-  risk/expiry workers run under one `options-worker-supervisor` pod per component. This is process
+  risk/expiry workers plus the dispatcher, ingestor and bridge run as children of one combined
+  `options-worker-supervisor` pod per cell. This is process
   packing, not a multi-book engine; a multi-book group is deferred
   ([`options/OPTIONS_ENGINE_GROUPING.md`](./options/OPTIONS_ENGINE_GROUPING.md)).
 - The supervisor has tests for config parsing and PID stability across add/remove; production
@@ -1006,12 +1007,22 @@ The global manager's cluster holds the catalog CRDs (`TradingSymbol`, `Cell`, `C
 Each cell holds the runtime CRDs (`SymbolDeployment`, `SymbolRoute`, `SymbolShard`, `Backup`,
 `Operation`) plus a namespaced projection of the `TradingSymbol` it is allowed to run. The manager
 projects a symbol into a cell and a shard; the cell operator never reaches back into the
-management cluster. The reference implementation currently installs fifteen kinds
+management cluster. The reference implementation currently installs sixteen kinds
 (`Cell`, `TradingSymbol`, `SymbolShard`, `SymbolDeployment`, `SymbolRoute`,
 `MarketDataService`, `OrderSystem`, `LedgerService`, `PerpLedgerService`,
 `OptionUnderlying`, `OptionExpiry`, `OptionSeries`, `OptionsRiskPolicy`,
-`OptionLedgerService`, `TradingTerminal`); `ClusterTemplate`,
-`Backup` and `Operation` remain design-level contracts.
+`OptionLedgerService`, `TradingTerminal` and the operator-written
+`LiveContract` read model); `ClusterTemplate`, `Backup` and `Operation` remain
+design-level contracts.
+
+`LiveContract` (B1/#53a) is one operator-written object per spot, perpetual and
+option contract. It projects immutable terms and the engine/feed/ledger/grouping
+references into `spec`, and the phase, readiness, leader, contract-applied flag
+and a monotonic per-contract revision into `status`. Object names are
+`<product>-<contract_id>`; labels carry the product, cell and option family.
+Unchanged reconciles are not written, so a stable revision means the projection
+has not changed. Readers can watch the product/cell slice instead of joining
+the catalog and ledger status themselves.
 
 `PerpLedgerService` is the perpetual-market contract. It references a `TradingSymbol` (which must run in a dedicated single-symbol `SymbolShard`) and a spot `LedgerService` for the escrow account. The operator renders a perp-ledger StatefulSet (API/Raft, one PVC per voter, PDB and NetworkPolicy), an instrument bootstrap ConfigMap mounted at `/etc/perp/instruments.json`, and optional `perp-dispatcher`, `perp-ingestor` and `perp-bridge` Deployments. Every voter waits until it is the Raft leader and then configures the declared instruments idempotently; `spec.markets[].symbol/target/instrument` resolve the engine leader Service from the catalog. The bridge carries a fixed `matching.io/perp-bridge=true` label so the spot ledger NetworkPolicy can admit the collateral worker, and the engine NetworkPolicy admits `match-perp-ledger` pods on the gRPC listener. The manager exposes `GET/POST /api/v1/perp-ledger-services`, detail/manifests/upgrade endpoints and `GET /api/v1/images?perpLedgerService={name}`; the **perpetual** GUI view lists markets, workers and the spot escrow.
 
@@ -1024,7 +1035,7 @@ reference cell uses the packed supervisor shard.
 It writes `contracts.json`/
 `risk-policy.json` into a bootstrap ConfigMap, and renders the options-ledger
 StatefulSet/Services/PDB/NetworkPolicy, optional dispatcher/ingestor/bridge
-workers and expiry/risk workers either per contract or under one supervisor per component. Each
+workers and expiry/risk workers either per contract or under one combined supervisor pod per cell. Each
 contract also gets a `MarketDataRegistration`; the
 operator waits for the cell's discovery-enabled market-data service `/ready`
 before reporting the cell `Ready`. Discovery-only services keep one replica,
@@ -1056,9 +1067,11 @@ JetStream KV listen-key bucket and WebSocket routes but no new workload; the
 OrderSystem renderer will pass its NATS/WS flags and the market-data renderer its
 options mark source. The QQQ/USD reference
 is [`deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml).
-Risk and expiry workers use `options-worker-supervisor`: one pod per component loads a
-ConfigMap with one child per contract, so adding a strike does not add a worker pod. The live
-QQQ chain runs two worker pods instead of 164. Options are exposed to the terminal through the
+Risk and expiry workers, together with the dispatcher, ingestor and bridge, run as children of one
+`options-worker-supervisor` pod per options cell. The pod loads a ConfigMap with one child per
+contract plus the three singleton workers, so adding a strike does not add a worker pod. The live
+QQQ chain runs one worker pod instead of 164 (or one pod per component). The per-contract
+Deployment mode remains the compatibility fallback. Options are exposed to the terminal through the
 order BFF target and the `/options/v1` chain/ticket reads; the terminal's Options page implements the
 underlying/expiry chain, windowed 500-strike body, contract/underlying chart,
 WebSocket book/tape with BFF fallback, margin ticket, add-margin/collateral
@@ -1367,7 +1380,7 @@ status:
 ```
 
 The reference CLI writes a self-verifying bundle instead of relying on the `Backup` object alone:
-`catalog.json` (all fifteen catalog CRD kinds), `backup.json` (snapshot names, per-PVC/process checksums and
+`catalog.json` (all fifteen desired-state catalog CRD kinds; the derived `LiveContract` read model is not backed up), `backup.json` (snapshot names, per-PVC/process checksums and
 restore tests), `SHA256SUMS` and an optional externally produced etcd snapshot. `backup` creates
 one `VolumeGroupSnapshot` (or one `VolumeSnapshot` per PVC), restores each snapshot into a
 temporary PVC, hashes every file and records the result. `backup-verify` checks the bundle, and
@@ -1375,7 +1388,7 @@ temporary PVC, hashes every file and records the result. `backup-verify` checks 
 Snapshots are crash-consistent; the CLI does not quiesce writes, so drain the gateway route first
 when a quiesced point is required.
 
-The desired-state catalog lives in the fifteen catalog CRDs (etcd via the API server). Postgres stores
+The desired-state catalog lives in the fifteen desired-state catalog CRDs (etcd via the API server); the operator derives the `LiveContract` read model from them. Postgres stores
 approvals, audit events and read-model caches; it is not a second desired-state source of truth.
 
 ### 6.6 Status conditions
