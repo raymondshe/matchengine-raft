@@ -9,6 +9,7 @@ use anyhow::Result;
 use clap::Parser;
 use clap::Subcommand;
 use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::types::ContractStatus;
 use matchengine_options_ledger::types::ExerciseStyle;
 use matchengine_options_ledger::types::MarginMode;
 use matchengine_options_ledger::types::OptionCommand;
@@ -93,6 +94,15 @@ enum Command {
     Contract {
         #[arg(long, default_value_t = 1)]
         contract: u32,
+    },
+    /// Change one or more contracts' lifecycle status (admin/demo).
+    SetStatus {
+        /// Comma-separated contract ids.
+        #[arg(long, value_delimiter = ',')]
+        contracts: Vec<u32>,
+        /// draft, listed, trading, close_only, expiry_halt, settling, settled, delisted
+        #[arg(long)]
+        status: String,
     },
     /// Print one account as JSON.
     Account {
@@ -410,6 +420,21 @@ async fn main() -> Result<()> {
             let contract = client.contract(contract).await?;
             println!("{}", serde_json::to_string_pretty(&contract)?);
         }
+        Command::SetStatus { contracts, status } => {
+            let status = parse_contract_status(&status)?;
+            for contract in contracts {
+                let response = client
+                    .submit(&OptionCommand::SetContractStatus { contract, status })
+                    .await?;
+                if !response.is_ok() {
+                    anyhow::bail!(
+                        "set status rejected for contract {contract}: {:?}",
+                        response.outcome
+                    );
+                }
+                println!("contract {contract} -> {}", status.as_str());
+            }
+        }
         Command::Account { user, asset } => {
             let asset = parse_asset(&asset);
             let account = client.account(user, asset).await?;
@@ -642,6 +667,20 @@ async fn main() -> Result<()> {
         Command::AssetId { code } => println!("{}", asset_id(&code)),
     }
     Ok(())
+}
+
+fn parse_contract_status(value: &str) -> Result<ContractStatus> {
+    match value.to_ascii_lowercase().as_str() {
+        "draft" => Ok(ContractStatus::Draft),
+        "listed" => Ok(ContractStatus::Listed),
+        "trading" => Ok(ContractStatus::Trading),
+        "close_only" | "close-only" => Ok(ContractStatus::CloseOnly),
+        "expiry_halt" | "expiry-halt" => Ok(ContractStatus::ExpiryHalt),
+        "settling" => Ok(ContractStatus::Settling),
+        "settled" => Ok(ContractStatus::Settled),
+        "delisted" => Ok(ContractStatus::Delisted),
+        other => anyhow::bail!("invalid contract status {other:?}"),
+    }
 }
 
 fn parse_fixed(value: &str) -> Result<Fixed> {
