@@ -8,8 +8,11 @@ stream are [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) and
 market-data discovery, the order-entry BFF with its native `/options/v1` and Binance-compatible
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
-and the chain-first terminal. The strategy/IV builder (UI-4) and the dynamic target catalog plus rotation/rollout drills
-(S3–S5 of #54) remain; the #49c WebSocket surface is complete. The
+and the chain-first terminal. The dynamic target catalog (#54 S3) and the #49c
+WebSocket surface are complete; the strategy/IV builder (UI-4), the remaining
+`LiveContract` consumers (#53c/#53d), the rotation/rollout drills (#54 S4/S5) and
+discovery registry HA (#47 D4) remain. The #57 performance/scale slices are landed;
+only the 1M-position/snapshot acceptance rerun remains. The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
 supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
@@ -53,8 +56,9 @@ cadence (1 s by default) does not read the ledger on every tick. A multi-book en
 group is documented as
 a deferred alternative if the live chain outgrows process packing
 ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). Contract/feed registration is mapped in
-[`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the proposed normalized live-contract billboard
-(including the option feed registration) is [`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).
+[`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the operator-written `LiveContract` read model (#53a)
+and the option feed registration (#53b) are landed, with the design in
+[`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).
 
 ![Options 500-strike virtualization stress view](./trading-terminal-options-stress.jpg)
 
@@ -72,13 +76,17 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
   bootstrap, workers, manager API/GUI, the discovery/ready gate, listing/expiry statuses,
   metrics/alerts, option backup and the `options-qqq` reference cell. Packed supervisor family
   shards are supported (the live 82-contract chain uses one), as are dedicated shards.
-  The dynamic target catalog (S3) and rotation/rollout drills (S4/S5) remain
-  ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
+  The dynamic target catalog (S3) is live; the remaining `LiveContract` consumers
+  (#53c/#53d), rotation/rollout drills (S4/S5) and discovery registry HA (#47 D4)
+  remain ([design](OPTIONS_SYSTEM_DESIGN.md) §2.2, [grouping](OPTIONS_ENGINE_GROUPING.md)).
 - [Options terminal](../../trading_terminal/README.md#options-mode) — chain-first
   workspace: underlying/expiry strip, filters, windowed two-sided chain, contract/underlying chart,
   WebSocket book/tape with BFF fallback, margin/leverage ticket, add-margin panel, payoff,
   positions/open orders/order history/exercise/transactions, mobile bottom sheet and deep links.
-  The UI-4 strategy builder/IV surface and the private user-data stream remain future work.
+  The private user-data stream is implemented; the UI-4 strategy builder/IV surface remains.
+  The page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) plus one private
+  socket, and only the live browser tab holds them (a 2 s cross-tab lease; `data-private-sockets`
+  reports the active private socket).
 - [Options pricer/risk service](../../options_ledger/README.md) — the `options-pricer` service:
   Black-Scholes marks, bid/ask IV, Greeks, per-expiry/right surface, the QQQ/USD stress checkpoint,
   source quorum/staleness/move guards, NATS mark view and the bounded `/v1/chain` read model.

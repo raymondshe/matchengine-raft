@@ -118,7 +118,11 @@ premium is never the margin base. The market-data service serves each discovered
 streams. The terminal is chain-first: expiry/strike filters, a windowed 500-strike
 two-sided call/put chain, a contract/underlying chart, a WebSocket book/tape with BFF fallback, a
 margin/leverage ticket, add-margin/collateral flow, positions/orders/exercise history and a phone
-bottom sheet. The `OptionLedgerService` control-plane cell renders the ledger, workers, discovery
+bottom sheet. The selected contract rides the shared terminal `/md/ws` and the account/order feed
+uses the options `/private/stream`; only the live browser tab holds those sockets. The #57
+performance/scale pass landed copy-on-write option snapshots, derived per-contract open-interest
+counters, indexed history pages and follower-preferred postcard reads; the 1M-position acceptance
+rerun remains. The `OptionLedgerService` control-plane cell renders the ledger, workers, discovery
 registration and listing lifecycle. Pricing, IV/Greeks and marks stay off-ledger; expiry,
 auto-exercise and cash settlement are deterministic ledger operations. Daily dates are materialized
 as `<prefix>-<underlying>-<YYMMDD>` supervisor shards (`quick-options-qqq-261225` for the static
@@ -135,7 +139,7 @@ margin are deliberately later phases.
 
 [Options ledger →](./options_ledger/README.md) ·
 [Architecture and V1 design →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
-[Live-contract billboard (design) →](./docs/CONTRACT_BILLBOARD.md) ·
+[Live-contract billboard (read model) →](./docs/CONTRACT_BILLBOARD.md) ·
 [Trading UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance-compatible API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [Margin and writing leverage →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
@@ -405,7 +409,7 @@ authority. [Open the interactive diagram](./docs/order-clearing-engine.html).*
 | [`order_system/`](./order_system/README.md) | Shared BFF: spot placement/cancel/amend, wallet, freeze estimates and events |
 | [`match_engine/`](./match_engine/README.md) | Per-symbol matching engine and Raft group |
 | [`market_data_system/`](./market_data_system/README.md) | Book/trade feed and TDengine-backed history |
-| [`trading_terminal/`](./trading_terminal/README.md) | Spot trading UI and wallet |
+| [`trading_terminal/`](./trading_terminal/README.md) | Shared terminal in Spot mode: live book/tape, chart, ticket and wallet |
 
 ### Run the spot service
 
@@ -443,7 +447,7 @@ order intent type and risk model, not in the matching/market-data/operations fou
 | [`match_engine/`](./match_engine/README.md) | Deterministic price-time book, full order-type lifecycle, exact 18-decimal arithmetic, Raft/WAL/snapshots, replicated events and the market-data tap | All three — one engine group per symbol per service | [Engine](./match_engine/README.md) |
 | [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL consumer, Binance-style WebSocket streams, TDengine historical bars and the public `markPrice` stream | All three — spot and option book/trades, perp mark/index | [Market data](./market_data_system/README.md) |
 | [`order_system/`](./order_system/README.md) | Stateless order-entry BFF/WebUI with spot, perp and options targets, wallet bridge, positions and borrowed Binance-style `/api/v3` + signed `/eapi/v1` REST subsets | All three | [Order desk](./order_system/README.md) |
-| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance-style terminal with Spot/Perpetual switch, chain-first options page, chart, wallet, positions and conditional orders | All three | [Terminal](./trading_terminal/README.md) |
+| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance-style terminal with Spots/Perpetuals/Options/Wallet pages, one public plus one private socket, chain-first options page, chart, positions and conditional orders | All three | [Terminal](./trading_terminal/README.md) |
 | [`liquidity-rs`](https://github.com/raymondshe/liquidity-rs) | Liquidity solution for the spot, perpetual and options markets | All three | [Liquidity](https://github.com/raymondshe/liquidity-rs#readme) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRDs, Lease-elected operator, rendering/rollouts, `LedgerService`, `PerpLedgerService`, `OptionLedgerService`, market data, order systems, terminal and signed backups | All three | [Control plane](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | Segmented WAL, atomic snapshots, recovery and the portable backup/verify/restore bundle with service state digests | Engine and all three ledger services | [Storage](./docs/STORAGE.md) · [Backup drill](./docs/RAFT_BACKUP_RESTORE.md) |
@@ -486,9 +490,18 @@ The BFF is stateless and serves every user: a target list describes each engine/
 `ledgerAddr` (spot) or `perpLedgerAddr`/`perpInstrument`/`perpTarget` (perpetual). Spot targets use
 ledger-only entry by default; perp targets reserve margin through `PlacePerpIntent`. A one-second
 target cache protects the engine from per-client polling, while the terminal reads the book and tape
-from the market-data WebSocket. The React terminal switches between **Spot** and **Perpetual** in one
-SPA, with a Binance-style book, chart, ticket, wallet transfers and a Positions/conditional-orders
-view. Order entry goes through the BFF; the browser never calls engine `/write`.
+from the market-data WebSocket. The React terminal is one SPA with **Spots / Perpetuals / Options /
+Wallet** pages: a Binance-style book, chart, ticket, wallet transfers, a Positions/conditional-orders
+view and the chain-first options workspace. Order entry goes through the BFF; the browser never
+calls engine `/write`.
+
+The terminal keeps one public `/md/ws` (or the optional `/mdopt/ws` options-cell fallback) plus
+one private socket at a time: the desk
+`/demo/api/private/stream` multiplexes balances and match events, the options page uses the
+listen-key `/private/stream`, and the wallet uses `/demo/api/private/assets` when the desk stream is
+not mounted for its target. A 2 s `LiveTabProvider` lease elects one visible/interacted browser
+tab; background tabs release the feeds, and a stale claim is taken over after 6 s. The browser
+exposes `data-live-tab` and `data-private-sockets` for diagnostics.
 
 ### Kubernetes control plane
 
@@ -743,6 +756,13 @@ funding chunk measures ~6 ms. The 1M-position fixture restores derived indexes a
 ~49.6 MiB snapshot; per-user position/state reads stay in the microsecond range. See
 [`perp_ledger/README.md`](./perp_ledger/README.md#verify).
 
+**Options ledger.** State is copy-on-write (`Arc<OptionState>`), so a snapshot takes an O(1) clone
+under the lock and encodes off-lock: at 100k positions, **2 µs** clone, 130 ms encode, 38 ms write
+and 6.28 MB, with an overlapping write copying the state in ~8 ms. `/metrics` exposes
+`options_snapshot_*` and `options_apply_cow_*`; the 1M-position acceptance rerun remains part of
+#57. The per-contract `(contract,user)` index, incremental open-interest counters and indexed
+history pages keep risk/console/order reads off full-map scans.
+
 **Ledger-only order entry (OrbStack lab).** The ledger API coalesces every `Submit` that queued
 behind the in-flight write into one `Batch` Raft entry. The BFF commits the durable reservation and
 returns `202`; execution (the dispatcher's engine write and bind) is a separate, later step.
@@ -839,7 +859,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, engine configuration and internals.
 - [API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
-- [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual and Options BFF REST, public WebSocket streams and the options private stream.
+- [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual and Options BFF REST, the shared public market-data WebSocket, the unified desk private stream and the options listen-key stream.
 - [Storage](./docs/STORAGE.md) — WAL, snapshots, recovery and dump tools.
 - [Matching](./docs/MATCHING.md) — order types and amendment rules.
 - [Match-result delivery](./docs/MATCH_RESULTS.md) — events, cursors and idempotency.

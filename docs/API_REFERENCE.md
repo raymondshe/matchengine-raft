@@ -18,7 +18,7 @@ Deep dives:
 
 The engine's internal Actix/gRPC API is documented separately in [`API.md`](./API.md). The product APIs below are the browser/partner-facing surface and never require direct access to an engine or ledger port.
 
-Status: current implementation, 2026-12-13. Spot/perp publish account balances over `/demo/api/private/assets` and keep orders/positions on REST/events; options has the complete private user-data stream. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
+Status: current implementation, 2026-12-13. Spot/perp publish balances and match events over one `/demo/api/private/stream` desk socket (`/demo/api/private/assets` remains the wallet-only balance socket); options has the complete private `/private/stream` user-data stream. A page keeps one public `/md/ws` (or the `/mdopt/ws` options-cell fallback) and one private socket; only the live browser tab holds them. The demo BFF trusts `user_id` for spot/perp, so a production gateway must supply authentication and authorization. Binance compatibility is subset/projection-based, not drop-in; read [§9](#9-compatibility-summary-and-gaps) before pointing a Binance SDK at these endpoints.
 
 Contents: [Topology](#1-topology-and-target-selection) · [Conventions](#2-common-conventions) · [Spot](#3-spot-bff) · [Perpetual](#4-perpetual-bff) · [Options](#5-options-bff) · [Public WS](#6-public-market-data-websocket) · [Private WS](#7-private-user-data-websocket-options-and-assets) · [Limits](#8-limits-and-failure-behavior) · [Compatibility](#9-compatibility-summary-and-gaps)
 
@@ -702,7 +702,8 @@ It carries the same `assets`/`events`/`resync` frame types on one connection.
 `/demo/api/private/assets` and `/demo/api/private/events` remain available as
 single-purpose endpoints. The options `/private/stream` listen-key socket is a
 separate protocol and is opened only while the options view is active, so the
-terminal has one public `/md/ws` plus one private socket at a time.
+terminal has one public `/md/ws` (or the optional `/mdopt/ws` options-cell
+fallback) plus one private socket at a time.
 
 The terminal enforces that singleton across browser tabs: one visible/interacted
 tab holds a 2 s localStorage lease (`{id, at}` read back after write, 6 s stale

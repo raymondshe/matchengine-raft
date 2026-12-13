@@ -14,7 +14,17 @@ margin/leverage ticket with payoff, and positions/open orders/history/exercise/t
 [`docs/options/OPTIONS_TRADING_UI.md`](../docs/options/OPTIONS_TRADING_UI.md) and the
 [interactive wireframe](../docs/options/options-terminal-wireframe.html). The chain is windowed for
 hundreds of strikes, the chart/book tab streams the selected contract, and the mobile layout uses
-a trade bottom sheet. The strategy builder/IV surface and the private user-data stream remain.
+a trade bottom sheet. The private options user-data stream (`/private/stream`) is implemented; the
+UI-4 strategy builder/IV surface remains.
+
+**One public and one private socket.** The SPA keeps a single `/md/ws` for every product's market
+data (the optional `/mdopt/ws` options-cell fallback is the only exception) and a single private
+socket at a time: the desk's `/demo/api/private/stream` (balances plus
+match events) on Spots/Perpetuals, the options listen-key `/private/stream` on Options, or the
+wallet's `/demo/api/private/assets` when the desk stream is not mounted for its perp target. A 2 s
+`LiveTabProvider` lease elects one visible/interacted browser tab; background tabs release the
+lease and close both sockets, and a stale claim is taken over after 6 s. `data-live-tab` and
+`data-private-sockets` expose the state for diagnostics.
 
 **First-run star gate.** The SPA opens with a blocking dialog that asks the visitor to star
 [`raymondshe/matchengine-raft`](https://github.com/raymondshe/matchengine-raft) on GitHub. The
@@ -43,9 +53,10 @@ ledger/pricer) and shares only their wire contracts:
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
-| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/assets` (ledger balances), `/demo/api/events` (cursor-follow), `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
-| Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; public `/eapi/v1/depth`, `/trades`, `/klines` |
-| Options book | options market-data service (optional) | same-origin `/mdopt/ws`, `/mdopt/*`; the page falls back to the BFF depth/trades reads |
+| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
+| Spot/perp private data | `order_system` BFF | `/demo/api/private/stream?target=…&user_id=…` multiplexes `assets` and match `events` on one socket; `/demo/api/private/assets` is the wallet-only balance socket; `/demo/api/assets` and `/demo/api/events` remain REST fallbacks |
+| Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/overview`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; private `/private/stream`; public `/eapi/v1/depth`, `/trades`, `/klines` |
+| Options book | global market-data service | the selected contract's `bookTicker`/`depth`/`trade`/`kline_*` streams ride the shared `/md/ws`; `/mdopt/ws` is only a fallback for a deployment whose global feed does not cover the contract, otherwise the page reads BFF `/eapi/v1/depth|trades` |
 
 The browser never talks to the matching engine directly; the order path is
 terminal → nginx → order-system BFF → engine. The BFF's same-origin
@@ -57,9 +68,13 @@ same-origin instead of using CORS.
 `nginx/default.conf.template` serves the static SPA and reverse-proxies
 same-origin:
 
-- `/md/ws`, `/md/stream`, `/md/*` → the global market-data service
-- `/mdopt/ws`, `/mdopt/stream`, `/mdopt/*` → an optional dedicated options-cell feed
-- `/private/stream` → the options user-data WebSocket on the order-system BFF
+- `/md/ws`, `/md/stream`, `/md/*` → the global market-data service (spot, perp and the
+  selected option contract share this socket)
+- `/mdopt/ws`, `/mdopt/stream`, `/mdopt/*` → an optional dedicated options-cell feed, used only
+  when the global feed does not advertise the contract
+- `/private/stream` → the options listen-key user-data WebSocket on the order-system BFF
+- `/demo/api/private/stream`, `/demo/api/private/(assets|events)` → the desk and wallet private
+  push sockets on the order-system BFF (WebSocket upgrade headers are preserved)
 - `/demo/api/*`, `/options/v1/*` and `/eapi/v1/*` → the order-system BFF
 - `Host $host` is preserved so the BFF's `X-Demo-Action`/Origin check passes.
 
@@ -82,13 +97,20 @@ reinvented:
   client, including the durable 202 intent and cancel path
 - `src/lib/optionTicket.ts` — pure option deep-link parsing, tick snapping and
   the reduce-only Close seed, covered by `tests/options.test.ts`
-- `src/hooks/useOptionsPrivateStream.ts` — the options listen-key/private WebSocket
-  client; it refreshes the account/orders/portfolio hooks on `ORDER_TRADE_UPDATE`/
-  `ACCOUNT_UPDATE` pushes and leaves the 1 s polls as the reconnect fallback.
-- `src/hooks/` — the desk's state poll (1 s), event cursor-follow (700 ms,
-  trim-aware reset), debounced freeze preview (250 ms), options chain
-  (1 s), selected-contract market feed (WS or 700 ms REST), account/orders/
-  portfolio (1-2 s) and mark (1.5 s) hooks
+- `src/lib/socket.ts` — close/lifecycle helpers: it defers `close()` on a CONNECTING socket
+  until it opens, enforces one registered private socket per page and exposes the diagnostic
+  `data-private-sockets` state.
+- `src/hooks/usePrivateFeed.ts` — the desk's one private socket; multiplexes `assets`, `events`
+  and `resync` frames, resumes from the event cursor after a reconnect and keeps the REST assets
+  read only as a disconnected fallback.
+- `src/hooks/useOptionsPrivateStream.ts` — the options listen-key private socket; a `SNAPSHOT`
+  frame replaces the ledger-wide overview, user events trigger a coalesced refresh, and the
+  5 s/30 s REST reads are fallback only.
+- `src/hooks/useLiveTab.tsx` — the cross-tab 2 s lease; only the visible/interacted tab keeps the
+  public and private feeds, with a 6 s stale-claim takeover.
+- `src/hooks/` — the desk state poll (1 s, orders/positions only), debounced freeze preview
+  (250 ms), options catalog chain with one bounded fallback snapshot, selected-contract market
+  feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks.
 
 The terminal uses the Binance trade-page layout (book+tape left, chart over
 order tabs center, ticket right), cumulative depth bars on a ladder anchored
@@ -97,17 +119,16 @@ on the spread, amend via a form, and the ledger-backed wallet strip and ticket
 
 ### Wallet and ticket balances
 
-The options page opens `/private/stream` (listen key from `POST /options/v1/private/listen-key`)
-and refreshes on pushes; if the socket is unavailable it falls back to the existing 1 s options
-polls with no UI change. The desk still polls `GET /demo/api/assets` with the selected `user_id` alongside
-the 1 s desk state. The BFF reads the ledger's `GetAccount` for the selected
-pair's base and quote assets through the first ledger-enabled target's client,
-and merges in that target's own pair, so the wallet shows the selected pair
-(for example GBP/USD) alongside the enforced target's assets (BTC/USDT).
-`enforced` stays false for a symbol without `ledgerAddr`, so the ticket says
-`ledger off` and does not offer `Max`; the wallet balances are still real ledger
-accounts. Rows are Binance-style `Total / Free / Locked` (`free` = ledger
-available, `locked` = held for orders).
+The desk's balances arrive over `/demo/api/private/stream` (the first `assets` frame is the
+snapshot, later frames only on change); the options page opens `/private/stream` with a listen key
+from `POST /options/v1/private/listen-key` and applies its `SNAPSHOT` frames. If either socket is
+unavailable the page falls back to `GET /demo/api/assets` or `/options/v1/overview`. The BFF reads
+the ledger's `GetAccount` for the selected pair's base and quote assets through the first
+ledger-enabled target's client, and merges in that target's own pair, so the wallet shows the
+selected pair (for example GBP/USD) alongside the enforced target's assets (BTC/USDT).
+`enforced` stays false for a symbol without `ledgerAddr`, so the ticket says `ledger off` and does
+not offer `Max`; the wallet balances are still real ledger accounts. Rows are Binance-style
+`Total / Free / Locked` (`free` = ledger available, `locked` = held for orders).
 
 The ticket adds the Binance `Avbl` line for the asset the order spends (quote
 for a buy, base for a sell) and a `Max` button. `Max` floors to the symbol's
@@ -168,8 +189,8 @@ published by the perp mark service; if no fresh mark is available the table
 shows `—` and the position's realized PnL/margin/liquidation price remain
 authoritative.
 
-The feed book is market-data-fed; the BFF state poll is only for orders,
-positions and wallet.
+The feed book is market-data-fed; the 1 s BFF state poll is only for orders and
+positions. Balances and match events arrive over the private socket.
 
 The local V1 MVP starts a BTC/USDT perp engine, market-data WebSocket service,
 the spot and perp ledgers, dispatcher, ingestor, bridge and BFF with
@@ -208,10 +229,11 @@ engine/CR symbol is internal and the manager displays the same canonical label:
   writes a replicated `CancelOptionIntent`. The **Chain / Chart & book** tabs
   keep the ticket in place: the chart draws the selected contract's candles
   (service klines plus tape-derived bars) or a live underlying-price line, and
-  the book/tape consume `/mdopt/ws` when the deployment proxies the options
-  feed, otherwise the public BFF `/eapi/v1/depth|trades` reads. The selected
-  chain row is patched from the live BBO so the ticket reacts before the next
-  chain poll.
+  the book/tape use the selected contract's streams on the shared `/md/ws`.
+  `/mdopt/ws` is used only when the global feed does not advertise the
+  contract; otherwise the page reads the public BFF `/eapi/v1/depth|trades`
+  until discovery catches up. The selected chain row is patched from the live
+  BBO so the ticket reacts before the next chain poll.
 - the ticket's **Add margin** panel deposits/withdraws USD collateral through
   the options-ledger bridge; the Positions tab computes per-position leverage
   and opens the same panel. A position keeps its opening leverage, so the
@@ -243,8 +265,9 @@ The QQQ/USD reference cell is
 [`k8s_control_plane/deploy/options-qqq.yaml`](../k8s_control_plane/deploy/options-qqq.yaml);
 add its target to the shared BFF's `targets.json` (the same shape as the
 `order_system/README.md` options target) and deploy this terminal image. The
-terminal image must be rebuilt because nginx proxies `/options/v1/*`, `/eapi/v1/*` and
-`/mdopt/*`; the `/mdopt` route is optional and the page falls back to the BFF book/tape reads.
+terminal image must be rebuilt because nginx proxies `/options/v1/*`, `/eapi/v1/*`,
+`/md/ws`, `/demo/api/private/stream` and `/private/stream`; `/mdopt/*` is only an optional
+options-cell fallback, not a second global feed.
 
 ### Chart data path
 

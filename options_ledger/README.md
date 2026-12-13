@@ -126,6 +126,7 @@ signed position + premium/margin accounting
   exposes `options_snapshot_count`, `options_snapshot_last_{duration_ms,clone_us,encode_ms,write_ms,bytes}`,
   `options_apply_cow_clones` and `options_apply_cow_last_us`. Measured at 100k positions:
   **2 µs** clone, 130 ms encode, 38 ms write, 6.28 MB; an overlapping write copies in ~8 ms.
+  The 1M-position rerun remains #57 acceptance evidence; the 100k fixture and metrics are checked in.
 - **History reads:** `orders_page`, `pending_outbox`, `liquidations:<user>` and `settlements:<user>`
   iterate derived indexes; `accounts_page` reads the account `BTreeMap`. No page scans the full
   map or sorts before truncation.

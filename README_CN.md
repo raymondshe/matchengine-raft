@@ -98,7 +98,10 @@ contract spec（状态写入后失效），并在合约 settled 后停止轮询�
 并在策略上限内使用杠杆（标准 5×、做市商 8×）；买方权利金全额支付，且权利金永远不是保证金基数。
 行情服务提供每个已发现合约的行情流。终端采用 chain-first 布局：到期/行权价过滤、500 档窗口化双边
 call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、保证金/杠杆票据、加保证金/抵押流程、
-持仓/订单/行权历史和手机底部面板。`OptionLedgerService` 控制平面 cell 负责账本、worker、发现注册
+持仓/订单/行权历史和手机底部面板。选中的合约复用终端唯一的 `/md/ws`，账户/订单推送走期权
+`/private/stream`；只有当前活跃的浏览器标签页持有这两个 socket。#57 性能/规模优化已落地
+（copy-on-write 快照、按合约增量 OI、索引化历史分页、follower 优先的 postcard 读），仅剩 1M
+仓位的验收复跑。`OptionLedgerService` 控制平面 cell 负责账本、worker、发现注册
 和上市/到期生命周期。定价、IV/Greeks 和 mark 留在账本之外；到期、自动行权和现金结算由账本确定性
 执行。公开期权 `/market`/`/public` 别名和私有 `/private/stream` user-data WS 已实现订单、成交、
 账户和持仓推送，以及 `optionMarkPrice`/`!index@arr`/`!optionSymbol`/`optionTicker`/`optionOpenInterest`
@@ -112,7 +115,7 @@ call/put 链、合约/标的图表、WebSocket 盘口/成交（BFF 回退）、�
 
 [期权账本 →](./options_ledger/README.md) ·
 [架构与 V1 设计 →](./docs/options/OPTIONS_SYSTEM_DESIGN.md) ·
-[实时合约 billboard（设计）→](./docs/CONTRACT_BILLBOARD.md) ·
+[实时合约 billboard（read model）→](./docs/CONTRACT_BILLBOARD.md) ·
 [交易 UI →](./docs/options/OPTIONS_TRADING_UI.md) ·
 [Binance 兼容 API →](./docs/options/OPTIONS_BINANCE_API.md) ·
 [保证金与卖方杠杆 →](./docs/options/OPTIONS_MARGIN_AND_LEVERAGE.md) ·
@@ -357,7 +360,7 @@ maker/taker 手续费。
 | [`order_system/`](./order_system/README.md) | 共享 BFF：现货下单/撤单/改单、钱包、冻结估算和事件 |
 | [`match_engine/`](./match_engine/README.md) | 每 symbol 撮合引擎和 Raft group |
 | [`market_data_system/`](./market_data_system/README.md) | 订单簿/成交 feed 和 TDengine 历史 K 线 |
-| [`trading_terminal/`](./trading_terminal/README.md) | 现货交易 UI 和钱包 |
+| [`trading_terminal/`](./trading_terminal/README.md) | 共享终端的现货模式：实时盘口/成交、K 线、下单票据和钱包 |
 
 ### 运行现货服务
 
@@ -392,7 +395,7 @@ maker/taker 手续费。
 | [`match_engine/`](./match_engine/README.md) | 确定性价格-时间订单簿、完整订单类型、18 位定点、Raft/WAL/快照、复制事件和行情 tap | 三套——每个服务每个 symbol 一个引擎 group | [引擎](./match_engine/README.md) |
 | [`market_data_system/`](./market_data_system/README.md) | Aeron/NATS/JSONL 消费、Binance 风格 WebSocket、TDengine 历史 K 线和公开 `markPrice` 流 | 三套——现货/期权订单簿与成交、永续 mark/index | [行情](./market_data_system/README.md) |
 | [`order_system/`](./order_system/README.md) | 无状态下单 BFF/WebUI，现货、永续和期权 target、钱包桥、仓位和借用的 Binance 风格 REST 子集 | 三套 | [下单台](./order_system/README.md) |
-| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance 风格终端，Spot/Perpetual 切换、chain-first 期权页、K 线、钱包、仓位和条件单 | 三套 | [终端](./trading_terminal/README.md) |
+| [`trading_terminal/`](./trading_terminal/README.md) | React/TS Binance 风格终端，Spots/Perpetuals/Options/Wallet 页面、一个公共 + 一个私有 socket、chain-first 期权页、K 线、仓位和条件单 | 三套 | [终端](./trading_terminal/README.md) |
 | [`liquidity-rs`](https://github.com/raymondshe/liquidity-rs) | 现货、永续和期权市场的流动性方案 | 三套 | [流动性](https://github.com/raymondshe/liquidity-rs#readme) |
 | [`k8s_control_plane/`](./k8s_control_plane/README.md) | CRD、Lease 选举 operator、渲染/滚动、`LedgerService`、`PerpLedgerService`、`OptionLedgerService`、行情、下单系统和签名备份 | 三套 | [控制平面](./k8s_control_plane/README.md) |
 | [`match_engine::store`](./docs/STORAGE.md) | 分段 WAL、原子快照、恢复和带服务状态 digest 的可移植备份/校验/恢复 bundle | 引擎和三个账本服务 | [存储](./docs/STORAGE.md) · [备份演练](./docs/RAFT_BACKUP_RESTORE.md) |
@@ -430,8 +433,15 @@ maker/taker 手续费。
 BFF 无状态并服务所有用户：target 列表描述每个引擎/symbol，可选 `ledgerAddr`（现货）或
 `perpLedgerAddr`/`perpInstrument`/`perpTarget`（永续）。现货 target 默认 ledger-only 下单；永续
 target 通过 `PlacePerpIntent` 预留保证金。一秒 target 缓存保护引擎免受每客户端轮询，终端从行情
-WebSocket 读取订单簿和成交。React 终端在同一 SPA 中切换 **Spot / Perpetual**，包含 Binance 风格
-订单簿、K 线、下单票据、钱包转账和 Positions/条件单页。下单经 BFF，浏览器绝不调用引擎 `/write`。
+WebSocket 读取订单簿和成交。React 终端是同一个 SPA 的 **Spots / Perpetuals / Options / Wallet**
+页面，包含 Binance 风格订单簿、K 线、下单票据、钱包转账、Positions/条件单页和 chain-first 期权
+工作区。下单经 BFF，浏览器绝不调用引擎 `/write`。
+
+终端同时只保留一个公共 `/md/ws`（可选的 `/mdopt/ws` 期权 cell 回退是唯一例外）和一个私有 socket：现货/永续使用
+`/demo/api/private/stream`（余额和成交事件复用一条连接），期权页使用 listen-key
+`/private/stream`，钱包页在 desk stream 未覆盖其 target 时使用 `/demo/api/private/assets`。
+`LiveTabProvider` 通过 2 秒 localStorage lease 选出一个可见/正在交互的浏览器标签页；后台标签页
+释放连接，6 秒未续租的 claim 可被接管。`data-live-tab` 与 `data-private-sockets` 暴露诊断状态。
 
 ### Kubernetes 控制平面
 
@@ -658,6 +668,11 @@ ingestion 进程各 1–2% CPU。Vite dev server 是独立的约 130 MiB 开发�
 p99 ~1.6 µs，10,000 仓位 funding 块约 6 ms。1M 仓位 fixture 恢复派生索引并编码约 49.6 MiB 快照；
 每用户仓位/状态读保持在微秒级。见 [`perp_ledger/README.md`](./perp_ledger/README.md#verify)。
 
+**期权账本。** 状态使用 copy-on-write（`Arc<OptionState>`）：快照在锁内做 O(1) clone，编码在锁外；
+100k 仓位实测 **2 µs** clone、130 ms encode、38 ms write、6.28 MB，重叠写入复制状态约 8 ms。
+`/metrics` 暴露 `options_snapshot_*` 和 `options_apply_cow_*`；1M 仓位验收复跑仍属于 #57。按合约的
+`(contract,user)` 索引、增量 OI 计数和索引化历史分页让 risk/console/order 读不再扫描全表。
+
 **Ledger-only 下单（OrbStack 实验室）。** 账本 API 把在途写入之后排队的 `Submit` 合并成一个
 `Batch` Raft entry。BFF 在持久预留后返回 `202`；执行（dispatcher 的引擎写入和 bind）是之后独立的一步。
 
@@ -746,7 +761,7 @@ fsync 模式、1 ms batch linger、1,024-entry payload/purge 设置、async WAL 
 **共享平台**
 - [引擎 README](./match_engine/README_CN.md) — 构建/运行、引擎配置和内部结构。
 - [API](./docs/API.md) — HTTP 应用/管理路由、gRPC Raft 服务和 `MatchEngineApi`。
-- [产品 API 参考](./docs/API_REFERENCE.md) — Spot、Perpetual、Options 的 BFF REST、公共 WebSocket 和 options 私有用户数据流。
+- [产品 API 参考](./docs/API_REFERENCE.md) — Spot、Perpetual、Options 的 BFF REST、共享公共行情 WebSocket、统一 desk 私有流和 options listen-key 私有流。
 - [存储](./docs/zh-CN/STORAGE.md) — WAL、快照、恢复和导出工具。
 - [撮合](./docs/zh-CN/MATCHING.md) — 订单类型和改单规则。
 - [撮合结果](./docs/MATCH_RESULTS.md) — 事件、游标和幂等。

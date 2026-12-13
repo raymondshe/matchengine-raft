@@ -240,7 +240,8 @@ the cell's PVCs and catalog objects. The shared order BFF carries the options
 target (the `order_system/README.md` shape); the terminal's **Options** page
 renders the windowed chain, contract/underlying chart, WebSocket book/tape,
 margin ticket, add-margin/collateral flow and positions/history panels against
-`/options/v1` and the public `/eapi/v1` reads. The discovery-ready gate, one-at-a-time voter roll,
+`/options/v1`, the public `/eapi/v1` reads, the shared `/md/ws` and the options
+`/private/stream` account/order pushes. The discovery-ready gate, one-at-a-time voter roll,
 listing/expiry statuses, option metrics/alerts and `backup --kind option-ledger` are live,
 with OrbStack evidence in `scripts/options-orbstack-smoke.sh`.
 

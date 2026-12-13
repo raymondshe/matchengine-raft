@@ -1,10 +1,10 @@
 # Options trading UI — Binance-referenced design
 
-**Status:** implemented (UI-1, UI-2 and UI-3), 2026-12-09. The chain-first page, margin ticket,
+**Status:** implemented (UI-1, UI-2 and UI-3), 2026-12-13. The chain-first page, margin ticket,
 payoff, positions/orders/exercise/transactions, deep links, windowed chain, contract/underlying
-chart, WebSocket book/tape, add-margin flow and mobile bottom sheet live in
-[`trading_terminal/src/components/options/`](../../trading_terminal/src/components/options/). The
-strategy builder/IV surface (UI-4) and the private user-data stream remain open. This document specifies the options trading screen for the existing React terminal, using
+chart, WebSocket book/tape, add-margin flow, private user-data `/private/stream` and mobile bottom
+sheet live in [`trading_terminal/src/components/options/`](../../trading_terminal/src/components/options/).
+The strategy builder/IV surface (UI-4) remains open. This document specifies the options trading screen for the existing React terminal, using
 [Binance Options](https://www.binance.com/en/eoptions) as the interaction reference and **QQQ/USD**
 as the concrete instrument (100 shares per contract, USD premium/settlement).
 

@@ -18,8 +18,8 @@ supervisor's discovery registration/ready gate, dynamic NATS feed and drain/rest
 (#51b) and the listing/expiry lifecycle with metrics/alerts (#51c) are landed. The chain-first
 terminal is implemented through #52c: windowed 500-strike chain, contract/underlying chart,
 WebSocket book/tape with BFF fallback, add-margin/collateral flow, mobile bottom sheet and the
-live QQQ/USD walkthrough. The strategy builder/IV surface and the private user-data stream remain
-future work. **Design revision (2026-12-09):** the options engine placement reuses the existing
+live QQQ/USD walkthrough. The private user-data stream (`/private/stream`) is implemented (#49c);
+the strategy builder/IV surface remains future work. **Design revision (2026-12-09):** the options engine placement reuses the existing
 **supervisor mode** already used by packed spot/perp shards. One 3-pod **family supervisor shard**
 per underlying/capacity bucket runs one single-symbol engine child per contract per pod; each
 contract group has one voter per pod. Adding/removing a daily-expiry contract updates

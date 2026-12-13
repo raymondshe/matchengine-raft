@@ -19,5 +19,6 @@ in [`docs/`](../).
 The shared spot/perp ledger scale and storage design is
 [`../LEDGER_SCALE_DESIGN.md`](../LEDGER_SCALE_DESIGN.md); the spot service's operational and
 deployment docs remain in the common documentation tree. Contract/feed registration is mapped in
-[`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the proposed normalized live-contract billboard
-(including spot feed registration) is [`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).
+[`../ETCD_STORAGE.md`](../ETCD_STORAGE.md); the operator-written `LiveContract` read model (#53a)
+and spot feed registration (#53b) are landed, with the design in
+[`../CONTRACT_BILLBOARD.md`](../CONTRACT_BILLBOARD.md).
