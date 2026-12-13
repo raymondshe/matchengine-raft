@@ -5,6 +5,8 @@
 // selected symbol's streams on the same connection. Frames carry `s` (symbol)
 // on every payload, so late frames from the previous symbol are dropped.
 
+import { closeSocket } from "./socket";
+
 export const DEPTH_SPEEDS = ["100ms", "1000ms"] as const;
 
 /** Streams a terminal needs, in preference order. */
@@ -87,6 +89,16 @@ export class MarketFeed {
     }
     this.ws = ws;
     ws.addEventListener("open", () => {
+      // A socket that was superseded while connecting must not become the
+      // live socket or replay subscriptions.
+      if (this.ws !== ws) {
+        try {
+          ws.close();
+        } catch {
+          // already closing
+        }
+        return;
+      }
       this.reconnectDelay = 1000;
       this.emitStatus("connected");
       this.subscribed.clear();
@@ -105,14 +117,17 @@ export class MarketFeed {
       }
     });
     ws.addEventListener("close", (event) => {
-      const wasConnected = this.ws === ws;
+      // Ignore an old socket's close after a reconnect replaced it. The old
+      // handler used to null the new socket and schedule another reconnect,
+      // which leaked one connection per rapid product/tab switch.
+      if (this.ws !== ws) return;
       this.ws = null;
       this.subscribed.clear();
-      if (wasConnected) this.emitStatus("closed", event.reason || `closed (${event.code})`);
+      this.emitStatus("closed", event.reason || `closed (${event.code})`);
       if (!this.closedByUser) this.scheduleReconnect();
     });
     ws.addEventListener("error", () => {
-      this.emitStatus("error", "WebSocket error");
+      if (this.ws === ws) this.emitStatus("error", "WebSocket error");
     });
   }
 
@@ -123,13 +138,7 @@ export class MarketFeed {
     const ws = this.ws;
     this.ws = null;
     this.subscribed.clear();
-    if (ws) {
-      try {
-        ws.close(1000, "client disconnect");
-      } catch {
-        // already closing
-      }
-    }
+    closeSocket(ws);
     this.emitStatus("closed");
   }
 

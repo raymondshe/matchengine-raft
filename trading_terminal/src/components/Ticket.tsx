@@ -5,12 +5,26 @@
 // the engine is never called from the browser.
 
 import { useEffect, useMemo, useState } from "react";
+import { isMultipleOfStep } from "../lib/decimal";
 import { getOrderStatus, newClientId } from "../lib/desk";
 import { formatAmount, formatAmountCompact } from "../lib/format";
 import { useFreezePreview } from "../hooks/useFreezePreview";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type { DeskSnapshot } from "../hooks/useDesk";
-import type { OrderType, PlaceBody, Side, Tif, TicketForm, VolumeUnit } from "../lib/types";
+import type {
+  OrderType,
+  PlaceBody,
+  Side,
+  Tif,
+  TicketForm,
+  VolumeUnit,
+} from "../lib/types";
+
+interface TicketSteps {
+  baseLot: string;
+  priceTick: string;
+  baseCode: string;
+}
 
 interface Props {
   desk: DeskSnapshot;
@@ -46,11 +60,31 @@ function buildPlaceBody(
   target: string,
   withClientId: boolean,
   isPerp: boolean,
+  steps: TicketSteps | null,
 ): { body?: PlaceBody; error?: string } {
   const volume = form.volume.trim();
   if (!volume) return { error: "Volume is required" };
+  const volumeValue = Number(volume);
+  if (!Number.isFinite(volumeValue) || volumeValue <= 0) {
+    return { error: "Volume must be a positive number" };
+  }
   const price = form.price.trim();
   if (form.type === "Limit" && !price) return { error: "Price is required for a limit order" };
+  if (steps) {
+    // The engine rejects an order that is not an exact tick/step multiple as
+    // `invalid_order`. Reject it in the ticket instead, so the user does not
+    // create a durable intent and a hold only to see it fail later. Spot quote
+    // volume is sized in the quote asset, so only base volume uses `base_lot`.
+    const baseVolume = isPerp || form.volumeUnit === "base";
+    if (baseVolume && !isMultipleOfStep(volume, steps.baseLot)) {
+      return {
+        error: `Amount must be a multiple of the ${steps.baseLot} ${steps.baseCode} step`,
+      };
+    }
+    if (form.type === "Limit" && !isMultipleOfStep(price, steps.priceTick)) {
+      return { error: `Price must be a multiple of the ${steps.priceTick} tick` };
+    }
+  }
   const leverage = Math.floor(form.leverage);
   if (!Number.isFinite(leverage) || leverage < 1 || leverage > (isPerp ? 20 : 100)) {
     return { error: `Leverage must be between 1 and ${isPerp ? 20 : 100}` };
@@ -137,6 +171,13 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
   const [form, setForm] = useState<TicketForm>(DEFAULT_FORM);
 
   const config = desk.state?.symbol.config ?? null;
+  const steps = useMemo<TicketSteps | null>(
+    () =>
+      config
+        ? { baseLot: config.base_lot, priceTick: config.price_tick, baseCode: config.base_asset.code }
+        : null,
+    [config?.base_lot, config?.price_tick, config?.base_asset.code],
+  );
   const isPerp = (desk.backends?.targets ?? []).find((entry) => entry.id === (symbol ?? ""))?.product === "perpetual";
   const target = symbol ?? "";
 
@@ -163,9 +204,9 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
 
   const previewBody = useMemo(() => {
     if (!target || !userId || userId < 0) return null;
-    const built = buildPlaceBody(form, userId, target, false, isPerp);
+    const built = buildPlaceBody(form, userId, target, false, isPerp, steps);
     return built.body ?? null;
-  }, [form, userId, target]);
+  }, [form, userId, target, isPerp, steps]);
 
   const preview = useFreezePreview(previewBody, Boolean(config));
 
@@ -219,7 +260,7 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
       }
       return;
     }
-    const built = buildPlaceBody(form, userId, target, true, isPerp);
+    const built = buildPlaceBody(form, userId, target, true, isPerp, steps);
     if (built.error || !built.body) {
       setResult({ ok: false, title: "Invalid ticket", text: built.error ?? "invalid ticket" });
       return;
@@ -249,9 +290,11 @@ export function Ticket({ desk, userId, pendingPrice, onConsumePrice }: Props) {
         setResult({
           ok: !rejected,
           title: `${stateLabel(finalState)} · intent ${intentId}`,
-          text: engineSequence !== null
-            ? `engine sequence ${engineSequence} · ${finalState.replaceAll("_", " ")}`
-            : response.message ?? finalState.replaceAll("_", " "),
+          text: rejected
+            ? "the engine rejected the order; check the price tick, quantity step and post-only setting"
+            : engineSequence !== null
+              ? `engine sequence ${engineSequence} · ${finalState.replaceAll("_", " ")}`
+              : response.message ?? finalState.replaceAll("_", " "),
         });
       } else {
         const rejected = (response.events ?? []).some((event) => event.kind === "rejected");

@@ -235,6 +235,7 @@ Extension reasons on `-2010`: `risk_stale`, `insufficient_margin`, `leverage_exc
 | `GET /eapi/v1/exchangeInfo` | BFF/options read model | yes | contracts, assets, symbols, filters, margins, rate limits |
 | `GET /eapi/v1/depth` | market-data | yes | `limit` 10/20/50/100/500/1000 |
 | `GET /eapi/v1/trades` | market-data | yes | recent trades; `limit` capped |
+| `GET /eapi/v1/historicalTrades` | — | no | older-trade lookup not implemented |
 | `GET /eapi/v1/klines` | market-data/TDengine | yes | Binance kline arrays; intervals below |
 | `GET /eapi/v1/mark` | market-data/pricer | yes | mark, bid/ask/mark IV, Greeks, limits |
 | `GET /eapi/v1/ticker` | market-data | yes | 24 h rolling ticker |
@@ -408,6 +409,7 @@ market-data history design applies.
 | `/eapi/v1/commission` | GET | yes | fee schedule |
 | `/eapi/v1/exerciseRecord` | GET | yes | user exercises |
 | `/eapi/v1/listenKey` | POST/PUT/DELETE | yes | user stream session |
+| `/eapi/v1/transfer` | POST | no | collateral transfer is `/demo/api/wallet/transfer` only |
 | `/eapi/v1/stock/contract` | POST | later | TradFi only; `-1020` |
 | `/eapi/v1/mmp*`, `/countdownCancelAll*` | — | later | MM protection; `-1020` |
 | `/eapi/v1/block/*`, `/blockTrades` | — | later | block/RFQ phase; `-1020` |
@@ -662,14 +664,21 @@ payloads.
 | `<underlying>@optionOpenInterest@<expirationDate>` | 60 s | BFF `/eapi/v1/openInterest` poll | open interest |
 | `<underlying>@optionMarkPrice` | 1 s | pricer mark view | mark/IV/Greeks |
 
-`optionMarkPrice` payload:
+Current `optionMarkPrice` payload:
 
 ```json
-{"e":"markPrice","E":1762867543321,"s":"QQQ-261225-500-C","mp":"10.00",
- "i":"500.00","P":"0.000","bo":"9.90","ao":"10.10","bq":"10","aq":"20",
- "b":"0.24","a":"0.26","hl":"12.00","ll":"8.00","vo":"0.25","rf":"0.04",
- "d":"0.50","t":"-0.05","g":"0.01","v":"0.10"}
+{"e":"optionMarkPrice","E":1762867543321,"s":"qqq-261225-500-c","contract":1,
+ "mp":"10.00","mark":"10.00","last":"10.00","volume":"5","i":"500.00","u":"QQQ",
+ "iv":"0.24","bidIv":"0.23","askIv":"0.26",
+ "delta":"0.50","gamma":"0.01","vega":"0.10","theta":"-0.05","rho":"0.02",
+ "bo":"9.90","ao":"10.10","bq":"10","aq":"20",
+ "im":"4000.00","mm":"3000.00","epoch":42,"h":true}
 ```
+
+> **Compatibility gap:** Binance's SDK uses short fields in this stream (`e:"markPrice"`,
+> `b`/`a` for bid/ask IV, `d`/`t`/`g`/`v` for delta/theta/gamma/vega, and `hl`/`ll`/`vo`/`rf`/`P`
+> for price limits, volatility and estimated settlement). The current wire emits the long field
+> names above; an alias layer is not implemented yet. See the compatibility matrix below.
 
 `!optionSymbol` is emitted from the registration's additive, time-derived `phase` (and again on
 every 30 s refresh). Payload:
@@ -818,17 +827,29 @@ These are not Binance endpoints. They expose the options product without pretend
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /options/v1/chain?target=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume |
-| `GET /options/v1/contract?target=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
-| `GET /options/v1/mark?target=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |
-| `GET /options/v1/state?target=…&user_id=…` | account, positions, transfers, settlement, risk and mark in one read |
+| `GET /options/v1/chain?symbol=…&limit=…&offset=…&expiry_ts=…&right=…` | bounded chain snapshot: strikes, BBO, last, mark, IV, Greeks, OI, volume |
+| `GET /options/v1/contract?symbol=…` | contract metadata with internal ids, tick/lot, fees and API symbol mapping |
+| `GET /options/v1/mark?symbol=…` | mark/IV/Greeks/limits plus additive `underlyingPrice`, `underlyingTsMs` and `healthy` |
+| `GET /options/v1/state?symbol=…&user_id=…` | one contract's account/position context (compatibility and focused reads) |
+| `GET /options/v1/overview?user_id=…` | **one ledger-wide snapshot**: account, every position, orders, transfers, settlements and aggregate risk; the terminal uses this instead of a per-target state fan-out |
 | `GET /options/v1/account`, `/positions`, `/margin`, `/settlement` | focused per-user projections |
-| `GET /options/v1/margin/quote?target=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
-| `GET /options/v1/orders?target=…&user_id=…&open=…&limit=…` | ledger-wide order history or open orders |
+| `GET /options/v1/margin/quote?symbol=…&user_id=…&side=…&price=…&volume=…&leverage=…&margin_mode=…` | premium/IM/MM, effective leverage, max contracts, required hold and risk epoch |
+| `GET /options/v1/orders?symbol=…&user_id=…&open=…&limit=…` | ledger-wide order history or open orders |
 | `POST /options/v1/orders` | durable `PlaceOptionIntent`; `202` with the intent status URL |
-| `GET /options/v1/orders/{id}?target=…` | order/intent state, outbox state and engine sequence |
-| `DELETE /options/v1/orders/{id}?target=…` | replicated `CancelOptionIntent`; `202` |
-| `POST /options/v1/orders/{id}/amend?target=…` | replicated `AmendOptionIntent`; `202` |
+| `GET /options/v1/orders/{id}?symbol=…` | order/intent state, outbox state and engine sequence |
+| `DELETE /options/v1/orders/{id}?symbol=…` | replicated `CancelOptionIntent`; `202` |
+| `POST /options/v1/orders/{id}/amend?symbol=…` | replicated `AmendOptionIntent`; `202` |
+
+Every options target is addressed by its canonical Binance symbol (`QQQ-261225-600-C`). The
+lowercase engine/CR target id (`qqq-600c`) is internal: the BFF still accepts `target=` for
+operator scripts and target files, but the terminal and status URLs use `symbol=`, and the
+`target` field in a response carries the public symbol, never the internal id.
+
+The terminal's options page mirrors Binance's stream-first model: one `/options/v1/overview`
+snapshot on load, a refresh when the private user-data stream pushes an order/account change
+(250 ms debounce), and a 30 s reconciliation; the public `<underlying>@optionMarkPrice` stream
+patches chain rows/tickets every 500 ms; the chain structure is read once every 30 s. It does not
+poll `/options/v1/state`, `/options/v1/orders` or `/options/v1/chain` per second.
 
 All native reads are bounded and paginated; no endpoint clones the full chain or every position.
 The terminal uses the native chain/contract/mark/state/orders/margin-quote reads; exercise history
@@ -879,6 +900,7 @@ writer; the ingestor applies fills and the BFF projects Binance responses.
 | Fees | `fee` negative/positive; SDK order `fee` is int | order `fee` int for compatibility; exact fees in `userTrades`/`commission`; negative charge |
 | History windows | 5 days orders, 3 months trades | configurable retention; default matches or exceeds |
 | listenKey | opaque, 60 min | BFF session store, 60 min, same protocol |
+| `optionMarkPrice` fields | `e:"markPrice"`, `b/a`, `d/t/g/v`, `hl/ll/vo/rf/P` | long fields `iv/bidIv/askIv`, `delta/theta/gamma/vega/rho`, `im/mm`; alias adapter pending |
 | User auth | API key scopes/KYC | API key + numeric user; KYC/withdrawals postponed |
 | Withdrawals | wallet API | not in options BFF; spot bridge/deposit only |
 | Sub-accounts | supported | later |

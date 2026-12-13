@@ -314,6 +314,26 @@ async fn leader_aware_client_follows_a_three_voter_leader_kill() {
         Fixed::from_units(1_000)
     );
 
+    // A member-local postcard read serves from a follower once replication
+    // reaches it; the same client path is used by risk/OI hot reads.
+    let follower_id = (1..=3)
+        .find(|id| *id != first_leader)
+        .expect("a follower exists");
+    let follower_addr = format!("127.0.0.1:{}", base + follower_id as u16);
+    let follower_client = OptionLedgerClient::connect_lazy_uri(&follower_addr).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(spec) = follower_client.contract(1).await.unwrap() {
+            assert_eq!(spec.contract_id, 1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "follower did not apply the contract for a local read"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
     // Leave a real pending submit outbox record that the new leader must
     // serve to a worker after the failover.
     assert!(

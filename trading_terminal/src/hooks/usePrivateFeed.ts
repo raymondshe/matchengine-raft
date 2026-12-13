@@ -1,0 +1,279 @@
+// One private WebSocket for the spot/perp desk: assets + match events.
+//
+// The BFF multiplexes both feeds on `/demo/api/private/stream`. A target change
+// or product switch closes this socket before opening the next one; the
+// options listen-key stream is a separate, mutually exclusive private socket.
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getAssets } from "../lib/desk";
+import { registerPrivateSocket, releasePrivateSocket, wasSuperseded } from "../lib/socket";
+import type { DeskAssets, DeskEvent } from "../lib/types";
+
+const SOFT_CAP = 5_000;
+const PAGE_LIMIT = 500;
+const RECONNECT_MIN_MS = 500;
+const RECONNECT_MAX_MS = 10_000;
+const ASSETS_FALLBACK_MS = 5_000;
+
+type EventId = { log_index: number; ordinal: number };
+
+export interface PrivateFeedState {
+  assets: DeskAssets | null;
+  events: DeskEvent[];
+  cursor: EventId | null;
+  connected: boolean;
+  warning: string | null;
+  reset: () => void;
+}
+
+interface Frame {
+  type?: string;
+  data?: {
+    reason?: string;
+    // assets
+    balances?: DeskAssets["balances"];
+    schema_version?: number;
+    target?: string;
+    user_id?: number;
+    enforced?: boolean;
+    ledger?: boolean;
+    source_target?: string;
+    // events
+    events?: DeskEvent[];
+    oldest_event_id?: EventId | null;
+    last_event_id?: EventId | null;
+    next_after?: EventId | null;
+    has_more?: boolean;
+  };
+  error?: { message?: string };
+}
+
+function compareId(a: EventId, b: EventId): number {
+  return a.log_index - b.log_index || a.ordinal - b.ordinal;
+}
+
+function eventKey(id: EventId): string {
+  return `${id.log_index}:${id.ordinal}`;
+}
+
+function socketUrl(target: string, userId: number, cursor: EventId | null): string {
+  const scheme = window.location.protocol === "https:" ? "wss" : "ws";
+  const params = new URLSearchParams({
+    target,
+    user_id: String(userId),
+    limit: String(PAGE_LIMIT),
+  });
+  if (cursor) {
+    params.set("after_log_index", String(cursor.log_index));
+    params.set("after_ordinal", String(cursor.ordinal));
+  }
+  return `${scheme}://${window.location.host}/demo/api/private/stream?${params.toString()}`;
+}
+
+export function usePrivateFeed(
+  target: string,
+  userId: number,
+  enabled = true,
+  paused = false,
+): PrivateFeedState {
+  const [assets, setAssets] = useState<DeskAssets | null>(null);
+  const [events, setEvents] = useState<DeskEvent[]>([]);
+  const [cursor, setCursor] = useState<EventId | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [generation, setGeneration] = useState(0);
+  const eventsRef = useRef(new Map<string, DeskEvent>());
+  const cursorRef = useRef<EventId | null>(null);
+
+  const reset = useCallback(() => {
+    eventsRef.current.clear();
+    cursorRef.current = null;
+    setEvents([]);
+    setCursor(null);
+    setWarning(null);
+    setGeneration((value) => value + 1);
+  }, []);
+
+  // A target/user change is a new desk session; never show the previous
+  // target's balances or retained events.
+  const sessionRef = useRef(`${target}:${userId}`);
+  useEffect(() => {
+    const next = `${target}:${userId}`;
+    if (sessionRef.current === next) return;
+    sessionRef.current = next;
+    eventsRef.current.clear();
+    cursorRef.current = null;
+    setAssets(null);
+    setEvents([]);
+    setCursor(null);
+    setWarning(null);
+  }, [target, userId]);
+
+  useEffect(() => {
+    if (!enabled || !target) {
+      setAssets(null);
+      setConnected(false);
+      return;
+    }
+    if (paused) return;
+    let stopped = false;
+    let socket: WebSocket | null = null;
+    let retry = 0;
+    let timer: number | null = null;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const dropSocket = () => {
+      const current = socket;
+      socket = null;
+      if (current) {
+        current.onclose = null;
+        current.onerror = null;
+        current.onmessage = null;
+        releasePrivateSocket(current);
+      }
+      setConnected(false);
+    };
+    const schedule = () => {
+      if (stopped || document.hidden) return;
+      clearTimer();
+      const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** retry);
+      retry = Math.min(retry + 1, 5);
+      timer = window.setTimeout(connect, delay);
+    };
+    const applyFrame = (frame: Frame) => {
+      if (frame.type === "error") {
+        setWarning(frame.error?.message ?? "private stream error");
+        return;
+      }
+      if (frame.type === "assets" && frame.data) {
+        setAssets({
+          target: frame.data.target ?? target,
+          user_id: frame.data.user_id ?? userId,
+          enforced: frame.data.enforced ?? true,
+          ledger: frame.data.ledger ?? true,
+          source_target: frame.data.source_target ?? target,
+          balances: frame.data.balances ?? [],
+        });
+        return;
+      }
+      if (frame.type === "resync") {
+        eventsRef.current.clear();
+        const next = frame.data?.last_event_id ?? null;
+        cursorRef.current = next;
+        setCursor(next);
+        setEvents([]);
+        if (frame.data?.reason === "trimmed") {
+          setWarning("Event history trimmed; waiting for new events.");
+        }
+        return;
+      }
+      if (frame.type !== "events" || !frame.data) return;
+      const page = frame.data;
+      const oldest = page.oldest_event_id ?? null;
+      const hadCursor = cursorRef.current;
+      if (hadCursor && oldest && compareId(oldest, hadCursor) > 0) {
+        eventsRef.current.clear();
+        setWarning("Event history trimmed; reloaded from the oldest event.");
+      }
+      for (const event of page.events ?? []) {
+        eventsRef.current.set(eventKey(event.event_id), event);
+      }
+      if (eventsRef.current.size > SOFT_CAP) {
+        const excess = eventsRef.current.size - SOFT_CAP;
+        const keys = [...eventsRef.current.keys()].slice(0, excess);
+        for (const key of keys) eventsRef.current.delete(key);
+      }
+      const next =
+        page.next_after ??
+        (page.events && page.events.length > 0
+          ? page.events[page.events.length - 1].event_id
+          : cursorRef.current);
+      cursorRef.current = next;
+      setCursor(next);
+      setEvents(
+        [...eventsRef.current.values()].sort((a, b) =>
+          compareId(a.event_id, b.event_id),
+        ),
+      );
+    };
+    const connect = () => {
+      if (stopped || document.hidden || socket) return;
+      clearTimer();
+      let next: WebSocket;
+      try {
+        next = new WebSocket(socketUrl(target, userId, cursorRef.current));
+      } catch {
+        schedule();
+        return;
+      }
+      socket = next;
+      registerPrivateSocket(next);
+      next.onopen = () => {
+        if (stopped || socket !== next) return;
+        retry = 0;
+        setConnected(true);
+        setWarning(null);
+      };
+      next.onmessage = (event) => {
+        if (stopped || socket !== next) return;
+        try {
+          applyFrame(JSON.parse(String(event.data)) as Frame);
+        } catch {
+          // Ignore a malformed frame; the next page replaces it.
+        }
+      };
+      next.onclose = () => {
+        if (socket !== next) return;
+        socket = null;
+        setConnected(false);
+        if (!wasSuperseded(next)) schedule();
+      };
+      next.onerror = () => {
+        if (socket === next) next.close();
+      };
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearTimer();
+        dropSocket();
+      } else {
+        retry = 0;
+        connect();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    connect();
+    return () => {
+      stopped = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      clearTimer();
+      dropSocket();
+    };
+  }, [target, userId, enabled, paused, generation]);
+
+  // One slow REST snapshot only while the socket is unavailable; the socket
+  // replaces it on connect. This is not the old per-second asset poll.
+  useEffect(() => {
+    if (!enabled || !target || connected) return;
+    let cancelled = false;
+    const tick = async () => {
+      if (document.hidden) return;
+      const next = await getAssets(target, userId).catch(() => null);
+      if (!cancelled && next) setAssets(next);
+    };
+    void tick();
+    const timer = setInterval(tick, ASSETS_FALLBACK_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [target, userId, enabled, connected]);
+
+  return { assets, events, cursor, connected, warning, reset };
+}

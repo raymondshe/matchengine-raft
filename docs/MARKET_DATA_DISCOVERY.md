@@ -4,9 +4,13 @@
 watched-file, NATS and Kubernetes `MarketDataRegistration` transports, a mutable symbol runtime with
 live feeds/WebSocket streams, dynamic TDengine history with per-symbol add/release, `/info`,
 `/ready`, `/metrics` and `/discovery/status`, the `market-data-register` supervisor gate and a
-manager-console live-symbol view. The production Kubernetes path stores registrations as CRs in
-etcd and reads them through the API server; a new engine/contract therefore appears without a
-service restart, and the operations plan can reuse the same registration contract. D4
+manager-console live-symbol view. **#53b (2026-12-13)** extends the operator-written registration to
+spot and perpetual symbols and makes a discovery-enabled `MarketDataService` discovery-first: the
+Deployment no longer bakes `--symbol`/feed coordinates, so a new spot/perp contract appears without
+a market-data rollout. The registration, the engine publisher args and the `LiveContract.feed`
+block now share one derivation (`k8s_control_plane/src/feed.rs`); a discovered perpetual symbol's
+mark source waits for the symbol runtime instead of being dropped at startup. The production
+Kubernetes path stores registrations as CRs in etcd and reads them through the API server. D4
 (durable/HA registry and multi-replica ready quorum) remains.
 
 **Related designs:** [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md) (feed egress),
@@ -44,13 +48,13 @@ fast nor safe.
 ### 1.1 Relationship to the contract billboard
 
 Market-data discovery is the **feed slice** of the live-contract billboard, not the whole billboard.
-Today the per-contract registration is implemented for options only:
+The registration now covers all three products:
 
 | Product | Contract/terms source | Feed registration | Room to automate |
 |---|---|---|---|
-| Spot | `TradingSymbol` + `SymbolDeployment` + `LedgerService` | static `MarketDataService` feed group | add one `MarketDataRegistration` per listed symbol |
-| Perpetual | `TradingSymbol` + `SymbolDeployment` + `PerpLedgerService.markets` | static feed group | add one registration per instrument |
-| Options | `OptionUnderlying`/`OptionExpiry`/`OptionSeries` + `OptionLedgerService` + options-ledger contract | one `MarketDataRegistration` per contract (implemented) | extend the same document/readiness gate to grouping/phase |
+| Spot | `TradingSymbol` + `SymbolDeployment` + `LedgerService` | one `MarketDataRegistration` per shard deployment (implemented #53b) | extend the same document/readiness gate to grouping/phase |
+| Perpetual | `TradingSymbol` + `SymbolDeployment` + `PerpLedgerService.markets` | one registration per instrument (implemented #53b) | extend the same document/readiness gate to grouping/phase |
+| Options | `OptionUnderlying`/`OptionExpiry`/`OptionSeries` + `OptionLedgerService` + options-ledger contract | one registration per contract (implemented) | extend the same document/readiness gate to grouping/phase |
 
 The normalized `LiveContract` projection (terms, engine, feed, ledger, risk, grouping, phase and
 settlement) and the etcd/vs API-server trade-off are in
@@ -151,6 +155,8 @@ NATS announcement, a file-based bootstrap and a Kubernetes-derived adapter.
 - `symbol` matches `[a-z0-9][a-z0-9_-]{0,63}`, is unique and does not collide with another symbol
   after TDengine table sanitization (`-` → `_`);
 - `symbol_id > 0`, unique within the cell, and not already owned by a different `registration_id`;
+- two NATS registrations on the same `subject_prefix` must not use overlapping stream ranges
+  (each symbol now gets an eight-id stride inside its feed group);
 - `base_asset`/`quote_asset` non-empty and stable for the registration generation;
 - `feed.transport` supported by this build (`aeron` requires the feature);
 - NATS prefix tokens are non-empty ASCII alphanumerics/`_`/`-`; the seven-subject range does not
@@ -271,10 +277,12 @@ the existing flags.
 The process that owns the engine lifecycle publishes the document; the matching engine itself is
 not modified for V1:
 
-- in Kubernetes, the options **contract-family supervisor** or the operations plan creates a
-  `MarketDataRegistration` CR for each contract before enabling its target;
-- the existing `match_supervisor` announces spot/perp children from its `marketData` spec (NATS or a
-  CR written by the operator);
+- in Kubernetes, the operator creates a `MarketDataRegistration` CR for each option contract, and
+  one per active spot/perpetual engine deployment (rendered with the shard, applied before the
+  engine StatefulSet);
+- a discovery-enabled `MarketDataService` does not render static `--symbol`/feed args; the
+  registrations are the symbol source. A service without `discovery.k8s` keeps the static
+  compatibility path;
 - a standalone engine uses the watched file or a small sidecar/CLI (`market-data-register`).
 
 The service reports `subscribed`/`ready`/`stale`/`retired` in `/discovery/status` and on the NATS

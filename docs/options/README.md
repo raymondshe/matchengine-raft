@@ -1,7 +1,10 @@
 # Options documentation
 
 Options V1 is implemented. The ledger and off-ledger pricer live in
-[`options_ledger/`](../../options_ledger/README.md). The options stack includes dynamic
+[`options_ledger/`](../../options_ledger/README.md). The cross-product browser/partner API map is
+[`../API_REFERENCE.md`](../API_REFERENCE.md#5-options-bff); the options-specific wire contract and private
+stream are [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) and
+[`OPTIONS_WEBSOCKETS.md`](./OPTIONS_WEBSOCKETS.md). The options stack includes dynamic
 market-data discovery, the order-entry BFF with its native `/options/v1` and Binance-compatible
 `/eapi/v1` REST surface, the `options-expiry`/`options-risk` workers, the options CRDs and
 `OptionLedgerService` cell renderer/API/GUI, the family discovery/ready gate and listing lifecycle,
@@ -40,11 +43,13 @@ The
 **supervisor family shard is live**: the production QQQ cell runs the 82-contract chain in one
 3-pod packed supervisor shard, with one single-symbol engine child per contract per pod and
 `processes.json` add/remove for daily expiry rotation; the quickstart lab runs 146 contracts
-across four expiries. Risk and expiry, together with the dispatcher, ingestor and bridge, run as
-children of one combined `options-worker-supervisor` pod per options cell (167 children in the
-production reference, 295 in the lab), so the chain uses one worker pod instead of 164 or one pod
-per component. Each expiry child caches the contract spec for 30 s and short-circuits a
-settled contract, so the idle poll cadence (1 s by default) does not read the ledger on every tick. A multi-book engine
+across four expiries. Risk and expiry are batched: one `options-risk` child (repeated
+`--contract`) and one `options-expiry` child (per-contract `expiry-0.json` terms) plus the
+dispatcher, ingestor and bridge run as children of one combined `options-worker-supervisor` pod
+per options cell. The production reference and the 146-contract lab therefore use **five** worker
+children, not 167 or 295, and a new strike/date replaces only the affected child. Each contract
+keeps the replicated spec cached for 30 s and a settled contract short-circuits, so the idle poll
+cadence (1 s by default) does not read the ledger on every tick. A multi-book engine
 group is documented as
 a deferred alternative if the live chain outgrows process packing
 ([grouping note](./OPTIONS_ENGINE_GROUPING.md)). Contract/feed registration is mapped in

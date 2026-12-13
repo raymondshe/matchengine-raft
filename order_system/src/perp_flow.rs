@@ -47,6 +47,39 @@ use matchengine_raft::order_book::OrderSide;
 use crate::freeze::OrderEconomics;
 use crate::state::ApiError;
 
+/// Reject an order that cannot satisfy the engine's symbol precision rules
+/// before it reserves margin or creates a durable intent.
+///
+/// The engine rejects a volume or price outside the instrument's `qty_step` /
+/// `price_tick` as `invalid_order`. Without this check the BFF would return a
+/// `202`, the dispatcher would submit the order, and the intent would end up
+/// `rejected` with no useful reason. The check runs for reduce-only orders too:
+/// de-risking still has to use a valid engine shape.
+pub(crate) fn validate_order_shape(spec: &InstrumentSpec, order: &Order) -> Result<(), ApiError> {
+    if order.volume <= Fixed::ZERO {
+        return Err(ApiError::bad_request("perp volume must be positive"));
+    }
+    if order.volume < spec.qty_step {
+        return Err(ApiError::bad_request(format!(
+            "perp volume {} is below the {} minimum quantity step",
+            order.volume, spec.qty_step
+        )));
+    }
+    if !order.volume.is_multiple_of(spec.qty_step) {
+        return Err(ApiError::bad_request(format!(
+            "perp volume {} must be a multiple of the {} quantity step",
+            order.volume, spec.qty_step
+        )));
+    }
+    if order.price > Fixed::ZERO && !order.price.is_multiple_of(spec.price_tick) {
+        return Err(ApiError::bad_request(format!(
+            "perp price {} must be a multiple of the {} price tick",
+            order.price, spec.price_tick
+        )));
+    }
+    Ok(())
+}
+
 /// One independent price source used to cross-check the engine's book.
 ///
 /// The live mark is an off-ledger observation. The BFF reads it before a
@@ -873,5 +906,46 @@ mod tests {
         perp.guard_order(&spec(), &order(Fixed::from_units(100)), false)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn below_step_volume_is_rejected_before_the_intent() {
+        let mut spec = spec();
+        spec.qty_step = Fixed::from_units(1) / Fixed::from_units(10_000);
+        let mut order = order(Fixed::from_units(100));
+        order.volume = Fixed::from_units(1) / Fixed::from_units(100_000);
+        let error = validate_order_shape(&spec, &order).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("0.0001"), "{error}");
+        assert!(error.message.contains("minimum quantity step"), "{error}");
+    }
+
+    #[test]
+    fn a_volume_between_steps_is_rejected() {
+        let mut spec = spec();
+        spec.qty_step = Fixed::from_units(1) / Fixed::from_units(10_000);
+        let mut order = order(Fixed::from_units(100));
+        order.volume = Fixed::from_units(15) / Fixed::from_units(100_000);
+        let error = validate_order_shape(&spec, &order).unwrap_err();
+        assert!(error.message.contains("multiple"), "{error}");
+    }
+
+    #[test]
+    fn a_non_tick_price_is_rejected() {
+        let mut spec = spec();
+        spec.price_tick = Fixed::from_units(1) / Fixed::from_units(100);
+        let order = order(Fixed::from_units(100_505) / Fixed::from_units(1_000));
+        let error = validate_order_shape(&spec, &order).unwrap_err();
+        assert!(error.message.contains("price tick"), "{error}");
+    }
+
+    #[test]
+    fn valid_shape_crosses_the_guard() {
+        let mut spec = spec();
+        spec.price_tick = Fixed::from_units(1) / Fixed::from_units(100);
+        spec.qty_step = Fixed::from_units(1) / Fixed::from_units(10_000);
+        let mut order = order(Fixed::from_units(10_005) / Fixed::from_units(100));
+        order.volume = Fixed::from_units(2) / Fixed::from_units(10_000);
+        validate_order_shape(&spec, &order).unwrap();
     }
 }

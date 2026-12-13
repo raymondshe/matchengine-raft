@@ -2632,6 +2632,17 @@ async fn options_mark_and_index_streams_follow_the_pricer() {
             index = items.first().cloned();
         }
     }
+    let (_, info) = http_get(&running.addr, "/info").await;
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert!(
+        info["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stream| stream == "optionMarkPrice"),
+        "option marks must be advertised in /info: {info:?}"
+    );
+
     let mark = mark.expect("option mark frame");
     assert_eq!("qqq@optionMarkPrice", mark_stream);
     assert_eq!("qqq-261211-630-c", mark["s"]);

@@ -1,8 +1,12 @@
 //! Options risk-close worker.
 //!
 //! ```text
-//! options-risk --ledger-addr 127.0.0.1:7200 --contract 1 --interval-ms 1000
+//! options-risk --ledger-addr 127.0.0.1:7200 --contract 1 --contract 2
 //! ```
+//!
+//! One process drives every `--contract` in the cell (or one bounded shard of
+//! it). The shared decision budget and a rotating contract cursor keep a
+//! liquidation burst from starving later contracts across ticks.
 
 use std::time::Duration;
 use std::time::SystemTime;
@@ -11,8 +15,8 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use clap::Parser;
 use matchengine_options_ledger::client::OptionLedgerClient;
-use matchengine_options_ledger::risk_close::RiskConfig;
-use matchengine_options_ledger::risk_close::RiskWorker;
+use matchengine_options_ledger::risk_close::RiskSetConfig;
+use matchengine_options_ledger::risk_close::RiskWorkerSet;
 use tokio::time::MissedTickBehavior;
 
 #[derive(Parser, Debug)]
@@ -21,13 +25,13 @@ struct Opt {
     /// Options-ledger API address; repeat for a voter set.
     #[arg(long, default_value = "127.0.0.1:7200", num_args = 1..)]
     ledger_addr: Vec<String>,
-    /// Replicated contract id to monitor.
-    #[arg(long, default_value_t = 1)]
-    contract: u32,
+    /// Replicated contract ids to monitor; repeat for a batched worker.
+    #[arg(long, default_value = "1", num_args = 1..)]
+    contract: Vec<u32>,
     /// Positions read per risk page.
     #[arg(long, default_value_t = 128)]
     page_limit: usize,
-    /// Maximum forced closes proposed per scan.
+    /// Maximum forced closes proposed per scan across every contract.
     #[arg(long, default_value_t = 32)]
     max_decisions: usize,
     /// Execution premium over the option mark, in basis points.
@@ -55,16 +59,17 @@ async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     let client = OptionLedgerClient::connect_lazy_uris(&opt.ledger_addr)
         .context("connect options ledger")?;
-    let config = RiskConfig {
-        contract: opt.contract,
+    let config = RiskSetConfig {
+        contracts: opt.contract.clone(),
         page_limit: opt.page_limit,
         max_decisions: opt.max_decisions,
         execution_bps: opt.execution_bps,
     };
-    let mut worker = RiskWorker::new(client, config).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let mut worker =
+        RiskWorkerSet::new(client, config).map_err(|error| anyhow::anyhow!("{error}"))?;
     println!(
-        "options-risk: contract={} ledger={}",
-        opt.contract,
+        "options-risk: contracts={:?} ledger={}",
+        worker.contracts(),
         opt.ledger_addr.join(",")
     );
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms.max(50)));
@@ -73,19 +78,14 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {
             _ = matchengine_options_ledger::shutdown_signal() => break,
             _ = ticker.tick() => {
-                match worker.tick(now_ms()).await {
-                    Ok(stats) => {
-                        tracing::info!(?stats, "risk tick");
-                        if opt.once {
-                            println!("{}", serde_json::to_string_pretty(&stats)?);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "risk tick failed");
-                        if opt.once {
-                            return Err(anyhow::anyhow!("{error}"));
-                        }
-                    }
+                let stats = worker.tick(now_ms()).await;
+                if stats.contract_errors > 0 {
+                    tracing::debug!(?stats, "risk tick finished with contract errors");
+                } else {
+                    tracing::info!(?stats, "risk tick");
+                }
+                if opt.once {
+                    println!("{}", serde_json::to_string_pretty(&stats)?);
                 }
             }
         }

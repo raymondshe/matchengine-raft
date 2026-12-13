@@ -61,8 +61,10 @@ use crate::freeze::validate_leverage;
 use crate::ledger_flow::AssetBalance;
 use crate::ledger_flow::LedgerEnforcement;
 use crate::ledger_flow::LedgerIntent;
+use crate::ledger_flow::validate_spot_order_terms;
 use crate::options_flow::OptionsEnforcement;
 use crate::perp_flow::PerpEnforcement;
+use crate::perp_flow::validate_order_shape;
 
 pub const MAX_STATE_ORDERS: usize = matchengine_raft::network::api::MAX_ORDER_READ_PAGE;
 /// Bound the number of per-user state snapshots held by one BFF target.
@@ -179,6 +181,15 @@ pub struct TargetSpec {
     /// symbol uses the base code (`QQQ-261225-500-C`).
     #[serde(default)]
     pub options_underlying: Option<String>,
+    /// Option series terms for catalog-derived symbol routing. When present,
+    /// `options_backend_by_symbol` matches the API symbol locally instead of
+    /// reading every backend's contract.
+    #[serde(default)]
+    pub options_expiry_ts: Option<u64>,
+    #[serde(default)]
+    pub options_strike: Option<String>,
+    #[serde(default)]
+    pub options_right: Option<String>,
 }
 
 /// Who submits an order mutation to the engine.
@@ -455,6 +466,13 @@ pub struct EngineBackend {
     options: Option<OptionsEnforcement>,
     /// Underlying code or pair used for the Binance option symbol.
     options_underlying: String,
+    /// Canonical API symbol derived from the target catalog terms. `None` on
+    /// an older target file, which keeps the per-contract fallback.
+    options_symbol: Option<String>,
+    /// Catalog terms used to build the options chain without a chain REST read.
+    options_expiry_ts: Option<u64>,
+    options_strike: Option<String>,
+    options_right: Option<String>,
     /// Optional market-data REST base for `/klines` history.
     market_data_addr: Option<String>,
     /// Symbol name expected by the market-data service (`/klines`).
@@ -539,6 +557,28 @@ impl EngineBackend {
             .options_underlying
             .clone()
             .unwrap_or_else(|| target.id.clone());
+        let options_symbol = target.options_expiry_ts.and_then(|expiry_ts| {
+            let strike = target.options_strike.as_deref()?.parse::<Fixed>().ok()?;
+            let right = match target
+                .options_right
+                .as_deref()?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "call" | "c" => matchengine_options_ledger::types::OptionRight::Call,
+                "put" | "p" => matchengine_options_ledger::types::OptionRight::Put,
+                _ => return None,
+            };
+            Some(crate::options_flow::option_symbol_parts(
+                &options_underlying,
+                expiry_ts,
+                strike,
+                right,
+            ))
+        });
+        let options_expiry_ts = target.options_expiry_ts;
+        let options_strike = target.options_strike.clone();
+        let options_right = target.options_right.clone();
         let market_data_addr = target.market_data_addr.clone();
         let market_data_symbol = target
             .market_data_symbol
@@ -577,6 +617,10 @@ impl EngineBackend {
             perp,
             options,
             options_underlying,
+            options_symbol,
+            options_expiry_ts,
+            options_strike,
+            options_right,
             market_data_addr,
             market_data_symbol,
             leverages: Mutex::new(HashMap::new()),
@@ -586,10 +630,34 @@ impl EngineBackend {
         }
     }
 
+    /// Public target id. Options targets use the Binance-style contract
+    /// symbol; the synthetic per-contract target id stays internal to the BFF.
+    pub fn public_id(&self) -> String {
+        if self.product == Product::Options {
+            self.options_symbol
+                .clone()
+                .unwrap_or_else(|| self.id.clone())
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// Display label. An options contract shows its public symbol instead of
+    /// the control-plane series name, which carries the internal target id.
+    pub fn public_label(&self) -> String {
+        if self.product == Product::Options {
+            self.options_symbol
+                .clone()
+                .unwrap_or_else(|| self.label.clone())
+        } else {
+            self.label.clone()
+        }
+    }
+
     pub fn info(&self) -> BackendInfo {
         BackendInfo {
-            id: self.id.clone(),
-            label: self.label.clone(),
+            id: self.public_id(),
+            label: self.public_label(),
             product: self.product,
             engine_id: self.engine_id,
             http_addr: self.http_addr.clone(),
@@ -605,8 +673,16 @@ impl EngineBackend {
                 .as_ref()
                 .is_some_and(|options| options.pricer().is_some()),
             options_underlying: self.options_underlying.clone(),
+            options_symbol: self.options_symbol.clone(),
+            options_expiry_ts: self.options_expiry_ts,
+            options_strike: self.options_strike.clone(),
+            options_right: self.options_right.clone(),
             market_data: self.market_data_addr.is_some(),
-            market_data_symbol: self.market_data_symbol.clone(),
+            market_data_symbol: if self.product == Product::Options {
+                String::new()
+            } else {
+                self.market_data_symbol.clone()
+            },
             order_entry: self.order_entry,
             order_wait_ms: self.order_wait.as_millis() as u64,
         }
@@ -805,11 +881,11 @@ impl EngineBackend {
             let view = perp.account(user_id, asset).await?;
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 user_id,
                 enforced: true,
                 ledger: true,
-                source_target: self.id.clone(),
+                source_target: self.public_id(),
                 balances: vec![AssetBalance {
                     asset: symbol.quote_asset.code.clone(),
                     free: view.available,
@@ -825,11 +901,11 @@ impl EngineBackend {
             let view = options.user_state(user_id).await?;
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 user_id,
                 enforced: true,
                 ledger: true,
-                source_target: self.id.clone(),
+                source_target: self.public_id(),
                 balances: vec![AssetBalance {
                     asset: symbol.quote_asset.code.clone(),
                     free: view.account.available,
@@ -840,11 +916,11 @@ impl EngineBackend {
         let Some(ledger) = &self.ledger else {
             return Ok(AssetsState {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 user_id,
                 enforced: false,
                 ledger: false,
-                source_target: self.id.clone(),
+                source_target: self.public_id(),
                 balances: Vec::new(),
             });
         };
@@ -852,11 +928,11 @@ impl EngineBackend {
         let balances = ledger.assets(user_id, &symbol).await?;
         Ok(AssetsState {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             user_id,
             enforced: true,
             ledger: true,
-            source_target: self.id.clone(),
+            source_target: self.public_id(),
             balances,
         })
     }
@@ -1099,7 +1175,7 @@ impl EngineBackend {
 
         Ok(FullBookResponse {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             market_seq: sequence,
             counts: BookCounts {
@@ -1119,15 +1195,21 @@ impl EngineBackend {
         })
     }
 
-    pub async fn events(
+    /// Reads one match-event page, optionally long-polling at the tail.
+    ///
+    /// `wait_ms` is the engine's bounded long-poll (0..=1000). The private
+    /// events socket uses 1000 so an idle target keeps one request in flight
+    /// instead of repeating the same short poll.
+    pub async fn events_with_wait(
         &self,
         after: Option<EventId>,
         limit: usize,
+        wait_ms: u64,
     ) -> Result<EventsPage, ApiError> {
-        let page = self.client.events(after, limit, 0).await?;
+        let page = self.client.events(after, limit, wait_ms).await?;
         Ok(EventsPage {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             events: page.events,
             next_after: page.next_after,
@@ -1150,6 +1232,9 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, product, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
+        if order.volume_unit == VolumeUnit::Base {
+            validate_spot_order_terms(&symbol, order.price, order.volume)?;
+        }
         let result = self
             .write(MatchEngineRequest::Place {
                 order,
@@ -1322,7 +1407,7 @@ impl EngineBackend {
                     .collect();
                 return Ok(PlaceBatchOutcome {
                     schema_version: SCHEMA_VERSION,
-                    target: self.id.clone(),
+                    target: self.public_id(),
                     product,
                     results,
                     bind_error: Some(
@@ -1367,7 +1452,7 @@ impl EngineBackend {
             });
             return Ok(PlaceBatchOutcome {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 product,
                 results,
                 bind_error,
@@ -1467,7 +1552,7 @@ impl EngineBackend {
         };
         Ok(PlaceBatchOutcome {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product,
             results,
             bind_error,
@@ -1529,6 +1614,7 @@ impl EngineBackend {
             wait_ms: None,
         };
         let order = order_ticket.build_order(symbol.symbol_id)?;
+        validate_order_shape(&spec, &order)?;
         perp.guard_order(&spec, &order, ticket.reduce_only).await?;
         let intent = perp
             .place_conditional(
@@ -1543,7 +1629,7 @@ impl EngineBackend {
             .await?;
         Ok(PerpConditionalOutcome {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             order_id: intent.order_id.to_string(),
             state: intent.state.as_str().to_string(),
@@ -1605,6 +1691,7 @@ impl EngineBackend {
         let symbol: SymbolConfig = self.read_json("symbol_config").await?;
         validate_product(&symbol, Product::Perpetual, leverage)?;
         let order = ticket.build_order(symbol.symbol_id)?;
+        validate_order_shape(&spec, &order)?;
         // Risk gate: the live mark is fetched before any ledger reservation or
         // engine write, so a stale index or out-of-band price never consumes a
         // sequence or writes a mark record.
@@ -1642,7 +1729,7 @@ impl EngineBackend {
         if intent.state != matchengine_perp_ledger::types::OrderState::PendingSubmit {
             return Ok(PlaceOutcome::Pending(PendingOrder {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 product: self.product,
                 intent_id: intent.order_id.to_string(),
                 state: intent.state.as_str().to_string(),
@@ -1743,7 +1830,7 @@ impl EngineBackend {
     ) -> PlaceOutcome {
         PlaceOutcome::Pending(PendingOrder {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             intent_id: intent.order_id.to_string(),
             state: state.to_string(),
@@ -1760,7 +1847,7 @@ impl EngineBackend {
     ) -> OrderResult {
         OrderResult {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             sequence: view.order.engine_sequence,
             log_index: 0,
@@ -1976,7 +2063,7 @@ impl EngineBackend {
     fn ledger_result(&self, intent: &LedgerIntent, view: &OrderView) -> OrderResult {
         OrderResult {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             sequence: view.order.engine_sequence,
             log_index: 0,
@@ -1998,7 +2085,7 @@ impl EngineBackend {
     ) -> OrderResult {
         OrderResult {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             sequence: None,
             log_index: 0,
@@ -2020,7 +2107,7 @@ impl EngineBackend {
     ) -> OrderResult {
         OrderResult {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             sequence,
             log_index: 0,
@@ -2083,7 +2170,7 @@ impl EngineBackend {
     ) -> PlaceOutcome {
         PlaceOutcome::Pending(PendingOrder {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             intent_id: intent.order_id.to_string(),
             // A bound sequence can still be pending in the ledger when the
@@ -2107,7 +2194,7 @@ impl EngineBackend {
             })?;
             return Ok(OrderStatusResponse {
                 schema_version: SCHEMA_VERSION,
-                target: self.id.clone(),
+                target: self.public_id(),
                 product: self.product,
                 intent_id: view.order.id.to_string(),
                 state: view.order.state.as_str().to_string(),
@@ -2135,7 +2222,7 @@ impl EngineBackend {
         })?;
         Ok(OrderStatusResponse {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product: self.product,
             intent_id: view.order.id.to_string(),
             state: view.order.state.as_str().to_string(),
@@ -2183,7 +2270,7 @@ impl EngineBackend {
         });
         Ok(FreezePreview {
             schema_version: SCHEMA_VERSION,
-            target: self.id.clone(),
+            target: self.public_id(),
             product,
             economics,
             reason,
@@ -2396,16 +2483,18 @@ impl EngineBackend {
                 "perp amend needs a positive price and open volume",
             ));
         }
+        let Some(spec) = perp.instrument().await? else {
+            return Err(ApiError::bad_request("perp instrument is not configured"));
+        };
+        let mut probe = view.order.engine_order;
+        probe.price = new_price;
+        probe.volume = new_open;
+        validate_order_shape(&spec, &probe)?;
         // Only a notional increase is new risk; a reduction stays possible
         // while the mark is stale or the market is halted.
         let current_notional = view.order.price * view.order.open_volume();
         let new_notional = new_price * new_open;
         if new_notional > current_notional {
-            let Some(spec) = perp.instrument().await? else {
-                return Err(ApiError::bad_request("perp instrument is not configured"));
-            };
-            let mut probe = view.order.engine_order;
-            probe.price = new_price;
             perp.guard_order(&spec, &probe, view.order.reduce_only)
                 .await?;
         }
@@ -2492,6 +2581,8 @@ impl EngineBackend {
             order.price = intent.price;
             let new_price = request.new_price.unwrap_or(intent.price);
             let new_open = request.new_volume.unwrap_or_else(|| intent.open_volume());
+            let symbol: SymbolConfig = self.read_json("symbol_config").await?;
+            validate_spot_order_terms(&symbol, new_price, new_open)?;
             let current_open = intent.open_volume();
             let current_principal = match intent.side {
                 matchengine_ledger::types::OrderSide::Buy => {
@@ -2891,7 +2982,13 @@ impl DemoApp {
         targets
             .iter()
             .filter(is_options)
-            .find(|backend| backend.id == target)
+            .find(|backend| {
+                backend.id == target
+                    || backend
+                        .options_symbol
+                        .as_deref()
+                        .is_some_and(|symbol| symbol.eq_ignore_ascii_case(target))
+            })
             .cloned()
             .ok_or_else(|| {
                 ApiError::new(
@@ -2907,10 +3004,24 @@ impl DemoApp {
         &self,
         symbol: &str,
     ) -> Result<Arc<EngineBackend>, ApiError> {
-        let targets = self.targets();
-        for backend in targets
-            .iter()
+        let targets = self
+            .targets()
+            .into_iter()
             .filter(|target| target.product == Product::Options)
+            .collect::<Vec<_>>();
+        if let Some(backend) = targets.iter().find(|backend| {
+            backend
+                .options_symbol
+                .as_deref()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(symbol))
+        }) {
+            return Ok(backend.clone());
+        }
+        // Compatibility with target files rendered before the series terms
+        // were added: probe only those targets, never the catalog-backed ones.
+        for backend in targets
+            .into_iter()
+            .filter(|backend| backend.options_symbol.is_none())
         {
             let Some(options) = backend.options() else {
                 continue;
@@ -2921,7 +3032,7 @@ impl DemoApp {
             if crate::options_flow::parse_option_symbol(symbol, backend.options_underlying(), &spec)
                 .is_ok()
             {
-                return Ok(backend.clone());
+                return Ok(backend);
             }
         }
         Err(ApiError::new(
@@ -2941,7 +3052,14 @@ impl DemoApp {
         }
         targets
             .iter()
-            .find(|backend| backend.id == target)
+            .find(|backend| {
+                backend.id == target
+                    || (backend.product == Product::Options
+                        && backend
+                            .options_symbol
+                            .as_deref()
+                            .is_some_and(|symbol| symbol.eq_ignore_ascii_case(target)))
+            })
             .cloned()
             .ok_or_else(|| {
                 ApiError::bad_request(format!(
@@ -2965,7 +3083,7 @@ impl DemoApp {
         let state = backend.state(depth, user_id).await?;
         Ok(StateResponse {
             schema_version: SCHEMA_VERSION,
-            target: backend.id.clone(),
+            target: backend.public_id(),
             product: backend.product,
             backend: backend.info(),
             backends: self.backends(),
@@ -3091,7 +3209,8 @@ impl DemoApp {
     }
 
     /// Pick the configured backend for one account. `preferred` is an optional
-    /// explicit target id from the ticket.
+    /// public target id from the ticket: the option symbol for an options
+    /// target, the target id otherwise.
     fn transfer_backend(
         &self,
         account: TransferAccount,
@@ -3099,9 +3218,10 @@ impl DemoApp {
     ) -> Result<Arc<EngineBackend>, ApiError> {
         let targets = self.targets();
         if !preferred.is_empty()
-            && let Some(backend) = targets
-                .iter()
-                .find(|backend| backend.id == preferred && Self::matches_account(backend, account))
+            && let Some(backend) = targets.iter().find(|backend| {
+                backend.public_id().eq_ignore_ascii_case(preferred)
+                    && Self::matches_account(backend, account)
+            })
         {
             return Ok(backend.clone());
         }
@@ -3152,7 +3272,7 @@ impl DemoApp {
             .await?;
         let leg = WalletTransferLeg {
             account: TransferAccount::Perp.as_str().to_string(),
-            target: backend.id.clone(),
+            target: backend.public_id(),
             direction: direction.as_str().to_string(),
             transfer_id: transfer.transfer_id.to_string(),
             state: transfer.state.as_str().to_string(),
@@ -3192,7 +3312,7 @@ impl DemoApp {
             .await?;
         let leg = WalletTransferLeg {
             account: TransferAccount::Options.as_str().to_string(),
-            target: backend.id.clone(),
+            target: backend.public_id(),
             direction: direction.as_str().to_string(),
             transfer_id: transfer_id.to_string(),
             state: state.as_str().to_string(),
@@ -3262,7 +3382,7 @@ impl DemoApp {
                 .await?;
             let leg = WalletTransferLeg {
                 account: TransferAccount::Perp.as_str().to_string(),
-                target: perp_backend.id.clone(),
+                target: perp_backend.public_id(),
                 direction: BridgeDirection::Withdraw.as_str().to_string(),
                 transfer_id: transfer.transfer_id.to_string(),
                 state: transfer.state.as_str().to_string(),
@@ -3282,7 +3402,7 @@ impl DemoApp {
                 .await?;
             let leg = WalletTransferLeg {
                 account: TransferAccount::Options.as_str().to_string(),
-                target: options_backend.id.clone(),
+                target: options_backend.public_id(),
                 direction: OptionBridgeDirection::Withdraw.as_str().to_string(),
                 transfer_id: transfer_id.to_string(),
                 state: state.as_str().to_string(),
@@ -3328,7 +3448,7 @@ impl DemoApp {
                 .await?;
             WalletTransferLeg {
                 account: TransferAccount::Options.as_str().to_string(),
-                target: options_backend.id.clone(),
+                target: options_backend.public_id(),
                 direction: OptionBridgeDirection::Deposit.as_str().to_string(),
                 transfer_id: transfer_id.to_string(),
                 state: state.as_str().to_string(),
@@ -3348,7 +3468,7 @@ impl DemoApp {
                 .await?;
             WalletTransferLeg {
                 account: TransferAccount::Perp.as_str().to_string(),
-                target: perp_backend.id.clone(),
+                target: perp_backend.public_id(),
                 direction: BridgeDirection::Deposit.as_str().to_string(),
                 transfer_id: transfer.transfer_id.to_string(),
                 state: transfer.state.as_str().to_string(),
@@ -3481,7 +3601,7 @@ impl DemoApp {
                     updated_ms: view.updated_ms,
                     updated_seq: view.updated_seq,
                     account: TransferAccount::Perp.as_str().to_string(),
-                    target: backend.id.clone(),
+                    target: backend.public_id(),
                     from: from.to_string(),
                     to: to.to_string(),
                 });
@@ -3511,7 +3631,7 @@ impl DemoApp {
                     updated_ms: view.updated_ms,
                     updated_seq: view.updated_seq,
                     account: TransferAccount::Options.as_str().to_string(),
-                    target: backend.id.clone(),
+                    target: backend.public_id(),
                     from: from.to_string(),
                     to: to.to_string(),
                 });
@@ -3573,13 +3693,16 @@ impl DemoApp {
         Ok(state)
     }
 
-    pub async fn events(
+    pub async fn events_with_wait(
         &self,
         target: &str,
         after: Option<EventId>,
         limit: usize,
+        wait_ms: u64,
     ) -> Result<EventsPage, ApiError> {
-        self.backend(target)?.events(after, limit).await
+        self.backend(target)?
+            .events_with_wait(after, limit, wait_ms)
+            .await
     }
 
     pub async fn place(&self, ticket: PlaceTicket) -> Result<PlaceOutcome, ApiError> {
@@ -4169,7 +4292,16 @@ pub struct BackendInfo {
     pub options_target: Option<u64>,
     pub options_pricer: bool,
     pub options_underlying: String,
+    pub options_symbol: Option<String>,
+    pub options_expiry_ts: Option<u64>,
+    pub options_strike: Option<String>,
+    pub options_right: Option<String>,
     pub market_data: bool,
+    /// Feed name for a spot/perp target. An options target omits it: the
+    /// terminal resolves the feed by the contract's engine symbol id from the
+    /// market-data `/info` registry, so the internal TradingSymbol name never
+    /// appears in the BFF target payload.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub market_data_symbol: String,
     pub order_entry: OrderEntryMode,
     pub order_wait_ms: u64,
@@ -4570,6 +4702,9 @@ mod tests {
             market_data_addr: None,
             market_data_symbol: None,
             options_underlying: None,
+            options_expiry_ts: None,
+            options_strike: None,
+            options_right: None,
             order_entry: None,
         }
     }
@@ -5147,6 +5282,52 @@ mod tests {
         assert_eq!("perpetual", perpetual.id);
         assert_eq!(2, perpetual.engine_id);
         assert_eq!("127.0.0.1:24402", perpetual.http_addr);
+    }
+
+    #[tokio::test]
+    async fn options_symbol_resolves_from_catalog_terms_without_a_ledger_read() {
+        let mut options = target("qqq-650c", Product::Options, 3, "127.0.0.1:21003");
+        // A dead ledger address proves the catalog match does not fall back to
+        // probing every backend's contract.
+        options.options_ledger_addr = Some("http://127.0.0.1:9".to_string());
+        options.options_contract = Some(11);
+        options.options_target = Some(11);
+        options.options_underlying = Some("QQQ".to_string());
+        options.options_expiry_ts = Some(1_798_156_800_000);
+        options.options_strike = Some("650".to_string());
+        options.options_right = Some("call".to_string());
+        let app = DemoApp::new(vec![options]);
+
+        let backend = app
+            .options_backend_by_symbol("QQQ-261225-650-C")
+            .await
+            .expect("catalog match");
+        assert_eq!("qqq-650c", backend.id);
+        assert_eq!("QQQ-261225-650-C", backend.public_id());
+        assert_eq!("QQQ-261225-650-C", backend.public_label());
+        assert_eq!("QQQ-261225-650-C", backend.info().id);
+        assert_eq!("QQQ-261225-650-C", backend.info().label);
+        assert_eq!(Some(1_798_156_800_000), backend.info().options_expiry_ts);
+        assert_eq!(Some("650".to_string()), backend.info().options_strike);
+        assert_eq!(Some("call".to_string()), backend.info().options_right);
+        assert_eq!(
+            "qqq-650c",
+            app.options_backend("QQQ-261225-650-C")
+                .expect("public symbol lookup")
+                .id
+        );
+        assert_eq!(
+            "qqq-650c",
+            app.backend("QQQ-261225-650-C")
+                .expect("generic public symbol lookup")
+                .id
+        );
+        assert!(
+            app.options_backend_by_symbol("QQQ-261225-640-C")
+                .await
+                .is_err(),
+            "a catalog-backed target must not probe the ledger for another strike"
+        );
     }
 
     #[test]

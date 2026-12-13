@@ -45,6 +45,42 @@ const OUTBOX_POLL: Duration = Duration::from_millis(10);
 /// Let the dispatcher's follow-up `BindOrder` land after `ConfirmAmend`.
 const AMEND_BIND_SETTLE: Duration = Duration::from_millis(25);
 
+/// Reject a base-volume spot order that cannot pass the engine's precision
+/// rules before it reserves funds or creates a durable intent.
+///
+/// The engine rejects a volume that is not an exact multiple of `base_lot`, or
+/// a price outside `price_tick`, as `invalid_order`. The BFF used to return a
+/// `202` and only discover the rejection after the dispatcher submitted the
+/// order, which left the user with a terminal intent and no reason.
+pub(crate) fn validate_spot_order_terms(
+    symbol: &SymbolConfig,
+    price: Fixed,
+    volume: Fixed,
+) -> Result<(), ApiError> {
+    if volume <= Fixed::ZERO {
+        return Err(ApiError::bad_request("spot volume must be positive"));
+    }
+    if volume < symbol.base_lot {
+        return Err(ApiError::bad_request(format!(
+            "spot volume {} is below the {} minimum quantity step",
+            volume, symbol.base_lot
+        )));
+    }
+    if !volume.is_multiple_of(symbol.base_lot) {
+        return Err(ApiError::bad_request(format!(
+            "spot volume {} must be a multiple of the {} quantity step",
+            volume, symbol.base_lot
+        )));
+    }
+    if price > Fixed::ZERO && !price.is_multiple_of(symbol.price_tick) {
+        return Err(ApiError::bad_request(format!(
+            "spot price {} must be a multiple of the {} price tick",
+            price, symbol.price_tick
+        )));
+    }
+    Ok(())
+}
+
 pub struct LedgerEnforcement {
     client: LedgerClient,
     target: u64,
@@ -153,6 +189,7 @@ impl LedgerEnforcement {
                 "ledger enforcement currently requires base-volume orders",
             ));
         }
+        validate_spot_order_terms(symbol, order.price, order.volume)?;
         let (base_asset, quote_asset) = asset_ids(symbol);
         let hold_asset = match economics.freeze.asset.as_str() {
             code if code == symbol.base_asset.code => base_asset,
@@ -912,5 +949,57 @@ mod tests {
         api.shutdown().await;
         raft.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn fractional_symbol() -> SymbolConfig {
+        let mut symbol = SymbolConfig::new(1, 2, 4).unwrap();
+        symbol.price_tick = Fixed::from_units(1) / Fixed::from_units(100_000);
+        symbol.base_lot = Fixed::from_units(1) / Fixed::from_units(100);
+        symbol
+    }
+
+    #[test]
+    fn base_volume_below_the_lot_is_rejected_before_the_ledger() {
+        let error = validate_spot_order_terms(
+            &fractional_symbol(),
+            Fixed::from_units(1_309_100) / Fixed::from_units(1_000_000),
+            Fixed::from_units(1) / Fixed::from_units(100_000),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("0.01"), "{error}");
+        assert!(error.message.contains("minimum quantity step"), "{error}");
+    }
+
+    #[test]
+    fn base_volume_between_steps_is_rejected() {
+        let error = validate_spot_order_terms(
+            &fractional_symbol(),
+            Fixed::from_units(1_309_100) / Fixed::from_units(1_000_000),
+            Fixed::from_units(15) / Fixed::from_units(1_000),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("multiple"), "{error}");
+    }
+
+    #[test]
+    fn a_price_off_the_tick_is_rejected() {
+        let error = validate_spot_order_terms(
+            &fractional_symbol(),
+            Fixed::from_units(1_309_105) / Fixed::from_units(1_000_000),
+            Fixed::from_units(1),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("price tick"), "{error}");
+    }
+
+    #[test]
+    fn a_valid_spot_shape_passes() {
+        validate_spot_order_terms(
+            &fractional_symbol(),
+            Fixed::from_units(1_309_100) / Fixed::from_units(1_000_000),
+            Fixed::from_units(169) / Fixed::from_units(100),
+        )
+        .unwrap();
     }
 }

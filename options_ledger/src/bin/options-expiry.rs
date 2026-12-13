@@ -6,7 +6,19 @@
 //!   --settlement-url https://index-b.example/qqq \
 //!   --min-sources 2
 //! ```
+//!
+//! One process drives every contract in the cell, or the per-contract terms
+//! rendered into `--contracts-file`:
+//!
+//! ```text
+//! options-expiry --ledger-addr 127.0.0.1:7200 \
+//!   --contracts-file /etc/options/expiry-0.json
+//! ```
+//!
+//! Each contract keeps an independent phase/settlement state; a failing
+//! series never blocks the rest of the cell.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -16,7 +28,8 @@ use anyhow::Context;
 use clap::Parser;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::expiry::ExpiryConfig;
-use matchengine_options_ledger::expiry::ExpiryWorker;
+use matchengine_options_ledger::expiry::ExpiryConfigFile;
+use matchengine_options_ledger::expiry::ExpiryWorkerSet;
 use matchengine_options_ledger::expiry::SettlementSource;
 use matchengine_raft::order_book::Fixed;
 use tokio::time::MissedTickBehavior;
@@ -27,9 +40,14 @@ struct Opt {
     /// Options-ledger API address; repeat for a voter set.
     #[arg(long, default_value = "127.0.0.1:7200", num_args = 1..)]
     ledger_addr: Vec<String>,
-    /// Replicated contract id to drive through expiry.
-    #[arg(long, default_value_t = 1)]
-    contract: u32,
+    /// Replicated contract ids to drive. Every id shares the timing and
+    /// settlement flags below; use `--contracts-file` for per-contract terms.
+    #[arg(long, default_value = "1", num_args = 1..)]
+    contract: Vec<u32>,
+    /// Per-contract config rendered by the control plane (one child per
+    /// cell). Takes precedence over `--contract` and the timing flags.
+    #[arg(long)]
+    contracts_file: Option<PathBuf>,
     /// Session open; a Listed contract is promoted to Trading at this time.
     #[arg(long, default_value_t = 0)]
     open_ts: u64,
@@ -70,6 +88,10 @@ struct Opt {
     /// Scan cadence.
     #[arg(long, default_value_t = 1_000)]
     interval_ms: u64,
+    /// Contracts advanced concurrently. Bounds a stalled settlement-source
+    /// tail across contracts in one batched child.
+    #[arg(long, default_value_t = 8)]
+    concurrency: usize,
     /// Run one tick, print the stats and exit.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     once: bool,
@@ -81,82 +103,115 @@ fn now_ms() -> u64 {
         .map_or(0, |duration| duration.as_millis() as u64)
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> anyhow::Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-    let opt = Opt::parse();
+fn template_sources(opt: &Opt) -> anyhow::Result<Vec<SettlementSource>> {
     let mut sources = Vec::new();
     if let Some(price) = &opt.settlement_price {
         sources.push(SettlementSource::Static(
             price.parse::<Fixed>().context("parse --settlement-price")?,
         ));
     }
-    for file in opt.settlement_files {
-        sources.push(SettlementSource::File(file));
+    for file in &opt.settlement_files {
+        sources.push(SettlementSource::File(file.clone()));
     }
-    for url in opt.settlement_urls {
-        sources.push(SettlementSource::Http(url));
+    for url in &opt.settlement_urls {
+        sources.push(SettlementSource::Http(url.clone()));
     }
     if sources.is_empty() {
         anyhow::bail!(
-            "at least one --settlement-price, --settlement-file or --settlement-url is required"
+            "at least one --settlement-price, --settlement-file or --settlement-url is required \
+             (or pass --contracts-file)"
         );
     }
+    Ok(sources)
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let opt = Opt::parse();
     let client = OptionLedgerClient::connect_lazy_uris(&opt.ledger_addr)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let config = ExpiryConfig {
-        contract: opt.contract,
-        open_ts: opt.open_ts,
-        cutoff_before_last_trade_ms: opt.cutoff_ms,
-        settlement_delay_ms: opt.settlement_delay_ms,
-        delist_after_ms: opt.delist_after_ms,
-        max_positions: opt.max_positions,
-        min_sources: opt.min_sources,
-        quorum_bps: opt.quorum_bps,
-        max_source_age_ms: opt.max_source_age_ms,
-        page_limit: opt.page_limit,
+    let mut worker = if let Some(path) = &opt.contracts_file {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let file: ExpiryConfigFile =
+            serde_json::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        ExpiryWorkerSet::from_file(client, file, opt.page_limit, opt.max_positions)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+    } else {
+        let sources = template_sources(&opt)?;
+        let template = ExpiryConfig {
+            contract: opt.contract.first().copied().unwrap_or(1),
+            open_ts: opt.open_ts,
+            cutoff_before_last_trade_ms: opt.cutoff_ms,
+            settlement_delay_ms: opt.settlement_delay_ms,
+            delist_after_ms: opt.delist_after_ms,
+            max_positions: opt.max_positions,
+            min_sources: opt.min_sources,
+            quorum_bps: opt.quorum_bps,
+            max_source_age_ms: opt.max_source_age_ms,
+            page_limit: opt.page_limit,
+        };
+        ExpiryWorkerSet::from_template(client, opt.contract.clone(), template, sources)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
     };
-    let mut worker =
-        ExpiryWorker::new(client, config, sources).map_err(|error| anyhow::anyhow!("{error}"))?;
     println!(
-        "options-expiry: contract={} ledger={}",
-        opt.contract,
+        "options-expiry: contracts={:?} ledger={}",
+        worker.contracts(),
         opt.ledger_addr.join(",")
     );
     let mut ticker = tokio::time::interval(Duration::from_millis(opt.interval_ms.max(50)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut last_phase: Option<String> = None;
+    // One phase per contract: a chain-wide 146-contract child logs only the
+    // transitions, never one line per contract per poll.
+    let mut last_phase: BTreeMap<u32, String> = BTreeMap::new();
     loop {
         tokio::select! {
             _ = matchengine_options_ledger::shutdown_signal() => break,
             _ = ticker.tick() => {
-                match worker.tick(now_ms()).await {
-                    Ok(stats) => {
-                        // One line per phase change (and while cancelling or
-                        // settling) instead of one per poll: a supervisor runs
-                        // one child per contract, so per-tick info logs would
-                        // dominate a large chain's CPU.
-                        let progressed = stats.open_orders_cancelled > 0
-                            || stats.pages_settled > 0
-                            || last_phase.as_deref() != Some(stats.phase.as_str());
-                        if progressed {
-                            tracing::info!(?stats, "expiry tick");
-                            last_phase = Some(stats.phase.clone());
-                        } else {
-                            tracing::debug!(?stats, "expiry tick");
+                let results = worker.tick_concurrent(now_ms(), opt.concurrency).await;
+                let mut rows = Vec::new();
+                let mut failures = Vec::new();
+                for (contract, result) in results {
+                    match result {
+                        Ok(stats) => {
+                            let changed = last_phase.get(&contract) != Some(&stats.phase);
+                            let progressed = stats.open_orders_cancelled > 0
+                                || stats.pages_settled > 0
+                                || changed;
+                            if changed {
+                                last_phase.insert(contract, stats.phase.clone());
+                            }
+                            if progressed {
+                                tracing::info!(?stats, "expiry tick");
+                            } else {
+                                tracing::debug!(?stats, "expiry tick");
+                            }
+                            rows.push(stats);
                         }
-                        if opt.once {
-                            println!("{}", serde_json::to_string_pretty(&stats)?);
-                            break;
+                        Err(error) => {
+                            tracing::warn!(contract, %error, "expiry tick failed");
+                            failures.push((contract, error.to_string()));
                         }
                     }
-                    Err(error) => {
-                        tracing::warn!(%error, "expiry tick failed");
-                        if opt.once {
-                            return Err(anyhow::anyhow!("{error}"));
-                        }
+                }
+                if opt.once {
+                    if rows.len() == 1 && failures.is_empty() {
+                        println!("{}", serde_json::to_string_pretty(&rows[0])?);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    }
+                    if rows.is_empty() && !failures.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "every contract failed: {}",
+                            failures
+                                .iter()
+                                .map(|(contract, error)| format!("{contract}: {error}"))
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ));
                     }
                 }
             }

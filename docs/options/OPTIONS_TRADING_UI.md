@@ -220,14 +220,47 @@ badge until the dispatcher binds.
 6. A stale `risk_epoch` refreshes the quote and asks the user to re-submit; never silently submit
    a different margin.
 
-### 4.3 Chain updates
+The contract symbol (`QQQ-261225-600-C`) is the only target identifier the browser uses. The
+lowercase engine/CR target id (`qqq-600c`) stays in the BFF target file and operator tooling; the
+terminal never sends it to the BFF or renders it. The selected contract's market-data feed name is
+resolved from the market-data `/info` registry by the contract's engine symbol id, so it is not
+part of the BFF target payload either.
 
-- Mark/IV/Greeks arrive at ~1 s from `@optionMarkPrice`; the chain patches only the affected
-  contract row.
-- BBO/ticker updates patch the selected row and its premium cells; the full chain is not re-fetched
-  on every tick.
-- Expiry/index changes trigger a new chain fetch; in-flight responses for an old expiry are
-  discarded by request generation.
+### 4.3 Chain and account updates
+
+- Mark/IV/Greeks/BBO arrive at ~1 s from `@optionMarkPrice`; a 500 ms map patches every visible
+  chain row, the selected ticket and the header. Market data publishes every pricer mark (a
+  lagging discovery runtime only omits BBO, not the frame), so no REST mark poll runs while the
+  stream is connected; the BFF `/options/v1/mark` is only a fallback.
+- The chain **structure** (expiry/strike/right/contract ids) comes from the BFF target catalog;
+  the terminal does not poll `/options/v1/chain`. One snapshot at page load seeds last/OI/volume
+  for the first paint; it is not repeated. `symbol` names the ledger/pricer cell, so the response
+  is underlying-wide and does not change when another contract is selected.
+- **Last/volume** then arrive in the `optionMarkPrice` frame; **open interest** arrives on the
+  `<underlying>@optionOpenInterest@<expiry>` stream (one subscription per expiry, sequenced per
+  contract). The load-time chain snapshot is a seed, not a recurring poll.
+- Account, positions, orders, transfers and settlements come from the private stream's full
+  `SNAPSHOT` frame: one on connect, then one after user events, coalesced to at most one per 2 s.
+  The frame is the ledger-wide `UserOverviewView`; the request `symbol` only selected the cell, so
+  every contract in the family sees the same rows. `GET /options/v1/overview?symbol=<selected-contract>&user_id=…`
+  is the first-paint/disconnected fallback, not a recurring poll. The stream also pushes
+  `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` for Binance-compatible clients.
+  The page never polls `/options/v1/state` once per contract target.
+- The terminal owns **one** `/md/ws` across products. While the options view is active the active
+  spot/perp base streams are suspended; leaving options unsubscribes the option-mark/OI/contract
+  streams and closes `/private/stream`, then resubscribes the active spot/perp symbol. Selecting a
+  different contract unsubscribes the old contract's book/tape/chart streams and subscribes the new
+  one; open-interest subscriptions follow the displayed expiry, so changing the expiry swaps one OI
+  stream instead of retaining every expiry. The `/mdopt/ws` fallback is used only when the global
+  feed does not advertise the contract and is closed on unmount; the page never opens a second
+  global `/md/ws`, so an undiscovered contract falls back to the BFF REST depth/trades reads until
+  discovery catches up. A cross-tab live-tab lease (a 2 s localStorage claim read back after write,
+  with BroadcastChannel/storage wake-ups and a 6 s stale takeover) makes only the visible/interacted
+  browser tab keep the public and private sockets; background tabs release them, and a socket still
+  connecting is closed only after it opens. The page-wide private-socket
+  singleton closes the desk or wallet socket when the options listen-key socket
+  opens (and vice versa), so a product switch never leaves both private feeds
+  connected; `data-private-sockets` reports `1`/`0`.
 - A stale feed dims the affected cells and shows a banner; the ticket disables new risk.
 
 ---
@@ -236,22 +269,24 @@ badge until the dispatcher binds.
 
 | UI element | Source |
 |---|---|
-| Underlying index/24 h | `@optionTicker` / `/md` feed; the BFF `/options/v1/mark` returns the pricer index or, without a pricer, the replicated risk checkpoint's `underlyingPrice`/`underlyingTsMs` |
+| Underlying index/24 h | `@optionMarkPrice`/`!index@arr` from the market-data feed (`i`/`E`/`h`); the BFF `/options/v1/mark` is a fallback and returns the pricer index or, without a pricer, the replicated risk checkpoint's `underlyingPrice`/`underlyingTsMs` |
 | Expiry calendar | `GET /options/v1/expiries` / `GET /eapi/v1/exchangeInfo` |
-| Chain rows | `GET /options/v1/chain?underlying=QQQUSD&expiry=...` |
+| Chain rows | `GET /options/v1/chain?symbol=QQQ-261225-600-C&expiry_ts=...` |
 | Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice`) and `GET /eapi/v1/mark` |
 | BBO/depth | `@bookTicker` / `@depth` for the selected contract |
 | Contract spec | `GET /eapi/v1/exchangeInfo` (`unit=100`, tick/lot, filters) |
-| Account/positions | `GET /eapi/v1/marginAccount`, `GET /eapi/v1/position` |
+| Account/positions/orders/transactions | `/private/stream` `SNAPSHOT` (full ledger-wide overview, on connect and after events, ≤1 per 2 s) plus incremental `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`; `GET /options/v1/overview?symbol=<selected-contract>&user_id=…` is the first-paint/disconnected fallback; the `/eapi/v1` account reads remain for Binance-compatible clients |
 | Margin quote | `GET /options/v1/margin/quote` |
-| Orders/history/trades | `GET /eapi/v1/openOrders`, `/historyOrders`, `/userTrades` |
-| Exercise/transactions | `GET /eapi/v1/exerciseRecord`, `/bill` |
-| Private updates | `/private/stream` (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `RISK_LEVEL_CHANGE`) |
+| Orders/history/trades | Overview orders; `/eapi/v1/openOrders`, `/historyOrders`, `/userTrades` for Binance clients |
+| Exercise/transactions | Overview settlements/transfers; `/eapi/v1/exerciseRecord`, `/bill` for Binance clients |
+| Private updates | `/private/stream` (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `BALANCE_POSITION_UPDATE`, `RISK_LEVEL_CHANGE`) |
 
 The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
-full chain or every position. The selected contract's book/tape use the dedicated options
-market-data WebSocket (`/mdopt/ws`, same-origin) when the terminal proxies that feed; otherwise the
-page polls the public BFF `/eapi/v1/depth` and `/eapi/v1/trades` endpoints. The contract chart uses
+full chain or every position. The selected contract's book/tape and the
+`<underlying>@optionMarkPrice` stream ride the terminal's single market-data WebSocket (`/md/ws`);
+the contract feed is resolved from `/md/info` by engine symbol id. `/mdopt/ws` remains a fallback
+only for a deployment whose global feed does not cover options; otherwise the page polls the public
+BFF `/eapi/v1/depth` and `/eapi/v1/trades` endpoints. The contract chart uses
 `kline_1s`/`kline_1m` plus tape-derived bars; the underlying chart samples the pricer mark because
 the options ledger has no index history.
 
@@ -334,7 +369,8 @@ The live QQQ reference cell now lists the full **82-contract** `qqq-261225` chai
 | `src/components/options/OptionsChart.tsx` | Contract candles, live underlying line and interval/mode tabs |
 | `src/components/options/OptionTicket.tsx` | Ticket, mark strip, margin quote, add-margin panel and payoff |
 | `src/hooks/useOptionsMarket.ts` | Contract WebSocket/REST book, tape and bars for the selected row |
-| `src/hooks/useUnderlyingSamples.ts` | Rolling underlying samples from `/options/v1/mark` |
+| `src/hooks/useUnderlyingSamples.ts` | Rolling underlying samples from the published `@optionMarkPrice` stream (BFF fallback) |
+| `src/hooks/useOptionMark.ts` | Fallback mark poll (BFF) plus `useOptionUnderlyingMark`, the published underlying stream consumer |
 | `src/lib/options.ts` | Chain/expiry/margin/account API client and normalization |
 | `src/hooks/useOptionsChain.ts` | Chain fetch, tradeable-row filter, request generation |
 | `src/hooks/useOptionsAccount.ts` | Selected-contract state/mark and refresh |

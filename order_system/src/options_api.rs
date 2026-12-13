@@ -50,12 +50,18 @@ const MAX_WAIT_MS: u64 = 300_000;
 pub struct TargetQuery {
     #[serde(default)]
     pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 pub struct UserQuery {
     #[serde(default)]
     pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub user_id: u64,
 }
 
@@ -63,6 +69,9 @@ pub struct UserQuery {
 pub struct ChainQuery {
     #[serde(default)]
     pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
     pub expiry_ts: Option<u64>,
@@ -73,6 +82,9 @@ pub struct ChainQuery {
 pub struct OrdersQuery {
     #[serde(default)]
     pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub user_id: u64,
     #[serde(default)]
     pub open: bool,
@@ -83,6 +95,9 @@ pub struct OrdersQuery {
 pub struct QuoteQuery {
     #[serde(default)]
     pub target: Option<String>,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub user_id: u64,
     pub side: String,
     pub price: Fixed,
@@ -98,6 +113,9 @@ pub struct PlaceTicket {
     pub user_id: u64,
     #[serde(default)]
     pub target: String,
+    /// Public option symbol; preferred over the internal target id.
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub side: String,
     pub price: Fixed,
     pub volume: Fixed,
@@ -127,6 +145,26 @@ pub struct AmendTicket {
     pub volume: Fixed,
 }
 
+/// Resolve an options target by public symbol first, then by internal id.
+/// The terminal sends the symbol; target files and scripts may still use the
+/// internal id.
+async fn options_backend_for(
+    app: &DemoApp,
+    target: Option<&str>,
+    symbol: Option<&str>,
+) -> Result<std::sync::Arc<crate::state::EngineBackend>, ApiError> {
+    if let Some(symbol) = symbol.map(str::trim).filter(|symbol| !symbol.is_empty()) {
+        // A catalog-backed target resolves the contract symbol locally. Older
+        // target files expose the lowercase target id as their public id, so a
+        // failed symbol probe falls back to the id lookup instead of a 404.
+        if let Ok(backend) = app.options_backend_by_symbol(symbol).await {
+            return Ok(backend);
+        }
+        return app.options_backend(symbol);
+    }
+    app.options_backend(target.unwrap_or(""))
+}
+
 #[derive(Serialize)]
 pub struct OptionsPending {
     pub schema_version: u8,
@@ -144,11 +182,11 @@ pub struct OptionsPending {
 
 #[get("/options/v1/contract")]
 pub async fn contract_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> HttpResponse {
-    let target = query.target.as_deref().unwrap_or("");
-    let backend = match app.options_backend(target) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -161,7 +199,6 @@ pub async fn contract_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> 
 
 #[get("/options/v1/chain")]
 pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> HttpResponse {
-    let target = query.target.as_deref().unwrap_or("");
     let right = match query.right.as_deref() {
         None | Some("") => None,
         Some("call") | Some("CALL") => Some(OptionRight::Call),
@@ -172,10 +209,11 @@ pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> Http
             )));
         }
     };
-    let backend = match app.options_backend(target) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -196,8 +234,7 @@ pub async fn chain_handler(app: Data<DemoApp>, query: Query<ChainQuery>) -> Http
 
 #[get("/options/v1/mark")]
 pub async fn mark_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> HttpResponse {
-    let target = query.target.as_deref().unwrap_or("");
-    match app.options_backend(target) {
+    match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
         Ok(backend) => match mark_json(backend.as_ref()).await {
             Ok(value) => HttpResponse::Ok().json(value),
             Err(error) => api_error(error),
@@ -208,11 +245,11 @@ pub async fn mark_handler(app: Data<DemoApp>, query: Query<TargetQuery>) -> Http
 
 #[get("/options/v1/orders")]
 pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> HttpResponse {
-    let target = query.target.as_deref().unwrap_or("");
-    let backend = match app.options_backend(target) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -233,10 +270,11 @@ pub async fn orders_handler(app: Data<DemoApp>, query: Query<OrdersQuery>) -> Ht
 #[post("/options/v1/orders")]
 pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> HttpResponse {
     let ticket = ticket.into_inner();
-    let backend = match app.options_backend(&ticket.target) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, Some(&ticket.target), ticket.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -285,7 +323,7 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
     let state = view.as_ref().map_or(intent.state, |view| view.order.state);
     let body = OptionsPending {
         schema_version: 1,
-        target: backend.id.clone(),
+        target: backend.public_id(),
         order_id: intent.order_id.to_string(),
         intent_id: intent.order_id.to_string(),
         state: state.as_str().to_string(),
@@ -294,8 +332,9 @@ pub async fn place_handler(app: Data<DemoApp>, ticket: Json<PlaceTicket>) -> Htt
         available: intent.available,
         held: intent.held,
         status_url: format!(
-            "/options/v1/orders/{}?target={}",
-            intent.order_id, backend.id
+            "/options/v1/orders/{}?symbol={}",
+            intent.order_id,
+            backend.public_id()
         ),
         message: if bound {
             "intent bound to the engine".to_string()
@@ -320,10 +359,11 @@ pub async fn order_handler(
     order_id: Path<String>,
     query: Query<TargetQuery>,
 ) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -348,10 +388,11 @@ pub async fn cancel_handler(
     order_id: Path<String>,
     query: Query<TargetQuery>,
 ) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -374,10 +415,11 @@ pub async fn amend_handler(
     query: Query<TargetQuery>,
     ticket: Json<AmendTicket>,
 ) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -398,10 +440,11 @@ pub async fn amend_handler(
 
 #[get("/options/v1/state")]
 pub async fn state_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -410,7 +453,7 @@ pub async fn state_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpR
         Ok(state) => match options.contract().await {
             Ok(spec) => HttpResponse::Ok().json(serde_json::json!({
                 "schemaVersion": 1,
-                "target": backend.id,
+                "target": backend.public_id(),
                 "user": query.user_id,
                 "symbol": option_api_symbol(backend.options_underlying(), &spec),
                 "contract": spec,
@@ -422,12 +465,35 @@ pub async fn state_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpR
     }
 }
 
-#[get("/options/v1/account")]
-pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
+#[get("/options/v1/overview")]
+pub async fn overview_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
+    let options = match backend.options_required() {
+        Ok(options) => options,
         Err(error) => return api_error(error),
     };
+    match options.user_overview(query.user_id, 200, 64).await {
+        Ok(overview) => HttpResponse::Ok().json(serde_json::json!({
+            "schemaVersion": 1,
+            "target": backend.public_id(),
+            "user": query.user_id,
+            "overview": overview,
+        })),
+        Err(error) => api_error(error),
+    }
+}
+
+#[get("/options/v1/account")]
+pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -435,7 +501,7 @@ pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Htt
     match options.user_state(query.user_id).await {
         Ok(state) => match options.contract().await {
             Ok(spec) => HttpResponse::Ok().json(serde_json::json!({
-                "target": backend.id,
+                "target": backend.public_id(),
                 "user": query.user_id,
                 "asset": spec.settlement_asset,
                 "account": state.account,
@@ -451,10 +517,11 @@ pub async fn account_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Htt
 
 #[get("/options/v1/positions")]
 pub async fn positions_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -467,10 +534,11 @@ pub async fn positions_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> H
 
 #[get("/options/v1/margin")]
 pub async fn margin_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -483,10 +551,11 @@ pub async fn margin_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> Http
 
 #[get("/options/v1/margin/quote")]
 pub async fn margin_quote_handler(app: Data<DemoApp>, query: Query<QuoteQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
@@ -519,17 +588,18 @@ pub async fn margin_quote_handler(app: Data<DemoApp>, query: Query<QuoteQuery>) 
 
 #[get("/options/v1/settlement")]
 pub async fn settlement_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
     };
     match options.user_state(query.user_id).await {
         Ok(state) => HttpResponse::Ok().json(serde_json::json!({
-            "target": backend.id,
+            "target": backend.public_id(),
             "user": query.user_id,
             "settlement": state.settlement,
         })),
@@ -539,17 +609,18 @@ pub async fn settlement_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> 
 
 #[post("/options/v1/orders/cancel-all")]
 pub async fn cancel_all_handler(app: Data<DemoApp>, query: Query<UserQuery>) -> HttpResponse {
-    let backend = match app.options_backend(query.target.as_deref().unwrap_or("")) {
-        Ok(backend) => backend,
-        Err(error) => return api_error(error),
-    };
+    let backend =
+        match options_backend_for(&app, query.target.as_deref(), query.symbol.as_deref()).await {
+            Ok(backend) => backend,
+            Err(error) => return api_error(error),
+        };
     let options = match backend.options_required() {
         Ok(options) => options,
         Err(error) => return api_error(error),
     };
     match options.cancel_all(query.user_id, 128).await {
         Ok(cancelled) => HttpResponse::Accepted().json(serde_json::json!({
-            "target": backend.id,
+            "target": backend.public_id(),
             "cancelled": cancelled.iter().map(u128::to_string).collect::<Vec<_>>(),
         })),
         Err(error) => api_error(error),
@@ -658,11 +729,16 @@ pub(crate) async fn mark_json(backend: &EngineBackend) -> Result<serde_json::Val
             .find(|entry| entry.contract == spec.contract_id)
             .copied()
     });
-    let ledger_mark = options.mark().await?;
-    // A ledger-only cell (no pricer process) still has the replicated risk
-    // checkpoint, which carries the underlying index used for stress IM. Use
-    // it for the chart/header fallback; the mark itself stays the ledger's.
-    let checkpoint = if pricer_mark.is_none() {
+    // The pricer entry is the primary mark; read the replicated ledger mark
+    // only when the pricer has no entry for this contract. A pricer-backed
+    // response therefore makes no ledger `mark` read, and the checkpoint is
+    // only needed for a ledger-only cell.
+    let ledger_mark = if entry.is_none() {
+        options.mark().await?
+    } else {
+        None
+    };
+    let checkpoint = if entry.is_none() && pricer_mark.is_none() {
         options
             .risk_checkpoint(spec.underlying_id)
             .await

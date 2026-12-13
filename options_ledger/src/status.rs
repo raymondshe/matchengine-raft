@@ -216,6 +216,35 @@ async fn metrics(State(state): State<Arc<StatusState>>) -> Response {
             contact.elapsed().as_millis()
         );
     }
+    let snapshot = state.state_machine.snapshot_metrics();
+    let _ = writeln!(text, "options_snapshot_count {}", snapshot.snapshots);
+    let _ = writeln!(
+        text,
+        "options_snapshot_last_duration_ms {}",
+        snapshot.last_duration_ms
+    );
+    let _ = writeln!(
+        text,
+        "options_snapshot_last_clone_us {}",
+        snapshot.last_clone_us
+    );
+    let _ = writeln!(
+        text,
+        "options_snapshot_last_encode_ms {}",
+        snapshot.last_encode_ms
+    );
+    let _ = writeln!(
+        text,
+        "options_snapshot_last_write_ms {}",
+        snapshot.last_write_ms
+    );
+    let _ = writeln!(text, "options_snapshot_last_bytes {}", snapshot.last_bytes);
+    let _ = writeln!(text, "options_apply_cow_clones {}", snapshot.cow_clones);
+    let _ = writeln!(
+        text,
+        "options_apply_cow_last_us {}",
+        snapshot.last_cow_clone_us
+    );
     let _ = writeln!(text, "options_state_seq {}", stats.seq);
     let _ = writeln!(text, "options_accounts {}", stats.accounts);
     let _ = writeln!(text, "options_holds {}", stats.holds);

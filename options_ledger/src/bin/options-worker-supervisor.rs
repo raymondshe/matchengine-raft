@@ -44,6 +44,14 @@ struct Opt {
     /// Maximum number of children started from the rendered list.
     #[arg(long, default_value_t = 256)]
     max_processes: usize,
+    /// Maximum missing/changed children started per reconcile tick. A catalog
+    /// revision that rewrites many child specs rolls them in bounded batches
+    /// instead of restarting every child at once.
+    #[arg(long, default_value_t = 8)]
+    max_starts_per_tick: usize,
+    /// Maximum removed/changed children stopped per reconcile tick.
+    #[arg(long, default_value_t = 8)]
+    max_stops_per_tick: usize,
     /// How often the rendered worker list is re-read.
     #[arg(long, default_value_t = 1_000)]
     poll_interval_ms: u64,
@@ -322,8 +330,12 @@ async fn reconcile(opt: &Opt, state: &Arc<Mutex<SupervisorState>>) {
     }
 
     reap_exited(&mut state, opt).await;
-    stop_removed(&mut state).await;
-    stop_changed(&mut state).await;
+    // A config change (daily listing, image rollout) can rewrite every child
+    // spec at once. Stop and start in bounded batches so the cell never loses
+    // all of its risk/expiry/ingest capacity in one reconcile tick.
+    let mut stop_budget = opt.max_stops_per_tick.max(1);
+    stop_removed(&mut state, &mut stop_budget).await;
+    stop_changed(&mut state, &mut stop_budget).await;
     start_missing(&mut state, opt).await;
 }
 
@@ -337,7 +349,7 @@ fn spec_changed(desired: &[WorkerSpec], name: &str, running: &WorkerSpec) -> boo
         .is_some_and(|spec| spec != running)
 }
 
-async fn stop_changed(state: &mut SupervisorState) {
+async fn stop_changed(state: &mut SupervisorState, budget: &mut usize) {
     let changed: Vec<String> = state
         .running
         .iter()
@@ -345,6 +357,10 @@ async fn stop_changed(state: &mut SupervisorState) {
         .map(|(name, _)| name.clone())
         .collect();
     for name in changed {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
         if let Some(mut managed) = state.running.remove(&name) {
             info!(worker = %name, "stopping changed worker");
             terminate(&mut managed.child).await;
@@ -400,7 +416,7 @@ async fn reap_exited(state: &mut SupervisorState, opt: &Opt) {
     }
 }
 
-async fn stop_removed(state: &mut SupervisorState) {
+async fn stop_removed(state: &mut SupervisorState, budget: &mut usize) {
     let desired: BTreeSet<&str> = state
         .desired
         .iter()
@@ -413,6 +429,10 @@ async fn stop_removed(state: &mut SupervisorState) {
         .cloned()
         .collect();
     for name in removed {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
         if let Some(mut managed) = state.running.remove(&name) {
             info!(worker = %name, "stopping removed worker");
             terminate(&mut managed.child).await;
@@ -423,15 +443,20 @@ async fn stop_removed(state: &mut SupervisorState) {
 
 async fn start_missing(state: &mut SupervisorState, opt: &Opt) {
     let desired = state.desired.clone();
-    for spec in desired {
-        if state.running.contains_key(&spec.name) {
-            continue;
-        }
-        if let Some(failure) = state.failures.get(&spec.name)
-            && Instant::now() < failure.next_attempt
-        {
-            continue;
-        }
+    let now = Instant::now();
+    let running: BTreeSet<String> = state.running.keys().cloned().collect();
+    let blocked: BTreeSet<String> = state
+        .failures
+        .iter()
+        .filter(|(_, failure)| now < failure.next_attempt)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let batch = start_batch(&desired, &running, &blocked, opt.max_starts_per_tick.max(1));
+    for spec in desired
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, spec)| batch.contains(&index).then_some(spec))
+    {
         let Some(binary) = spec.resolved_binary(opt.binary.as_deref()) else {
             warn!(worker = %spec.name, "no binary configured; worker cannot start");
             continue;
@@ -476,6 +501,25 @@ async fn start_missing(state: &mut SupervisorState, opt: &Opt) {
             }
         }
     }
+}
+
+/// Indices of desired children to start this tick, in desired order. Dispatcher
+/// and ingest singletons come first in the rendered list, so a large first
+/// start bounds the batch to the components that restore the cell's write and
+/// event path before the per-contract sweeps.
+fn start_batch(
+    desired: &[WorkerSpec],
+    running: &BTreeSet<String>,
+    blocked: &BTreeSet<String>,
+    limit: usize,
+) -> BTreeSet<usize> {
+    desired
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| !running.contains(&spec.name) && !blocked.contains(&spec.name))
+        .map(|(index, _)| index)
+        .take(limit.max(1))
+        .collect()
 }
 
 fn restart_delay(opt: &Opt, failures: u32) -> Duration {
@@ -556,6 +600,24 @@ mod tests {
             ..desired[0].clone()
         };
         assert!(!spec_changed(&desired, "risk-2", &removed));
+    }
+
+    #[test]
+    fn start_batches_are_bounded_and_keep_render_order() {
+        let desired: Vec<WorkerSpec> = ["dispatcher", "ingestor", "risk-0", "risk-1", "risk-2"]
+            .iter()
+            .map(|name| WorkerSpec {
+                name: (*name).to_string(),
+                binary: None,
+                args: Vec::new(),
+            })
+            .collect();
+        let running = BTreeSet::from(["risk-0".to_string()]);
+        let blocked = BTreeSet::from(["ingestor".to_string()]);
+        let batch = start_batch(&desired, &running, &blocked, 2);
+        assert_eq!(batch, BTreeSet::from([0, 3]));
+        assert!(start_batch(&desired, &running, &blocked, 0).len() == 1);
+        assert_eq!(start_batch(&desired, &running, &blocked, 64).len(), 3);
     }
 
     #[test]

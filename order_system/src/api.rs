@@ -335,6 +335,8 @@ pub struct EventsQuery {
     pub after_log_index: Option<u64>,
     pub after_ordinal: Option<u32>,
     pub limit: Option<usize>,
+    /// Bounded engine long-poll. 0 (default) returns an empty page immediately.
+    pub wait_ms: Option<u64>,
 }
 
 #[get("/demo/api/events")]
@@ -354,8 +356,17 @@ pub async fn events(app: Data<DemoApp>, query: Query<EventsQuery>) -> HttpRespon
             "limit must be 1..={MAX_EVENTS_PAGE}"
         )));
     }
+    let wait_ms = query.wait_ms.unwrap_or(0);
+    if wait_ms > 1_000 {
+        return api_error(ApiError::bad_request("wait_ms must be 0..=1000"));
+    }
     match app
-        .events(query.product.as_deref().unwrap_or(""), after, limit)
+        .events_with_wait(
+            query.product.as_deref().unwrap_or(""),
+            after,
+            limit,
+            wait_ms,
+        )
         .await
     {
         Ok(page) => HttpResponse::Ok().json(page),

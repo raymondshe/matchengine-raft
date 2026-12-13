@@ -243,6 +243,9 @@ async fn ledger_only_place_is_submitted_once_by_the_dispatcher() {
         market_data_addr: None,
         market_data_symbol: None,
         options_underlying: None,
+        options_expiry_ts: None,
+        options_strike: None,
+        options_right: None,
         order_entry: Some(OrderEntryMode::Ledger),
     }];
     let app = DemoApp::new_with_config(targets, OrderEntryMode::Auto, Duration::from_secs(2));

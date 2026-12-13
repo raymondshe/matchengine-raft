@@ -298,7 +298,7 @@ export function OptionTicket({
     try {
       const response = await placeOptionOrder({
         user_id: userId,
-        target: target.id,
+        symbol: target.id,
         side,
         price: snappedPrice,
         volume,

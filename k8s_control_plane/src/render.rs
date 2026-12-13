@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::bundle::ShardBundle;
 use crate::error::ApiError;
+use crate::feed;
 use crate::model::{
     Cell, DeploymentState, LedgerService, LiveContract, LiveProduct, MarketDataService,
     MarketDataTransportMode, OptionContractBinding, OptionExpiry, OptionLedgerService,
@@ -83,12 +84,6 @@ struct MarketDataEgress {
     channel: Option<String>,
     nats_url: Option<String>,
     nats_subject_prefix: Option<String>,
-    stream_base: u16,
-}
-
-#[derive(Debug, Clone)]
-struct NatsFeed {
-    prefix: String,
     stream_base: u16,
 }
 
@@ -262,93 +257,6 @@ fn slot_service_addr(shard_name: &str, slot: u16, namespace: &str, http_port: u1
     )
 }
 
-/// Per-slot NATS feed coordinates for a supervisor shard.
-///
-/// A supervisor shard hosts several single-symbol children; sharing one
-/// prefix and stream base would make their depth/trade frames collide. The
-/// shard prefix and stream base are treated as a base, and the contract slot
-/// extends both. Dedicated shards keep the historic value.
-fn supervisor_feed_prefix(shard: &SymbolShard, slot: u16) -> Option<String> {
-    let prefix = shard
-        .spec
-        .market_data_nats_subject_prefix
-        .as_deref()?
-        .trim()
-        .trim_end_matches('.');
-    if shard.spec.packing.mode == PackingMode::Supervisor {
-        Some(format!("{prefix}.{slot}"))
-    } else {
-        Some(prefix.to_string())
-    }
-}
-
-fn supervisor_stream_base(shard: &SymbolShard, slot: u16) -> u16 {
-    let base = shard.spec.market_data_stream_base.unwrap_or(2001);
-    if shard.spec.packing.mode == PackingMode::Supervisor {
-        base.saturating_add(slot.saturating_mul(10))
-    } else {
-        base
-    }
-}
-
-/// Canonical NATS subject prefix (`md.<cell>.<feed-group>`) for one symbol.
-///
-/// Every NATS `MarketDataService` that covers a symbol must subscribe to the
-/// same prefix as the engine publisher. The smallest service wins (the same
-/// rank rule used for the engine egress), so a shard-local fast service and a
-/// global terminal service share one subject tree even when their local feed
-/// group names differ.
-fn nats_feed(catalog: &Catalog, cell: &str, symbol: &str) -> Option<NatsFeed> {
-    let mut best: Option<(usize, String, String, String, u16)> = None;
-    for service in catalog.market_data_services.values() {
-        if service.spec.paused
-            || service.spec.cell != cell
-            || service.spec.transport.mode != MarketDataTransportMode::Nats
-        {
-            continue;
-        }
-        let base = service
-            .spec
-            .transport
-            .subject_prefix
-            .trim()
-            .trim_end_matches('.');
-        let base = if base.is_empty() { "md" } else { base };
-        // Only services that actively serve the symbol take part in the
-        // canonical-subject ranking; a stopped symbol leaves the feed entirely.
-        let active = catalog.market_data_symbols(service);
-        if !active.iter().any(|name| name == symbol) {
-            continue;
-        }
-        let rank = active.len();
-        for group in service.spec.effective_feed_groups() {
-            if !group.symbols.iter().any(|name| name == symbol) {
-                continue;
-            }
-            let replace =
-                best.as_ref()
-                    .is_none_or(|(current_rank, current_name, current_group, _, _)| {
-                        (rank, service.name.as_str(), group.name.as_str())
-                            < (*current_rank, current_name.as_str(), current_group.as_str())
-                    });
-            if replace {
-                best = Some((
-                    rank,
-                    service.name.clone(),
-                    group.name.clone(),
-                    base.to_string(),
-                    group.stream_base,
-                ));
-            }
-            break;
-        }
-    }
-    best.map(|(_, _, group, base, stream_base)| NatsFeed {
-        prefix: format!("{base}.{cell}.{group}"),
-        stream_base,
-    })
-}
-
 /// Render every object for one shard. Returns 422 with the validation report when the catalog
 /// cannot produce a safe manifest set.
 pub fn render_shard(
@@ -418,133 +326,28 @@ pub fn render_shard(
         return Err(ApiError::unprocessable(report));
     }
 
-    // Engine-side egress is derived from every MarketDataService that covers a
-    // symbol in this shard. A shard-specific (smaller) service wins over a
-    // global service so adding a cross-shard terminal feed cannot silently
-    // re-point an engine publication.
-    let mut market_data: BTreeMap<String, (usize, String, MarketDataEgress)> = BTreeMap::new();
-    for service in catalog.market_data_services.values() {
-        if service.spec.paused || service.spec.transport.mode == MarketDataTransportMode::Bridge {
-            continue;
-        }
-        let rank = catalog.market_data_symbols(service).len();
-        for group in service.spec.effective_feed_groups() {
-            let channel = group
-                .channel
-                .as_deref()
-                .or(service.spec.transport.channel.as_deref());
-            if service.spec.transport.mode == MarketDataTransportMode::Multicast
-                && channel.is_none()
-            {
-                continue;
-            }
-            for symbol_name in &group.symbols {
-                if !deployments
-                    .iter()
-                    .any(|deployment| deployment.spec.symbol_ref == *symbol_name)
-                {
-                    continue;
-                }
-                let candidate = if service.spec.transport.mode == MarketDataTransportMode::Nats {
-                    let Some(feed) = nats_feed(catalog, &service.spec.cell, symbol_name) else {
-                        continue;
-                    };
-                    MarketDataEgress {
-                        mode: MarketDataTransportMode::Nats,
-                        channel: None,
-                        nats_url: service.spec.transport.nats_url.clone(),
-                        nats_subject_prefix: Some(feed.prefix),
-                        stream_base: feed.stream_base,
-                    }
-                } else {
-                    let Some(channel) = channel else {
-                        continue;
-                    };
-                    MarketDataEgress {
-                        mode: MarketDataTransportMode::Multicast,
-                        channel: Some(channel.to_string()),
-                        nats_url: None,
-                        nats_subject_prefix: None,
-                        stream_base: group.stream_base,
-                    }
-                };
-                let replace =
-                    market_data
-                        .get(symbol_name)
-                        .is_none_or(|(current_rank, current_name, _)| {
-                            (rank, service.name.as_str()) < (*current_rank, current_name.as_str())
-                        });
-                if replace {
-                    market_data
-                        .insert(symbol_name.clone(), (rank, service.name.clone(), candidate));
-                }
-            }
-        }
-    }
-    let mut market_data: BTreeMap<String, MarketDataEgress> = market_data
-        .into_iter()
-        .map(|(symbol, (_, _, egress))| (symbol, egress))
-        .collect();
-    // A dynamically discovered contract has no static feed group to derive
-    // its publisher from; the shard may pin the canonical NATS prefix instead.
-    if let (Some(url), Some(prefix)) = (
-        shard.spec.market_data_nats_url.as_deref(),
-        shard.spec.market_data_nats_subject_prefix.as_deref(),
-    ) {
-        for deployment in &bundle.deployments {
-            if market_data.contains_key(&deployment.spec.symbol_ref) {
-                continue;
-            }
-            market_data.insert(
-                deployment.spec.symbol_ref.clone(),
-                MarketDataEgress {
-                    mode: MarketDataTransportMode::Nats,
-                    channel: None,
-                    nats_url: Some(url.to_string()),
-                    nats_subject_prefix: supervisor_feed_prefix(
-                        shard,
-                        deployment.spec.placement.slot,
-                    )
-                    .or_else(|| Some(prefix.to_string())),
-                    stream_base: supervisor_stream_base(shard, deployment.spec.placement.slot),
-                },
-            );
-        }
-    }
-    // A discovery-only market-data service receives dynamically registered
-    // symbols under one canonical NATS prefix per service. Use it as the
-    // publisher fallback when the shard did not pin an explicit prefix.
+    // Engine-side egress uses the shared feed derivation
+    // (`crate::feed::symbol_feed`): a declared feed group wins over a
+    // shard-pinned prefix, and a discovery-only service then gives each symbol
+    // its own subject prefix. The same derivation builds the
+    // `MarketDataRegistration` and the `LiveContract.feed` block.
+    let mut market_data: BTreeMap<String, MarketDataEgress> = BTreeMap::new();
     for deployment in &bundle.deployments {
-        if market_data.contains_key(&deployment.spec.symbol_ref) {
+        let symbol = &deployment.spec.symbol_ref;
+        let Some(found) = feed::symbol_feed(catalog, shard, symbol, deployment.spec.placement.slot)
+        else {
             continue;
-        }
-        let discovery = catalog
-            .market_data_services
-            .values()
-            .filter(|service| {
-                !service.spec.paused
-                    && service.spec.cell == shard.spec.cell
-                    && service.spec.discovery.k8s
-                    && service.spec.transport.mode == MarketDataTransportMode::Nats
-                    && service.spec.transport.nats_url.is_some()
-            })
-            .min_by_key(|service| service.name.as_str());
-        if let Some(service) = discovery {
-            market_data.insert(
-                deployment.spec.symbol_ref.clone(),
-                MarketDataEgress {
-                    mode: MarketDataTransportMode::Nats,
-                    channel: None,
-                    nats_url: service.spec.transport.nats_url.clone(),
-                    nats_subject_prefix: Some(format!(
-                        "md.{}.{}",
-                        shard.spec.cell,
-                        dns_label(&service.name)
-                    )),
-                    stream_base: service.spec.stream_base_for(&deployment.spec.symbol_ref),
-                },
-            );
-        }
+        };
+        market_data.insert(
+            symbol.clone(),
+            MarketDataEgress {
+                mode: found.mode,
+                channel: found.channel,
+                nats_url: found.nats_url,
+                nats_subject_prefix: found.subject_prefix,
+                stream_base: found.stream_base,
+            },
+        );
     }
     // The supervisor prunes retired engine data directories after the shortest
     // retention requested by any option cell placed on this shard (#56/D3).
@@ -617,7 +420,104 @@ pub fn render_shard(
     if !empty || supervisor {
         objects.push(stateful_set(&ctx));
     }
+    objects.extend(market_data_registrations(catalog, &ctx));
     Ok(objects)
+}
+
+/// One `MarketDataRegistration` per active spot/perp engine on the shard.
+///
+/// The engine publisher args, the `LiveContract.feed` projection and this CR
+/// all use [`crate::feed::symbol_feed`], so the market-data service subscribes
+/// to exactly the subject/stream range the engine publishes. Options are
+/// registered by the options-ledger renderer instead (per contract, not per
+/// shard deployment).
+fn market_data_registrations(catalog: &Catalog, ctx: &Ctx<'_>) -> Vec<Value> {
+    let mut objects = Vec::new();
+    for (deployment, symbol) in &ctx.deployments {
+        if crate::billboard::active_deployment(catalog, &symbol.name)
+            .is_none_or(|active| active.name != deployment.name)
+        {
+            continue;
+        }
+        let product = feed::product_for_symbol(catalog, &symbol.name);
+        if product == LiveProduct::Option {
+            continue;
+        }
+        let Some(found) = feed::symbol_feed(
+            catalog,
+            ctx.shard,
+            &symbol.name,
+            deployment.spec.placement.slot,
+        ) else {
+            continue;
+        };
+        let name = feed::registration_name(product, &symbol.name);
+        let mut labels = ctx.labels();
+        labels.insert(
+            "matching.io/product".to_string(),
+            product.as_str().to_string(),
+        );
+        let mut feed_spec = json!({
+            "transport": found.transport_label(),
+            "stream_base": found.stream_base,
+            "wire_version": ctx.shard.spec.release.wire_version.min(u16::from(u8::MAX)) as u8,
+            "snapshot_every_ms": 5000,
+        });
+        if let Some(prefix) = &found.subject_prefix {
+            feed_spec["subject_prefix"] = json!(prefix);
+        }
+        if let Some(channel) = &found.channel {
+            feed_spec["channel"] = json!(channel);
+        }
+        let http_addr = if ctx.supervisor() {
+            format!(
+                "{}-slot-{}.{}.svc.cluster.local:{}",
+                ctx.workload(),
+                deployment.spec.placement.slot,
+                ctx.namespace,
+                deployment.spec.placement.http_port
+            )
+        } else {
+            format!(
+                "{}-leader.{}.svc.cluster.local:{}",
+                ctx.workload(),
+                ctx.namespace,
+                deployment.spec.placement.http_port
+            )
+        };
+        let release = ctx.image(deployment);
+        objects.push(json!({
+            "apiVersion": "matching.io/v1",
+            "kind": "MarketDataRegistration",
+            "metadata": {
+                "name": name,
+                "namespace": ctx.namespace,
+                "labels": labels_value(&labels),
+            },
+            "spec": {
+                "schema": 1,
+                "kind": "register",
+                "registration_id": name,
+                "generation": symbol.spec.generation.max(1),
+                "cell": ctx.shard.spec.cell,
+                "family": symbol.name,
+                "product": product.as_str(),
+                "symbol": symbol.name,
+                "symbol_id": symbol.spec.symbol_id,
+                "base_asset": symbol.spec.base.code,
+                "quote_asset": symbol.spec.quote.code,
+                "feed": feed_spec,
+                "engine": {
+                    "engine_id": deployment.name,
+                    "http_addr": http_addr,
+                    "release": release,
+                },
+                "heartbeat_ms": 1000,
+                "started_at_ms": 0,
+            },
+        }));
+    }
+    objects
 }
 
 /// Wrap rendered objects in a `v1/List` so `kubectl apply -f` works on one file.
@@ -1743,16 +1643,23 @@ fn market_data_history_spool_pvc(ctx: &MarketDataCtx<'_>) -> Value {
 
 fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
     let ws = &ctx.service.spec.websocket;
+    let discovery = ctx.service.spec.discovery.k8s;
     let mut args = vec![json!("--addr"), json!(format!("0.0.0.0:{}", ws.port))];
-    for entry in &ctx.symbols {
-        args.push(json!("--symbol"));
-        args.push(json!(format!(
-            "{}:{}:{}:{}",
-            entry.symbol.name,
-            entry.symbol.spec.symbol_id,
-            entry.symbol.spec.base.code,
-            entry.symbol.spec.quote.code
-        )));
+    // With registration discovery, the `MarketDataRegistration` is the symbol
+    // source. Keeping the static `--symbol` entries as well would make every
+    // registration a duplicate and force a Deployment roll whenever the static
+    // list changes, so the discovery path is authoritative.
+    if !discovery {
+        for entry in &ctx.symbols {
+            args.push(json!("--symbol"));
+            args.push(json!(format!(
+                "{}:{}:{}:{}",
+                entry.symbol.name,
+                entry.symbol.spec.symbol_id,
+                entry.symbol.spec.base.code,
+                entry.symbol.spec.quote.code
+            )));
+        }
     }
     for mark in &ctx.service.spec.mark_sources {
         if let Some(subject) = mark
@@ -1806,19 +1713,21 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
     }
     match ctx.service.spec.transport.mode {
         MarketDataTransportMode::Multicast => {
-            for entry in &ctx.symbols {
-                args.push(json!("--aeron-channel"));
-                args.push(json!(aeron_receiver_channel(
-                    &entry
-                        .channel
-                        .as_deref()
-                        .unwrap_or_default()
-                        .replace("{pod_ip}", "$(POD_IP)")
-                )));
-            }
-            for entry in &ctx.symbols {
-                args.push(json!("--aeron-stream-base"));
-                args.push(json!(entry.stream_base.to_string()));
+            if !discovery {
+                for entry in &ctx.symbols {
+                    args.push(json!("--aeron-channel"));
+                    args.push(json!(aeron_receiver_channel(
+                        &entry
+                            .channel
+                            .as_deref()
+                            .unwrap_or_default()
+                            .replace("{pod_ip}", "$(POD_IP)")
+                    )));
+                }
+                for entry in &ctx.symbols {
+                    args.push(json!("--aeron-stream-base"));
+                    args.push(json!(entry.stream_base.to_string()));
+                }
             }
             args.extend([
                 json!("--aeron-embedded-driver"),
@@ -1836,11 +1745,13 @@ fn market_data_container(ctx: &MarketDataCtx<'_>) -> Value {
                     .clone()
                     .unwrap_or_default()
             ));
-            for entry in &ctx.symbols {
-                args.push(json!("--nats-subject-prefix"));
-                args.push(json!(entry.nats_subject_prefix.clone().unwrap_or_default()));
-                args.push(json!("--nats-stream-base"));
-                args.push(json!(entry.stream_base.to_string()));
+            if !discovery {
+                for entry in &ctx.symbols {
+                    args.push(json!("--nats-subject-prefix"));
+                    args.push(json!(entry.nats_subject_prefix.clone().unwrap_or_default()));
+                    args.push(json!("--nats-stream-base"));
+                    args.push(json!(entry.stream_base.to_string()));
+                }
             }
         }
         MarketDataTransportMode::Bridge => {}
@@ -2721,9 +2632,11 @@ pub fn render_market_data_service(
             }
             MarketDataTransportMode::Nats => {
                 let feed =
-                    nats_feed(catalog, &cell.name, &symbol_name).unwrap_or_else(|| NatsFeed {
-                        prefix: format!("md.{}.{}", cell.name, symbol_name),
-                        stream_base: service.spec.stream_base_for(&symbol_name),
+                    feed::nats_feed(catalog, &cell.name, &symbol_name).unwrap_or_else(|| {
+                        feed::NatsFeed {
+                            prefix: format!("md.{}.{}", cell.name, symbol_name),
+                            stream_base: service.spec.stream_base_for(&symbol_name),
+                        }
                     });
                 (None, Some(feed.prefix), feed.stream_base)
             }
@@ -2890,6 +2803,11 @@ struct OrderSystemTargetResolved {
     market_data_addr: Option<String>,
     market_data_symbol: Option<String>,
     options_underlying: Option<String>,
+    /// Option series terms so the BFF can map an API symbol to a target
+    /// without probing every backend's contract.
+    options_expiry_ts: Option<u64>,
+    options_strike: Option<String>,
+    options_right: Option<String>,
     /// LiveContract phase/revision projection (empty/0 when not yet available).
     phase: String,
     chain_revision: u64,
@@ -2991,6 +2909,15 @@ fn order_system_target_value(target: &OrderSystemTargetResolved) -> Value {
     if let Some(underlying) = &target.options_underlying {
         entry["optionsUnderlying"] = json!(underlying);
     }
+    if let Some(expiry_ts) = target.options_expiry_ts {
+        entry["optionsExpiryTs"] = json!(expiry_ts);
+    }
+    if let Some(strike) = &target.options_strike {
+        entry["optionsStrike"] = json!(strike);
+    }
+    if let Some(right) = &target.options_right {
+        entry["optionsRight"] = json!(right);
+    }
     if !target.phase.is_empty() {
         entry["phase"] = json!(target.phase);
     }
@@ -3005,6 +2932,27 @@ fn order_system_config(ctx: &OrderSystemCtx<'_>) -> Value {
     json!({ "targets": targets })
 }
 
+/// One-shot `(ledger service, contract, target)` index over the operator's
+/// LiveContract projection. Only options contracts participate; the service
+/// name is part of the key because contract/target ids are cell-scoped, not
+/// globally unique.
+fn live_option_targets(
+    live_contracts: &BTreeMap<String, LiveContract>,
+) -> std::collections::HashMap<(&str, u32, u64), &LiveContract> {
+    live_contracts
+        .values()
+        .filter(|live| live.spec.product == LiveProduct::Option)
+        .filter_map(|live| {
+            live.spec.ledger.as_ref().map(|ledger| {
+                (
+                    (ledger.service.as_str(), ledger.contract, ledger.target),
+                    live,
+                )
+            })
+        })
+        .collect()
+}
+
 /// Resolves `OrderSystem.spec.optionsDiscovery` from the referenced cells'
 /// active bindings. The output uses the same `TargetSpec` shape as the static
 /// file; the BFF merges both by target id. Retired (`Delisted`) dates are
@@ -3015,6 +2963,7 @@ fn order_system_options_targets(
     namespace: &str,
     live_contracts: &BTreeMap<String, LiveContract>,
 ) -> Result<Vec<OrderSystemTargetResolved>, ApiError> {
+    let live_by_target = live_option_targets(live_contracts);
     let mut targets = Vec::new();
     for discovery in &system.spec.options_discovery {
         let service_name = discovery.ledger_service.trim();
@@ -3153,12 +3102,9 @@ fn order_system_options_targets(
                     })
                     .collect()
             };
-            let live = live_contracts.values().find(|live| {
-                live.spec.product == LiveProduct::Option
-                    && live.spec.ledger.as_ref().is_some_and(|ledger| {
-                        ledger.contract == binding.contract && ledger.target == binding.target
-                    })
-            });
+            let live = live_by_target
+                .get(&(service.name.as_str(), binding.contract, binding.target))
+                .copied();
             targets.push(OrderSystemTargetResolved {
                 id: symbol.name.clone(),
                 label: format!(
@@ -3193,6 +3139,9 @@ fn order_system_options_targets(
                     .then(|| discovery.market_data_addr.trim().to_string()),
                 market_data_symbol: Some(series.spec.symbol.clone()),
                 options_underlying: Some(underlying.spec.code.clone()),
+                options_expiry_ts: Some(expiry.spec.expiry_ts),
+                options_strike: Some(series.spec.strike.clone()),
+                options_right: Some(series.spec.right.clone()),
             });
         }
     }
@@ -3838,6 +3787,9 @@ pub fn render_order_system_with_live(
             market_data_addr: target.market_data_addr.clone(),
             market_data_symbol: target.market_data_symbol.clone(),
             options_underlying: target.options_underlying.clone(),
+            options_expiry_ts: None,
+            options_strike: None,
+            options_right: None,
         });
     }
     if system.spec.require_ledger
@@ -5672,7 +5624,8 @@ struct OptionLedgerCtx<'a> {
     spot_addr: String,
     contracts: Vec<ResolvedOptionContract>,
     policy: Option<&'a OptionsRiskPolicy>,
-    live_contracts: &'a BTreeMap<String, LiveContract>,
+    /// `(ledger service, contract, target)` index built once per render.
+    live_by_target: std::collections::HashMap<(&'a str, u32, u64), &'a LiveContract>,
 }
 
 struct ResolvedOptionContract {
@@ -5717,9 +5670,9 @@ fn option_contract_phase(expiry: &OptionExpiry) -> &'static str {
 
 /// Feed coordinates for a contract registered with the market-data runtime.
 ///
-/// The registration is derived from the smallest active `MarketDataService`
-/// that serves the contract's `TradingSymbol`. A cell without a market-data
-/// service keeps the static feed and simply has no registration object.
+/// The registration uses the same shared derivation as the engine publisher
+/// (`crate::feed::symbol_feed`). A cell without a market-data service keeps
+/// the static feed and simply has no registration object.
 fn option_registration_feed(
     catalog: &Catalog,
     cell: &Cell,
@@ -5745,31 +5698,23 @@ fn option_registration_feed(
                 service.name.as_str(),
             )
         })?;
-    match service.spec.transport.mode {
-        MarketDataTransportMode::Nats => {
-            let feed = nats_feed(catalog, &cell.name, symbol).unwrap_or_else(|| NatsFeed {
-                prefix: supervisor_feed_prefix(shard, slot)
-                    .unwrap_or_else(|| format!("md.{}.{}", cell.name, dns_label(&service.name))),
-                stream_base: supervisor_stream_base(shard, slot),
-            });
-            Some(OptionRegistrationFeed {
-                transport: "nats",
-                subject_prefix: Some(feed.prefix),
-                channel: None,
-                stream_base: feed.stream_base,
-            })
-        }
-        MarketDataTransportMode::Multicast => {
-            let channel = service.spec.channel_for(symbol)?;
-            Some(OptionRegistrationFeed {
-                transport: "aeron",
-                subject_prefix: None,
-                channel: Some(channel),
-                stream_base: service.spec.stream_base_for(symbol),
-            })
-        }
-        MarketDataTransportMode::Bridge => None,
-    }
+    let feed = feed::symbol_feed(catalog, shard, symbol, slot).or_else(|| {
+        // Keep the historic canonical fallback for a service that covers the
+        // cell but did not declare the symbol and is not discovery-only.
+        (service.spec.transport.mode == MarketDataTransportMode::Nats).then(|| feed::SymbolFeed {
+            mode: MarketDataTransportMode::Nats,
+            nats_url: service.spec.transport.nats_url.clone(),
+            subject_prefix: Some(format!("md.{}.{}", cell.name, dns_label(&service.name))),
+            channel: None,
+            stream_base: service.spec.stream_base_for(symbol),
+        })
+    })?;
+    Some(OptionRegistrationFeed {
+        transport: feed.transport_label(),
+        subject_prefix: feed.subject_prefix,
+        channel: feed.channel,
+        stream_base: feed.stream_base,
+    })
 }
 
 impl OptionLedgerCtx<'_> {
@@ -6064,13 +6009,14 @@ fn option_ledger_targets_config(ctx: &OptionLedgerCtx<'_>) -> Value {
         .contracts
         .iter()
         .map(|contract| {
-            let live = ctx.live_contracts.values().find(|live| {
-                live.spec.product == LiveProduct::Option
-                    && live.spec.ledger.as_ref().is_some_and(|ledger| {
-                        ledger.contract == contract.binding.contract
-                            && ledger.target == contract.binding.target
-                    })
-            });
+            let live = ctx
+                .live_by_target
+                .get(&(
+                    ctx.service.name.as_str(),
+                    contract.binding.contract,
+                    contract.binding.target,
+                ))
+                .copied();
             if let Some(live) = live {
                 catalog_revision = catalog_revision.max(live.status.chain_revision);
             }
@@ -6495,21 +6441,80 @@ fn option_ledger_worker_deployment(
 
 fn option_risk_worker_args(
     ledger_addr: &str,
-    contract: &ResolvedOptionContract,
+    contracts: &[u32],
     workers: &crate::model::OptionLedgerWorkers,
 ) -> Vec<Value> {
-    vec![
-        json!("--ledger-addr"),
-        json!(ledger_addr),
-        json!("--contract"),
-        json!(contract.binding.contract.to_string()),
+    let mut args = vec![json!("--ledger-addr"), json!(ledger_addr)];
+    for contract in contracts {
+        args.push(json!("--contract"));
+        args.push(json!(contract.to_string()));
+    }
+    args.extend([
         json!("--interval-ms"),
         json!(workers.risk_interval_ms.to_string()),
         json!("--max-decisions"),
         json!(workers.risk_max_decisions.to_string()),
         json!("--execution-bps"),
         json!(workers.risk_execution_bps.to_string()),
+    ]);
+    args
+}
+
+/// One batched expiry child reads its per-contract terms from the rendered
+/// file; the process-level flags below then apply to every contract in it.
+fn option_expiry_batch_args(
+    ledger_addr: &str,
+    file: &str,
+    workers: &crate::model::OptionLedgerWorkers,
+) -> Vec<Value> {
+    vec![
+        json!("--ledger-addr"),
+        json!(ledger_addr),
+        json!("--contracts-file"),
+        json!(file),
+        json!("--max-positions"),
+        json!(workers.expiry_max_positions.to_string()),
+        json!("--page-limit"),
+        json!(workers.page_limit.to_string()),
+        json!("--interval-ms"),
+        json!(workers.poll_ms.to_string()),
     ]
+}
+
+/// Per-contract expiry terms for one batched child. Every entry carries its
+/// resolved `OptionExpiry` window, so a child spanning several dates keeps each
+/// date's open/cutoff/settlement window and source quorum.
+fn option_expiry_config_json(ctx: &OptionLedgerCtx<'_>, contracts: &[u32]) -> String {
+    let wanted: BTreeSet<u32> = contracts.iter().copied().collect();
+    let rows: Vec<Value> = ctx
+        .contracts
+        .iter()
+        .filter(|contract| wanted.contains(&contract.binding.contract))
+        .map(|contract| {
+            json!({
+                "contract": contract.binding.contract,
+                "openTs": contract.expiry.spec.open_ts,
+                "cutoffMs": contract.expiry.spec.cutoff_ms,
+                "settlementDelayMs": contract.expiry.spec.settlement_delay_ms,
+                "delistAfterMs": contract.expiry.spec.delist_after_ms,
+                "minSources": contract.expiry.spec.min_sources,
+                "quorumBps": contract.expiry.spec.quorum_bps,
+                "maxSourceAgeMs": contract.expiry.spec.max_source_age_ms,
+                "settlementPrice": contract.expiry.spec.settlement_price,
+                "settlementSources": contract.expiry.spec.settlement_sources,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({ "contracts": rows })).unwrap_or_default()
+}
+
+/// Contracts driven by one worker child. `per_worker == 0` keeps one child per
+/// worker type for the whole cell; a positive value shards a huge chain.
+fn contract_chunks(ids: &[u32], per_worker: usize) -> Vec<Vec<u32>> {
+    if per_worker == 0 {
+        return vec![ids.to_vec()];
+    }
+    ids.chunks(per_worker).map(|chunk| chunk.to_vec()).collect()
 }
 
 fn option_expiry_worker_args(
@@ -6557,6 +6562,7 @@ const OPTION_SUPERVISOR_MAX_PROCESSES: usize = 1024;
 fn option_worker_supervisor_config(
     ctx: &OptionLedgerCtx<'_>,
     specs: &[(String, String, Vec<Value>)],
+    files: &BTreeMap<String, String>,
 ) -> Value {
     let body = serde_json::to_string_pretty(&json!({
         "workers": specs
@@ -6569,6 +6575,11 @@ fn option_worker_supervisor_config(
             .collect::<Vec<_>>(),
     }))
     .unwrap_or_default();
+    let mut data = serde_json::Map::new();
+    data.insert("workers.json".to_string(), Value::String(body));
+    for (name, content) in files {
+        data.insert(name.clone(), Value::String(content.clone()));
+    }
     let mut labels = option_ledger_meta_labels(ctx);
     labels.insert("matching.io/option-role".to_string(), "workers".to_string());
     labels.insert(
@@ -6583,7 +6594,7 @@ fn option_worker_supervisor_config(
             "namespace": ctx.namespace,
             "labels": labels_value(&labels),
         },
-        "data": { "workers.json": body },
+        "data": data,
     })
 }
 
@@ -6644,6 +6655,10 @@ fn option_worker_supervisor_deployment(
                             "0.0.0.0:9090",
                             "--max-processes",
                             OPTION_SUPERVISOR_MAX_PROCESSES.to_string(),
+                            "--max-starts-per-tick",
+                            workers.rollout_batch.to_string(),
+                            "--max-stops-per-tick",
+                            workers.rollout_batch.to_string(),
                             "--ready-grace-ms",
                             "2000",
                         ],
@@ -6812,25 +6827,44 @@ fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                 option_bridge_args(ctx, &ledger_addr, workers),
             ));
         }
+        let ids: Vec<u32> = ctx
+            .contracts
+            .iter()
+            .map(|contract| contract.binding.contract)
+            .collect();
+        let chunks = contract_chunks(&ids, workers.contracts_per_worker);
+        let mut files = BTreeMap::new();
         if workers.expiry {
-            for contract in &ctx.contracts {
+            for (index, chunk) in chunks.iter().enumerate() {
+                let file = format!("expiry-{index}.json");
+                let content = option_expiry_config_json(ctx, chunk);
+                // The child name carries the file fingerprint so a listing
+                // rotation replaces the process (the supervisor only compares
+                // names/args, not mounted file content). Replacement is
+                // bounded by --max-starts-per-tick/--max-stops-per-tick.
+                let revision = fingerprint(&content);
+                files.insert(file.clone(), content);
                 specs.push((
-                    format!("expiry-{}", contract.binding.contract),
+                    format!("expiry-{index}-{}", &revision[..8]),
                     "/usr/local/bin/options-expiry".to_string(),
-                    option_expiry_worker_args(&ledger_addr, contract, workers),
+                    option_expiry_batch_args(
+                        &ledger_addr,
+                        &format!("/etc/options/{file}"),
+                        workers,
+                    ),
                 ));
             }
         }
         if workers.risk {
-            for contract in &ctx.contracts {
+            for (index, chunk) in chunks.iter().enumerate() {
                 specs.push((
-                    format!("risk-{}", contract.binding.contract),
+                    format!("risk-{index}"),
                     "/usr/local/bin/options-risk".to_string(),
-                    option_risk_worker_args(&ledger_addr, contract, workers),
+                    option_risk_worker_args(&ledger_addr, chunk, workers),
                 ));
             }
         }
-        objects.push(option_worker_supervisor_config(ctx, &specs));
+        objects.push(option_worker_supervisor_config(ctx, &specs, &files));
         objects.push(with_option_targets_mount(
             option_worker_supervisor_deployment(ctx, workers),
             &targets_config,
@@ -6892,7 +6926,7 @@ fn option_ledger_worker_objects(ctx: &OptionLedgerCtx<'_>) -> Vec<Value> {
                 &format!("{}-risk-{}", ctx.name(), contract.binding.contract),
                 "risk",
                 "options-risk",
-                option_risk_worker_args(&ledger_addr, contract, workers),
+                option_risk_worker_args(&ledger_addr, &[contract.binding.contract], workers),
                 Some(contract.binding.contract),
             ));
         }
@@ -7066,6 +7100,8 @@ pub fn render_option_ledger_service_with_live(
         || service.spec.workers.poll_ms > 60_000
         || !(50..=60_000).contains(&service.spec.workers.risk_interval_ms)
         || service.spec.workers.risk_max_decisions == 0
+        || service.spec.workers.contracts_per_worker > 4_096
+        || !(1..=64).contains(&service.spec.workers.rollout_batch)
     {
         return Err(market_data_error(
             "option_ledger_service_workers",
@@ -7075,17 +7111,28 @@ pub fn render_option_ledger_service_with_live(
     }
     if service.spec.workers.mode == OptionWorkerMode::Supervisor {
         let workers = &service.spec.workers;
-        let per_contract = usize::from(workers.expiry) + usize::from(workers.risk);
+        let ids: Vec<u32> = service
+            .spec
+            .contracts
+            .iter()
+            .map(|binding| binding.contract)
+            .collect();
+        let chunks = if ids.is_empty() {
+            0
+        } else {
+            contract_chunks(&ids, workers.contracts_per_worker).len()
+        };
+        let per_chunk = usize::from(workers.expiry) + usize::from(workers.risk);
         let singleton = usize::from(workers.dispatcher)
             + usize::from(workers.ingestor)
             + usize::from(workers.bridge);
-        let children = service.spec.contracts.len() * per_contract + singleton;
+        let children = chunks * per_chunk + singleton;
         if children > OPTION_SUPERVISOR_MAX_PROCESSES {
             return Err(market_data_error(
                 "option_ledger_service_workers",
                 name,
                 format!(
-                    "one combined worker-supervisor pod hosts at most {OPTION_SUPERVISOR_MAX_PROCESSES} children; {children} are configured, so split the cell into multiple OptionLedgerServices or use per_contract mode"
+                    "one combined worker-supervisor pod hosts at most {OPTION_SUPERVISOR_MAX_PROCESSES} children; {children} are configured, so raise spec.workers.contractsPerWorker, split the cell into multiple OptionLedgerServices, or use per_contract mode"
                 ),
             ));
         }
@@ -7381,6 +7428,7 @@ pub fn render_option_ledger_service_with_live(
         }
         Some(policy)
     };
+    let live_by_target = live_option_targets(live_contracts);
     let ctx = OptionLedgerCtx {
         service,
         cell,
@@ -7388,7 +7436,7 @@ pub fn render_option_ledger_service_with_live(
         spot_addr,
         contracts,
         policy,
-        live_contracts,
+        live_by_target,
     };
     let mut objects = option_ledger_services(&ctx);
     objects.push(option_ledger_pdb(&ctx));
@@ -11014,16 +11062,20 @@ mod tests {
         let workers: Value =
             serde_json::from_str(config["data"]["workers.json"].as_str().unwrap()).unwrap();
         let rows = workers["workers"].as_array().unwrap();
-        assert_eq!(82 * 2 + 3, rows.len());
+        assert_eq!(
+            5,
+            rows.len(),
+            "one dispatcher/ingestor/bridge plus one batched expiry and risk child"
+        );
         let mut names = BTreeSet::new();
         let mut binaries = BTreeSet::new();
         for worker in rows {
             assert!(names.insert(worker["name"].as_str().unwrap().to_string()));
             binaries.insert(worker["binary"].as_str().unwrap().to_string());
         }
-        assert_eq!(82 * 2 + 3, names.len());
+        assert_eq!(5, names.len());
         assert_eq!(
-            82,
+            1,
             rows.iter()
                 .filter(|worker| worker["name"]
                     .as_str()
@@ -11031,7 +11083,7 @@ mod tests {
                 .count()
         );
         assert_eq!(
-            82,
+            1,
             rows.iter()
                 .filter(|worker| worker["name"]
                     .as_str()
@@ -11058,13 +11110,28 @@ mod tests {
                     .is_some_and(|name| name.starts_with("expiry-"))
             })
             .expect("expiry child");
+        let expiry_args = expiry["args"].as_array().unwrap();
         assert!(
-            expiry["args"]
+            expiry_args
+                .windows(2)
+                .any(|pair| pair[0] == "--contracts-file"),
+            "{expiry}"
+        );
+        let expiry_file: Value =
+            serde_json::from_str(config["data"]["expiry-0.json"].as_str().unwrap()).unwrap();
+        assert_eq!(82, expiry_file["contracts"].as_array().unwrap().len());
+        let risk = rows
+            .iter()
+            .find(|worker| worker["name"] == "risk-0")
+            .expect("risk child");
+        assert_eq!(
+            82,
+            risk["args"]
                 .as_array()
                 .unwrap()
-                .windows(2)
-                .any(|pair| pair[0] == "--contract"),
-            "{expiry}"
+                .iter()
+                .filter(|arg| *arg == "--contract")
+                .count()
         );
         let dispatcher = rows
             .iter()
@@ -11457,6 +11524,9 @@ mod tests {
                 "replicas": 1,
                 "spotLedger": "ledger-ha",
                 "riskPolicy": "qqq-policy",
+                // This test covers the legacy per-contract layout explicitly;
+                // new cells default to the combined supervisor.
+                "workers": { "mode": "per_contract" },
                 "contracts": [{
                     "contract": 1,
                     "target": 31,
@@ -11599,6 +11669,28 @@ mod tests {
                     && rule["ports"][0]["port"] == 7402
             });
         assert!(manager_admitted, "{policy}");
+    }
+
+    #[test]
+    fn option_worker_contracts_are_batched_per_cell() {
+        assert_eq!(contract_chunks(&[], 0), vec![Vec::<u32>::new()]);
+        assert_eq!(contract_chunks(&[11, 12, 13], 0), vec![vec![11, 12, 13]]);
+        assert_eq!(
+            contract_chunks(&[11, 12, 13], 2),
+            vec![vec![11, 12], vec![13]]
+        );
+        let ids: Vec<u32> = (1..=1_000).collect();
+        assert_eq!(
+            contract_chunks(&ids, 256).len(),
+            4,
+            "a 1,000-contract cell stays at four children per worker type"
+        );
+        let workers = crate::model::OptionLedgerWorkers::default();
+        assert_eq!(workers.contracts_per_worker, 0);
+        let args = option_expiry_batch_args("ledger:7400", "/etc/options/expiry-0.json", &workers);
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--contracts-file" && pair[1] == "/etc/options/expiry-0.json"
+        }));
     }
 
     #[test]

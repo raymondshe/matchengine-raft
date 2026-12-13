@@ -170,20 +170,25 @@ renderer emits:
   elected leader applies both idempotently (`--bootstrap-contracts` and
   `--bootstrap-risk-policy`);
 - one combined `options-worker-supervisor` Deployment in `workers.mode: supervisor`.
-  It mounts a ConfigMap with one expiry and one risk child per contract plus the
+  It mounts a ConfigMap with one batched expiry child (per-contract terms in
+  `expiry-0.json`), one batched risk child (a repeated `--contract` list) and the
   `dispatcher`, `ingestor` and `bridge` children; each entry names its own binary,
-  and the supervisor starts/stops children when the ConfigMap changes and
-  restarts failures with bounded backoff. This replaces the former
-  per-component supervisor pods and the standalone dispatcher/ingestor/bridge
+  and the supervisor starts/stops at most `rolloutBatch` changed children per
+  reconcile tick and restarts failures with bounded backoff. This replaces the
+  former per-component supervisor pods and the standalone dispatcher/ingestor/bridge
   Deployments, so an options cell has one worker pod (plus the pricer). The
-  child count is `2 × contracts + 3` and is capped at 1,024; `per_contract`
-  remains the fallback (one `options-expiry`/`options-risk` Deployment per
+  default child count is **5** and does not grow with the chain;
+  `spec.workers.contractsPerWorker` optionally shards, the 1,024-child cap is a
+  safety net, and `per_contract` remains the fallback (one
+  `options-expiry`/`options-risk` Deployment per
   contract plus the singleton workers). Settlement sources come from the
   `OptionExpiry`; risk-close limits come from `OptionLedgerService.spec.workers`;
-- one `MarketDataRegistration` per contract. The operator derives the feed
-  from the cell's `discovery.k8s` market-data service, watches `/ready` on that
-  service and only reports the cell `Ready` once every contract is registered
-  and every symbol is ready. A discovery-only service stays at one replica,
+- one `MarketDataRegistration` per option contract and one per active
+  spot/perpetual engine deployment. The operator derives the feed with the same
+  `feed::symbol_feed` helper as the engine publisher and the `LiveContract.feed`
+  block, watches `/ready` on the cell's `discovery.k8s` market-data service and
+  only reports the cell `Ready` once every contract is registered and every
+  symbol is ready. A discovery-only service stays at one replica,
   and a `SymbolShard` may pin `marketDataNatsUrl`/`marketDataNatsSubjectPrefix`/
   `marketDataStreamBase` for its dynamically registered symbol. In family mode
   each child process gets its own stream base and registration; the
@@ -651,9 +656,11 @@ service-account token and renders a read-only Role/RoleBinding plus the API-serv
 (`discovery.apiCidr`/`apiPorts`, default `0.0.0.0/0:443` on this lab CNI). `deploy/crds.yaml`
 defines the CRD; `deploy/rbac.yaml` has the shared-lab read Role and gives the operator identity
 create/update/delete on registrations for the operations plan, while `match-marketdata` stays
-read-only. The registration is currently options-only; extending it to spot/perp is #53b. The
-normalized `LiveContract` projection is the [#53 billboard](../docs/CONTRACT_BILLBOARD.md)
-(B1/#53a, landed); the operator writes it, and #53b–#53d add the remaining consumers/gates. Deleting a CR retires the live feed and
+read-only. The operator renders one registration per option contract and one per active
+spot/perpetual deployment (#53b); a discovery-enabled service renders no static `--symbol`/feed
+args, so a new spot/perp contract appears without a market-data rollout. The normalized
+`LiveContract` projection is the [#53 billboard](../docs/CONTRACT_BILLBOARD.md) (B1/#53a and
+B2/#53b landed); #53c–#53d add the remaining group/settlement consumers and gates. Deleting a CR retires the live feed and
 keeps its history/read model. The manager console's **live symbols** tab reads the service's own
 `/discovery/status` and `/ready` through `GET /api/v1/market-data-services/{name}/symbols`, so it
 shows discovered contracts that are not yet reflected in the CR status.

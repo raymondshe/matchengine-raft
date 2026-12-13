@@ -11,7 +11,8 @@ Last updated: 2026-11-04.
 
 Related documents: [`OPERATIONAL_CONSOLE.md`](./OPERATIONAL_CONSOLE.md),
 [`MATCH_RESULTS.md`](./MATCH_RESULTS.md), [`FEE_DEDUCTION.md`](./spot/FEE_DEDUCTION.md),
-[`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md), [`AGENTS.md`](../AGENTS.md).
+[`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md), [`API_REFERENCE.md`](./API_REFERENCE.md),
+[`AGENTS.md`](../AGENTS.md).
 
 ## 1. Summary
 

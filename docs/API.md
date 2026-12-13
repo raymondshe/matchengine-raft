@@ -1,5 +1,9 @@
 # API Reference
 
+> This document covers the **engine-internal** Actix/gRPC API. For the browser/partner-facing
+> product API (Spot, Perpetual and Options BFF REST, public market-data WebSocket and the options
+> private user-data stream), see [`API_REFERENCE.md`](./API_REFERENCE.md).
+
 ## HTTP and gRPC surface
 
 The HTTP application and management endpoints speak JSON. Every handler returns a `Result`

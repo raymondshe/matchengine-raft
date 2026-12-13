@@ -181,6 +181,42 @@ export interface OptionStateView {
   seq: number;
 }
 
+export interface OptionMarkTick {
+  contract: number;
+  symbol: string;
+  mark: string;
+  iv: string;
+  bidIv: string | null;
+  askIv: string | null;
+  greeks: OptionGreeks;
+  stressIm: string;
+  stressMm: string;
+  bid: string | null;
+  ask: string | null;
+  last: string;
+  volume: string;
+  tsMs: number;
+}
+
+export interface OptionOverview {
+  user: number;
+  asset: number;
+  account: OptionAccount;
+  positions: OptionPositionView[];
+  orders: OptionOrderView[];
+  transfers: OptionTransfer[];
+  settlements: OptionSettlementRecord[];
+  risk: OptionAccountRisk | null;
+  seq: number;
+}
+
+export interface OptionOverviewResponse {
+  schemaVersion: number;
+  target: string;
+  user: number;
+  overview: OptionOverview;
+}
+
 export interface OptionStateResponse {
   schemaVersion: number;
   target: string;
@@ -265,7 +301,7 @@ export interface OptionMarginQuote {
 
 export interface OptionPlaceBody {
   user_id: number;
-  target: string;
+  symbol: string;
   side: OptionSide;
   price: string;
   volume: string;
@@ -366,8 +402,8 @@ function post<T>(url: string, body: unknown): Promise<T> {
   });
 }
 
-function query(target: string, extra: Record<string, string | number | boolean | undefined> = {}): string {
-  const params = new URLSearchParams({ target });
+function query(symbol: string, extra: Record<string, string | number | boolean | undefined> = {}): string {
+  const params = new URLSearchParams({ symbol });
   for (const [key, value] of Object.entries(extra)) {
     if (value !== undefined && value !== "") params.set(key, String(value));
   }
@@ -390,6 +426,15 @@ export function getOptionChain(
 
 export function getOptionMark(target: string): Promise<OptionMark> {
   return optionsFetch<OptionMark>(`/options/v1/mark?${query(target)}`);
+}
+
+export function getOptionOverview(
+  target: string,
+  userId: number,
+): Promise<OptionOverviewResponse> {
+  return optionsFetch<OptionOverviewResponse>(
+    `/options/v1/overview?${query(target, { user_id: userId })}`,
+  );
 }
 
 export function getOptionState(target: string, userId: number): Promise<OptionStateResponse> {

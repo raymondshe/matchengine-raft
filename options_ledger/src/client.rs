@@ -1,7 +1,8 @@
 //! Leader-aware options-ledger gRPC client.
 //!
-//! Writes are versioned postcard commands; the small read surface is the
-//! `Read` JSON key API plus the typed `GetAccount`/`GetOrder` RPCs. Writes
+//! Writes are versioned postcard commands; the read surface is the `Read` key
+//! API (JSON externally, postcard for hot internal reads) plus the typed
+//! `GetAccount`/`GetOrder` RPCs. Writes
 //! follow a follower's `leader-addr` redirect and cache the leader; a dead
 //! cached leader falls back to the configured member set. Reads carry the last
 //! applied sequence as `min_seq` so a lagging follower redirects instead of
@@ -13,6 +14,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+use serde::de::DeserializeOwned;
 
 use tokio::sync::RwLock;
 use tonic::Code;
@@ -335,6 +338,45 @@ impl OptionLedgerClient {
         Err(last_error.unwrap_or_else(|| {
             ClientError::Transport("option ledger member set is empty".to_string())
         }))
+    }
+
+    /// Tries a member set first so periodic reads can use follower capacity,
+    /// then falls back to the leader path when no follower can serve the
+    /// `min_seq` barrier. A stale follower's redirect names the leader.
+    async fn with_follower<T, F, Fut>(&self, mut call: F) -> Result<T, ClientError>
+    where
+        F: FnMut(LedgerApiClient<Channel>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, tonic::Status>>,
+    {
+        for _ in 0..self.members.len() {
+            let client = self.next_seed();
+            match call(client).await {
+                Ok(value) => return Ok(value),
+                Err(status) => {
+                    if Self::is_not_leader(&status) {
+                        match self.redirect_leader(status.clone()).await {
+                            Ok(leader) => match call(leader).await {
+                                Ok(value) => return Ok(value),
+                                Err(status) => {
+                                    self.clear_leader().await;
+                                    if !Self::retryable(&status) {
+                                        return Err(ClientError::Status(status));
+                                    }
+                                }
+                            },
+                            Err(error) => {
+                                if !matches!(error, ClientError::Status(_)) {
+                                    return Err(error);
+                                }
+                            }
+                        }
+                    } else if !Self::is_transport(&status) {
+                        return Err(ClientError::Status(status));
+                    }
+                }
+            }
+        }
+        self.with_leader(call).await
     }
 
     pub async fn submit(&self, command: &OptionCommand) -> Result<OptionResponse, ClientError> {
@@ -701,6 +743,7 @@ impl OptionLedgerClient {
                 let request = ReadRequest {
                     key: key.to_string(),
                     min_seq: self.last_seq(),
+                    binary: false,
                 };
                 async move { client.read(request).await }
             })
@@ -711,17 +754,40 @@ impl OptionLedgerClient {
             .map_err(|error| ClientError::Decode(format!("{error:?}")))
     }
 
+    /// Hot internal read: postcard payload, follower-preferred, with the same
+    /// `min_seq` read-your-writes barrier and leader fallback.
+    pub async fn read_postcard<T: DeserializeOwned>(&self, key: &str) -> Result<T, ClientError> {
+        let response = self
+            .with_follower(|mut client| {
+                let request = ReadRequest {
+                    key: key.to_string(),
+                    min_seq: self.last_seq(),
+                    binary: true,
+                };
+                async move { client.read(request).await }
+            })
+            .await?
+            .into_inner();
+        self.note_seq(response.seq);
+        // A pre-#57c voter ignores the binary flag and returns JSON. Keep the
+        // new client usable during a mixed-version roll by falling back once.
+        match postcard::from_bytes(&response.payload) {
+            Ok(value) => Ok(value),
+            Err(postcard_error) => {
+                serde_json::from_slice(&response.payload).map_err(|json_error| {
+                    ClientError::Decode(format!(
+                        "binary read decode failed: postcard={postcard_error:?} json={json_error:?}"
+                    ))
+                })
+            }
+        }
+    }
+
     pub async fn contract(
         &self,
         contract: ContractId,
     ) -> Result<Option<OptionContractSpec>, ClientError> {
-        let value = self.read_json(&format!("contract:{contract}")).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("contract:{contract}")).await
     }
 
     pub async fn position(
@@ -729,20 +795,26 @@ impl OptionLedgerClient {
         user: UserId,
         contract: ContractId,
     ) -> Result<Option<OptionPositionView>, ClientError> {
-        let value = self
-            .read_json(&format!("position:{user}:{contract}"))
-            .await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("position:{user}:{contract}"))
+            .await
     }
 
     pub async fn positions(&self, user: UserId) -> Result<Vec<OptionPositionView>, ClientError> {
-        let value = self.read_json(&format!("positions:{user}")).await?;
-        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("positions:{user}")).await
+    }
+
+    /// Bounded risk-sweep page for one contract, ordered by user. The cursor
+    /// is the first user to include; start at 0.
+    pub async fn positions_by_contract(
+        &self,
+        contract: ContractId,
+        start_user: UserId,
+        limit: usize,
+    ) -> Result<Vec<OptionPositionView>, ClientError> {
+        self.read_postcard(&format!(
+            "positions_by_contract:{contract}:{start_user}:{limit}"
+        ))
+        .await
     }
 
     /// Bounded risk-sweep page ordered by `(user, contract)`.
@@ -763,10 +835,8 @@ impl OptionLedgerClient {
         contract: ContractId,
         limit: usize,
     ) -> Result<Vec<OrderView>, ClientError> {
-        let value = self
-            .read_json(&format!("open_orders_by_contract:{contract}:{limit}"))
-            .await?;
-        serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("open_orders_by_contract:{contract}:{limit}"))
+            .await
     }
 
     pub async fn liquidation(
@@ -796,28 +866,15 @@ impl OptionLedgerClient {
     }
 
     pub async fn mark(&self, contract: ContractId) -> Result<Option<OptionMark>, ClientError> {
-        let value = self.read_json(&format!("mark:{contract}")).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("mark:{contract}")).await
     }
 
     pub async fn risk_checkpoint(
         &self,
         underlying: UnderlyingId,
     ) -> Result<Option<OptionRiskCheckpoint>, ClientError> {
-        let value = self
-            .read_json(&format!("risk_checkpoint:{underlying}"))
-            .await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("risk_checkpoint:{underlying}"))
+            .await
     }
 
     pub async fn risk(
@@ -825,13 +882,7 @@ impl OptionLedgerClient {
         user: UserId,
         contract: ContractId,
     ) -> Result<Option<OptionAccountRisk>, ClientError> {
-        let value = self.read_json(&format!("risk:{user}:{contract}")).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("risk:{user}:{contract}")).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -900,17 +951,20 @@ impl OptionLedgerClient {
         serde_json::from_value(value).map_err(|error| ClientError::Decode(format!("{error:?}")))
     }
 
+    pub async fn contracts(&self) -> Result<Vec<OptionContractSpec>, ClientError> {
+        self.read_postcard("contracts").await
+    }
+
+    pub async fn contract_risks(&self) -> Result<Vec<OptionRiskView>, ClientError> {
+        self.read_postcard("contract_risks").await
+    }
+
     pub async fn contract_risk(
         &self,
         contract: ContractId,
     ) -> Result<Option<OptionRiskView>, ClientError> {
-        let value = self.read_json(&format!("contract_risk:{contract}")).await?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| ClientError::Decode(format!("{error:?}")))
+        self.read_postcard(&format!("contract_risk:{contract}"))
+            .await
     }
 
     pub async fn insurance(&self, pool: u32) -> Result<Option<InsuranceFund>, ClientError> {

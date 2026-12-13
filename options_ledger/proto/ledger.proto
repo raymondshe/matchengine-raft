@@ -214,10 +214,13 @@ message ReadRequest {
   string key = 1;
   // Optional read-your-writes barrier.
   uint64 min_seq = 2;
+  // Encode the response as postcard for hot internal reads. JSON remains the
+  // external/default format.
+  bool binary = 3;
 }
 
 message ReadResponse {
-  // JSON payload for operator/UI reads.
+  // JSON for operator/UI reads, postcard when ReadRequest.binary is set.
   bytes payload = 1;
   uint64 seq = 2;
 }

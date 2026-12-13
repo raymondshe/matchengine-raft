@@ -3,6 +3,8 @@
 Perpetual-market design, risk and operations documents. Platform-wide documents stay one level up
 in [`docs/`](../).
 
+- [Product API reference](../API_REFERENCE.md#4-perpetual-bff) — Perpetual BFF REST, mark/index reads and public WebSocket streams.
+
 - [Perpetual design](PERPETUAL_DESIGN.md) — product scope, separate perp ledger, margin, mark,
   funding, liquidation/ADL, bridge and open decisions.
 - [Perpetual V1 MVP](PERPETUAL_MVP.md) — one-command stack, wallet bridge, trade and position

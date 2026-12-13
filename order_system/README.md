@@ -5,7 +5,9 @@
 > targets.
 
 A standalone order-entry WebUI for a running `matchengine-raft` node. It runs as a **separate
-process** in `order_system/`; the engine binary is not modified. See
+process** in `order_system/`; the engine binary is not modified. The product-facing REST/WS map is
+[`docs/API_REFERENCE.md`](../docs/API_REFERENCE.md); this README covers the implementation and demo
+workflow. See
 [`docs/DEMO_ORDER_SYSTEM.md`](../docs/DEMO_ORDER_SYSTEM.md) for the design.
 
 The demo has two pieces:
@@ -170,7 +172,8 @@ Open <http://127.0.0.1:24300/demo/>: the tabs cover the order ticket, the full o
    "product":"options","optionsLedgerAddr":"127.0.0.1:27400","optionsContract":1,
    "optionsTarget":1,"optionsPricerAddr":"127.0.0.1:24810",
    "marketDataAddr":"127.0.0.1:24800","marketDataSymbol":"qqq-options",
-   "optionsUnderlying":"QQQ"}
+   "optionsUnderlying":"QQQ","optionsExpiryTs":1798156800000,
+   "optionsStrike":"600","optionsRight":"call"}
 ]}
 ```
 
@@ -178,7 +181,10 @@ Generated options targets from `OptionLedgerService` set `engineId: 0` (a valid 
 as the initial leader hint); `optionsTarget`/`optionsContract` carry the replicated ids. Dynamic
 options targets also carry a root `catalogRevision` and per-target `phase`/`chainRevision`/
 `liveRevision` from the operator's `LiveContract` projection; the reload log prints the catalog
-revision, and the target set still swaps only on a content change.
+revision, and the target set still swaps only on a content change. The same projection adds
+`optionsExpiryTs`, `optionsStrike` and `optionsRight`, so `GET /eapi/v1/*` can resolve a contract
+symbol to its target from the catalog with no ledger read. A legacy target without those three
+fields keeps the per-backend contract fallback.
 
 Every target is an independent engine process/cluster with its own symbol and book. The trading
 pair selector in the WebUI lists all targets; changing it switches the book, events, orders and
@@ -374,7 +380,9 @@ intent status URL; `waitMs`/`newOrderRespType=RESULT` can wait for the dispatche
 
 Option API symbols follow `UNDERLYING-YYMMDD-STRIKE-C|P` (for example `QQQ-261225-500-C`); the
 lowercase engine/CR symbol (for example `qqq-400c`) is internal only. Both `/options/v1` and
-`/eapi/v1` accept the canonical symbol and resolve it to the target contract.
+`/eapi/v1` accept the canonical symbol and resolve it to the target contract. Native options routes
+take `?symbol=QQQ-261225-500-C`; `target=` remains accepted for target files and operator scripts,
+while every response and `status_url` carries the symbol.
 
 Native reads and mutations:
 
@@ -387,13 +395,16 @@ Native reads and mutations:
 | `GET/DELETE /options/v1/orders/{id}` | Intent/engine-order projection and idempotent cancel. |
 | `POST /options/v1/orders/{id}/amend` | Ledger-side amend and hold delta. |
 | `GET /options/v1/orders` | Bounded user order history (`open=true` for open orders). |
-| `GET /options/v1/state` | One coherent account/positions/margin/mark/transfer view. |
+| `GET /options/v1/state` | One contract's account/position context (compatibility and focused reads). |
+| `GET /options/v1/overview` | One ledger-wide account snapshot: account, positions, orders, transfers, settlements and aggregate risk. |
 | `GET /options/v1/account`, `/positions`, `/margin`, `/margin/quote`, `/settlement` | Ledger reads and the exact stress-margin quote. |
 | `POST /options/v1/orders/cancel-all` | Cancel every open order for a user. |
 
-`GET /options/v1/state` filters the ledger-wide position list to the target's contract, so a
-terminal that polls one state per contract target sees each position once. Transfers remain
-ledger-wide and are deduplicated by transfer id in the UI.
+`GET /options/v1/state` returns the account and every user position plus the selected contract's
+mark/risk/settlement. `GET /options/v1/overview` is the ledger-wide snapshot used by the terminal:
+one read supplies account, all positions, orders, transfers, settlements and aggregate risk, and a
+private-stream event refreshes it (250 ms debounce) with a 30 s reconciliation. The page does not
+fan out one state call per contract target.
 
 `POST /demo/api/wallet/transfer` is the unified wallet path. A ticket can carry `target` +
 `direction` (legacy spot↔perp / spot↔options) or explicit `from`/`to` accounts (`spot`, `perp`,
@@ -405,7 +416,13 @@ derivative ledgers settle different quote assets the route is rejected with
 `transfer_asset_mismatch`; a transfer cannot change assets, so use spot or convert first. The
 terminal Wallet page shows spot, perpetual and options accounts, a from/to transfer form and one
 merged history (`GET /demo/api/wallet/transfers` returns the perp and options histories); `/demo/api/assets`
-returns the options ledger's collateral for an options target. The options add-margin panel and
+returns the options ledger's collateral for an options target. `/demo/api/private/assets?target=…&user_id=…`
+is the same-origin balance push socket: the first frame is the `AssetsState` snapshot, later frames
+are sent only when the balance changes. `/demo/api/private/events?target=…` is the match-event
+socket: it starts at the retained tail, sends live event pages, and resyncs when a reconnect cursor
+has fallen out of retention. The terminal uses `/demo/api/private/stream?target=…&user_id=…`, which
+multiplexes both frame types on one private desk socket, and keeps `/demo/api/assets` plus
+`/demo/api/events` as fallbacks. The options add-margin panel and
 Transactions tab continue to use the same transfer record; the read is the `transfers` list in
 `GET /options/v1/state`.
 

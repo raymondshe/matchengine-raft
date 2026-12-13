@@ -48,11 +48,13 @@ export function OptionsChart({
   const [interval, setInterval] = useState<BarInterval>("1s");
   const [chartVersion, setChartVersion] = useState(0);
   const [hasData, setHasData] = useState(false);
+  const aliveRef = useRef(false);
 
   // ---- create the chart for the active mode ----
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+    aliveRef.current = true;
     const chart = createChart(container, {
       autoSize: true,
       layout: {
@@ -104,10 +106,15 @@ export function OptionsChart({
     setHasData(false);
     setChartVersion((value) => value + 1);
     return () => {
+      aliveRef.current = false;
       chartRef.current = null;
       candleRef.current = null;
       areaRef.current = null;
-      chart.remove();
+      try {
+        chart.remove();
+      } catch {
+        // Already removed by the library's own teardown.
+      }
     };
   }, [mode, interval]);
 
@@ -120,7 +127,7 @@ export function OptionsChart({
     let lastWindow: number | null = null;
     let painted = false;
     const unsubscribe = market.subscribeBars(interval, (bars) => {
-      if (!active || chartRef.current !== chart) return;
+      if (!active || !aliveRef.current || chartRef.current !== chart) return;
       series.setData(
         bars.map((bar) => ({
           time: bar.time as UTCTimestamp,
@@ -138,7 +145,11 @@ export function OptionsChart({
       }
       const newest = bars[bars.length - 1].time;
       if (!painted || newest !== lastWindow) {
-        chartRef.current?.timeScale().scrollToRealTime();
+        try {
+          chartRef.current?.timeScale().scrollToRealTime();
+        } catch {
+          // Disposed while the flush was queued.
+        }
         painted = true;
       }
       lastWindow = newest;
@@ -151,7 +162,7 @@ export function OptionsChart({
 
   // ---- underlying samples ----
   useEffect(() => {
-    if (mode !== "underlying" || !areaRef.current) return;
+    if (!aliveRef.current || mode !== "underlying" || !areaRef.current) return;
     areaRef.current.setData(
       underlyingSamples.map((sample) => ({
         time: sample.time as UTCTimestamp,
@@ -159,7 +170,13 @@ export function OptionsChart({
       })),
     );
     setHasData(underlyingSamples.length > 0);
-    if (underlyingSamples.length > 0) chartRef.current?.timeScale().scrollToRealTime();
+    if (underlyingSamples.length > 0) {
+      try {
+        chartRef.current?.timeScale().scrollToRealTime();
+      } catch {
+        // Disposed while the sample effect was queued.
+      }
+    }
   }, [mode, chartVersion, underlyingSamples]);
 
   const sourceLabel =

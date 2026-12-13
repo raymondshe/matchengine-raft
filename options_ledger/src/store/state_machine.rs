@@ -7,6 +7,9 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use futures::Stream;
 use futures::TryStreamExt;
@@ -28,8 +31,12 @@ use tokio::sync::broadcast;
 use tokio::sync::watch;
 
 use crate::OptionTypeConfig;
+use crate::state::AccountKey;
 use crate::state::ArchiveRecord;
+use crate::state::Buckets;
 use crate::state::CanonicalState;
+use crate::state::Hold;
+use crate::state::MarginAdjustment;
 use crate::state::OptionState;
 use crate::types::AccountView;
 use crate::types::AppliedUserEvents;
@@ -42,11 +49,14 @@ use crate::types::ClientKey;
 use crate::types::ContractId;
 use crate::types::DecisionId;
 use crate::types::ExpirySettlement;
+use crate::types::FillKey;
+use crate::types::HoldId;
 use crate::types::InsuranceFund;
 use crate::types::OptionAccountRisk;
 use crate::types::OptionContractSpec;
 use crate::types::OptionLiquidation;
 use crate::types::OptionMark;
+use crate::types::OptionPosition;
 use crate::types::OptionPositionView;
 use crate::types::OptionResponse;
 use crate::types::OptionRiskCheckpoint;
@@ -55,11 +65,15 @@ use crate::types::OptionRiskView;
 use crate::types::OptionSettlement;
 use crate::types::OptionStats;
 use crate::types::OrderId;
+use crate::types::OrderIntent;
 use crate::types::OrderView;
+use crate::types::OutboxKind;
+use crate::types::OutboxLease;
 use crate::types::OutboxRecord;
 use crate::types::TargetId;
 use crate::types::TargetStatus;
 use crate::types::TransferId;
+use crate::types::TransferRecord;
 use crate::types::UnderlyingId;
 use crate::types::UserId;
 use crate::types::UserOverviewView;
@@ -69,7 +83,7 @@ const SNAPSHOT_FILE: &str = "current.snap";
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MROPTSNP";
 /// Options-ledger snapshot schema. It starts at 1: the crate is a new release
 /// train and does not share the spot ledger's snapshot lineage.
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 const SNAPSHOT_HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + 4 + 4;
 
 #[derive(Debug)]
@@ -79,10 +93,55 @@ pub struct StoredSnapshot {
 }
 
 struct Inner {
-    state: OptionState,
+    /// Copy-on-write state: a snapshot takes an `Arc` (O(1) under the lock)
+    /// and the next apply clones only if that snapshot is still encoding.
+    state: Arc<OptionState>,
     last_applied_log: Option<LogIdOf<OptionTypeConfig>>,
     last_membership: StoredMembershipOf<OptionTypeConfig>,
     current_snapshot: Option<StoredSnapshot>,
+}
+
+/// Process-local snapshot/apply metrics exposed on `/metrics`.
+#[derive(Debug, Default)]
+pub struct SnapshotMetrics {
+    snapshots: AtomicU64,
+    last_duration_ms: AtomicU64,
+    last_clone_us: AtomicU64,
+    last_encode_ms: AtomicU64,
+    last_write_ms: AtomicU64,
+    last_bytes: AtomicU64,
+    cow_clones: AtomicU64,
+    last_cow_clone_us: AtomicU64,
+}
+
+/// Snapshot/apply metrics snapshot (plain values for the status listener).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotMetricsView {
+    pub snapshots: u64,
+    pub last_duration_ms: u64,
+    pub last_clone_us: u64,
+    pub last_encode_ms: u64,
+    pub last_write_ms: u64,
+    pub last_bytes: u64,
+    /// Applies that had to copy the whole state because a snapshot Arc was
+    /// still alive (the copy-on-write cost).
+    pub cow_clones: u64,
+    pub last_cow_clone_us: u64,
+}
+
+impl SnapshotMetrics {
+    fn view(&self) -> SnapshotMetricsView {
+        SnapshotMetricsView {
+            snapshots: self.snapshots.load(Ordering::Relaxed),
+            last_duration_ms: self.last_duration_ms.load(Ordering::Relaxed),
+            last_clone_us: self.last_clone_us.load(Ordering::Relaxed),
+            last_encode_ms: self.last_encode_ms.load(Ordering::Relaxed),
+            last_write_ms: self.last_write_ms.load(Ordering::Relaxed),
+            last_bytes: self.last_bytes.load(Ordering::Relaxed),
+            cow_clones: self.cow_clones.load(Ordering::Relaxed),
+            last_cow_clone_us: self.last_cow_clone_us.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Replicated option ledger state machine. Cloning shares the same state and is
@@ -100,6 +159,8 @@ pub struct OptionStateMachine {
     /// Local user-event feed for the BFF private WebSocket. The broadcast is
     /// process-local and not replicated or snapshotted.
     user_events: broadcast::Sender<AppliedUserEvents>,
+    /// Snapshot/COW timings for `/metrics`.
+    snapshot_metrics: Arc<SnapshotMetrics>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +168,123 @@ pub struct OptionStateMachine {
 struct SnapshotFile<C: RaftTypeConfig> {
     meta: SnapshotMetaOf<C>,
     state: CanonicalState,
+}
+
+/// Snapshot body from the v2 release. The only difference from v3 is the
+/// trailing `penalty` field on each frozen liquidation decision. Keeping a
+/// read-only mirror lets a new voter migrate a live v2 snapshot in place.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(bound = "")]
+struct SnapshotFileV2<C: RaftTypeConfig> {
+    meta: SnapshotMetaOf<C>,
+    state: CanonicalStateV2,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct CanonicalStateV2 {
+    accounts: Vec<(AccountKey, Buckets)>,
+    holds: Vec<(HoldId, Hold)>,
+    contracts: Vec<OptionContractSpec>,
+    risk_policies: Vec<OptionRiskPolicy>,
+    risk_checkpoints: Vec<OptionRiskCheckpoint>,
+    positions: Vec<OptionPosition>,
+    orders: Vec<OrderIntent>,
+    outbox: Vec<OutboxRecord>,
+    outbox_leases: Vec<(OrderId, OutboxKind, OutboxLease)>,
+    target_status: Vec<TargetStatus>,
+    engine_cursors: Vec<(TargetId, u64, matchengine_raft::match_result::EventId)>,
+    seen_fills: Vec<FillKey>,
+    insurance: Vec<InsuranceFund>,
+    settlements: Vec<ExpirySettlement>,
+    settlement_records: Vec<OptionSettlement>,
+    margin_decisions: Vec<MarginAdjustment>,
+    liquidation_decisions: Vec<OptionLiquidationV2>,
+    bridge_transfers: Vec<BridgeTransfer>,
+    bridge_backing: Vec<BridgeBacking>,
+    transfers: Vec<(TransferId, TransferRecord)>,
+    terminal_orders: Vec<OrderId>,
+    bridge_terminal: Vec<TransferId>,
+    seq: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct OptionLiquidationV2 {
+    decision_id: DecisionId,
+    user: UserId,
+    contract: ContractId,
+    position_seq: u64,
+    mark_epoch: u64,
+    mark: matchengine_raft::order_book::Fixed,
+    execution_price: matchengine_raft::order_book::Fixed,
+    bankruptcy_price: matchengine_raft::order_book::Fixed,
+    contracts: matchengine_raft::order_book::Fixed,
+    margin_released: matchengine_raft::order_book::Fixed,
+    cost: matchengine_raft::order_book::Fixed,
+    fee: matchengine_raft::order_book::Fixed,
+    insurance_draw: matchengine_raft::order_book::Fixed,
+    shortfall: matchengine_raft::order_book::Fixed,
+    reason: String,
+    evidence: String,
+    created_seq: u64,
+}
+
+impl From<OptionLiquidationV2> for OptionLiquidation {
+    fn from(value: OptionLiquidationV2) -> Self {
+        Self {
+            decision_id: value.decision_id,
+            user: value.user,
+            contract: value.contract,
+            position_seq: value.position_seq,
+            mark_epoch: value.mark_epoch,
+            mark: value.mark,
+            execution_price: value.execution_price,
+            bankruptcy_price: value.bankruptcy_price,
+            contracts: value.contracts,
+            margin_released: value.margin_released,
+            cost: value.cost,
+            fee: value.fee,
+            insurance_draw: value.insurance_draw,
+            shortfall: value.shortfall,
+            reason: value.reason,
+            evidence: value.evidence,
+            created_seq: value.created_seq,
+            penalty: matchengine_raft::order_book::Fixed::ZERO,
+        }
+    }
+}
+
+impl From<CanonicalStateV2> for CanonicalState {
+    fn from(value: CanonicalStateV2) -> Self {
+        Self {
+            accounts: value.accounts,
+            holds: value.holds,
+            contracts: value.contracts,
+            risk_policies: value.risk_policies,
+            risk_checkpoints: value.risk_checkpoints,
+            positions: value.positions,
+            orders: value.orders,
+            outbox: value.outbox,
+            outbox_leases: value.outbox_leases,
+            target_status: value.target_status,
+            engine_cursors: value.engine_cursors,
+            seen_fills: value.seen_fills,
+            insurance: value.insurance,
+            settlements: value.settlements,
+            settlement_records: value.settlement_records,
+            margin_decisions: value.margin_decisions,
+            liquidation_decisions: value
+                .liquidation_decisions
+                .into_iter()
+                .map(OptionLiquidation::from)
+                .collect(),
+            bridge_transfers: value.bridge_transfers,
+            bridge_backing: value.bridge_backing,
+            transfers: value.transfers,
+            terminal_orders: value.terminal_orders,
+            bridge_terminal: value.bridge_terminal,
+            seq: value.seq,
+        }
+    }
 }
 
 impl OptionStateMachine {
@@ -153,18 +331,24 @@ impl OptionStateMachine {
             dir,
             archive_dir,
             inner: Arc::new(Mutex::new(Inner {
-                state,
+                state: Arc::new(state),
                 last_applied_log,
                 last_membership,
                 current_snapshot,
             })),
             state_watch,
             user_events,
+            snapshot_metrics: Arc::new(SnapshotMetrics::default()),
         })
     }
 
     pub async fn state(&self) -> OptionState {
-        self.inner.lock().await.state.clone()
+        (*self.inner.lock().await.state).clone()
+    }
+
+    /// Last snapshot/COW timings for the status listener.
+    pub fn snapshot_metrics(&self) -> SnapshotMetricsView {
+        self.snapshot_metrics.view()
     }
 
     pub async fn seq(&self) -> u64 {
@@ -336,6 +520,19 @@ impl OptionStateMachine {
         self.inner.lock().await.state.positions_page(after, limit)
     }
 
+    pub async fn positions_by_contract(
+        &self,
+        contract: crate::types::ContractId,
+        start_user: UserId,
+        limit: usize,
+    ) -> Vec<OptionPositionView> {
+        self.inner
+            .lock()
+            .await
+            .state
+            .positions_by_contract(contract, start_user, limit)
+    }
+
     pub async fn orders_page(&self, limit: usize) -> Vec<OrderView> {
         self.inner.lock().await.state.orders_page(limit)
     }
@@ -491,6 +688,7 @@ impl OptionStateMachine {
     async fn build_snapshot_inner(
         &mut self,
     ) -> io::Result<SnapshotOf<OptionTypeConfig, Arc<[u8]>>> {
+        let started = Instant::now();
         let (meta, state) = {
             let inner = self.inner.lock().await;
             (
@@ -498,22 +696,29 @@ impl OptionStateMachine {
                     last_log_id: inner.last_applied_log,
                     last_membership: inner.last_membership.clone(),
                 },
+                // O(1): the encode task gets a copy-on-write reference. An
+                // apply that lands during encoding pays the state copy, not
+                // the snapshot task.
                 inner.state.clone(),
             )
         };
+        let clone_us = started.elapsed().as_micros() as u64;
 
         let dir = self.dir.clone();
         let write_meta = meta.clone();
-        // `state` is already the snapshot's private copy; move it into the
-        // blocking encoder instead of cloning the whole ledger a second time.
-        let data = tokio::task::spawn_blocking(move || {
-            let bytes = encode_snapshot(&write_meta, &state)?;
+        let (data, encode_ms, write_ms) = tokio::task::spawn_blocking(move || {
+            let encode_started = Instant::now();
+            let bytes = encode_snapshot(&write_meta, state.as_ref())?;
+            let encode_ms = encode_started.elapsed().as_millis() as u64;
+            let write_started = Instant::now();
             write_snapshot(&dir, &bytes)?;
-            Ok::<_, io::Error>(Arc::<[u8]>::from(bytes))
+            let write_ms = write_started.elapsed().as_millis() as u64;
+            Ok::<_, io::Error>((Arc::<[u8]>::from(bytes), encode_ms, write_ms))
         })
         .await
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
 
+        let bytes = data.len() as u64;
         {
             let mut inner = self.inner.lock().await;
             inner.current_snapshot = Some(StoredSnapshot {
@@ -521,6 +726,25 @@ impl OptionStateMachine {
                 data: data.clone(),
             });
         }
+
+        self.snapshot_metrics
+            .snapshots
+            .fetch_add(1, Ordering::Relaxed);
+        self.snapshot_metrics
+            .last_duration_ms
+            .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.snapshot_metrics
+            .last_clone_us
+            .store(clone_us, Ordering::Relaxed);
+        self.snapshot_metrics
+            .last_encode_ms
+            .store(encode_ms, Ordering::Relaxed);
+        self.snapshot_metrics
+            .last_write_ms
+            .store(write_ms, Ordering::Relaxed);
+        self.snapshot_metrics
+            .last_bytes
+            .store(bytes, Ordering::Relaxed);
 
         Ok(SnapshotOf::<OptionTypeConfig, _> {
             meta,
@@ -566,21 +790,42 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
             let (response, seq, pruned, user_events) = {
                 let mut inner = self.inner.lock().await;
                 inner.last_applied_log = Some(entry.log_id);
+                let mut applied = false;
                 let response = match &entry.payload {
                     EntryPayload::Blank => OptionResponse::none(),
-                    EntryPayload::Normal(command) => inner.state.apply(command),
+                    EntryPayload::Normal(command) => {
+                        let copy_started = Instant::now();
+                        let shared = Arc::strong_count(&inner.state) > 1;
+                        let state = Arc::make_mut(&mut inner.state);
+                        if shared {
+                            self.snapshot_metrics
+                                .cow_clones
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.snapshot_metrics.last_cow_clone_us.store(
+                                copy_started.elapsed().as_micros() as u64,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        applied = true;
+                        state.apply(command)
+                    }
                     EntryPayload::Membership(membership) => {
                         inner.last_membership =
                             StoredMembership::new(Some(entry.log_id), membership.clone());
                         OptionResponse::none()
                     }
                 };
-                (
-                    response,
-                    inner.state.seq(),
-                    inner.state.take_pruned_archive(),
-                    inner.state.take_user_events(),
-                )
+                if applied {
+                    let state = Arc::make_mut(&mut inner.state);
+                    (
+                        response,
+                        state.seq(),
+                        state.take_pruned_archive(),
+                        state.take_user_events(),
+                    )
+                } else {
+                    (response, inner.state.seq(), Vec::new(), Vec::new())
+                }
             };
 
             if !pruned.is_empty()
@@ -632,7 +877,7 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
 
         let mut inner = self.inner.lock().await;
-        inner.state = state;
+        inner.state = Arc::new(state);
         inner.last_applied_log = meta.last_log_id;
         inner.last_membership = meta.last_membership.clone();
         inner.current_snapshot = Some(StoredSnapshot {
@@ -681,9 +926,18 @@ fn encode_snapshot(
 }
 
 fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<OptionState> {
-    let payload: SnapshotFile<C> = postcard::from_bytes(bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let mut state = OptionState::from_canonical(payload.state);
+    let canonical = match postcard::from_bytes::<SnapshotFile<C>>(bytes) {
+        Ok(payload) => payload.state,
+        // A leader still on the v2 release can send a v2 body during a
+        // same-group install; the trailing penalty defaults to zero.
+        Err(v3_error) => match postcard::from_bytes::<SnapshotFileV2<C>>(bytes) {
+            Ok(payload) => payload.state.into(),
+            Err(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, v3_error));
+            }
+        },
+    };
+    let mut state = OptionState::from_canonical(canonical);
     // Both local restart and learner snapshot install go through here. An
     // older snapshot may still carry closed zero-size position rows.
     state.trim_terminal_on_load();
@@ -737,7 +991,10 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .try_into()
             .expect("slice length checked"),
     );
-    if version != SNAPSHOT_VERSION {
+    // v2 has no penalty field on a liquidation record; `OptionLiquidation`
+    // defaults it to zero, so the new binary can migrate the live snapshot in
+    // place and write v3 on the next snapshot.
+    if version != SNAPSHOT_VERSION && version != 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported option snapshot version {version}"),
@@ -758,15 +1015,18 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
         ));
     }
 
-    let payload: SnapshotFile<C> = postcard::from_bytes(body)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let mut state = OptionState::from_canonical(payload.state);
+    let (meta, canonical) = if version == 2 {
+        let payload: SnapshotFileV2<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (payload.meta, payload.state.into())
+    } else {
+        let payload: SnapshotFile<C> = postcard::from_bytes(body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        (payload.meta, payload.state)
+    };
+    let mut state = OptionState::from_canonical(canonical);
     state.trim_terminal_on_load();
-    Ok(Some((
-        payload.meta,
-        state,
-        Arc::<[u8]>::from(body.to_vec()),
-    )))
+    Ok(Some((meta, state, Arc::<[u8]>::from(body.to_vec()))))
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -883,6 +1143,118 @@ mod tests {
                 order
             },
         }
+    }
+
+    #[tokio::test]
+    async fn large_snapshot_uses_copy_on_write_and_reports_metrics() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "options-snapshot-cow-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut machine = OptionStateMachine::open(&dir).unwrap();
+        let mut canonical = OptionState::default().canonical();
+        for user in 1..=100_000u64 {
+            canonical.positions.push(OptionPosition {
+                user,
+                contract: 1,
+                size: Fixed::from_units(1),
+                entry_price: Fixed::from_units(100),
+                margin: Fixed::from_units(10_000),
+                realized_pnl: Fixed::ZERO,
+                im_per_contract: Fixed::from_units(10_000),
+                mm_per_contract: Fixed::from_units(3_000),
+                risk_epoch: 1,
+                margin_mode: crate::types::MarginMode::Standard,
+                requested_leverage: 5,
+                state: OptionPositionState::Open,
+                opened_seq: 1,
+                updated_seq: 1,
+            });
+        }
+        let state = OptionState::from_canonical(canonical);
+        {
+            let mut inner = machine.inner.lock().await;
+            inner.state = Arc::new(state);
+        }
+
+        let started = Instant::now();
+        let snapshot = machine.build_snapshot().await.unwrap();
+        assert!(snapshot.snapshot.len() > 1_000_000);
+        let metrics = machine.snapshot_metrics();
+        assert_eq!(metrics.snapshots, 1);
+        assert!(metrics.last_bytes > 1_000_000);
+        assert!(
+            metrics.last_clone_us < 10_000,
+            "the Arc snapshot clone must stay O(1): {metrics:?}"
+        );
+        eprintln!(
+            "100k-position snapshot: {metrics:?} in {:?}",
+            started.elapsed()
+        );
+
+        // A held snapshot Arc forces the next mutation to copy the state; the
+        // apply loop records that as `options_apply_cow_clones`. Measure the
+        // worst-case apply stall if a write lands during the encode.
+        let held = machine.inner.lock().await.state.clone();
+        assert!(Arc::strong_count(&held) >= 2);
+        let copy_started = Instant::now();
+        {
+            let mut inner = machine.inner.lock().await;
+            let _ = Arc::make_mut(&mut inner.state);
+        }
+        eprintln!(
+            "100k-position COW copy: {} us",
+            copy_started.elapsed().as_micros()
+        );
+        assert!(
+            copy_started.elapsed().as_millis() < 2_000,
+            "the COW copy must stay bounded at 100k positions"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_snapshot_liquidation_record_defaults_the_penalty() {
+        // A v2 snapshot body has no trailing `penalty` on each frozen
+        // liquidation record; the new voter decodes it as zero.
+        let v2 = SnapshotFileV2::<OptionTypeConfig> {
+            meta: meta(),
+            state: CanonicalStateV2 {
+                liquidation_decisions: vec![OptionLiquidationV2 {
+                    decision_id: 7,
+                    user: 8,
+                    contract: 1,
+                    position_seq: 4,
+                    mark_epoch: 1,
+                    mark: Fixed::from_units(2_000),
+                    execution_price: Fixed::from_units(2_000),
+                    bankruptcy_price: Fixed::from_units(1_200),
+                    contracts: Fixed::from_units(1),
+                    margin_released: Fixed::from_units(10_000),
+                    cost: Fixed::from_units(200_000),
+                    fee: Fixed::from_units(2_000),
+                    insurance_draw: Fixed::from_units(50_000),
+                    shortfall: Fixed::from_units(42_000),
+                    reason: "margin_call".to_string(),
+                    evidence: "v2".to_string(),
+                    created_seq: 9,
+                }],
+                seq: 9,
+                ..CanonicalStateV2::default()
+            },
+        };
+        let bytes = postcard::to_allocvec(&v2).unwrap();
+        let state = decode_snapshot::<OptionTypeConfig>(&bytes).expect("v2 snapshot decodes");
+        assert_eq!(state.seq(), 9);
+        let record = state.liquidation(7).expect("v2 liquidation");
+        assert_eq!(record.penalty, Fixed::ZERO);
+        assert_eq!(record.shortfall, Fixed::from_units(42_000));
     }
 
     #[test]

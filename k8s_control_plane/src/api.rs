@@ -3404,10 +3404,12 @@ fn validate_option_ledger_service_spec(service: &OptionLedgerService) -> Result<
     if service.spec.workers.poll_ms > 60_000
         || !(50..=60_000).contains(&service.spec.workers.risk_interval_ms)
         || service.spec.workers.risk_max_decisions == 0
+        || service.spec.workers.contracts_per_worker > 4_096
+        || !(1..=64).contains(&service.spec.workers.rollout_batch)
     {
         return Err(ApiError::bad_request(
             "invalid_workers",
-            "worker poll/risk bounds are invalid",
+            "worker poll/risk/rollout bounds are invalid",
         ));
     }
     Ok(())
@@ -6597,7 +6599,9 @@ mod tests {
             .iter()
             .filter(|item| item["kind"] == "Deployment")
             .count();
-        assert_eq!(deployments, 5, "{items:?}");
+        // New cells default to supervisor mode: one worker pod hosts the
+        // batched expiry/risk children and the three singletons.
+        assert_eq!(deployments, 1, "{items:?}");
         let config = items
             .iter()
             .find(|item| item["kind"] == "ConfigMap")

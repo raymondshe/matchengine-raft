@@ -589,6 +589,7 @@ fn apply_response(
     match item.record.kind {
         OutboxKind::Submit => {
             if response.error.is_some() || place_rejected(response) {
+                log_engine_rejection(&item.intent, response);
                 commands.push(crate::types::PerpCommand::RejectPerpOrder {
                     order_id: item.intent.id,
                 });
@@ -639,6 +640,7 @@ fn apply_response(
         }
         OutboxKind::Amend => {
             if response.error.is_some() || has_rejected(response) {
+                log_engine_rejection(&item.intent, response);
                 commands.push(crate::types::PerpCommand::RejectAmend {
                     order_id: item.intent.id,
                 });
@@ -743,6 +745,24 @@ fn has_rejected(response: &MatchEngineResponse) -> bool {
         .events
         .iter()
         .any(|event| event.kind == MatchEventKind::Rejected)
+}
+
+/// Surface the engine's rejection reason in the dispatcher log. The ledger
+/// intent only records the terminal state, so the reason would otherwise be
+/// lost to operators.
+fn log_engine_rejection(intent: &OrderIntent, response: &MatchEngineResponse) {
+    let event = response
+        .events
+        .iter()
+        .find(|event| event.kind == MatchEventKind::Rejected);
+    warn!(
+        order_id = %intent.id,
+        reason = ?event.and_then(|event| event.reason),
+        error = response.error.as_deref(),
+        price = %event.map_or(intent.engine_order.price, |event| event.price),
+        volume = %event.map_or(intent.engine_order.volume, |event| event.volume),
+        "perp engine rejected the order"
+    );
 }
 
 /// A cancel whose engine order no longer exists is already effectively

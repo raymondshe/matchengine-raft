@@ -200,6 +200,21 @@ impl ExpiryWorker {
         config: ExpiryConfig,
         sources: Vec<SettlementSource>,
     ) -> Result<Self, ExpiryError> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|error| ExpiryError::Config(format!("http client: {error}")))?;
+        Self::new_with_http(client, config, sources, http)
+    }
+
+    /// Shared-client constructor for the batched set: one reqwest pool serves
+    /// every contract instead of one client per child process.
+    fn new_with_http(
+        client: OptionLedgerClient,
+        config: ExpiryConfig,
+        sources: Vec<SettlementSource>,
+        http: reqwest::Client,
+    ) -> Result<Self, ExpiryError> {
         if config.contract == 0 {
             return Err(ExpiryError::Config("contract must be positive".into()));
         }
@@ -208,10 +223,6 @@ impl ExpiryWorker {
                 "at least one settlement source is required".into(),
             ));
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|error| ExpiryError::Config(format!("http client: {error}")))?;
         Ok(Self {
             client,
             config,
@@ -626,9 +637,281 @@ impl ExpiryWorker {
     }
 }
 
+/// One contract entry in the rendered `expiry.json` (or a standalone file).
+/// The supervisor mounts one file per cell, so a single expiry process drives
+/// every contract with its own series timing and settlement sources.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiryContractConfig {
+    pub contract: ContractId,
+    #[serde(default)]
+    pub open_ts: u64,
+    #[serde(default = "default_cutoff_ms")]
+    pub cutoff_ms: u64,
+    #[serde(default)]
+    pub settlement_delay_ms: u64,
+    #[serde(default)]
+    pub delist_after_ms: u64,
+    #[serde(default = "default_min_sources")]
+    pub min_sources: usize,
+    #[serde(default = "default_quorum_bps")]
+    pub quorum_bps: f64,
+    #[serde(default = "default_max_source_age_ms")]
+    pub max_source_age_ms: u64,
+    #[serde(default)]
+    pub settlement_price: String,
+    #[serde(default)]
+    pub settlement_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpiryConfigFile {
+    #[serde(default)]
+    pub contracts: Vec<ExpiryContractConfig>,
+}
+
+impl ExpiryContractConfig {
+    /// Resolve one entry into the worker's per-contract config plus its
+    /// settlement sources. `page_limit`/`max_positions` are process-level
+    /// worker settings, not contract terms.
+    pub fn into_parts(
+        self,
+        page_limit: usize,
+        max_positions: u32,
+    ) -> Result<(ExpiryConfig, Vec<SettlementSource>), ExpiryError> {
+        let mut sources = Vec::new();
+        if !self.settlement_price.trim().is_empty() {
+            let price = self
+                .settlement_price
+                .trim()
+                .parse::<Fixed>()
+                .map_err(|error| {
+                    ExpiryError::Config(format!(
+                        "contract {} settlement price: {error}",
+                        self.contract
+                    ))
+                })?;
+            sources.push(SettlementSource::Static(price));
+        }
+        for url in self.settlement_sources {
+            if !url.trim().is_empty() {
+                sources.push(SettlementSource::Http(url));
+            }
+        }
+        if sources.is_empty() {
+            return Err(ExpiryError::Config(format!(
+                "contract {} has no settlement source",
+                self.contract
+            )));
+        }
+        Ok((
+            ExpiryConfig {
+                contract: self.contract,
+                open_ts: self.open_ts,
+                cutoff_before_last_trade_ms: self.cutoff_ms,
+                settlement_delay_ms: self.settlement_delay_ms,
+                delist_after_ms: self.delist_after_ms,
+                max_positions,
+                min_sources: self.min_sources,
+                quorum_bps: self.quorum_bps,
+                max_source_age_ms: self.max_source_age_ms,
+                page_limit,
+            },
+            sources,
+        ))
+    }
+}
+
+fn default_cutoff_ms() -> u64 {
+    300_000
+}
+
+fn default_min_sources() -> usize {
+    1
+}
+
+fn default_quorum_bps() -> f64 {
+    50.0
+}
+
+fn default_max_source_age_ms() -> u64 {
+    5_000
+}
+
+/// One batched expiry process: every contract gets an independent phase
+/// machine (settlement start, frozen price and spec cache) but shares one
+/// ledger client and HTTP pool. A failing contract is reported and does not
+/// block the rest of the cell.
+pub struct ExpiryWorkerSet {
+    workers: Vec<ExpiryWorker>,
+}
+
+impl ExpiryWorkerSet {
+    /// Build a set from a template: every contract shares the same timing and
+    /// settlement sources. Used by tests and the legacy one-contract CLI.
+    pub fn from_template(
+        client: OptionLedgerClient,
+        contracts: Vec<ContractId>,
+        template: ExpiryConfig,
+        sources: Vec<SettlementSource>,
+    ) -> Result<Self, ExpiryError> {
+        if contracts.is_empty() {
+            return Err(ExpiryError::Config(
+                "at least one contract is required".into(),
+            ));
+        }
+        let entries = contracts
+            .into_iter()
+            .map(|contract| {
+                (
+                    ExpiryConfig {
+                        contract,
+                        ..template.clone()
+                    },
+                    sources.clone(),
+                )
+            })
+            .collect();
+        Self::new(client, entries)
+    }
+
+    /// Build a set from a rendered `expiry.json` (per-contract terms).
+    pub fn from_file(
+        client: OptionLedgerClient,
+        file: ExpiryConfigFile,
+        page_limit: usize,
+        max_positions: u32,
+    ) -> Result<Self, ExpiryError> {
+        let entries = file
+            .contracts
+            .into_iter()
+            .map(|entry| entry.into_parts(page_limit, max_positions))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(client, entries)
+    }
+
+    pub fn new(
+        client: OptionLedgerClient,
+        entries: Vec<(ExpiryConfig, Vec<SettlementSource>)>,
+    ) -> Result<Self, ExpiryError> {
+        if entries.is_empty() {
+            return Err(ExpiryError::Config(
+                "at least one contract is required".into(),
+            ));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|error| ExpiryError::Config(format!("http client: {error}")))?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut workers = Vec::with_capacity(entries.len());
+        for (config, sources) in entries {
+            if !seen.insert(config.contract) {
+                return Err(ExpiryError::Config(format!(
+                    "duplicate contract {}",
+                    config.contract
+                )));
+            }
+            workers.push(ExpiryWorker::new_with_http(
+                client.clone(),
+                config,
+                sources,
+                http.clone(),
+            )?);
+        }
+        Ok(Self { workers })
+    }
+
+    pub fn contracts(&self) -> Vec<ContractId> {
+        self.workers.iter().map(ExpiryWorker::contract).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    /// Advance every contract once. Results are returned per contract so the
+    /// caller can log only phase changes and isolate a failing series.
+    pub async fn tick(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<(ContractId, Result<ExpiryStats, ExpiryError>)> {
+        self.tick_concurrent(now_ms, 1).await
+    }
+
+    /// Advance contracts with bounded concurrency. An expiry group shares its
+    /// settlement sources, and a stalled source would otherwise delay every
+    /// later contract in the same cell; `concurrency` bounds that tail while
+    /// keeping the result in configured-contract order.
+    pub async fn tick_concurrent(
+        &mut self,
+        now_ms: u64,
+        concurrency: usize,
+    ) -> Vec<(ContractId, Result<ExpiryStats, ExpiryError>)> {
+        use futures::StreamExt;
+
+        let mut rows: Vec<(usize, ContractId, Result<ExpiryStats, ExpiryError>)> =
+            futures::stream::iter(self.workers.iter_mut().enumerate())
+                .map(|(index, worker)| async move {
+                    let contract = worker.contract();
+                    (index, contract, worker.tick(now_ms).await)
+                })
+                .buffer_unordered(concurrency.max(1))
+                .collect()
+                .await;
+        rows.sort_by_key(|(index, _, _)| *index);
+        rows.into_iter()
+            .map(|(_, contract, result)| (contract, result))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expiry_file_resolves_per_contract_terms_and_rejects_duplicates() {
+        let file: ExpiryConfigFile = serde_json::from_value(serde_json::json!({
+            "contracts": [
+                {
+                    "contract": 7,
+                    "cutoffMs": 1234,
+                    "settlementPrice": "600",
+                    "minSources": 1
+                },
+                {
+                    "contract": 8,
+                    "settlementSources": ["https://index.example/qqq"]
+                }
+            ]
+        }))
+        .unwrap();
+        let client = OptionLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        let set = ExpiryWorkerSet::from_file(client.clone(), file, 64, 500).unwrap();
+        assert_eq!(set.contracts(), vec![7, 8]);
+        assert_eq!(set.len(), 2);
+
+        let duplicate: ExpiryConfigFile = serde_json::from_value(serde_json::json!({
+            "contracts": [
+                {"contract": 7, "settlementPrice": "600"},
+                {"contract": 7, "settlementPrice": "601"}
+            ]
+        }))
+        .unwrap();
+        assert!(ExpiryWorkerSet::from_file(client.clone(), duplicate, 64, 500).is_err());
+
+        let missing_source: ExpiryConfigFile = serde_json::from_value(serde_json::json!({
+            "contracts": [{"contract": 9}]
+        }))
+        .unwrap();
+        assert!(ExpiryWorkerSet::from_file(client, missing_source, 64, 500).is_err());
+    }
 
     #[test]
     fn settlement_sources_parse_the_shared_quote_shape() {

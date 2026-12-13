@@ -1047,18 +1047,8 @@ pub async fn open_interest(
         .iter()
         .find_map(|target| target.options().map(|options| options.client().clone()));
     if let Some(client) = &shared_ledger {
-        let contracts: Vec<OptionContractSpec> = client
-            .read_json("contracts")
-            .await
-            .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        let risks: Vec<OptionRiskView> = client
-            .read_json("contract_risks")
-            .await
-            .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let contracts: Vec<OptionContractSpec> = client.contracts().await.unwrap_or_default();
+        let risks: Vec<OptionRiskView> = client.contract_risks().await.unwrap_or_default();
         let risk_by: HashMap<u32, Fixed> = risks
             .into_iter()
             .map(|risk| (risk.contract, risk.open_interest))

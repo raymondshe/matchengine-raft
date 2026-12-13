@@ -152,6 +152,7 @@ async fn read<T: serde::de::DeserializeOwned>(
         .read(ReadRequest {
             key: key.to_string(),
             min_seq: 0,
+            binary: false,
         })
         .await
         .unwrap()
@@ -3647,6 +3648,12 @@ async fn full_close_removes_execution_state_and_survives_a_snapshot() {
             .is_empty(),
         "the bounded risk sweep page omits the closed position"
     );
+    assert!(
+        read::<Vec<OptionPositionView>>(&mut client, "positions_by_contract:1:0:10")
+            .await
+            .is_empty(),
+        "the contract-scoped risk page omits the closed position"
+    );
     let risk: OptionRiskView = read(&mut client, "contract_risk:1").await;
     assert_eq!(risk.open_interest, Fixed::ZERO);
     assert_eq!(risk.positions, 0);
@@ -3662,6 +3669,7 @@ async fn full_close_removes_execution_state_and_survives_a_snapshot() {
     );
     assert!(reopened.positions_view(7).await.is_empty());
     assert!(reopened.positions_page(None, 10).await.is_empty());
+    assert!(reopened.positions_by_contract(1, 0, 10).await.is_empty());
     assert_eq!(
         reopened.contract_risk(1).await.unwrap().open_interest,
         Fixed::ZERO

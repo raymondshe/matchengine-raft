@@ -13,16 +13,15 @@ import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import { MarketFeed, type FeedStatus } from "../lib/feed";
 import { isTransientFeedError } from "../lib/feedErrors";
-import type { OptionChainRow } from "../lib/options";
+import type { OptionChainRow, OptionContract } from "../lib/options";
 import {
   getOptionDepth,
   getOptionKlines,
   getOptionTrades,
   loadMarketDataInfo,
-  marketDataSymbol,
 } from "../lib/optionsMarket";
 import type { DeskTarget, TradeFrame } from "../lib/types";
-import type { TapeEntry } from "./useMarketFeed";
+import { useMarketFeed, type TapeEntry } from "./useMarketFeed";
 
 const WS_STREAMS = [
   "bookTicker",
@@ -115,6 +114,7 @@ function historyRows(rows: unknown[]): Bar[] {
 export function useOptionsMarket(
   target: DeskTarget | null,
   row: OptionChainRow | null,
+  contract: OptionContract | null,
 ): OptionsMarketState {
   const [source, setSource] = useState<OptionsMarketSource>("none");
   const [status, setStatus] = useState<OptionsMarketState["status"]>("off");
@@ -136,13 +136,23 @@ export function useOptionsMarket(
   const noteRef = useRef(note);
   const restFailures = useRef(0);
   const restStale = useRef(false);
+  const sharedRef = useRef(false);
+  // The options contract joins the app's single `/md/ws` connection instead of
+  // opening a second socket. `/mdopt` stays as a fallback for a deployment
+  // whose global feed does not cover options.
+  const sharedFeed = useMarketFeed();
 
-  const feedSymbol = target ? marketDataSymbol(target) : "";
   // REST reads use the contract symbol, not the engine feed symbol.
   const contractSymbol = row?.symbol ?? "";
+  // The feed topic is the engine/registration name; never show it in the UI.
+  const displaySymbol = contractSymbol || target?.id || "";
   // Stress rows are synthetic and have no backend book.
   const synthetic = contractSymbol.includes("STRESS");
   const targetId = target?.id ?? "";
+  // The target carries the contract id before the contract spec request
+  // finishes; use it so a contract switch subscribes the new feed symbol
+  // immediately instead of briefly re-subscribing the previous contract.
+  const contractId = target?.options_contract ?? contract?.symbolId ?? 0;
 
   const subscribeBars = useCallback(
     (interval: BarInterval, handler: (bars: Bar[]) => void) => {
@@ -182,9 +192,11 @@ export function useOptionsMarket(
   useEffect(() => {
     let cancelled = false;
     let feed: MarketFeed | null = null;
+    let unsubscribe: (() => void) | null = null;
     let flushTimer: ReturnType<typeof setInterval> | null = null;
     let depthTimer: ReturnType<typeof setInterval> | null = null;
     let tradesTimer: ReturnType<typeof setInterval> | null = null;
+    sharedRef.current = false;
 
     if (!target || !contractSymbol || synthetic) {
       reset(synthetic ? "Synthetic stress row; no live book." : "Select a contract to load its book.");
@@ -213,84 +225,90 @@ export function useOptionsMarket(
       }
     };
 
-    const startWs = (advertised: Set<string>, wsUrl: string) => {
+    const handleFrame = (data: Record<string, unknown>) => {
+      if (cancelled) return;
+      const kind = String(data.e ?? "");
+
+      if (kind === "bookTicker") {
+        const bid = String(data.b ?? "");
+        const ask = String(data.a ?? "");
+        if (Number(bid) > 0 && Number(ask) > 0) {
+          bboRef.current = mergeBbo(bboRef.current, {
+            b: bid,
+            B: String(data.B ?? ""),
+            a: ask,
+            A: String(data.A ?? ""),
+          });
+        }
+        return;
+      }
+      if (kind === "depthSnapshot") {
+        const outcome = bookRef.current.applySnapshot(data as never);
+        noteRef.current = outcome.note;
+        return;
+      }
+      if (kind === "depthUpdate") {
+        const outcome = bookRef.current.applyUpdate(data as never);
+        if (outcome.note) noteRef.current = outcome.note;
+        return;
+      }
+      if (kind === "trade") {
+        const trade = data as unknown as TradeFrame;
+        const ts = Number(trade.T ?? trade.E ?? 0);
+        const id = Number(trade.t);
+        const price = Number(trade.p);
+        const qty = Number(trade.q);
+        if (!Number.isFinite(ts) || ts <= 0 || !Number.isFinite(id) || id <= 0) return;
+        if (!Number.isFinite(price) || price <= 0) return;
+        acceptTrade(
+          tapeEntry({
+            id,
+            price: trade.p,
+            qty: trade.q,
+            time: ts,
+            side: trade.m ? "SELL" : "BUY",
+          }),
+        );
+        if (!trade.snapshot) barsRef.current.addTrade(ts, price, qty);
+        return;
+      }
+      if (kind === "kline") {
+        const k = (data as { k?: Record<string, unknown> }).k;
+        if (!k) return;
+        const tick = {
+          time: Math.floor(Number(k.t) / 1000),
+          open: Number(k.o),
+          high: Number(k.h),
+          low: Number(k.l),
+          close: Number(k.c),
+          volume: Number(k.v),
+          closed: Boolean(k.x),
+        };
+        if ([tick.time, tick.open, tick.high, tick.low, tick.close].every(Number.isFinite)) {
+          barsRef.current.applyServerBar(String(k.i ?? ""), tick);
+        }
+      }
+    };
+
+    const startWs = (advertised: Set<string>, wsUrl: string, feedSymbol: string) => {
+      sharedRef.current = false;
       setSource("ws");
       setStatus("connecting");
-      noteRef.current = `WebSocket ${feedSymbol} · depth 100ms`;
+      noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
       feed = new MarketFeed(wsUrl);
       feed.onStatus((next, detail) => {
         if (cancelled) return;
         setStatus(next);
-        if (next === "connected") noteRef.current = `WebSocket ${feedSymbol} · depth 100ms`;
+        if (next === "connected") noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
         else if (next === "closed" || next === "error") {
           noteRef.current = `WebSocket ${next}${detail ? `: ${detail}` : ""}`;
         }
       });
+
       feed.onFrame(({ data }) => {
-        if (cancelled) return;
-        const kind = String(data.e ?? "");
         const frameSymbol = typeof data.s === "string" ? data.s : null;
         if (frameSymbol && frameSymbol !== feedSymbol) return;
-
-        if (kind === "bookTicker") {
-          const bid = String(data.b ?? "");
-          const ask = String(data.a ?? "");
-          if (Number(bid) > 0 && Number(ask) > 0) {
-            bboRef.current = mergeBbo(bboRef.current, {
-              b: bid,
-              B: String(data.B ?? ""),
-              a: ask,
-              A: String(data.A ?? ""),
-            });
-          }
-          return;
-        }
-        if (kind === "depthSnapshot") {
-          const outcome = bookRef.current.applySnapshot(data as never);
-          noteRef.current = outcome.note;
-          return;
-        }
-        if (kind === "depthUpdate") {
-          const outcome = bookRef.current.applyUpdate(data as never);
-          if (outcome.note) noteRef.current = outcome.note;
-          return;
-        }
-        if (kind === "trade") {
-          const trade = data as unknown as TradeFrame;
-          const ts = Number(trade.T ?? trade.E ?? 0);
-          const id = Number(trade.t);
-          const price = Number(trade.p);
-          const qty = Number(trade.q);
-          if (!Number.isFinite(ts) || ts <= 0 || !Number.isFinite(id) || id <= 0) return;
-          if (!Number.isFinite(price) || price <= 0) return;
-          acceptTrade(
-            tapeEntry({
-              id,
-              price: trade.p,
-              qty: trade.q,
-              time: ts,
-              side: trade.m ? "SELL" : "BUY",
-            }),
-          );
-          if (!trade.snapshot) barsRef.current.addTrade(ts, price, qty);
-          return;
-        }
-        if (kind === "kline") {
-          const k = (data as { k?: Record<string, unknown> }).k;
-          if (!k) return;
-          const tick = {
-            time: Math.floor(Number(k.t) / 1000),
-            open: Number(k.o),
-            high: Number(k.h),
-            low: Number(k.l),
-            close: Number(k.c),
-            volume: Number(k.v),
-            closed: Boolean(k.x),
-          };
-          if ([tick.time, tick.open, tick.high, tick.low, tick.close].every(Number.isFinite)) {
-            barsRef.current.applyServerBar(String(k.i ?? ""), tick);
-          }
-        }
+        handleFrame(data);
       });
       const wanted = WS_STREAMS.filter((stream) => !advertised.size || advertised.has(stream));
       feed.setWanted(wanted.map((stream) => `${feedSymbol}@${stream}`));
@@ -298,7 +316,20 @@ export function useOptionsMarket(
       flushTimer = setInterval(flush, FLUSH_MS);
     };
 
+    const startShared = (feedSymbol: string) => {
+      sharedRef.current = true;
+      setSource("ws");
+      setStatus(sharedFeed.status);
+      noteRef.current = `WebSocket ${displaySymbol} · depth 100ms`;
+      const wanted = WS_STREAMS.filter(
+        (stream) => !sharedFeed.advertised.length || sharedFeed.advertised.includes(stream),
+      );
+      unsubscribe = sharedFeed.subscribeFeed(feedSymbol, wanted, handleFrame);
+      flushTimer = setInterval(flush, FLUSH_MS);
+    };
+
     const startRest = () => {
+      sharedRef.current = false;
       setSource("rest");
       setStatus("polling");
       noteRef.current = `REST ${contractSymbol} · depth 700ms`;
@@ -373,25 +404,68 @@ export function useOptionsMarket(
       flushTimer = setInterval(flush, FLUSH_MS);
     };
 
-    (async () => {
-      // The stress row and a target without a feed skip the WS probe.
-      const probe = await loadMarketDataInfo();
-      if (cancelled) return;
-      const advertised = new Set(probe?.info.streams ?? []);
-      const hasSymbol =
-        probe?.info.symbols.some((symbol) => symbol.symbol === feedSymbol) ?? false;
-      if (probe && hasSymbol) startWs(advertised, probe.wsUrl);
-      else startRest();
-    })();
+    // The market-data registry names the feed after the internal
+    // TradingSymbol; resolve it from the contract's engine symbol id. The app
+    // already owns one `/md/ws`; reuse it and only fall back to `/mdopt` when
+    // the global feed does not advertise this contract.
+    const sharedSymbol =
+      contractId === 0
+        ? ""
+        : (sharedFeed.symbols.find((symbol) => symbol.symbol_id === contractId)
+            ?.symbol ?? "");
+    if (sharedSymbol) {
+      startShared(sharedSymbol);
+    } else if (contractId === 0 || sharedFeed.symbols.length === 0) {
+      // `/md/info` or the contract spec is still loading; this effect reruns
+      // when either lands. Poll the BFF meanwhile instead of opening /mdopt.
+      startRest();
+    } else {
+      (async () => {
+        const probe = await loadMarketDataInfo();
+        if (cancelled) return;
+        const advertised = new Set(probe?.info.streams ?? []);
+        const fallbackSymbol =
+          contractId === 0
+            ? ""
+            : (probe?.info.symbols.find((symbol) => symbol.symbol_id === contractId)
+                ?.symbol ?? "");
+        // Never open a second global `/md/ws`: the app provider owns that
+        // socket. The dedicated `/mdopt/ws` cell is the only separate public
+        // feed; otherwise use the BFF REST fallback until discovery advertises
+        // the contract on the shared feed.
+        if (probe && fallbackSymbol && probe.wsUrl !== "/md/ws") {
+          startWs(advertised, probe.wsUrl, fallbackSymbol);
+        } else {
+          startRest();
+        }
+      })();
+    }
 
     return () => {
       cancelled = true;
       if (flushTimer) clearInterval(flushTimer);
       if (depthTimer) clearInterval(depthTimer);
       if (tradesTimer) clearInterval(tradesTimer);
+      unsubscribe?.();
       feed?.disconnect();
     };
-  }, [target, targetId, feedSymbol, contractSymbol, synthetic, reset]);
+  }, [
+    target,
+    targetId,
+    contractId,
+    contractSymbol,
+    synthetic,
+    reset,
+    sharedFeed.symbols,
+    sharedFeed.advertised,
+    sharedFeed.subscribeFeed,
+  ]);
+
+  // Mirror the shared socket's status while the contract rides that socket.
+  useEffect(() => {
+    if (!sharedRef.current || source !== "ws") return;
+    setStatus(sharedFeed.status);
+  }, [source, sharedFeed.status]);
 
   // ---- seed the contract chart from the BFF kline proxy when available ----
   useEffect(() => {

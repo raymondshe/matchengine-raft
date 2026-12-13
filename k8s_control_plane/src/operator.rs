@@ -435,12 +435,14 @@ pub enum WorkloadKind {
     Service,
     PodDisruptionBudget,
     NetworkPolicy,
+    // Registrations are applied before the engine StatefulSets so a newly
+    // added spot/perp symbol is discoverable before its first trade.
+    MarketDataRegistration,
     StatefulSet,
     Deployment,
     HorizontalPodAutoscaler,
     Ingress,
     PersistentVolumeClaim,
-    MarketDataRegistration,
 }
 
 impl WorkloadKind {
@@ -452,12 +454,12 @@ impl WorkloadKind {
         Self::Service,
         Self::PodDisruptionBudget,
         Self::NetworkPolicy,
+        Self::MarketDataRegistration,
         Self::StatefulSet,
         Self::Deployment,
         Self::HorizontalPodAutoscaler,
         Self::Ingress,
         Self::PersistentVolumeClaim,
-        Self::MarketDataRegistration,
     ];
 
     fn from_kind(kind: &str) -> Option<Self> {
@@ -2334,24 +2336,58 @@ async fn observe_market_data(
         // A stopped symbol has left the feed; probing it would keep the service
         // Degraded forever because it never receives frames. A discovery-only
         // service has no static symbols, so use the live `/ready` map.
+        // A discovery-enabled service may still declare feed groups for the
+        // engine-publisher derivation, but its live symbol set comes from the
+        // registrations. Report the live `/ready` map so a newly discovered
+        // spot/perp symbol is part of the feed gate (synthetic option-mark
+        // symbols are not feeds and are skipped).
         let mut symbol_names = catalog.market_data_symbols(service);
-        if symbol_names.is_empty() && service.spec.discovery.k8s {
-            symbol_names = ready
+        if service.spec.discovery.k8s
+            && let Some(discovered) = ready
                 .as_ref()
                 .and_then(|value| value.get("symbols"))
                 .and_then(Value::as_object)
-                .map(|symbols| symbols.keys().cloned().collect())
-                .unwrap_or_default();
+        {
+            let underlying = service
+                .spec
+                .options_mark
+                .as_ref()
+                .map(|mark| mark.underlying.to_ascii_lowercase());
+            symbol_names = discovered
+                .keys()
+                .filter(|name| {
+                    !name.starts_with('!') && Some(name.to_ascii_lowercase()) != underlying
+                })
+                .cloned()
+                .collect();
+            symbol_names.sort();
         }
         for name in symbol_names {
             let ready_symbol = ready
                 .as_ref()
                 .and_then(|value| value.get("symbols"))
                 .and_then(|symbols| symbols.get(&name));
-            let ready = ready_symbol
-                .and_then(|value| value.get("ready"))
+            // A discovered symbol is feed-ready once the discovery controller
+            // reports `ready` (source subscribed + first reset snapshot). The
+            // stricter `ready` boolean also requires a fresh heartbeat/BBO,
+            // which an idle book legitimately does not have; using it would
+            // keep every quiet contract `FeedNotReady` forever. Static symbols
+            // keep the strict view.
+            let discovered = ready_symbol
+                .and_then(|value| value.get("discovered"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let ready = if discovered {
+                ready_symbol
+                    .and_then(|value| value.get("state"))
+                    .and_then(Value::as_str)
+                    == Some("ready")
+            } else {
+                ready_symbol
+                    .and_then(|value| value.get("ready"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
             let last_ts = ready_symbol
                 .and_then(|value| value.get("last_ts_ms"))
                 .and_then(Value::as_u64)
@@ -5461,12 +5497,28 @@ pub struct OptionLedgerObservation {
     pub symbol_ready: std::collections::BTreeMap<String, bool>,
     /// Replicated contract status from the ledger console summary.
     pub ledger_contracts: std::collections::BTreeMap<u32, String>,
-    /// Running worker supervisor process names (`expiry-<id>`, `risk-<id>`).
+    /// Running worker supervisor process names (`expiry-<shard>-<revision>`,
+    /// `risk-<shard>`, dispatcher/ingestor/bridge).
     pub worker_processes: std::collections::BTreeSet<String>,
+    /// Contracts carried by the running batched risk children (`--contract`).
+    /// A batched child covers many contracts, so readiness checks membership
+    /// here instead of expecting one `risk-<id>` process per contract.
+    pub risk_contracts: std::collections::BTreeSet<u32>,
     /// True when at least one worker supervisor answered; false means the
     /// worker readiness check is skipped (no supervisors rendered).
     pub workers_observed: bool,
     pub error: Option<String>,
+}
+
+/// Contracts carried by one running risk child (`--contract <id>` pairs).
+fn risk_contract_args(worker: &Value) -> Vec<u32> {
+    let Some(args) = worker.get("args").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    args.windows(2)
+        .filter(|pair| pair[0].as_str() == Some("--contract"))
+        .filter_map(|pair| pair[1].as_str().and_then(|value| value.parse::<u32>().ok()))
+        .collect()
 }
 
 async fn observe_option_ledger_services(
@@ -5540,8 +5592,14 @@ async fn observe_option_ledger_services(
                     // keep the date out of ChainReady.
                     if let Some(running) = value.get("running").and_then(Value::as_array) {
                         for worker in running {
-                            if let Some(name) = worker.get("name").and_then(Value::as_str) {
-                                observation.worker_processes.insert(name.to_string());
+                            let Some(name) = worker.get("name").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            observation.worker_processes.insert(name.to_string());
+                            if name.starts_with("risk-") {
+                                observation
+                                    .risk_contracts
+                                    .extend(risk_contract_args(worker));
                             }
                         }
                     }
@@ -5592,36 +5650,45 @@ async fn observe_option_ledger_services(
                 md_namespace,
                 market_data.spec.websocket.port
             );
+            // `/ready` returns 503 with a useful body while any symbol waits.
+            // A discovered symbol is ready at the discovery `ready` state
+            // (source subscribed + first reset snapshot); the strict `ready`
+            // boolean also requires a fresh heartbeat/BBO and would keep an
+            // idle chain permanently unready.
             match http.get(&url).send().await {
-                Ok(response) if response.status().is_success() => {
-                    match response.json::<Value>().await {
-                        Ok(value) => {
-                            let symbol_ready = value
-                                .get("symbols")
-                                .and_then(|symbols| symbols.get(symbol))
+                Ok(response) => match response.json::<Value>().await {
+                    Ok(value) => {
+                        let entry = value.get("symbols").and_then(|symbols| symbols.get(symbol));
+                        let discovered = entry
+                            .and_then(|entry| entry.get("discovered"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let symbol_ready = if discovered {
+                            entry
+                                .and_then(|entry| entry.get("state"))
+                                .and_then(Value::as_str)
+                                == Some("ready")
+                        } else {
+                            entry
                                 .and_then(|entry| entry.get("ready"))
                                 .and_then(Value::as_bool)
                                 .or_else(|| value.get("ready").and_then(Value::as_bool))
-                                .unwrap_or(false);
-                            observation
-                                .symbol_ready
-                                .insert(symbol.to_string(), symbol_ready);
-                            if symbol_ready {
-                                ready += 1;
-                            } else {
-                                messages.push(format!("{symbol}: market-data not ready"));
-                            }
-                        }
-                        Err(error) => {
-                            observation.symbol_ready.insert(symbol.to_string(), false);
-                            messages.push(format!("{symbol}: decode /ready: {error}"));
+                                .unwrap_or(false)
+                        };
+                        observation
+                            .symbol_ready
+                            .insert(symbol.to_string(), symbol_ready);
+                        if symbol_ready {
+                            ready += 1;
+                        } else {
+                            messages.push(format!("{symbol}: market-data not ready"));
                         }
                     }
-                }
-                Ok(response) => {
-                    observation.symbol_ready.insert(symbol.to_string(), false);
-                    messages.push(format!("{symbol}: /ready returned {}", response.status()));
-                }
+                    Err(error) => {
+                        observation.symbol_ready.insert(symbol.to_string(), false);
+                        messages.push(format!("{symbol}: decode /ready: {error}"));
+                    }
+                },
                 Err(error) => {
                     observation.symbol_ready.insert(symbol.to_string(), false);
                     messages.push(format!("{symbol}: {error}"));
@@ -5858,15 +5925,17 @@ fn option_contract_ready(
     let workers_ready = if service.spec.workers.mode == crate::model::OptionWorkerMode::Supervisor
         && (service.spec.workers.expiry || service.spec.workers.risk)
     {
-        observation.workers_observed
-            && (!service.spec.workers.expiry
-                || observation
-                    .worker_processes
-                    .contains(&format!("expiry-{}", binding.contract)))
-            && (!service.spec.workers.risk
-                || observation
-                    .worker_processes
-                    .contains(&format!("risk-{}", binding.contract)))
+        // One batched risk child carries `--contract` for every contract it
+        // drives; one batched expiry child reads the rendered per-contract
+        // terms. A running expiry child therefore covers the whole cell.
+        let risk_ready =
+            !service.spec.workers.risk || observation.risk_contracts.contains(&binding.contract);
+        let expiry_ready = !service.spec.workers.expiry
+            || observation
+                .worker_processes
+                .iter()
+                .any(|name| name.starts_with("expiry-"));
+        observation.workers_observed && risk_ready && expiry_ready
     } else {
         true
     };
@@ -6799,6 +6868,15 @@ async fn label_leaders(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batched_risk_child_reports_every_contract() {
+        let worker = serde_json::json!({
+            "name": "risk-0",
+            "args": ["--ledger-addr", "ledger:7400", "--contract", "11", "--contract", "12", "--interval-ms", "2000"]
+        });
+        assert_eq!(risk_contract_args(&worker), vec![11, 12]);
+        assert!(risk_contract_args(&serde_json::json!({"name": "risk-0"})).is_empty());
+    }
     use super::*;
     use crate::model::{ShardNodeStatus, SymbolDeployment};
     use crate::store::demo_catalog;

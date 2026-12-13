@@ -150,6 +150,9 @@ async fn health_ready_and_metrics_report_the_options_raft_state() {
         "options_pending_outbox 0",
         "options_submit_batches",
         "options_await_pending_waits",
+        "options_snapshot_count",
+        "options_snapshot_last_bytes",
+        "options_apply_cow_clones",
     ] {
         assert!(metrics.contains(key), "missing {key}:\n{metrics}");
     }

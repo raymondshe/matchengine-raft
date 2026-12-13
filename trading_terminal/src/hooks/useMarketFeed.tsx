@@ -18,6 +18,7 @@ import { BarStore, type Bar, type BarInterval } from "../lib/bars";
 import { DepthBook, mergeBbo, type Bbo, type BookView } from "../lib/book";
 import { MarketFeed, TERMINAL_STREAMS, streamName, type FeedStatus } from "../lib/feed";
 import type { MarkPriceFrame, MdInfo, MdReady, StatusFrame, TradeFrame } from "../lib/types";
+import { useLiveTab } from "./useLiveTab";
 
 export type KlineInterval = BarInterval;
 
@@ -41,12 +42,21 @@ export interface KlineTick {
   closed: boolean;
 }
 
+export type FeedFrameHandler = (data: Record<string, unknown>) => void;
+
 interface MarketFeedState {
   symbols: MdInfo["symbols"];
   advertised: string[];
   fastOnly: boolean;
   symbol: string | null;
   setSymbol: (symbol: string) => void;
+  /**
+   * Whether the active spot/perp symbol's streams belong on the shared socket.
+   * The options page suspends this while it uses the same socket for option
+   * streams; the socket itself stays open for the active product.
+   */
+  baseActive: boolean;
+  setBaseActive: (active: boolean) => void;
   interval: KlineInterval;
   setInterval_: (interval: KlineInterval) => void;
   status: FeedStatus;
@@ -64,6 +74,23 @@ interface MarketFeedState {
   /** Bars seeded from TDengine by `GET /md/klines` for the active pair/interval. */
   historyCount: number;
   historyError: string | null;
+  /**
+   * Register an extra symbol on the same `/md/ws` connection. The provider
+   * unions the requested streams with the active spot/perp symbol and
+   * dispatches frames whose `s` matches `symbol` to `handler`.
+   */
+  subscribeFeed: (
+    symbol: string,
+    streams: readonly string[],
+    handler: FeedFrameHandler,
+  ) => () => void;
+  /**
+   * Register fully-qualified stream names on the same socket. These handlers
+   * receive every frame; the caller filters by event/underlying. Used by the
+   * `optionMarkPrice` projection, whose frames are keyed by contract (`s`),
+   * not by the subscribed underlying.
+   */
+  subscribeStream: (streams: readonly string[], handler: FeedFrameHandler) => () => void;
 }
 
 const MarketFeedContext = createContext<MarketFeedState | null>(null);
@@ -72,6 +99,11 @@ const MAX_TRADES = 60;
 const DEPTH_ROWS = 12;
 const FLUSH_MS = 100;
 const INFO_TIMEOUT_MS = 3000;
+const INFO_REFRESH_MS = 30_000;
+// Stable identities while `/md/info` is loading: consumers key effects on
+// these arrays, and a fresh `[]` per render would restart their subscriptions.
+const EMPTY_SYMBOLS: MdInfo["symbols"] = [];
+const EMPTY_STREAMS: string[] = [];
 
 async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController();
@@ -84,9 +116,11 @@ async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Respons
 }
 
 export function MarketFeedProvider({ children }: { children: ReactNode }) {
+  const live = useLiveTab();
   const feedRef = useRef<MarketFeed | null>(null);
   const [info, setInfo] = useState<MdInfo | null>(null);
   const [symbol, setSymbolState] = useState<string | null>(null);
+  const [baseActive, setBaseActiveState] = useState(true);
   const [interval_, setIntervalState] = useState<KlineInterval>("1s");
   const [status, setStatus] = useState<FeedStatus>("closed");
   const [connDetail, setConnDetail] = useState<string>("");
@@ -109,6 +143,11 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
   const barsRef = useRef(new BarStore());
   const historyReadyRef = useRef(false);
   const barHandlers = useRef(new Set<{ interval: BarInterval; handler: (bars: Bar[]) => void }>());
+  // Extra symbols multiplexed onto the same socket (the options contract).
+  const extraHandlers = useRef(new Map<string, Set<FeedFrameHandler>>());
+  const extraWanted = useRef(new Map<string, Set<string>>());
+  const streamHandlers = useRef(new Map<FeedFrameHandler, Set<string>>());
+  const syncWantedRef = useRef<() => void>(() => {});
 
   const [bbo, setBbo] = useState<Bbo>(bboRef.current);
   const [book, setBook] = useState<BookView>(() => bookRef.current.view(DEPTH_ROWS));
@@ -119,34 +158,57 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
 
   // ---- seed /info (retry through a service roll), then keep /ready fresh ----
   useEffect(() => {
+    if (!live) return;
     let cancelled = false;
+    let loading = false;
+    let lastKey = "";
     let retry: ReturnType<typeof setTimeout> | undefined;
     const loadInfo = async () => {
+      if (loading) return;
+      loading = true;
       try {
         const response = await fetchWithTimeout("/md/info", INFO_TIMEOUT_MS);
         if (!response.ok) throw new Error(`/md/info ${response.status}`);
         const parsed = (await response.json()) as MdInfo;
         if (cancelled) return;
-        if (parsed.symbols.length > 0) {
-          setInfo(parsed);
-          // `/md/info` lists synthetic option streams (`!index`,
-          // `!optionSymbol`) before tradeable symbols. Seed from the first
-          // tradeable entry; the App effect then picks the active product.
-          const seed =
-            parsed.symbols.find((entry) => !entry.symbol.startsWith("!")) ??
-            parsed.symbols[0];
-          setSymbolState((current) => current ?? seed.symbol);
-          setConnDetail("");
-        } else {
+        if (parsed.symbols.length === 0) {
           retry = setTimeout(loadInfo, 1000);
+          return;
         }
+        // Dynamic discovery adds symbols without a service restart. Compare
+        // only the routing fields so the per-tick readiness/history fields do
+        // not re-render every poll and restart option subscriptions.
+        const key = JSON.stringify({
+          symbols: parsed.symbols.map((entry) => [
+            entry.symbol,
+            entry.symbol_id,
+            entry.base_asset,
+            entry.quote_asset,
+          ]),
+          streams: parsed.streams,
+          fastOnly: parsed.fast_only,
+        });
+        if (key === lastKey) return;
+        lastKey = key;
+        setInfo(parsed);
+        // `/md/info` lists synthetic option streams (`!index`,
+        // `!optionSymbol`) before tradeable symbols. Seed from the first
+        // tradeable entry; the App effect then picks the active product.
+        const seed =
+          parsed.symbols.find((entry) => !entry.symbol.startsWith("!")) ??
+          parsed.symbols[0];
+        setSymbolState((current) => current ?? seed.symbol);
+        setConnDetail("");
       } catch {
         if (cancelled) return;
         setConnDetail("could not load /md/info; retrying");
         retry = setTimeout(loadInfo, 1000);
+      } finally {
+        loading = false;
       }
     };
     void loadInfo();
+    const infoTimer = setInterval(() => void loadInfo(), INFO_REFRESH_MS);
     const pollReady = () => {
       fetchWithTimeout("/md/ready", INFO_TIMEOUT_MS)
         .then((response) => (response.ok ? response.json() : null))
@@ -158,13 +220,14 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     // Seed the readiness chip immediately; the first interval tick used to
     // leave it at "waiting" for two seconds after a page load.
     pollReady();
-    const timer = setInterval(pollReady, 2000);
+    const timer = setInterval(pollReady, 10_000);
     return () => {
       cancelled = true;
       if (retry !== undefined) clearTimeout(retry);
       clearInterval(timer);
+      clearInterval(infoTimer);
     };
-  }, []);
+  }, [live]);
 
   // ---- one feed instance for the lifetime of the app ----
   useEffect(() => {
@@ -180,6 +243,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       const active = symbolRef.current;
       const kind = String(data.e ?? "");
       const frameSymbol = typeof data.s === "string" ? data.s : null;
+      // Extra subscriptions (the options contract) share this socket but keep
+      // their own state; dispatch before the active-symbol filter.
+      if (frameSymbol) {
+        const handlers = extraHandlers.current.get(frameSymbol);
+        if (handlers) for (const handler of handlers) handler(data);
+      }
+      for (const handler of streamHandlers.current.keys()) handler(data);
       if (frameSymbol && active && frameSymbol !== active) return;
 
       frameCounter.current += 1;
@@ -279,13 +349,28 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    feed.connect();
     return () => {
       offFrames();
       offStatus();
       feed.disconnect();
+      if (feedRef.current === feed) feedRef.current = null;
     };
   }, []);
+
+  // The live-tab election only suspends/resumes the one feed object; it must
+  // never create a second `/md/ws` socket on each tab switch. A short grace
+  // period absorbs the claim race while two tabs hand ownership over, so a
+  // 50 ms overlap does not close and reopen the socket.
+  useEffect(() => {
+    const feed = feedRef.current;
+    if (!feed) return;
+    if (live) {
+      feed.connect();
+      return;
+    }
+    const timer = window.setTimeout(() => feed.disconnect(), 250);
+    return () => window.clearTimeout(timer);
+  }, [live]);
 
   // ---- flush accumulated frame state into React at ~10 fps ----
   useEffect(() => {
@@ -331,14 +416,14 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
     setMarkPrice(null);
     setHistoryCount(0);
     setHistoryError(null);
-  }, [symbol]);
+  }, [symbol, baseActive]);
 
   // ---- seed the chart from TDengine before/around live frames ----
   // The market-data service reads the shared historical store behind the same
   // origin proxy, so a cold page load paints real candles without waiting for
   // the next trade. Live frames and the trade tape then overwrite the open bar.
   useEffect(() => {
-    if (!symbol) return;
+    if (!symbol || !baseActive) return;
     historyReadyRef.current = false;
     const controller = new AbortController();
     (async () => {
@@ -383,28 +468,88 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       }
     })();
     return () => controller.abort();
-  }, [symbol, interval_]);
+  }, [symbol, interval_, baseActive]);
 
-  // ---- (re)subscribe when symbol, interval or the stream catalogue changes ----
+  // ---- one wanted set: the active spot/perp symbol plus extra sockets ----
+  const syncWanted = useCallback(() => {
+    const feed = feedRef.current;
+    if (!feed) return;
+    const advertised = new Set(info?.streams ?? []);
+    const wanted = new Set<string>();
+    if (baseActive && symbol) {
+      for (const stream of TERMINAL_STREAMS) {
+        if (stream === "kline_1s" || stream === "kline_1m") {
+          if (stream === `kline_${interval_}` && (!advertised.size || advertised.has(stream))) {
+            wanted.add(streamName(symbol, stream));
+          }
+          continue;
+        }
+        if (!advertised.size || advertised.has(stream)) {
+          wanted.add(streamName(symbol, stream));
+        }
+      }
+    }
+    for (const [extraSymbol, streams] of extraWanted.current) {
+      for (const stream of streams) {
+        if (!advertised.size || advertised.has(stream)) {
+          wanted.add(streamName(extraSymbol, stream));
+        }
+      }
+    }
+    // Fully-qualified streams are subscribed even when an older market-data
+    // build omits them from `/info` (the service acks supported streams).
+    for (const streams of streamHandlers.current.values()) {
+      for (const stream of streams) wanted.add(stream);
+    }
+    feed.setWanted(wanted);
+  }, [info, symbol, baseActive, interval_]);
+
   useEffect(() => {
     intervalRef.current = interval_;
-    if (!symbol || !feedRef.current) return;
-    const advertised = new Set(info?.streams ?? []);
-    const streams: string[] = [];
-    for (const stream of TERMINAL_STREAMS) {
-      if (stream === "kline_1s" || stream === "kline_1m") {
-        if (stream === `kline_${interval_}` && (!advertised.size || advertised.has(stream))) {
-          streams.push(stream);
+    syncWantedRef.current = syncWanted;
+    syncWanted();
+  }, [syncWanted]);
+
+  const subscribeFeed = useCallback(
+    (sourceSymbol: string, streams: readonly string[], handler: FeedFrameHandler) => {
+      const handlers = extraHandlers.current.get(sourceSymbol) ?? new Set<FeedFrameHandler>();
+      handlers.add(handler);
+      extraHandlers.current.set(sourceSymbol, handlers);
+      const wanted = extraWanted.current.get(sourceSymbol) ?? new Set<string>();
+      for (const stream of streams) wanted.add(stream);
+      extraWanted.current.set(sourceSymbol, wanted);
+      syncWantedRef.current();
+      return () => {
+        const current = extraHandlers.current.get(sourceSymbol);
+        current?.delete(handler);
+        if (current && current.size === 0) {
+          extraHandlers.current.delete(sourceSymbol);
+          extraWanted.current.delete(sourceSymbol);
         }
-        continue;
-      }
-      if (!advertised.size || advertised.has(stream)) streams.push(stream);
-    }
-    feedRef.current.setWanted(streams.map((stream) => streamName(symbol, stream)));
-  }, [symbol, interval_, info]);
+        syncWantedRef.current();
+      };
+    },
+    [],
+  );
+
+  const subscribeStream = useCallback(
+    (streams: readonly string[], handler: FeedFrameHandler) => {
+      streamHandlers.current.set(handler, new Set(streams));
+      syncWantedRef.current();
+      return () => {
+        streamHandlers.current.delete(handler);
+        syncWantedRef.current();
+      };
+    },
+    [],
+  );
 
   const setSymbol = useCallback((next: string) => {
     setSymbolState(next);
+  }, []);
+
+  const setBaseActive = useCallback((active: boolean) => {
+    setBaseActiveState(active);
   }, []);
 
   const setInterval_ = useCallback((next: KlineInterval) => {
@@ -424,11 +569,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<MarketFeedState>(
     () => ({
-      symbols: info?.symbols ?? [],
-      advertised: info?.streams ?? [],
+      symbols: info?.symbols ?? EMPTY_SYMBOLS,
+      advertised: info?.streams ?? EMPTY_STREAMS,
       fastOnly: info?.fast_only ?? false,
       symbol,
       setSymbol,
+      baseActive,
+      setBaseActive,
       interval: interval_,
       setInterval_,
       status,
@@ -444,11 +591,13 @@ export function MarketFeedProvider({ children }: { children: ReactNode }) {
       ready,
       historyCount,
       historyError,
+      subscribeFeed,
+      subscribeStream,
     }),
     [
-      info, symbol, setSymbol, interval_, setInterval_, status, connDetail,
+      info, symbol, setSymbol, baseActive, setBaseActive, interval_, setInterval_, status, connDetail,
       frameCount, bbo, book, bookNote, trades, statusFrame, markPrice, subscribeBars,
-      ready, historyCount, historyError,
+      ready, historyCount, historyError, subscribeFeed, subscribeStream,
     ],
   );
 

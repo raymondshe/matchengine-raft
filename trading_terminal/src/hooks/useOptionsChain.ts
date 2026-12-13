@@ -6,12 +6,15 @@
 // pages and dedupes by contract id.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getOptionChain, type OptionChainRow } from "../lib/options";
+import { getOptionChain, type OptionChainRow, type OptionMarkTick } from "../lib/options";
 import { isTransientFeedError } from "../lib/feedErrors";
 import { stressChainRows } from "../lib/optionsStress";
 import type { DeskTarget } from "../lib/types";
 
-const CHAIN_INTERVAL_MS = 1000;
+// Catalog targets build the chain locally. An older target file without
+// expiry/strike/right terms gets one bounded chain snapshot on mount; it is
+// not polled. Marks/last/volume arrive in @optionMarkPrice and OI on
+// @optionOpenInterest, so no recurring chain read is needed.
 
 export interface OptionsChainState {
   rows: OptionChainRow[];
@@ -25,8 +28,9 @@ export function useOptionsChain(
   targets: DeskTarget[],
   source: DeskTarget | null,
   underlying: string | null,
+  marks: Map<number, OptionMarkTick>,
 ): OptionsChainState {
-  const [rows, setRows] = useState<OptionChainRow[]>([]);
+  const [rawRows, setRawRows] = useState<OptionChainRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [warning, setWarning] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
@@ -38,10 +42,51 @@ export function useOptionsChain(
     [targets],
   );
 
+  // The catalog already carries every tradeable contract's terms. Build the
+  // static chain from it instead of reading the pricer chain: last/volume and
+  // marks arrive on the public socket, so no REST snapshot is needed.
+  const catalogRows = useMemo<OptionChainRow[]>(() => {
+    const rows: OptionChainRow[] = [];
+    for (const target of targets) {
+      const contract = target.options_contract;
+      const expiryTs = target.options_expiry_ts;
+      const strike = target.options_strike?.trim();
+      const right = target.options_right?.trim().toLowerCase();
+      if (!contract || !expiryTs || !strike || !right) return [];
+      const isCall = right === "call" || right === "c" || right === "buy";
+      rows.push({
+        symbol: target.options_symbol?.trim() || target.id,
+        option_side: isCall ? "CALL" : "PUT",
+        contract,
+        expiryTs,
+        right: isCall ? "Call" : "Put",
+        strike,
+        bid: "0",
+        ask: "0",
+        last: "0",
+        mark: "0",
+        iv: "0",
+        greeks: { delta: "0", gamma: "0", vega: "0", theta: "0", rho: "0" },
+        openInterest: "0",
+        volume: "0",
+        stressImPerContract: "0",
+        stressMmPerContract: "0",
+        tsMs: 0,
+      });
+    }
+    rows.sort(
+      (a, b) =>
+        a.expiryTs - b.expiryTs ||
+        a.strike.localeCompare(b.strike, undefined, { numeric: true }) ||
+        a.option_side.localeCompare(b.option_side),
+    );
+    return rows;
+  }, [targets]);
+
   useEffect(() => {
     generation.current += 1;
     const request = generation.current;
-    setRows([]);
+    setRawRows([]);
     setLoading(true);
     setWarning(null);
     if (import.meta.env.DEV) {
@@ -51,13 +96,18 @@ export function useOptionsChain(
         let tick = 0;
         const emit = () => {
           tick += 1;
-          setRows(stressChainRows(stress, underlying ?? "QQQ", tick));
+          setRawRows(stressChainRows(stress, underlying ?? "QQQ", tick));
         };
         emit();
         setLoading(false);
         const timer = setInterval(emit, 1_000);
         return () => clearInterval(timer);
       }
+    }
+    const hasCatalog = catalogRows.length > 0;
+    if (hasCatalog) {
+      setRawRows(catalogRows);
+      setLoading(false);
     }
     if (!source) return;
 
@@ -108,7 +158,25 @@ export function useOptionsChain(
             a.strike.localeCompare(b.strike, undefined, { numeric: true }) ||
             a.option_side.localeCompare(b.option_side),
         );
-        setRows(merged);
+        if (hasCatalog) {
+          // Seed last/OI/volume from one snapshot; the catalog owns structure
+          // and the websocket owns subsequent marks/last/volume/OI.
+          const byContract = new Map(merged.map((row) => [row.contract, row]));
+          setRawRows(
+            catalogRows.map((row) => {
+              const live = byContract.get(row.contract);
+              if (!live) return row;
+              return {
+                ...row,
+                last: live.last || row.last,
+                volume: live.volume || row.volume,
+                openInterest: live.openInterest || row.openInterest,
+              };
+            }),
+          );
+        } else {
+          setRawRows(merged);
+        }
         setWarning(null);
       } catch (error) {
         if (
@@ -125,12 +193,34 @@ export function useOptionsChain(
     };
 
     void tick();
-    const timer = setInterval(tick, CHAIN_INTERVAL_MS);
     return () => {
       cancelled = true;
-      clearInterval(timer);
     };
-  }, [source, targetKey, underlying, revision, targets]);
+  }, [catalogRows, source, targetKey, underlying, revision, targets]);
+
+  // Patch the live public mark/IV/Greeks/stress/BBO into the snapshot rows.
+  const rows = useMemo(() => {
+    if (marks.size === 0) return rawRows;
+    return rawRows.map((row) => {
+      const tick = marks.get(row.contract);
+      if (!tick) return row;
+      return {
+        ...row,
+        mark: tick.mark || row.mark,
+        iv: tick.iv || row.iv,
+        last: tick.last && tick.last !== "0" ? tick.last : row.last,
+        volume: tick.volume && tick.volume !== "0" ? tick.volume : row.volume,
+        bidIv: tick.bidIv,
+        askIv: tick.askIv,
+        greeks: tick.greeks,
+        stressImPerContract: tick.stressIm,
+        stressMmPerContract: tick.stressMm,
+        bid: tick.bid ?? row.bid,
+        ask: tick.ask ?? row.ask,
+        tsMs: tick.tsMs || row.tsMs,
+      };
+    });
+  }, [rawRows, marks]);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 

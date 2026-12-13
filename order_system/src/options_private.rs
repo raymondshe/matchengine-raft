@@ -8,6 +8,7 @@
 //! without changing the socket or REST contract.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -51,6 +52,8 @@ use crate::state::EngineBackend;
 /// Binance keeps a listen key alive for 60 minutes; `PUT` resets the age.
 pub const LISTEN_KEY_TTL: Duration = Duration::from_secs(60 * 60);
 const PRIVATE_MAX_QUEUE: usize = 256;
+/// A full overview snapshot is at most this often per connected user.
+const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 struct ListenEntry {
     user: u64,
@@ -526,6 +529,14 @@ pub struct OptionsPrivateState {
     underlying_id: u32,
     underlying_code: String,
     risk_levels: Mutex<HashMap<u64, String>>,
+    /// Last full overview snapshot pushed per user. The incremental
+    /// ACCOUNT_UPDATE/ORDER_TRADE_UPDATE frames arrive per event; the full
+    /// ledger-wide snapshot (orders/transfers/settlements included) is the
+    /// terminal's source of truth and is coalesced to this interval.
+    snapshot_at: Mutex<HashMap<u64, Instant>>,
+    /// Users with a pending overview snapshot. The snapshot task drains this
+    /// set, so the last event in a burst is never lost to the throttle.
+    snapshot_dirty: Mutex<HashSet<u64>>,
     max_connections: usize,
 }
 
@@ -566,6 +577,8 @@ impl OptionsPrivateState {
             underlying_id,
             underlying_code,
             risk_levels: Mutex::new(HashMap::new()),
+            snapshot_at: Mutex::new(HashMap::new()),
+            snapshot_dirty: Mutex::new(HashSet::new()),
             max_connections: max_connections.max(1),
         });
         if let Some((client, subject)) = state.listen_keys.revocation_watch() {
@@ -587,6 +600,10 @@ impl OptionsPrivateState {
                 feed_loop(feed, client).await;
             });
         }
+        let snapshots = state.clone();
+        tokio::spawn(async move {
+            snapshot_loop(snapshots).await;
+        });
         state
     }
 
@@ -863,6 +880,58 @@ async fn feed_loop(state: Arc<OptionsPrivateState>, client: OptionLedgerClient) 
     }
 }
 
+/// Pushes one full ledger-wide overview snapshot per connected user at most
+/// every `SNAPSHOT_MIN_INTERVAL`. Events only mark the user dirty, so a burst is
+/// coalesced and a trailing event is still delivered after the interval.
+async fn snapshot_loop(state: Arc<OptionsPrivateState>) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        ticker.tick().await;
+        let now = Instant::now();
+        let due: Vec<u64> = {
+            let dirty = state
+                .snapshot_dirty
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let at = state
+                .snapshot_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            dirty
+                .iter()
+                .copied()
+                .filter(|user| {
+                    at.get(user)
+                        .is_none_or(|last| now.duration_since(*last) >= SNAPSHOT_MIN_INTERVAL)
+                })
+                .collect()
+        };
+        for user in due {
+            // Clear before the read: an event arriving during the read marks the
+            // user dirty again and is picked up by the next tick.
+            state
+                .snapshot_dirty
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&user);
+            if !state.hub.has_user(user) {
+                continue;
+            }
+            let Some(overview) = state.overview(user).await else {
+                continue;
+            };
+            state
+                .hub
+                .send(user, WsOut::Text(state.snapshot(&overview).to_string()));
+            state
+                .snapshot_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(user, Instant::now());
+        }
+    }
+}
+
 async fn dispatch_batch(
     state: &OptionsPrivateState,
     client: &OptionLedgerClient,
@@ -902,6 +971,11 @@ async fn dispatch_batch(
             user,
             WsOut::Text(state.balance_position_update(&overview).to_string()),
         );
+        state
+            .snapshot_dirty
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(user);
         if let Some(mark) = &mark
             && let Some(update) = state.greek_update(user, &overview, mark)
         {
@@ -969,7 +1043,7 @@ pub struct CreateKeyBody {
     pub user_id: u64,
 }
 
-fn same_origin(request: &HttpRequest) -> bool {
+pub(crate) fn same_origin(request: &HttpRequest) -> bool {
     let Some(origin) = request.headers().get("origin") else {
         return true;
     };

@@ -367,6 +367,12 @@ export interface DeskTarget {
   options_target?: number | null;
   options_pricer?: boolean;
   options_underlying?: string;
+  /** Public option symbol (the options target's public id). */
+  options_symbol?: string;
+  /** Catalog terms for building the chain without a chain REST read. */
+  options_expiry_ts?: number | null;
+  options_strike?: string | null;
+  options_right?: string | null;
   /** Market-data symbol for the target (defaults to the target id). */
   market_data?: boolean;
   market_data_symbol?: string;

@@ -220,6 +220,83 @@ fn quickstart_catalog_is_valid_and_renders() {
 }
 
 #[test]
+fn quickstart_spot_and_perp_registrations_match_the_engine_feed() {
+    let catalog = catalog();
+    for (shard, name, product, symbol, prefix) in [
+        (
+            "quick-spot",
+            "spot-gbpusd",
+            "spot",
+            "gbpusd",
+            "md.quickstart.spot",
+        ),
+        (
+            "quick-perp",
+            "perp-btcusdt-perp",
+            "perp",
+            "btcusdt-perp",
+            "md.quickstart.perp",
+        ),
+    ] {
+        let objects = render_shard(&catalog, shard, &Default::default()).unwrap();
+        let registration = objects
+            .iter()
+            .find(|object| {
+                object["kind"] == "MarketDataRegistration" && object["metadata"]["name"] == name
+            })
+            .unwrap_or_else(|| panic!("{shard} has no {name} registration: {objects:?}"));
+        assert_eq!(registration["spec"]["product"], product);
+        assert_eq!(registration["spec"]["symbol"], symbol);
+        assert_eq!(registration["spec"]["feed"]["transport"], "nats");
+        assert_eq!(registration["spec"]["feed"]["subject_prefix"], prefix);
+        assert_eq!(registration["spec"]["feed"]["stream_base"], 2001);
+        assert_eq!(
+            registration["spec"]["feed"]["wire_version"],
+            catalog
+                .shards
+                .get(shard)
+                .expect("shard")
+                .spec
+                .release
+                .wire_version
+        );
+
+        // The engine publisher uses the same subject tree as the
+        // registration; this is the contract the market-data service relies
+        // on.
+        let stateful_set = objects
+            .iter()
+            .find(|object| object["kind"] == "StatefulSet")
+            .expect("engine StatefulSet");
+        let args = stateful_set["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--market-data-nats-subject-prefix" && pair[1] == prefix),
+            "{args:?}"
+        );
+    }
+
+    // The service is discovery-first: the registrations are the symbol source,
+    // so the Deployment does not bake the static symbol list (which would
+    // force a rollout for every new spot/perp contract).
+    let objects = render_market_data_service(&catalog, "quickstart-marketdata", None).unwrap();
+    let deployment = objects
+        .iter()
+        .find(|object| object["kind"] == "Deployment")
+        .expect("market-data Deployment");
+    let args = deployment["spec"]["template"]["spec"]["containers"][0]["args"]
+        .as_array()
+        .unwrap();
+    assert!(args.iter().any(|arg| arg == "--discovery-k8s"));
+    assert!(
+        !args.iter().any(|arg| arg == "--symbol"),
+        "static --symbol entries would duplicate the registrations: {args:?}"
+    );
+}
+
+#[test]
 fn quickstart_options_workers_share_one_supervisor_pod() {
     let catalog = catalog();
     let objects = render_option_ledger_service(&catalog, "quick-options-ledger", None).unwrap();
@@ -308,12 +385,50 @@ fn quickstart_options_workers_share_one_supervisor_pod() {
         .spec
         .contracts
         .len();
-    assert_eq!(contracts * 2 + 3, rows.len());
+    assert_eq!(
+        5,
+        rows.len(),
+        "one dispatcher/ingestor/bridge plus one batched expiry and risk child"
+    );
     assert!(
         rows.iter().all(|row| row["binary"]
             .as_str()
             .is_some_and(|value| !value.is_empty())),
         "every child names its binary"
+    );
+    let args = container["args"].as_array().unwrap();
+    assert!(args.iter().any(|arg| arg == "--max-starts-per-tick"));
+    assert!(args.iter().any(|arg| arg == "--max-stops-per-tick"));
+    let risk = rows
+        .iter()
+        .find(|row| row["name"] == "risk-0")
+        .expect("batched risk child");
+    let risk_args = risk["args"].as_array().unwrap();
+    assert_eq!(
+        contracts,
+        risk_args.iter().filter(|arg| *arg == "--contract").count()
+    );
+    let expiry = rows
+        .iter()
+        .find(|row| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("expiry-0-"))
+        })
+        .expect("batched expiry child");
+    assert!(
+        expiry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "/etc/options/expiry-0.json")
+    );
+    let expiry_file: Value =
+        serde_json::from_str(config["data"]["expiry-0.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        contracts,
+        expiry_file["contracts"].as_array().unwrap().len(),
+        "one per-contract expiry entry"
     );
     for absent in [
         "quick-options-ledger-expiry-supervisor",
@@ -598,10 +713,9 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(spot.spec.product, LiveProduct::Spot);
     assert_eq!(spot.spec.terms.base, "GBP");
     assert_eq!(spot.spec.terms.quote, "USD");
-    assert_eq!(
-        spot.spec.feed.subject_prefix,
-        "md.quickstart.quickstart-marketdata"
-    );
+    assert_eq!(spot.spec.feed.registration, "spot-gbpusd");
+    assert_eq!(spot.spec.feed.subject_prefix, "md.quickstart.spot");
+    assert_eq!(spot.spec.feed.stream_base, 2001);
     assert_eq!(spot.status.phase, LiveContractPhase::Trading);
     assert!(spot.spec.ledger.is_none());
 
@@ -613,6 +727,8 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
     assert_eq!(perp.spec.product, LiveProduct::Perp);
     assert!(perp.spec.terms.max_leverage.is_some());
     assert!(perp.spec.ledger.is_none());
+    assert_eq!(perp.spec.feed.registration, "perp-btcusdt-perp");
+    assert_eq!(perp.spec.feed.subject_prefix, "md.quickstart.perp");
 
     // An unchanged projection writes nothing.
     let existing: BTreeMap<String, _> = contracts
@@ -747,4 +863,7 @@ fn live_contract_projection_covers_terms_engine_feed_and_revisions() {
         .expect("contract 1 target");
     assert_eq!(contract["phase"], "trading");
     assert_eq!(contract["chainRevision"], 7);
+    assert_eq!(contract["optionsExpiryTs"], 1_798_156_800_000u64);
+    assert_eq!(contract["optionsStrike"], "600");
+    assert_eq!(contract["optionsRight"], "call");
 }

@@ -401,6 +401,7 @@ impl OptionRiskPolicy {
             || self.mm_buffer < Fixed::ZERO
             || self.close_only_health < self.liquidation_health
             || self.liquidation_penalty < Fixed::ZERO
+            || self.liquidation_penalty > Fixed::from_units(1)
             || self.max_risk_age_ms == 0
         {
             return Err(OptionErrorCode::InvalidRiskPolicy);
@@ -512,6 +513,12 @@ pub struct OptionLiquidation {
     pub reason: String,
     pub evidence: String,
     pub created_seq: u64,
+    /// Penalty actually paid into the insurance pool. A user with no remaining
+    /// collateral pays no penalty; the unpaid remainder joins the close
+    /// cost/fee deficit and follows the pool/shortfall waterfall. Frozen with
+    /// the decision.
+    #[serde(default)]
+    pub penalty: Fixed,
 }
 
 /// Account-level margin view for one underlying. V1 sums per-position
@@ -1437,6 +1444,8 @@ pub enum OptionOutcome {
         margin_released: Fixed,
         insurance_draw: Fixed,
         shortfall: Fixed,
+        #[serde(default)]
+        penalty: Fixed,
     },
     ExpirySettled {
         contract: ContractId,

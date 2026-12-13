@@ -20,7 +20,7 @@
 [![Market-data wire v7](https://img.shields.io/badge/marketdata%20wire-v7-blue.svg)](./docs/MARKET_DATA_PLAN.md)
 [![Spot ledger wire v6](https://img.shields.io/badge/spot%20ledger%20wire-v6-blue.svg)](./ledger/README.md)
 [![Perp wire/snapshot v8](https://img.shields.io/badge/perp%20wire%2Fsnapshot-v8-blue.svg)](./perp_ledger/README.md)
-[![Options wire/snapshot v2](https://img.shields.io/badge/options%20wire%2Fsnapshot-v2-blue.svg)](./options_ledger/README.md)
+[![Options wire/snapshot v3](https://img.shields.io/badge/options%20wire%2Fsnapshot-v3-blue.svg)](./options_ledger/README.md)
 [![WAL fsync: configurable](https://img.shields.io/badge/WAL%20fsync-configurable-blue.svg)](./docs/STORAGE.md)
 
 **Three exchange services — Spot, Perpetual and Options — on one Raft-replicated matching
@@ -45,7 +45,7 @@ fill, or watch the book live in the operational console.
 |---|---|---|---|
 | **Product** | USDT-margined linear perpetuals, isolated margin v1, mark-price risk | Spot exchange with pre-trade holds, maker/taker fees and asset-aware settlement | European cash-settled single-leg options; one single-symbol engine process per contract, reusing the spot supervisor mode to pack a chain into 3-pod family shards; QQQ/USD reference |
 | **Status** | **V1 complete and lab-exercised** — margin/risk, mark, funding, liquidation/ADL, TP/SL, collateral bridge, HA | **Implemented and lab-exercised end to end** — ledger-only entry, holds, fills, fees, 3/5-voter HA, reconciliation and backup drill | **V1 product surface complete and lab-exercised** — ledger/pricer/BFF/control plane/terminal, discovery registration, listing/expiry, live QQQ supervisor chain (146 contracts across four expiries in the quickstart profile) and supervisor-managed risk/expiry workers; the daily expiry/next-date rotation (#56 D0–D4/R0–R4) is complete, including date materialization, readiness/projections, zero-restart pickup, settlement/retirement and bounded retention; the public `/market`/`/public` aliases, the private `/private/stream` user-data WebSocket, and the full option stream surface (`optionMarkPrice`, `!index@arr`, `!optionSymbol`, `optionTicker`, `optionOpenInterest`, Greeks/risk) are implemented (#49c complete); the dynamic target/chain-revision catalog (#54 S3) is live |
-| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v2** |
+| **Core ledger** | [`perp_ledger/`](./perp_ledger/README.md) — separate OpenRaft group, wire/snapshot **v8** | [`ledger/`](./ledger/README.md) — separate OpenRaft group, wire **v6**, snapshot **v7** | [`options_ledger/`](./options_ledger/README.md) — separate OpenRaft group, wire/snapshot **v3** |
 | **Order path** | `PlacePerpIntent` → `perp-dispatcher` → engine → `perp-ingestor`/D21 router → position | `PlaceIntent` → dispatcher → engine → ingestor → holds/fees | `PlaceOptionIntent` → `options-dispatcher` → engine → `options-ingestor` → position |
 | **Risk model** | Isolated margin, leverage tiers, mark price, funding, liquidation/ADL/insurance | Pre-trade freeze, exact fee deduction, no position risk | Stress IM/MM, 5×/8× policy caps, close-only and forced liquidation |
 | **Signature features** | Mark-triggered TP/SL, three-reference mark, engine-order ADL + backstop auction, spot↔perp collateral bridge | Coalesced `Submit` batching, `SubmitBatch`, claim/lease outbox, exact 18-decimal accounting | 500-strike windowed chain, chart/book, add-margin bridge, `OptionLedgerService`, contract-family discovery/listing lifecycle; 82-contract reference full-chain supervisor shard (146 in the quickstart); supervisor-managed risk/expiry workers; deterministic daily-chain planner preview with a read-only `/plan` endpoint |
@@ -103,7 +103,9 @@ per contract. The off-ledger
 Greeks and the QQQ/USD stress checkpoint, publishes a NATS mark/IV/Greeks view and serves the
 bounded `/v1/chain`/`/v1/surface` read model. The options BFF adds a ledger-only options
 target to [`order_system/`](./order_system/README.md), native `/options/v1` account/position/margin/
-chain/order reads and a signed `/eapi/v1` Binance-compatible REST subset. `options-expiry` and
+chain/order reads and a signed `/eapi/v1` Binance-compatible REST subset. The cross-product
+browser/partner REST and WebSocket map is the
+[Product API reference](./docs/API_REFERENCE.md#5-options-bff). `options-expiry` and
 `options-risk` drive close-only/expiry settlement and the health-triggered forced close with
 the insurance/shortfall waterfall; both can run under one `options-worker-supervisor` pod per
 component with one child per contract. Each expiry child caches the replicated contract spec for
@@ -157,7 +159,7 @@ margin are deliberately later phases.
 
 *Live QQQ/USD options terminal on the OrbStack quickstart: the nearest generated expiry shows 21 strikes centered on the live index, the 146-contract target set (three daily chains plus the static 12-25 chain), the chain/book switch, mark/Greeks strip and the ledger-backed ticket.*
 
-The production QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk/expiry and the dispatcher/ingestor/bridge run as children of one combined `options-worker-supervisor` pod (164 expiry/risk children plus 3 singletons), so a new strike only updates the rendered ConfigMap. Each expiry child caches the contract spec for 30 s and short-circuits once settled, so the steady-state poll is a local timer check rather than a ledger read. The screenshot above is the quickstart lab: 21 strikes per daily expiry and 146 contracts across four expiries. The 500-strike `?optionsStress=500` fixture remains a dev-only rendering/performance view.
+The production QQQ reference cell lists the full **82-contract** `qqq-261225` chain (strikes 400–800 in 10-point steps, calls and puts) in one 3-pod supervisor shard with one engine child per contract per pod. Risk/expiry and the dispatcher/ingestor/bridge run as batched children of one combined `options-worker-supervisor` pod (one expiry child with per-contract terms, one risk child, and 3 singletons), so a new strike only updates the rendered ConfigMap and replaces the affected child. Each contract keeps the spec cached for 30 s and a settled contract short-circuits, so the steady-state poll is a local timer check rather than a ledger read. The screenshot above is the quickstart lab: 21 strikes per daily expiry and 146 contracts across four expiries. The 500-strike `?optionsStress=500` fixture remains a dev-only rendering/performance view.
 
 <a name="perpetual-service"></a>
 ## ♾️ Perpetual service
@@ -316,7 +318,9 @@ positions with ROE and a reduce-only close, TP/SL editor and conditional-orders 
 
 ### Perpetual API surface
 
-The internal API is the gRPC `LedgerApi` (protobuf envelope, versioned postcard payloads).
+The browser/partner-facing BFF REST and public WebSocket contract is in the
+[Product API reference](./docs/API_REFERENCE.md#4-perpetual-bff). The internal API is the gRPC
+`LedgerApi` (protobuf envelope, versioned postcard payloads).
 `GetUserState` returns one coherent per-user view (account, positions, conditionals, transfers, mark
 and risk) for the BFF's 1 Hz poll. The JSON `Read` surface covers `stats`, `instrument`, `position(s)`,
 `risk`, `instrument_risk`, `liquidations`, `funding`, `funding_sweep`, `insurance`, `conditional`,
@@ -349,7 +353,8 @@ Design: [`docs/perp/PERPETUAL_DESIGN.md`](./docs/perp/PERPETUAL_DESIGN.md) ·
 The spot service is the balance-owning foundation: a deterministic matching engine per symbol, a
 separate Raft ledger for balances/holds/order intents, and a ledger-only order-entry contract. It is
 implemented and exercised end to end, including three-voter failover, exact fee settlement,
-reconciliation and the shared backup/restore drill.
+reconciliation and the shared backup/restore drill. The browser/partner REST and public WebSocket
+contract is in the [Product API reference](./docs/API_REFERENCE.md#3-spot-bff).
 
 ### Spot order lifecycle
 
@@ -834,6 +839,7 @@ are in [`docs/OBSERVABILITY.md`](./docs/OBSERVABILITY.md).
 **Shared platform**
 - [Engine README](./match_engine/README.md) — build/run, engine configuration and internals.
 - [API](./docs/API.md) — HTTP application/admin routes, the gRPC Raft service and `MatchEngineApi`.
+- [Product API reference](./docs/API_REFERENCE.md) — Spot, Perpetual and Options BFF REST, public WebSocket streams and the options private stream.
 - [Storage](./docs/STORAGE.md) — WAL, snapshots, recovery and dump tools.
 - [Matching](./docs/MATCHING.md) — order types and amendment rules.
 - [Match-result delivery](./docs/MATCH_RESULTS.md) — events, cursors and idempotency.

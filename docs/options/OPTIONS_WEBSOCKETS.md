@@ -1,6 +1,6 @@
 # Options WebSocket streams (#49c)
 
-Status: **#49c complete** (2026-12-11); the lab soaked 5,000 private connections. A 10k capacity run and terminal adoption of the public mark stream are optional follow-ups. The REST surface is
+Status: **#49c complete** (2026-12-11); the lab soaked 5,000 private connections. A 10k capacity run remains an optional follow-up; terminal adoption of the public mark stream is complete. The REST surface is
 complete; this document defines the private user-data stream and the public `/market`/`/public`
 aliases without adding a new Deployment, StatefulSet, CRD or controller.
 
@@ -27,7 +27,7 @@ pricer, `!optionSymbol` from the registration phase, `optionTicker` from a 24 h 
 window and `optionOpenInterest` from a once-per-minute BFF poll. The 49c-5 lab evidence covers a graceful ledger restart with `1012` resync and a post-reconnect
 order push, a BFF replica restart with a still-valid NATS-KV key, cross-replica `DELETE`
 revocation, and a 5,000-connection burst (5,000 snapshots, zero errors, 9.9 s). A 10k capacity
-run and terminal adoption of the public mark stream are optional follow-ups.
+run remains an optional follow-up.
 
 Related: [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) §7–§8 (wire contracts),
 [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md) §2.8 (BFF placement),
@@ -40,7 +40,7 @@ Related: [`OPTIONS_BINANCE_API.md`](./OPTIONS_BINANCE_API.md) §7–§8 (wire co
 
 | In scope | Out of scope |
 |---|---|
-| `/private/stream?listenKey=...` user-data WebSocket for orders, fills, positions, collateral/margin, Greeks and risk-level changes | Replacing the spot/perp private streams |
+| `/private/stream?listenKey=...` user-data WebSocket for orders, fills, positions, collateral/margin, Greeks and risk-level changes | Changing spot/perp private data (they remain BFF REST reads in this build) |
 | `/market/stream` and `/public/stream` Binance options stream names, combined streams and aliases | A new web framework, message broker or database |
 | listen-key `POST`/`PUT`/`DELETE` lifecycle and expiry | Storing listen keys in etcd/CRDs |
 | One BFF→ledger ordered event feed so private pushes are not per-user polling | Replicated user-event history in snapshots |
@@ -66,7 +66,7 @@ client resyncs from the REST reads, exactly as the Binance user-data stream does
 | Ledger applied clock | `OptionStateMachine` has `subscribe_state()` (watch of the applied `seq`); every voter applies the same ordered log | Yes — the event feed is derived from the same apply loop |
 | Ledger reads | `GetUserState` per contract; `positions_view(user)` uses the derived `user_positions` index; `user_orders` is derived | Add one `GetUserOverview` instead of N per-target reads |
 | BFF targets | Each options target has `optionsLedgerAddr`, `optionsContract`, `optionsTarget`, `optionsPricerAddr`, `marketDataAddr`, `optionsUnderlying` | Route per-contract fills to the right symbol |
-| Terminal | private state polls at 1 s (`useOptionsAccount`, `useOptionsOrders`, `useOptionsPortfolio`); public book/tape already uses `/mdopt/ws` with REST fallback | Add a private hook, keep polling fallback |
+| Terminal | one `/options/v1/overview` snapshot refreshed by `/private/stream`; public book/tape and `optionMarkPrice` ride the shared `/md/ws`, with `/mdopt`/REST only as fallbacks | Implemented |
 
 The important gap is the **private event source**. The ledger has no user-event stream today; the
 BFF cannot observe a fill, a settlement or a margin change without reading state. That is the
@@ -455,7 +455,7 @@ The pricer publishes `<prefix>.mark.<underlying>`:
 - Merge the pricer `mark`/IV/Greeks with the hub's latest BBO for `bo/ao/bq/aq` and the local
   24 h high/low/volume where available. `rf` is an additive `riskFreeRate` field on the pricer
   view (49c-3) or is omitted in the first mark slice.
-- Emit one `optionMarkPrice` per contract per tick (1 s), latest-value semantics (conflate).
+- Emit one `optionMarkPrice` per contract per tick (1 s), sequenced; do not conflate the per-contract frames into one.
 - On a stale/unhealthy pricer, publish the last observation with `healthy:false` (the
   `optionMarkPrice` payload adds a native `h` field; Binance clients ignore it) rather than
   freezing a healthy-looking mark.
@@ -491,7 +491,7 @@ The terminal's options page currently polls:
 - `useOptionsOrders` (1 s),
 - `useOptionsPortfolio` (1 s),
 - `useOptionsChain` (1 s) and `useOptionMark` (1 s),
-- `useOptionsMarket` already uses `/mdopt/ws` for book/tape and falls back to REST.
+- `useOptionsMarket` uses the terminal's shared `/md/ws` for book/tape and falls back to REST.
 
 #49c adds `useOptionsPrivateStream`:
 
@@ -499,11 +499,11 @@ The terminal's options page currently polls:
   validates the key from `/eapi/v1/listenKey`, and merges `ORDER_TRADE_UPDATE`,
   `ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`, `GREEK_UPDATE` and `RISK_LEVEL_CHANGE` into the
   account/orders/portfolio/chain caches.
-- Keeps the 1 s poll as a fallback: when the socket is not connected, the existing hooks remain
-  unchanged. On reconnect it waits for `SNAPSHOT` or performs one REST resync.
+- Keeps the 30 s `/options/v1/overview` reconciliation and REST resync as the fallback. On
+  reconnect it waits for `SNAPSHOT` or performs one REST resync.
 - Uses the native `SNAPSHOT` event for the first paint; no UI change beyond "live" status.
-- Public aliases are optional for the terminal: the current `/mdopt/ws` path already serves book
-  and tape. `/market/stream` is for Binance-compatible clients and for a future same-origin
+- Public aliases are optional for the terminal: the shared `/md/ws` path serves book/tape and
+  `optionMarkPrice`. `/market/stream` is for Binance-compatible clients and for a future same-origin
   public feed.
 
 No new UI component; the existing account/orders/portfolio components receive fresher data.
@@ -549,7 +549,7 @@ with the synthetic `qqq`/`!index` owners excluded from the gate, and the chain r
 |---|---|---|
 | **49c-1 Public aliases** | `/market/stream`, `/public/stream`, combined wrapper, optionTrade/depth/bookTicker/kline aliases; no OI/ticker | Existing `/ws` unchanged; alias tests and combined-stream close codes |
 | **49c-2 Private MVP** | Ledger `StreamUserEvents` + `GetUserOverview`; BFF hub; NATS JetStream KV listen keys (process-local fallback); `ORDER_TRADE_UPDATE` + account/position snapshots; terminal private hook with polling fallback | Fill/cancel/amend push within 100 ms in the lab; reconnect/resync; multi-replica key validation; no new pod |
-| **49c-3 Public marks/symbols** | `optionMarkPrice` and `!index@arr` are implemented via the pricer mark source; `!optionSymbol` and terminal mark/chain adoption remain | Stale/unhealthy mark behavior; discovery lag; no ledger client in market-data |
+| **49c-3 Public marks/symbols** | `optionMarkPrice`, `!index@arr`, `!optionSymbol`, `optionTicker` and `optionOpenInterest` are implemented; the terminal patches its chain/ticket from `optionMarkPrice` and uses one `/md/ws` | 10k capacity run is optional; stale/unhealthy mark behavior is covered by the mark map/fallback |
 | **49c-4 Greeks/risk/OI** | Implemented: aggregate `GREEK_UPDATE`, transition-only `RISK_LEVEL_CHANGE`, 24 h `optionTicker` and BFF-polled `optionOpenInterest` | BFF OI dependency; 24 h window is per-process and resets on restart |
 | **49c-5 HA/soak** | Implemented: ledger restart/resync, BFF roll, cross-replica keys/revocation, 8,192 admission cap and a 5,000-connection burst; 10k capacity is optional | No missed order events; `1012` resync; leader failover; no new deployments |
 

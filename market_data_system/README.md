@@ -214,8 +214,13 @@ etcd and lists it read-only through the API server, while NATS announcements and
 a watched JSON file cover bare metal and tests. A registration starts the feed,
 adds the symbol to the WebSocket catalogue and reports `subscribed` → `ready`
 (the first reset snapshot/BBO) → `stale`/`retired` in `/discovery/status`.
-Static `--symbol` remains the compatible bootstrap path. A writer deployment
-also materializes dynamic history: the registration ensures the TDengine child
+Static `--symbol` remains the compatible bare-metal/bootstrap path; in
+Kubernetes with `discovery.k8s`, the rendered service is registration-only
+(no static `--symbol` args), so spot/perp and option symbols all arrive
+through `MarketDataRegistration` and a new contract needs no market-data
+rollout (#53b). A configured perpetual mark source waits for its discovered
+symbol runtime instead of being dropped at startup. A writer deployment also
+materializes dynamic history: the registration ensures the TDengine child
 tables, acquires/releases the per-symbol Lease, seeds the builder from
 `bar_state` and flushes/seals bars on retirement; a symbol with existing rows
 starts from its durable cursor and records a `bar_gaps` notice for the discovery
@@ -460,11 +465,11 @@ restarts.
 | `<symbol>@depth5/10/20@100ms` / `@1000ms` | partial book depth (`lastUpdateId`, `bids`, `asks`, plus `s` for raw multi-symbol connections) |
 | `<symbol>@kline_<interval>` | Binance kline: `e`, `E`, `s`, `k.{t,T,s,i,o,c,h,l,v,n,x,q}` |
 | `<symbol>@markPrice` / `@markPrice@1s` | perpetual mark/index/funding: `e` (`markPriceUpdate`), `E`, `s`, `p` (mark), `i` (index), `P` (estimated settle; the index in V1), `r` (funding), `T` (next funding), plus additive `epoch`/`healthy`/`reason`/`sources` |
-| `<underlying>@optionMarkPrice` | one latest-value frame per option contract: `e`, `E`, `s` (contract symbol), `mp`/`mark`, `i` (underlying index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm` (stress margin), `bo`/`ao`/`bq`/`aq` (live BBO), `epoch`, `h` |
+| `<underlying>@optionMarkPrice` | one frame per option contract per tick (not conflated; the stream key is the underlying and `s` is the contract): `e`, `E`, `s` (contract symbol), `mp`/`mark`, `last`, `volume`, `i` (underlying index), `iv`, `bidIv`/`askIv`, Greeks, `im`/`mm` (stress margin), `bo`/`ao`/`bq`/`aq` (live BBO), `epoch`, `h` |
 | `!index@arr` | options underlying index array: `[{"e":"indexPriceUpdate","E", "s", "i", "p"}]` |
 | `!optionSymbol` | options contract phase event: `e`, `E`, `s`, `ps` (`LISTED`/`TRADING`/`CLOSE_ONLY`/`EXPIRED`/…) |
 | `<symbol>@optionTicker` | options 24 h rolling ticker: `b/B/a/A`, `o/h/l/c`, `v/q`, `n`, `w` |
-| `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd` |
+| `<underlying>@optionOpenInterest@<exp>` | options open interest: `s`, `expiration`, `sumOpenInterest`, `sumOpenInterestUsd`; sequenced per contract, not conflated |
 | `<symbol>@sweep` | one taker with all fills (engine extension) |
 | `<symbol>@status` | engine watermark, epoch, leader (engine extension) |
 | `<symbol>@lifecycle` | visible order lifecycle, no fees/errors (engine extension; `--no-lifecycle` hides it) |
@@ -475,8 +480,10 @@ Options marks use `--options-mark-underlying <code> --options-mark-underlying-id
 [--options-mark-url <base>] [--options-mark-nats-subject <subject>]` (or
 `MarketDataService.spec.optionsMark`). The service subscribes to the pricer `MarkView` (HTTP
 `/v1/mark/<id>` is the fallback), matches each entry to its discovered contract by the public
-`symbol`, merges the live BBO and publishes one `<underlying>@optionMarkPrice` frame per contract
-plus `!index@arr`. A quiet source republishes the last view with `h:false`; the synthetic
+`symbol`, merges the live BBO when that runtime is ready, and publishes one
+`<underlying>@optionMarkPrice` frame per pricer mark plus `!index@arr`. This stream is sequenced,
+not latest-value: the terminal profile must not conflate the per-contract frames into one. A lagging discovery runtime
+does not drop the frame; it only means the frame has no BBO until the runtime catches up. A quiet source republishes the last view with `h:false`; the synthetic
 `<underlying>`/`!index` owners never gate `/ready`. The perpetual `markPrice` stream is the public
 projection of the private `perp-mark` service. The primary path is NATS:
 `--mark-nats <symbol>:<instrument>:<subject>` (repeatable, with `--nats-url` or

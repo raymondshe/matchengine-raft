@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useWallet } from "../hooks/useWallet";
 import { useMarketFeed } from "../hooks/useMarketFeed";
 import type {
+  DeskAssets,
   DeskBackends,
   DeskPerpPosition,
   DeskState,
@@ -18,6 +19,8 @@ import { formatAmount, formatAmountCompact } from "../lib/format";
 interface Props {
   backends: DeskBackends | null;
   userId: number;
+  activeTarget?: string | null;
+  activeAssets?: DeskAssets | null;
 }
 
 type DirectionFilter = "all" | "deposit" | "withdraw";
@@ -204,8 +207,13 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
   );
 }
 
-export function WalletPage({ backends, userId }: Props) {
-  const wallet = useWallet(backends, userId);
+export function WalletPage({
+  backends,
+  userId,
+  activeTarget = null,
+  activeAssets = null,
+}: Props) {
+  const wallet = useWallet(backends, userId, activeTarget, activeAssets);
   const [from, setFrom] = useState<DeskTransferAccount>("spot");
   const [to, setTo] = useState<DeskTransferAccount>("perp");
   const [amount, setAmount] = useState("");

@@ -155,10 +155,12 @@ process and one Raft group per contract, not one pod set.
 - **Dynamic target catalog:** a `LiveContract` billboard (or the options ledger contract list)
   hot-adds the target/member set so a new strike does not restart the BFF, dispatcher or ingestor.
 - **Workers:** `options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and
-  `options-bridge` run as children of one `options-worker-supervisor` per cell (one expiry and one
-  risk child per contract plus the three singletons; 167 children in the live QQQ chain), so the
-  chain uses one worker pod instead of 164. Per-contract Deployments remain the compatibility
-  fallback; that is independent of engine placement.
+  `options-bridge` run as children of one `options-worker-supervisor` per cell (one batched expiry,
+  one batched risk and the three singletons; five children in the live QQQ chain), so the chain
+  uses one worker pod and the worker count does not grow with contracts. A listing rotation
+  replaces one child and the supervisor bounds how many children start/stop per tick.
+  Per-contract Deployments remain the compatibility/diagnostics fallback; that is independent of
+  engine placement.
 
 The options preflight (`render.rs`) accepts both `class: dedicated` and
 `class: packed`/`packing.mode: supervisor`. The supervisor branch uses the shard headless Service

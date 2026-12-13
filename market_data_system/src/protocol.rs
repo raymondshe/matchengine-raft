@@ -90,19 +90,19 @@ pub struct StreamSpec {
 }
 
 impl StreamSpec {
-    /// Book ticker and partial depth are latest-value streams; everything else
-    /// is sequenced and must not lose a message silently.
+    /// Book ticker, partial depth and the single-value mark/index streams are
+    /// latest-value; everything else is sequenced and must not lose a message
+    /// silently. `optionMarkPrice` carries one frame per contract on the same
+    /// underlying stream, so it must never be conflated to a single frame.
     pub fn is_latest_value(&self) -> bool {
         matches!(
             self.kind,
             StreamKind::BookTicker
                 | StreamKind::DepthPartial { .. }
                 | StreamKind::MarkPrice
-                | StreamKind::OptionMark
                 | StreamKind::IndexArray
                 | StreamKind::OptionSymbol
                 | StreamKind::OptionTicker
-                | StreamKind::OptionOpenInterest
         )
     }
 }
@@ -572,6 +572,10 @@ pub struct OptionMarkRecord {
     pub rho: Fixed,
     pub stress_im_per_contract: Fixed,
     pub stress_mm_per_contract: Fixed,
+    /// Latest trade and 24 h rolling volume for the chain snapshot; zero when
+    /// the engine feed has no trade yet.
+    pub last: Fixed,
+    pub volume: Fixed,
 }
 
 /// Binance-style options mark payload. One frame per contract on
@@ -595,6 +599,8 @@ pub fn option_mark_payload(
         "mp": record.mark,
         // Additive alias for clients that call the field `mark`.
         "mark": record.mark,
+        "last": record.last,
+        "volume": record.volume,
         "i": index,
         "u": underlying,
         "iv": record.iv,
@@ -971,7 +977,7 @@ mod tests {
         let mark = parse_stream_with_symbol(&config, "qqq", "qqq@optionMarkPrice").unwrap();
         assert_eq!(StreamKind::OptionMark, mark.kind);
         assert_eq!("qqq@optionMarkPrice", mark.key);
-        assert!(mark.is_latest_value());
+        assert!(!mark.is_latest_value());
         let index = parse_stream_with_symbol(&config, "!index", "!index@arr").unwrap();
         assert_eq!(StreamKind::IndexArray, index.kind);
         assert_eq!("!index@arr", index.key);
@@ -988,6 +994,7 @@ mod tests {
         let oi = parse_stream_with_symbol(&config, "qqq", "qqq@optionOpenInterest@261211").unwrap();
         assert_eq!(StreamKind::OptionOpenInterest, oi.kind);
         assert_eq!("qqq@optionOpenInterest@261211", oi.key);
+        assert!(!oi.is_latest_value());
         let symbol_event: serde_json::Value =
             serde_json::from_slice(&option_symbol_payload("qqq-261211-630-c", "trading", 1_000))
                 .unwrap();

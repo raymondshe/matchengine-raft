@@ -22,6 +22,7 @@ pub mod billboard;
 pub mod bundle;
 pub mod crd;
 pub mod error;
+pub mod feed;
 pub mod gui;
 pub mod images;
 pub mod metrics;

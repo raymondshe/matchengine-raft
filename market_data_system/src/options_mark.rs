@@ -306,19 +306,20 @@ fn publish(
             // A pricer without public symbols cannot be routed safely.
             continue;
         };
-        let Some(runtime) = map.get(&symbol) else {
-            // A lagging discovery registration; the next tick catches up.
-            continue;
-        };
-        let bbo = runtime
-            .shared
-            .lock()
-            .expect("symbol state lock")
-            .bbo
-            .clone();
+        // Publish even when the discovery runtime has not caught up. The
+        // pricer's mark view already carries the feed symbol; the runtime only
+        // contributes the display name and the optional BBO.
+        let runtime = map.get(&symbol);
+        let (bbo, last, volume) =
+            runtime
+                .as_ref()
+                .map_or((None, Fixed::ZERO, Fixed::ZERO), |runtime| {
+                    let state = runtime.shared.lock().expect("symbol state lock");
+                    (state.bbo.clone(), state.rolling.last, state.rolling.volume)
+                });
         let record = OptionMarkRecord {
             contract: entry.contract,
-            symbol: runtime.spec.symbol.clone(),
+            symbol: runtime.map_or_else(|| symbol.clone(), |runtime| runtime.spec.symbol.clone()),
             mark: entry.mark,
             iv: entry.iv,
             bid_iv: entry.bid_iv,
@@ -330,6 +331,8 @@ fn publish(
             rho: entry.rho,
             stress_im_per_contract: entry.stress_im_per_contract,
             stress_mm_per_contract: entry.stress_mm_per_contract,
+            last,
+            volume,
         };
         frames.push((
             format!("{}@optionMarkPrice", spec.underlying),
@@ -459,6 +462,8 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::RwLock;
 
     fn entry(symbol: &str) -> MarkEntry {
         MarkEntry {
@@ -544,6 +549,39 @@ mod tests {
     }
 
     #[test]
+    fn publishes_a_mark_before_discovery_has_a_runtime() {
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        let mut receiver = registry
+            .lock()
+            .unwrap()
+            .try_subscribe("qqq@optionMarkPrice", 8, 8)
+            .unwrap();
+        let spec = OptionMarkSpec {
+            underlying: "qqq".to_string(),
+            underlying_code: "QQQ".to_string(),
+            underlying_id: 7,
+            url: String::new(),
+            nats_subject: None,
+            oi_url: String::new(),
+            poll_ms: 1000,
+        };
+        let view = MarkView {
+            underlying_price: Fixed::from_units(630),
+            epoch: 1,
+            ts_ms: 2,
+            healthy: true,
+            source_error: None,
+            marks: vec![entry("qqq-261214-645-c")],
+        };
+        let symbols: SymbolMap = Arc::new(RwLock::new(HashMap::new()));
+        publish(&spec, &view, &symbols, &registry);
+        let payload = receiver.try_recv().expect("mark frame");
+        let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!("qqq-261214-645-c", value["s"]);
+        assert_eq!(11, value["contract"]);
+    }
+
+    #[test]
     fn mark_payload_merges_the_bbo_and_actual_fields() {
         let record = OptionMarkRecord {
             contract: 11,
@@ -559,6 +597,8 @@ mod tests {
             rho: Fixed::ZERO,
             stress_im_per_contract: Fixed::from_units(4_000),
             stress_mm_per_contract: Fixed::from_units(3_000),
+            last: Fixed::from_units(12),
+            volume: Fixed::from_units(5),
         };
         let bbo = matchengine_raft::market_data::BboRecord {
             last_trade: None,
@@ -583,6 +623,8 @@ mod tests {
         assert_eq!("optionMarkPrice", value["e"]);
         assert_eq!("qqq-261225-650-c", value["s"]);
         assert_eq!("12", value["mp"]);
+        assert_eq!("12", value["last"]);
+        assert_eq!("5", value["volume"]);
         assert_eq!("11", value["bo"]);
         assert_eq!("13", value["ao"]);
         assert_eq!("2", value["bq"]);

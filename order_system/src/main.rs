@@ -8,6 +8,9 @@ mod options_api;
 mod options_flow;
 mod options_private;
 mod perp_flow;
+mod private_assets;
+mod private_events;
+mod private_stream;
 mod state;
 
 #[cfg(test)]
@@ -243,6 +246,9 @@ async fn main() -> anyhow::Result<()> {
             market_data_addr: None,
             market_data_symbol: None,
             options_underlying: None,
+            options_expiry_ts: None,
+            options_strike: None,
+            options_right: None,
         }];
         if let Some(engine) = opt.perp_engine.clone() {
             targets.push(TargetSpec {
@@ -266,6 +272,9 @@ async fn main() -> anyhow::Result<()> {
                 market_data_addr: None,
                 market_data_symbol: None,
                 options_underlying: None,
+                options_expiry_ts: None,
+                options_strike: None,
+                options_right: None,
             });
         }
         if let Some(engine) = opt.options_engine.clone() {
@@ -290,6 +299,9 @@ async fn main() -> anyhow::Result<()> {
                 market_data_addr: opt.options_market_data.clone(),
                 market_data_symbol: None,
                 options_underlying: Some(opt.options_underlying.clone()),
+                options_expiry_ts: None,
+                options_strike: None,
+                options_right: None,
             });
         }
         targets
@@ -531,6 +543,9 @@ async fn main() -> anyhow::Result<()> {
             .service(api::backends)
             .service(api::state)
             .service(api::assets)
+            .service(private_assets::private_assets)
+            .service(private_events::private_events)
+            .service(private_stream::private_stream)
             .service(api::wallet_transfer)
             .service(api::wallet_transfers)
             .service(api::perp_positions)
@@ -564,6 +579,7 @@ async fn main() -> anyhow::Result<()> {
             .service(options_api::cancel_handler)
             .service(options_api::amend_handler)
             .service(options_api::state_handler)
+            .service(options_api::overview_handler)
             .service(options_api::account_handler)
             .service(options_api::positions_handler)
             .service(options_api::margin_handler)

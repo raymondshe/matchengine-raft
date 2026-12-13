@@ -51,6 +51,7 @@ export default defineConfig({
       "/demo/api": {
         target: deskTarget,
         changeOrigin: true,
+        ws: true,
       },
       "/options/v1": {
         target: deskTarget,

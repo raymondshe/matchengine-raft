@@ -3,6 +3,8 @@
 Spot-specific design, ledger and settlement documents. Platform-wide documents stay one level up
 in [`docs/`](../).
 
+- [Product API reference](../API_REFERENCE.md#3-spot-bff) — Spot BFF REST, `/api/v3` subset and public WebSocket streams.
+
 - [Fee deduction](FEE_DEDUCTION.md) — base/quote volume semantics, asset metadata, tick/lot rules,
   fee assets and freeze policy.
 - [In-memory asset management](IN_MEMORY_ASSET_MANAGEMENT.md) — spot ledger accounts/holds,

@@ -1,12 +1,14 @@
 # Live contract billboard (etcd-backed)
 
-**Status:** B1 (`#53a`) implemented 2026-12-12. The operator now projects one
-`LiveContract` CRD object per spot, perpetual and option contract. The B2–B5
-slices (spot/perp feed registration, group/chain revision, settlement/tombstone
-gates and the optional direct-etcd service) remain design. The Kubernetes
-control plane already stores its desired state in etcd and exposes it through
-the API server; options already register every contract with the market-data
-service through `MarketDataRegistration` CRs. The billboard is the normalized,
+**Status:** B1 (`#53a`) implemented 2026-12-12; B2 (`#53b`) implemented
+2026-12-13. The operator projects one `LiveContract` CRD object per spot,
+perpetual and option contract and writes one `MarketDataRegistration` per
+option contract and per active spot/perpetual engine deployment. A
+discovery-enabled market-data service no longer bakes the static symbol list,
+so a new spot/perp contract appears without a feed rollout. The B3–B5 slices
+(group/chain revision, settlement/tombstone gates and the optional direct-etcd
+service) remain design. The Kubernetes control plane stores its desired state
+in etcd and exposes it through the API server. The billboard is the normalized,
 watchable **live-contract** read model shared by spot, perpetual and options
 components.
 
@@ -19,7 +21,7 @@ components.
 |---|---|---|
 | Storage | Kubernetes CRDs in etcd via the API server | same; no direct etcd clients |
 | Contract record | product-specific CRDs + ledger bootstrap | one operator-written `LiveContract` read model |
-| Feed | options `MarketDataRegistration`; spot/perp static | registration for all products |
+| Feed | `MarketDataRegistration` for options, spot and perpetual | registration for all products (B2) |
 | Grouping | implicit option series set | explicit group + `chain_revision` |
 | Phase | operator/worker/ledger views | one phase/revision in the billboard |
 | Settlement | ledger + worker + CR status | immutable `settlement` block + ledger seq |
@@ -95,10 +97,11 @@ This is the important answer to “didn't we use etcd registration for the contr
 through Kubernetes objects, not a bespoke etcd client. That model already gives us consensus,
 watch, optimistic concurrency, admission validation, audit, RBAC and backup.
 
-### 2.2 The options feed registration is a real billboard already
+### 2.2 The feed registration is a real billboard already
 
-`MarketDataRegistration` is one CR per option contract. The family supervisor creates it before
-enabling the target; every market-data instance lists/reconciles the CR through the API server
+`MarketDataRegistration` is one CR per option contract and one per active spot/perpetual engine
+deployment (#53b). The operator creates it before enabling the target; every market-data instance
+lists/reconciles the CR through the API server
 (the current loop polls; a long-lived watch cache is a later phase), adds the feed and WebSocket
 streams, and reports `ready` through `/discovery/status` and `/ready`. The ledger/BFF target is enabled only after the feed-ready acknowledgement. This is the
 closest thing to a live contract billboard today, but it carries only feed/display metadata — not
@@ -130,8 +133,9 @@ facts differently, and only options have a per-contract discovery object.
 2. **Options terms live twice.** `OptionSeries`/`OptionExpiry` and the options ledger's
    `OptionContractSpec` are both authoritative for different fields; the billboard needs an
    explicit contract hash/version and a pointer to the ledger contract.
-3. **Spot and perpetual feeds are static.** Only options have `MarketDataRegistration`; adding a
-   spot/perp symbol still means changing the market-data service spec and rolling the deployment.
+3. **Spot and perpetual feeds were static (B2 fixed).** The operator now renders one
+   `MarketDataRegistration` per active spot/perp deployment; a discovery-enabled service learns
+   the symbol without a spec change or rollout.
 4. **Grouping is implicit.** An option chain is the set of `OptionSeries` sharing an
    underlying/expiry; there is no chain revision that tells a terminal or market-data service that
    the strike set or its phase changed.
@@ -610,7 +614,7 @@ already does) or a small billboard service, not direct clients in every process.
 |---|---|---|
 | **B0** | Publish this design, fix the `ETCD_STORAGE.md` inventory and document current spot/perp/options registration | docs reviewed; key map matches live CRDs |
 | **B1** | Add `LiveContract` CRD as a read-only projection (operator writes) | spot/perp/option contracts appear with terms/engine/feed/ledger/phase; no consumer changes |
-| **B2** | Market data and BFF read the projection; add spot/perp `MarketDataRegistration` | new spot/perp contract appears without a feed/BFF rollout; feed-ready gate holds |
+| **B2** | Market data and BFF read the projection; add spot/perp `MarketDataRegistration` (**done #53b, 2026-12-13**) | new spot/perp contract appears without a feed/BFF rollout; feed-ready gate holds |
 | **B3** | Group/chain revision and phase in the projection; terminal/workers consume it | 500-strike chain refresh only on group revision; close-only/settling visible everywhere |
 | **B4** | Settlement/expiry block, tombstones and revision gates | restart at every phase; no new risk after close-only; settlement immutable |
 | **B5** | Optional direct-etcd billboard service for non-Kubernetes | same JSON contract; no component has an etcd client |
@@ -629,8 +633,8 @@ and a direct-etcd service failover (B5 only).
    ledger state more eagerly but adds an API. Recommendation: CRD projection first.
 3. **Where settlement facts are written.** The ledger is authoritative; the billboard should copy
    the immutable record rather than become a second authority.
-4. **Spot/perp feed registration.** Reuse `MarketDataRegistration` exactly; do not invent a second
-   feed document.
+4. **Spot/perp feed registration (resolved #53b).** Reuses `MarketDataRegistration` exactly; the
+   registration, engine publisher args and `LiveContract.feed` share one derivation.
 5. **Bare-metal registry.** Reuse the same JSON on NATS/file; add etcd only if there is a real
    non-Kubernetes etcd deployment.
 6. **Retention.** How long to keep tombstones/settlement blocks (proposal: contract history for the

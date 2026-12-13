@@ -119,13 +119,14 @@ Product registration map:
 
 | Product | Terms / identity | Placement and routing | Ledger / collateral | Feed registration |
 |---|---|---|---|---|
-| Spot | `TradingSymbol` | `SymbolShard` + `SymbolDeployment` + `SymbolRoute` | `LedgerService` + `OrderSystem.ledgerAddr` | static `MarketDataService` feed group |
-| Perpetual | `TradingSymbol` | the same placement + `PerpLedgerService.markets` | `PerpLedgerService` + spot escrow/bridge | static feed group |
+| Spot | `TradingSymbol` | `SymbolShard` + `SymbolDeployment` + `SymbolRoute` | `LedgerService` + `OrderSystem.ledgerAddr` | one `MarketDataRegistration` per active deployment (#53b) |
+| Perpetual | `TradingSymbol` | the same placement + `PerpLedgerService.markets` | `PerpLedgerService` + spot escrow/bridge | one registration per active deployment (#53b) |
 | Options | `OptionUnderlying` + `OptionExpiry` + `OptionSeries` + options-ledger contract | dedicated `TradingSymbol`/`SymbolShard` + `OptionLedgerService` | `OptionLedgerService` + options bridge | one `MarketDataRegistration` per contract |
 
 The normalized `LiveContract` view that joins these columns is
-[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). `MarketDataRegistration` is currently
-options-only; extending it to spot/perp is billboard phase B2.
+[`CONTRACT_BILLBOARD.md`](./CONTRACT_BILLBOARD.md). `MarketDataRegistration` now covers options,
+spot and perpetual (billboard phase B2 / #53b); the registration, engine publisher and
+`LiveContract.feed` share one derivation in `k8s_control_plane/src/feed.rs`.
 
 ### 3.1 Core control plane
 

@@ -185,13 +185,19 @@ hot contract or expiry.
 
 `options-risk`, `options-expiry`, `options-dispatcher`, `options-ingestor` and `options-bridge` are
 stateless loops. The control plane renders **one** `options-worker-supervisor` pod per
-`OptionLedgerService`, not one pod per component and not one Deployment per contract. The pod
-mounts a single `workers.json`; each entry names its own binary, so the expiry/risk children and the
-three singleton workers share one supervisor process. The supervisor starts/stops children as the
-list changes, restarts failures with bounded backoff and exposes `/health`, `/ready` and
-`/processes`. Adding a date or strike updates only the ConfigMap; the pod template, the 1,024-child
-cap and the resource requests stay fixed, so daily rotation is still a zero-rollout operation. The
-per-contract Deployment mode remains the compatibility fallback.
+`OptionLedgerService`, not one pod per component and not a Deployment per contract. The pod mounts
+a single `workers.json` plus one `expiry-N.json` per worker shard; each entry names its own binary.
+The workers are **batched**: one `options-risk` child takes a repeated `--contract` list, and one
+`options-expiry` child reads the per-contract terms (open/cutoff/settlement window, source quorum,
+static price) from `expiry-N.json`. `spec.workers.contractsPerWorker` (default `0` = one child per
+worker type for the whole cell) optionally shards a very large chain. The supervisor starts/stops at
+most `rolloutBatch` children per reconcile tick (`--max-starts-per-tick`/`--max-stops-per-tick`,
+default 8), restarts failures with bounded backoff and exposes `/health`, `/ready` and `/processes`.
+Adding a date or strike updates only the ConfigMap; the risk child's args change and the expiry
+child's content-hash name changes, so the supervisor replaces just that child. The pod template and
+resource requests stay fixed, so daily rotation is still a zero-rollout operation. `supervisor` is
+the default worker mode; the per-contract Deployment mode remains the compatibility/diagnostics
+fallback.
 
 Pod allocation per options cell (one `OptionLedgerService` per underlying; the ledger reference is
 `deploy/options-qqq.yaml` and the lab profile is `deploy/quickstart/platform.yaml`):
@@ -199,24 +205,29 @@ Pod allocation per options cell (one `OptionLedgerService` per underlying; the l
 | Workload | Pods | Contents | CPU request / limit | Memory request / limit |
 |---|---|---|---|---|
 | `options-ledger` | 1 lab / 3 production | Raft voters + status console | `spec.resources` (lab `50m` / `500m`) | `spec.resources` (lab `96Mi` / `384Mi`) |
-| `options-worker-supervisor` | **1** | `2 × contracts` expiry/risk children + dispatcher + ingestor + bridge | `100m` / `1` (quickstart `200m` / `1`) | `256Mi` / `1Gi` (quickstart `512Mi` / `1Gi`) |
+| `options-worker-supervisor` | **1** | 1 batched expiry + 1 batched risk child (one per `contractsPerWorker` shard) + dispatcher + ingestor + bridge | `100m` / `1` (quickstart `200m` / `1`) | `256Mi` / `1Gi` (quickstart `512Mi` / `1Gi`) |
 | `options-pricer` | 1 | off-ledger pricer + index-feed sidecar | `10m` / `250m` | `32Mi` / `128Mi` |
 
-The engine family shard scales with contracts; the worker tier does not. The combined child count is
-`2 × contracts + 3` (one expiry and one risk child per contract plus the three singleton workers).
-The measured quickstart cell with 146 contracts (295 children) runs in one pod at about **50m CPU
-/ 390Mi memory** after the 2026-12-12 cadence tuning (it was ~117m before), inside the 200m/512Mi
+The engine family shard scales with contracts; the worker tier does not. The default combined child
+count is **5** (one batched expiry, one batched risk and the three singleton workers) regardless of
+chain size; `contractsPerWorker: N` adds one expiry/risk child per N-contract shard. The measured
+quickstart cell with 146 contracts runs in one pod at about **50m CPU / 390Mi memory** in the old
+295-child layout after the 2026-12-12 cadence tuning (it was ~117m before); the batched 5-child
+layout removes the per-child scheduler/gRPC-channel cost on top of that, inside the 200m/512Mi
 request and 1 CPU/1Gi limit. The idle cadence is deliberately coarse: `workers.pollMs` defaults to
 1 s (expiry sweep and the engine `Events` long-poll re-issue; the long-poll still returns as soon
 as the event log advances, so fills are not delayed) and `workers.riskIntervalMs` defaults to 2 s.
-A risk child caches the immutable contract spec for 30 s (the ledger re-validates the phase, band
-and mark on every decision). The supervisor also replaces a running child when its args/binary
-change, not only when it is added or removed, so a cadence/target edit applies without rolling the
-pod. At the old 250 ms/1 s settings the same cell spent ~120-150m CPU; the 146 expiry children and
-146 risk children each waking 4x/s or 1x/s were the cost, not the supervisor process itself.
-The 82-contract production reference (167 children) uses the `100m`/`256Mi` request with a
-`1`/`2Gi` limit. The renderer rejects a `supervisor` cell above 1,024 children and asks for another
-`OptionLedgerService` (or per-contract mode) instead of silently truncating workers. The supervisor
+The risk child caches each immutable contract spec for 30 s and shares one `riskMaxDecisions`
+write budget across contracts with a rotating cursor (the ledger re-validates the phase, band and
+mark on every decision). The supervisor also replaces a running child when its args/binary change,
+not only when it is added or removed, so a cadence/target edit applies without rolling the pod. At
+the old 250 ms/1 s settings the same cell spent ~120-150m CPU; the 146 expiry children and 146 risk
+children each waking 4x/s or 1x/s were the cost, not the supervisor process itself. The batched
+children remove that per-child polling cost.
+The 82-contract production reference uses the `100m`/`256Mi` request with a `1`/`2Gi` limit. The
+renderer keeps the 1,024-child safety cap and rejects a pathological combination, asking for a
+larger `contractsPerWorker`, another `OptionLedgerService`, or per-contract mode instead of
+silently truncating workers. The supervisor
 signals all children in parallel on shutdown and the pod uses a 60 s termination grace period. The
 `workers` role is admitted to the options ledger API, and the spot ledger policy admits the
 options-bridge child to the escrow API.
@@ -409,9 +420,18 @@ are in [`OPTIONS_TRADING_UI.md`](./OPTIONS_TRADING_UI.md); the interactive proto
 ### 2.9 Projection, backup and observability
 
 PostgreSQL remains an asynchronous projection for history/reconciliation, never the hot-path
-authority. Engine and options ledger keep their own WAL/snapshot/backup digests. Metrics cover
+authority. Engine and options ledger keep their own WAL/snapshot/backup digests. The mark travel
+path is: `options-pricer` `MarkView` (1 s) → NATS `<prefix>.mark.<underlying>` and HTTP
+`/v1/mark/{underlying}` → `market_data_system` maps each contract to its discovered symbol, merges
+the live BBO and publishes `<underlying>@optionMarkPrice`/`!index@arr` → the terminal header/chart
+subscribe. The BFF `/options/v1/mark` is a fallback: it caches the pricer mark for 750 ms and reads
+the replicated ledger mark only when the pricer has no entry, so normal terminal use is push-only.
+Metrics cover
 mark/IV freshness, surface fit failures, initial/maintenance margin, leverage/health, margin calls,
-expiry phases, settlement discrepancies and outbox lag.
+expiry phases, settlement discrepancies and outbox lag. The options ledger also exposes
+snapshot/COW timings (`options_snapshot_*`, `options_apply_cow_*`); its history/console pages
+(`orders_page`, `pending_outbox`, `liquidations:<user>`, `settlements:<user>`, `accounts_page`) read
+derived indexes rather than scanning and sorting the full state.
 
 ---
 

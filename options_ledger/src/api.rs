@@ -148,6 +148,25 @@ impl LedgerApiService {
     /// Waits briefly for a read member to apply through `min_seq`. A member
     /// that cannot catch up redirects to the leader (or reports unavailability
     /// when there is no leader), so the client can choose a fresher node.
+    fn parse_u32(value: &str, field: &str) -> Result<u32, Status> {
+        value
+            .parse::<u32>()
+            .map_err(|_| Status::invalid_argument(format!("invalid {field}")))
+    }
+
+    fn parse_u64(value: &str, field: &str) -> Result<u64, Status> {
+        value
+            .parse::<u64>()
+            .map_err(|_| Status::invalid_argument(format!("invalid {field}")))
+    }
+
+    fn parse_limit(value: &str) -> Result<usize, Status> {
+        value
+            .parse::<usize>()
+            .map(|limit| limit.clamp(1, 512))
+            .map_err(|_| Status::invalid_argument("invalid limit"))
+    }
+
     async fn ensure_read_seq(&self, min_seq: u64) -> Result<(), Status> {
         if min_seq == 0 {
             return Ok(());
@@ -189,6 +208,73 @@ impl LedgerApiService {
         }
         Status::unavailable(message)
     }
+
+    async fn read_binary(&self, parts: &[&str]) -> Result<Vec<u8>, Status> {
+        match parts {
+            ["contract", contract] => {
+                let contract = Self::parse_u32(contract, "contract")?;
+                encode_binary(&self.state_machine.contract_view(contract).await)
+            }
+            ["position", user, contract] => {
+                let user = Self::parse_u64(user, "user")?;
+                let contract = Self::parse_u32(contract, "contract")?;
+                encode_binary(&self.state_machine.position_view(user, contract).await)
+            }
+            ["positions", user] => {
+                let user = Self::parse_u64(user, "user")?;
+                encode_binary(&self.state_machine.positions_view(user).await)
+            }
+            ["positions_by_contract", contract, start_user, limit] => {
+                let contract = Self::parse_u32(contract, "contract")?;
+                let start_user = Self::parse_u64(start_user, "start user")?;
+                let limit = Self::parse_limit(limit)?;
+                encode_binary(
+                    &self
+                        .state_machine
+                        .positions_by_contract(contract, start_user, limit)
+                        .await,
+                )
+            }
+            ["contract_risk", contract] => {
+                let contract = Self::parse_u32(contract, "contract")?;
+                encode_binary(&self.state_machine.contract_risk(contract).await)
+            }
+            ["contracts"] => encode_binary(&self.state_machine.contracts_view().await),
+            ["contract_risks"] => encode_binary(&self.state_machine.contract_risks().await),
+            ["mark", contract] => {
+                let contract = Self::parse_u32(contract, "contract")?;
+                encode_binary(&self.state_machine.mark_view(contract).await)
+            }
+            ["risk_checkpoint", underlying] => {
+                let underlying = Self::parse_u32(underlying, "underlying")?;
+                encode_binary(&self.state_machine.risk_checkpoint_view(underlying).await)
+            }
+            ["risk", user, contract] => {
+                let user = Self::parse_u64(user, "user")?;
+                let contract = Self::parse_u32(contract, "contract")?;
+                encode_binary(&self.state_machine.account_risk(user, contract).await)
+            }
+            ["open_orders_by_contract", contract, limit] => {
+                let contract = Self::parse_u32(contract, "contract")?;
+                let limit = Self::parse_limit(limit)?;
+                encode_binary(
+                    &self
+                        .state_machine
+                        .orders_by_contract(contract, true, limit)
+                        .await,
+                )
+            }
+            _ => Err(Status::invalid_argument(format!(
+                "binary read is not supported for key {:?}",
+                parts.join(":")
+            ))),
+        }
+    }
+}
+
+fn encode_binary<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Status> {
+    postcard::to_allocvec(value)
+        .map_err(|error| Status::internal(format!("encode binary read: {error}")))
 }
 
 #[tonic::async_trait]
@@ -467,6 +553,11 @@ impl LedgerApi for LedgerApiService {
         let request = request.get_ref();
         self.ensure_read_seq(request.min_seq).await?;
         let parts: Vec<&str> = request.key.split(':').collect();
+        if request.binary {
+            let payload = self.read_binary(&parts).await?;
+            let seq = self.state_machine.seq().await;
+            return Ok(Response::new(ReadResponse { payload, seq }));
+        }
         let value = match parts.as_slice() {
             ["cluster"] => {
                 let metrics = self.raft.metrics().borrow_watched().clone();
@@ -515,6 +606,23 @@ impl LedgerApi for LedgerApiService {
                     .parse::<u64>()
                     .map_err(|_| Status::invalid_argument("invalid user"))?;
                 serde_json::json!(self.state_machine.positions_view(user).await)
+            }
+            ["positions_by_contract", contract, start_user, limit] => {
+                let contract = contract
+                    .parse::<crate::types::ContractId>()
+                    .map_err(|_| Status::invalid_argument("invalid contract"))?;
+                let start_user = start_user
+                    .parse::<crate::types::UserId>()
+                    .map_err(|_| Status::invalid_argument("invalid start user"))?;
+                let limit = limit
+                    .parse::<usize>()
+                    .map_err(|_| Status::invalid_argument("invalid limit"))?
+                    .clamp(1, 512);
+                serde_json::json!(
+                    self.state_machine
+                        .positions_by_contract(contract, start_user, limit)
+                        .await
+                )
             }
             ["positions_page", after_user, after_contract, limit] => {
                 let after_user = after_user

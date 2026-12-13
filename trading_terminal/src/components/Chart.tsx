@@ -29,6 +29,10 @@ export function Chart() {
   const volumeRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const markLineRef = useRef<IPriceLine | null>(null);
   const markValueRef = useRef<number | null>(null);
+  // A dispose can race a queued flush or an effect cleanup. Every chart call
+  // checks this guard; lightweight-charts throws "Object is disposed" for an
+  // API call on a removed chart/series.
+  const aliveRef = useRef(false);
   const { interval, subscribeBars, historyCount, historyError, markPrice } = useMarketFeed();
   const [hasBars, setHasBars] = useState(false);
 
@@ -36,6 +40,7 @@ export function Chart() {
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+    aliveRef.current = true;
 
     const chart = createChart(container, {
       autoSize: true,
@@ -104,19 +109,28 @@ export function Chart() {
     volumeRef.current = volume;
 
     return () => {
+      aliveRef.current = false;
       chartRef.current = null;
       candlesRef.current = null;
       volumeRef.current = null;
-      chart.remove();
+      try {
+        chart.remove();
+      } catch {
+        // Already removed by the library's own teardown.
+      }
     };
   }, []);
 
   // ---- mark-price line (perp only; the stream is silent for spot) ----
   useEffect(() => {
     const candles = candlesRef.current;
-    if (!candles) return;
+    if (!aliveRef.current || !candles) return;
     if (markLineRef.current) {
-      candles.removePriceLine(markLineRef.current);
+      try {
+        candles.removePriceLine(markLineRef.current);
+      } catch {
+        // The chart was disposed between the effect and its cleanup.
+      }
       markLineRef.current = null;
     }
     const price = Number(markPrice?.p ?? 0);
@@ -133,8 +147,12 @@ export function Chart() {
       title: "Mark",
     });
     return () => {
-      if (markLineRef.current) {
-        candles.removePriceLine(markLineRef.current);
+      if (aliveRef.current && markLineRef.current) {
+        try {
+          candles.removePriceLine(markLineRef.current);
+        } catch {
+          // Disposed with the chart.
+        }
         markLineRef.current = null;
       }
     };
@@ -145,7 +163,7 @@ export function Chart() {
     const chart = chartRef.current;
     const candles = candlesRef.current;
     const volume = volumeRef.current;
-    if (!chart || !candles || !volume) return;
+    if (!aliveRef.current || !chart || !candles || !volume) return;
 
     chart.timeScale().applyOptions({ secondsVisible: interval === "1s" });
 
@@ -153,6 +171,7 @@ export function Chart() {
     let painted = false;
 
     const unsubscribe = subscribeBars(interval, (bars) => {
+      if (!aliveRef.current || chartRef.current !== chart) return;
       candles.setData(
         bars.map((bar) => ({
           time: bar.time as UTCTimestamp,
@@ -181,7 +200,11 @@ export function Chart() {
       // giants stretched across the panel.
       const newest = bars[bars.length - 1].time;
       if (!painted || newest !== lastWindow) {
-        chart.timeScale().scrollToRealTime();
+        try {
+          chart.timeScale().scrollToRealTime();
+        } catch {
+          // Disposed while the flush was queued.
+        }
         painted = true;
       }
       lastWindow = newest;

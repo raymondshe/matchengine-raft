@@ -1,5 +1,6 @@
 // Pure option-ticket helpers shared by the chain page and its tests.
 
+import { decimalParts } from "./decimal";
 import type { OptionSide } from "./options";
 
 export interface OptionDeepLink {
@@ -28,16 +29,6 @@ export function parseOptionDeepLink(search: string): OptionDeepLink {
     contract: positiveNumber(params.get("contract")),
     tab: params.get("tab"),
   };
-}
-
-/// Split a plain decimal string into unscaled digits and a scale.
-function decimalParts(value: string): { digits: bigint; scale: number } | null {
-  const match = /^(\d*)(?:\.(\d*))?$/.exec(value.trim());
-  if (!match) return null;
-  const whole = match[1] ?? "";
-  const fraction = match[2] ?? "";
-  if (!whole && !fraction) return null;
-  return { digits: BigInt((whole || "0") + fraction), scale: fraction.length };
 }
 
 /**

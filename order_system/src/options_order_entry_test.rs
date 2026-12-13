@@ -194,6 +194,9 @@ fn target(ledger_addr: String) -> TargetSpec {
         market_data_addr: None,
         market_data_symbol: None,
         options_underlying: Some("QQQ".to_string()),
+        options_expiry_ts: Some(1_800_000_000_000),
+        options_strike: Some("500".to_string()),
+        options_right: Some("call".to_string()),
         order_entry: Some(OrderEntryMode::Ledger),
     }
 }
@@ -390,6 +393,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::options_api::place_handler)
             .service(crate::options_api::order_handler)
             .service(crate::options_api::state_handler)
+            .service(crate::options_api::overview_handler)
             .service(crate::options_api::positions_handler)
             .service(crate::options_api::margin_handler)
             .service(crate::options_api::account_handler)
@@ -433,6 +437,12 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .service(crate::eapi::ping),
     )
     .await;
+    let contract_symbol = crate::options_flow::option_symbol_parts(
+        "QQQ",
+        1_800_000_000_000,
+        Fixed::from_units(500),
+        OptionRight::Call,
+    );
 
     // -- Native BFF placement ------------------------------------------------
     let sell = serde_json::json!({
@@ -537,6 +547,20 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let contract_body: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(contract_body["contractId"], CONTRACT);
+
+    // The terminal addresses the contract by its public symbol; the internal
+    // target id still works for operator scripts.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri(&format!("/options/v1/contract?symbol={contract_symbol}"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let symbol_contract: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(symbol_contract["symbol"], contract_symbol);
+    assert_eq!(symbol_contract["contractId"], CONTRACT);
 
     let response = actix_web::test::call_service(
         &app,
@@ -1097,7 +1121,7 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .insert_header(("X-Demo-Action", "submit"))
             .set_json(serde_json::json!({
                 "user_id": 7,
-                "target": "qqq-options",
+                "target": contract_symbol,
                 "direction": "deposit",
                 "amount": "250",
                 "client_transfer_id": "collateral-test-1"
@@ -1109,19 +1133,23 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     let transfer: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!("pending", transfer["state"]);
     assert_eq!("deposit", transfer["direction"]);
-    assert_eq!("qqq-options", transfer["target"]);
+    assert_eq!(contract_symbol, transfer["target"]);
     assert_eq!(quote, transfer["asset"].as_u64().unwrap() as u32);
     let transfer_id = transfer["transfer_id"].as_str().unwrap().to_string();
 
     let response = actix_web::test::call_service(
         &app,
         actix_web::test::TestRequest::get()
-            .uri("/options/v1/state?user_id=7")
+            .uri(&format!(
+                "/options/v1/state?symbol={contract_symbol}&user_id=7"
+            ))
             .to_request(),
     )
     .await;
     assert_eq!(actix_web::http::StatusCode::OK, response.status());
     let state: serde_json::Value = actix_web::test::read_body_json(response).await;
+    assert_eq!(state["target"], contract_symbol);
+    assert_eq!(state["symbol"], contract_symbol);
     assert!(
         state["state"]["transfers"]
             .as_array()
@@ -1129,6 +1157,38 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
             .iter()
             .any(|row| row["transfer_id"].as_str() == Some(&transfer_id))
     );
+
+    // One ledger-wide overview replaces the per-target state fan-out.
+    let response = actix_web::test::call_service(
+        &app,
+        actix_web::test::TestRequest::get()
+            .uri("/options/v1/overview?user_id=7")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(actix_web::http::StatusCode::OK, response.status());
+    let overview: serde_json::Value = actix_web::test::read_body_json(response).await;
+    let overview = &overview["overview"];
+    assert_eq!(overview["user"], 7);
+    assert_eq!(
+        overview["account"]["available"],
+        state["state"]["account"]["available"]
+    );
+    assert!(
+        overview["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["position"]["contract"] == CONTRACT)
+    );
+    assert!(
+        overview["transfers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["transfer_id"].as_str() == Some(&transfer_id))
+    );
+    assert!(overview["settlements"].is_array());
 
     let _ = dispatch_tx.send(());
     let _ = ingest_tx.send(());

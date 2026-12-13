@@ -81,6 +81,47 @@ impl Default for RiskConfig {
     }
 }
 
+/// Batched risk-worker configuration: one process drives every contract in a
+/// cell (or one shard of it). `max_decisions` is a shared per-tick write
+/// budget, so a liquidation burst on one contract cannot starve the rest
+/// across ticks (the contract cursor rotates).
+#[derive(Clone, Debug)]
+pub struct RiskSetConfig {
+    pub contracts: Vec<ContractId>,
+    pub page_limit: usize,
+    pub max_decisions: usize,
+    pub execution_bps: u32,
+}
+
+/// Aggregated result of one batched risk scan.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskSetStats {
+    /// Configured contract count.
+    pub contracts: usize,
+    pub scanned: u64,
+    pub shorts: u64,
+    pub liquidatable: u64,
+    pub liquidated: u64,
+    pub cancelled: u64,
+    pub skipped: u64,
+    pub failures: u64,
+    /// Contracts whose scan failed (for example no replicated mark yet).
+    pub contract_errors: u64,
+}
+
+impl RiskSetStats {
+    fn add(&mut self, row: &RiskStats) {
+        self.scanned += row.scanned;
+        self.shorts += row.shorts;
+        self.liquidatable += row.liquidatable;
+        self.liquidated += row.liquidated;
+        self.cancelled += row.cancelled;
+        self.skipped += row.skipped;
+        self.failures += row.failures;
+    }
+}
+
 /// The contract spec is immutable for risk purposes (the ledger re-validates
 /// the contract phase and band on every decision). One read per worker per
 /// 30s avoids a per-tick contract round trip across a large chain.
@@ -128,6 +169,21 @@ impl RiskWorker {
     }
 
     pub async fn tick(&mut self, now_ms: u64) -> Result<RiskStats, RiskError> {
+        self.tick_with_budget(now_ms, self.config.max_decisions)
+            .await
+    }
+
+    /// One scan capped by a caller-supplied decision budget. The batched set
+    /// shares one budget across contracts; a liquidation burst stops the scan
+    /// instead of proposing an unbounded number of closes in one tick.
+    pub async fn tick_with_budget(
+        &mut self,
+        now_ms: u64,
+        max_decisions: usize,
+    ) -> Result<RiskStats, RiskError> {
+        if max_decisions == 0 {
+            return Ok(RiskStats::default());
+        }
         let spec = self.cached_spec(now_ms).await?;
         let mark = self
             .client
@@ -139,23 +195,24 @@ impl RiskWorker {
             return Err(RiskError::Config("replicated mark is not positive".into()));
         }
         let mut stats = RiskStats::default();
-        let mut after = (0u64, 0u32);
+        // Contract-scoped page: only this contract's positions are read. The
+        // old global `positions_page` made every risk child scan every
+        // position in the ledger.
+        let mut start_user = 0u64;
         'pages: loop {
             let page = self
                 .client
-                .positions_page(Some(after), self.config.page_limit)
+                .positions_by_contract(self.config.contract, start_user, self.config.page_limit)
                 .await?;
             if page.is_empty() {
                 break;
             }
             let page_len = page.len();
+            let mut last_user = None;
             for view in page {
-                let key = (view.position.user, view.position.contract);
-                after = key;
+                last_user = Some(view.position.user);
                 stats.scanned += 1;
-                if view.position.contract != self.config.contract
-                    || view.position.size >= Fixed::ZERO
-                {
+                if view.position.size >= Fixed::ZERO {
                     continue;
                 }
                 stats.shorts += 1;
@@ -254,13 +311,20 @@ impl RiskWorker {
                     },
                     _ => stats.failures += 1,
                 }
-                if stats.liquidated >= self.config.max_decisions as u64 {
+                if stats.liquidated >= max_decisions as u64 {
                     break 'pages;
                 }
             }
             if page_len < self.config.page_limit {
                 break;
             }
+            let Some(last_user) = last_user else {
+                break;
+            };
+            if last_user == UserId::MAX {
+                break;
+            }
+            start_user = last_user.saturating_add(1);
         }
         Ok(stats)
     }
@@ -289,6 +353,101 @@ impl RiskWorker {
             .liquidations_for_user(user, limit)
             .await
             .map_err(RiskError::Ledger)
+    }
+}
+
+/// One batched risk process. Contracts are deduplicated and sorted, and the
+/// scan starts at a rotating cursor so a contract that consumes the decision
+/// budget every tick cannot starve the contracts after it.
+pub struct RiskWorkerSet {
+    workers: Vec<RiskWorker>,
+    max_decisions: usize,
+    cursor: usize,
+}
+
+impl RiskWorkerSet {
+    pub fn new(client: OptionLedgerClient, config: RiskSetConfig) -> Result<Self, RiskError> {
+        if config.contracts.is_empty() {
+            return Err(RiskError::Config(
+                "at least one contract is required".into(),
+            ));
+        }
+        if config.max_decisions == 0 {
+            return Err(RiskError::Config("max_decisions must be positive".into()));
+        }
+        if config.contracts.contains(&0) {
+            return Err(RiskError::Config("contract must be positive".into()));
+        }
+        let mut contracts = config.contracts;
+        contracts.sort_unstable();
+        contracts.dedup();
+        let workers = contracts
+            .into_iter()
+            .map(|contract| {
+                RiskWorker::new(
+                    client.clone(),
+                    RiskConfig {
+                        contract,
+                        page_limit: config.page_limit,
+                        max_decisions: config.max_decisions,
+                        execution_bps: config.execution_bps,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            workers,
+            max_decisions: config.max_decisions,
+            cursor: 0,
+        })
+    }
+
+    pub fn contracts(&self) -> Vec<ContractId> {
+        self.workers.iter().map(RiskWorker::contract).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+    }
+
+    /// Scan every contract until the shared decision budget is exhausted. A
+    /// failing contract is counted and logged; it never stops the other
+    /// contracts (a contract without a replicated mark is routine).
+    pub async fn tick(&mut self, now_ms: u64) -> RiskSetStats {
+        let len = self.workers.len();
+        let mut stats = RiskSetStats {
+            contracts: len,
+            ..RiskSetStats::default()
+        };
+        if len == 0 {
+            return stats;
+        }
+        let mut remaining = self.max_decisions;
+        let mut processed = 0;
+        for offset in 0..len {
+            if remaining == 0 {
+                break;
+            }
+            let index = (self.cursor + offset) % len;
+            let worker = &mut self.workers[index];
+            match worker.tick_with_budget(now_ms, remaining).await {
+                Ok(row) => {
+                    stats.add(&row);
+                    remaining = remaining.saturating_sub(row.liquidated as usize);
+                }
+                Err(error) => {
+                    stats.contract_errors += 1;
+                    tracing::warn!(contract = worker.contract(), %error, "risk tick failed");
+                }
+            }
+            processed = offset + 1;
+        }
+        self.cursor = (self.cursor + processed) % len;
+        stats
     }
 }
 
@@ -374,6 +533,89 @@ mod tests {
         assert_ne!(first, liquidation_decision_id(7, 1, 4, 3));
         assert_ne!(first, liquidation_decision_id(8, 1, 4, 2));
         assert_ne!(first, 0);
+    }
+
+    #[tokio::test]
+    async fn risk_sets_deduplicate_and_validate_contracts() {
+        let client = OptionLedgerClient::connect_lazy_uri("http://127.0.0.1:1").unwrap();
+        let set = RiskWorkerSet::new(
+            client.clone(),
+            RiskSetConfig {
+                contracts: vec![3, 1, 3, 2],
+                page_limit: 8,
+                max_decisions: 4,
+                execution_bps: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(set.contracts(), vec![1, 2, 3]);
+        assert_eq!(set.len(), 3);
+        assert!(
+            RiskWorkerSet::new(
+                client.clone(),
+                RiskSetConfig {
+                    contracts: Vec::new(),
+                    page_limit: 8,
+                    max_decisions: 4,
+                    execution_bps: 0,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            RiskWorkerSet::new(
+                client.clone(),
+                RiskSetConfig {
+                    contracts: vec![0],
+                    page_limit: 8,
+                    max_decisions: 4,
+                    execution_bps: 0,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            RiskWorkerSet::new(
+                client,
+                RiskSetConfig {
+                    contracts: vec![1],
+                    page_limit: 8,
+                    max_decisions: 0,
+                    execution_bps: 0,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn risk_set_stats_aggregate_contract_rows() {
+        let mut set = RiskSetStats::default();
+        set.add(&RiskStats {
+            scanned: 3,
+            shorts: 2,
+            liquidatable: 1,
+            liquidated: 1,
+            cancelled: 0,
+            skipped: 1,
+            failures: 0,
+        });
+        set.add(&RiskStats {
+            scanned: 1,
+            shorts: 1,
+            liquidatable: 0,
+            liquidated: 0,
+            cancelled: 1,
+            skipped: 1,
+            failures: 2,
+        });
+        assert_eq!(set.scanned, 4);
+        assert_eq!(set.shorts, 3);
+        assert_eq!(set.liquidatable, 1);
+        assert_eq!(set.liquidated, 1);
+        assert_eq!(set.cancelled, 1);
+        assert_eq!(set.skipped, 2);
+        assert_eq!(set.failures, 2);
     }
 
     #[test]

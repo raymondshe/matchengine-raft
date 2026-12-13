@@ -4,16 +4,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useOptionsAccount } from "../../hooks/useOptionsAccount";
 import { useOptionsChain } from "../../hooks/useOptionsChain";
-import { useOptionMark } from "../../hooks/useOptionMark";
+import {
+  useOptionMark,
+  useOptionMarkMap,
+  useOptionOpenInterestMap,
+  useOptionUnderlyingMark,
+} from "../../hooks/useOptionMark";
 import { useOptionsMarket } from "../../hooks/useOptionsMarket";
-import { useOptionsOrders } from "../../hooks/useOptionsOrders";
 import { useOptionsPortfolio } from "../../hooks/useOptionsPortfolio";
 import { useOptionsPrivateStream } from "../../hooks/useOptionsPrivateStream";
+import { useLiveTab } from "../../hooks/useLiveTab";
 import { useUnderlyingSamples } from "../../hooks/useUnderlyingSamples";
 import {
   cancelOptionOrder,
   type OptionChainRow,
   type OptionSide,
+  type OptionStateView,
 } from "../../lib/options";
 import { percent } from "../../lib/optionFormat";
 import { optionCloseSeed, parseOptionDeepLink } from "../../lib/optionTicket";
@@ -109,7 +115,12 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
 }
 
 export function OptionsPage({ targets, ready, userId }: Props) {
+  const live = useLiveTab();
   const deepLink = useRef(parseOptionDeepLink(window.location.search)).current;
+  // Give the public mark socket a moment to populate before starting the REST
+  // mark fallback. The chain snapshot covers the first paint.
+  const bootAt = useRef(Date.now()).current;
+  const bootReady = Date.now() - bootAt >= 5000;
   const optionsTargets = useMemo(() => optionsOf(targets), [targets]);
   const underlyings = useMemo(
     () => [...new Set(optionsTargets.map(underlyingOf))].sort(),
@@ -138,9 +149,8 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     [targetsForUnderlying],
   );
 
-  const chain = useOptionsChain(targetsForUnderlying, source, effectiveUnderlying);
-  const sourceMark = useOptionMark(source);
-
+  const markMap = useOptionMarkMap(source);
+  const chain = useOptionsChain(targetsForUnderlying, source, effectiveUnderlying, markMap);
   const expiries = useMemo(
     () => [...new Set(chain.rows.map((row) => row.expiryTs))].sort((a, b) => a - b),
     [chain.rows],
@@ -151,6 +161,23 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     return expiries.find((ts) => ts > now) ?? expiries[expiries.length - 1] ?? null;
   }, [expiries]);
   const activeExpiry: number | "all" = expiry ?? nearestExpiry ?? "all";
+  // OI is sequenced per expiry; only subscribe the expiry that is displayed.
+  const openInterestRows = useMemo(
+    () =>
+      activeExpiry === "all"
+        ? chain.rows
+        : chain.rows.filter((row) => row.expiryTs === activeExpiry),
+    [chain.rows, activeExpiry],
+  );
+  const openInterest = useOptionOpenInterestMap(
+    source?.options_underlying ?? "",
+    openInterestRows,
+  );
+  // The published market-data mark drives the header/chart; the BFF poll is
+  // the fallback only while the options-mark stream is unavailable.
+  const streamMark = useOptionUnderlyingMark(source);
+  const liveMark = streamMark?.status === "connected" ? streamMark : null;
+  const sourceMark = useOptionMark(liveMark || !bootReady ? null : source);
 
   useEffect(() => {
     if (expiry === "all") return;
@@ -198,29 +225,79 @@ export function OptionsPage({ targets, ready, userId }: Props) {
   const selectedTarget = useMemo(() => {
     // Resolve by contract id, not by the visible chain row: a deep strike can
     // be absent from the pricer chain while the user still holds a position.
-    const contract = selection?.contract;
+    // The deep link seeds the first render so the ledger-wide overview is
+    // addressed by the selected contract instead of the family's first one.
+    const contract = selection?.contract ?? deepLink.contract ?? undefined;
     if (contract === undefined) return source;
     return (
       targetsForUnderlying.find(
         (target) => target.options_contract === contract,
       ) ?? source
     );
-  }, [selection?.contract, targetsForUnderlying, source]);
+  }, [selection?.contract, deepLink.contract, targetsForUnderlying, source]);
 
-  const privateStream = useOptionsPrivateStream(userId, ready);
-  const account = useOptionsAccount(selectedTarget, userId, privateStream.revision);
-  const orders = useOptionsOrders(source, userId, privateStream.revision);
+  // Contracts with an active public mark stream update the chain row. A
+  // listed contract whose mark is not published yet keeps a small per-contract
+  // BFF mark fallback (3 s), never the old per-target state fan-out.
+  const selectedContractId = selectedTarget?.options_contract ?? null;
+  const selectedTick =
+    selectedContractId === null ? undefined : markMap.get(selectedContractId);
+  const selectedStreamFresh =
+    selectedTick !== undefined && selectedTick.tsMs > 0 && now - selectedTick.tsMs < 5000;
+  const selectedFallbackMark = useOptionMark(
+    selectedTarget && bootReady && !selectedStreamFresh ? selectedTarget : null,
+  );
+
+  // Keep the selected row's mark in sync when it uses the per-contract BFF
+  // fallback (listed contracts without a published optionMarkPrice frame).
+  const displayRows = useMemo(() => {
+    return chain.rows.map((row) => {
+      const oi = openInterest.get(row.symbol);
+      const fallback =
+        selectedFallbackMark && row.contract === selectedContractId
+          ? selectedFallbackMark
+          : null;
+      if (!oi && !fallback) return row;
+      const next = oi ? { ...row, openInterest: oi } : row;
+      if (!fallback) return next;
+      return {
+        ...next,
+        mark: fallback.markPrice || next.mark,
+        iv: fallback.markIV || next.iv,
+        bidIv: fallback.bidIV,
+        askIv: fallback.askIV,
+        greeks: {
+          delta: fallback.delta,
+          gamma: fallback.gamma,
+          vega: fallback.vega,
+          theta: fallback.theta,
+          rho: fallback.rho,
+        },
+        stressImPerContract: fallback.stressInitialMargin,
+        stressMmPerContract: fallback.stressMaintenanceMargin,
+        tsMs: fallback.tsMs || next.tsMs,
+      };
+    });
+  }, [chain.rows, openInterest, selectedContractId, selectedFallbackMark]);
+
+  const privateStream = useOptionsPrivateStream(userId, ready && live);
+  const account = useOptionsAccount(selectedTarget);
+  // One ledger-wide snapshot; the private stream asks for a refresh instead
+  // of the page polling `/options/v1/state` once per contract target.
   const portfolio = useOptionsPortfolio(
-    targetsForUnderlying,
+    selectedTarget ?? source,
     userId,
     privateStream.revision,
+    privateStream.snapshot,
+    privateStream.connected,
   );
-  const market = useOptionsMarket(selectedTarget, selectedRow);
+  const overview = portfolio.overview;
+  const market = useOptionsMarket(selectedTarget, selectedRow, account.contract);
 
   const underlyingMarkNum = useMemo(() => {
-    const markPrice = Number(sourceMark?.underlyingPrice ?? 0);
+    const markPrice = Number(liveMark?.underlyingPrice ?? sourceMark?.underlyingPrice ?? 0);
     return Number.isFinite(markPrice) && markPrice > 0 ? markPrice : 0;
-  }, [sourceMark]);
+  }, [liveMark, sourceMark]);
   // The chain still needs an ATM anchor when the cell has no pricer/checkpoint;
   // the median strike is a display fallback only and is never shown as the
   // underlying index.
@@ -249,8 +326,8 @@ export function OptionsPage({ targets, ready, userId }: Props) {
   }, [selectedRow, market.bbo.bid, market.bbo.ask]);
 
   const underlyingSamples = useUnderlyingSamples(
-    sourceMark?.underlyingPrice,
-    sourceMark?.underlyingTsMs || sourceMark?.tsMs,
+    liveMark?.underlyingPrice ?? sourceMark?.underlyingPrice,
+    liveMark?.tsMs ?? (sourceMark?.underlyingTsMs || sourceMark?.tsMs),
   );
 
   // First paint selects the URL contract when present, otherwise the nearest
@@ -356,12 +433,11 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     [selectedRow, liveRow?.ask, liveRow?.bid, selection?.side, select],
   );
 
+  // A mutation changes account/positions/orders, all in the overview. The
+  // chain and marks are public-stream data and do not need a re-read.
   const refreshAll = useCallback(() => {
-    chain.refresh();
-    account.refresh();
-    orders.refresh();
     portfolio.refresh();
-  }, [chain.refresh, account.refresh, orders.refresh, portfolio.refresh]);
+  }, [portfolio.refresh]);
 
   // The visible chain can omit deep strikes with no live quote, but order and
   // position history still carries the numeric ledger contract. Resolve the
@@ -379,30 +455,34 @@ export function OptionsPage({ targets, ready, userId }: Props) {
   );
 
   const positions = useMemo<OptionsPositionRow[]>(() => {
-    // One row per contract. The ledger user-state read is account-wide, so a
-    // per-target merge can see the same position from several targets; dedupe
-    // here as a safety net during rolling upgrades.
+    const fallbackTarget = portfolio.source ?? source;
+    if (!fallbackTarget) return [];
     const seen = new Set<number>();
     const rows: OptionsPositionRow[] = [];
-    for (const entry of portfolio.entries) {
-      for (const view of entry.state?.state?.positions ?? []) {
-        const contract = view.position.contract;
-        if (seen.has(contract)) continue;
-        seen.add(contract);
-        const chainRow = chain.rows.find((row) => row.contract === contract);
-        rows.push({
-          target:
-            targetsForUnderlying.find(
-              (target) => target.options_contract === contract,
-            ) ?? entry.target,
-          view,
-          symbol: contractLabel(contract),
-          mark: chainRow?.mark ?? view.mark?.mark ?? null,
-        });
-      }
+    for (const view of overview?.positions ?? []) {
+      const contract = view.position.contract;
+      if (seen.has(contract)) continue;
+      seen.add(contract);
+      const chainRow = chain.rows.find((row) => row.contract === contract);
+      rows.push({
+        target:
+          targetsForUnderlying.find(
+            (target) => target.options_contract === contract,
+          ) ?? fallbackTarget,
+        view,
+        symbol: contractLabel(contract),
+        mark: chainRow?.mark ?? view.mark?.mark ?? null,
+      });
     }
     return rows;
-  }, [portfolio.entries, chain.rows, contractLabel, targetsForUnderlying]);
+  }, [
+    overview,
+    chain.rows,
+    contractLabel,
+    targetsForUnderlying,
+    portfolio.source,
+    source,
+  ]);
 
   const positionByContract = useMemo(() => {
     const map = new Map<number, string>();
@@ -412,44 +492,36 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     return map;
   }, [positions]);
 
-  const settlements = useMemo(
-    () =>
-      portfolio.entries.flatMap((entry) => {
-        const record = entry.state?.state?.settlement;
-        if (!record) return [];
-        return [{
-          target: entry.target,
-          record,
-          symbol: contractLabel(record.contract),
-        }];
-      }),
-    [portfolio.entries, contractLabel],
-  );
-
-  const transfers = useMemo(() => {
-    // `user_state` carries the ledger-wide transfer list for each contract;
-    // merge it once when the cell has several engine targets.
-    const seen = new Set<string>();
+  const settlements = useMemo(() => {
+    const fallbackTarget = portfolio.source ?? source;
     const rows = [];
-    for (const entry of portfolio.entries) {
-      for (const transfer of entry.state?.state?.transfers ?? []) {
-        if (seen.has(transfer.transfer_id)) continue;
-        seen.add(transfer.transfer_id);
-        rows.push({ target: entry.target, transfer });
-      }
+    for (const record of overview?.settlements ?? []) {
+      const target =
+        targetsForUnderlying.find(
+          (entry) => entry.options_contract === record.contract,
+        ) ?? fallbackTarget;
+      if (!target) continue;
+      rows.push({ target, record, symbol: contractLabel(record.contract) });
     }
     return rows;
-  }, [portfolio.entries]);
+  }, [overview, contractLabel, targetsForUnderlying, portfolio.source, source]);
+
+  const transfers = useMemo(() => {
+    const target = portfolio.source ?? source;
+    if (!target) return [];
+    return (overview?.transfers ?? []).map((transfer) => ({ target, transfer }));
+  }, [overview, portfolio.source, source]);
 
   const relevantOrders = useMemo(() => {
+    const rows = overview?.orders ?? [];
     const contractIds = new Set(
       targetsForUnderlying
         .map((target) => target.options_contract)
         .filter((value): value is number => typeof value === "number"),
     );
-    if (contractIds.size === 0) return orders.orders;
-    return orders.orders.filter((order) => contractIds.has(order.order.contract));
-  }, [orders.orders, targetsForUnderlying]);
+    if (contractIds.size === 0) return rows;
+    return rows.filter((order) => contractIds.has(order.order.contract));
+  }, [overview, targetsForUnderlying]);
 
   const cancel = useCallback(
     async (order: (typeof relevantOrders)[number]) => {
@@ -505,15 +577,38 @@ export function OptionsPage({ targets, ready, userId }: Props) {
     [chain.rows, revealTicket],
   );
 
-  const warning = chain.warning ?? account.warning ?? orders.warning ?? portfolio.warning;
-  const markTs = sourceMark?.underlyingTsMs || sourceMark?.tsMs || 0;
+  const warning = chain.warning ?? account.warning ?? portfolio.warning;
+  const markTs =
+    liveMark?.tsMs ?? sourceMark?.underlyingTsMs ?? sourceMark?.tsMs ?? 0;
   const markAge = markTs > 0 ? Math.max(0, now - markTs) : null;
   // A pricer-backed source reports health explicitly. The ledger-only fallback
   // has no pricer health bit, so a non-empty chain is the best available
   // freshness signal.
-  const markHealthy = sourceMark
-    ? (sourceMark.healthy || !source?.options_pricer) && (markAge === null || markAge < 5000)
-    : chain.rows.length > 0;
+  const markHealthy = liveMark
+    ? liveMark.healthy && (markAge === null || markAge < 5000)
+    : sourceMark
+      ? (sourceMark.healthy || !source?.options_pricer) &&
+        (markAge === null || markAge < 5000)
+      : chain.rows.length > 0;
+
+  // The ticket only needs the user account/margin; both are ledger-wide. The
+  // contract-specific mark/risk come from the public stream and the chain row.
+  const ticketState = useMemo<OptionStateView | null>(() => {
+    if (!overview) return null;
+    return {
+      user: overview.user,
+      asset: overview.asset,
+      contract: selectedTarget?.options_contract ?? 0,
+      account: overview.account,
+      positions: overview.positions,
+      transfers: overview.transfers,
+      mark: null,
+      risk: null,
+      margin: overview.risk,
+      settlement: null,
+      seq: overview.seq,
+    };
+  }, [overview, selectedTarget?.options_contract]);
 
   if (!ready) {
     return (
@@ -593,7 +688,7 @@ export function OptionsPage({ targets, ready, userId }: Props) {
             <div className="options-workspace-body">
               {workspace === "chain" ? (
                 <OptionsChain
-                  rows={chain.rows}
+                  rows={displayRows}
                   expiry={activeExpiry}
                   window={windowSize}
                   minStrike={minStrike}
@@ -656,8 +751,8 @@ export function OptionsPage({ targets, ready, userId }: Props) {
           target={selectedTarget}
           contract={account.contract}
           row={liveRow}
-          state={account.state}
-          mark={account.mark}
+          state={ticketState}
+          mark={selectedFallbackMark}
           userId={userId}
           seed={seed}
           marginSeed={marginSeed}

@@ -7,6 +7,7 @@
 //! Pricing, IV and stress values stay off-ledger in `options-pricer`; the BFF
 //! only reads its chain/mark view for display and the Binance-compatible API.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -34,6 +35,7 @@ use matchengine_options_ledger::types::OptionRiskCheckpoint;
 use matchengine_options_ledger::types::OrderSide as OptionSide;
 use matchengine_options_ledger::types::OrderState;
 use matchengine_options_ledger::types::OrderView;
+use matchengine_options_ledger::types::UserOverviewView;
 use matchengine_options_ledger::types::UserStateView;
 use matchengine_raft::order_book::Fixed;
 use matchengine_raft::order_book::Order;
@@ -47,6 +49,9 @@ use serde::Serialize;
 use crate::state::ApiError;
 
 const CONTRACT_CACHE_TTL: Duration = Duration::from_secs(1);
+/// One pricer publication is 1 s; coalesce concurrent mark reads for less than
+/// one publication so a burst of fallback/BFF clients does not fan out.
+const PRICER_MARK_TTL: Duration = Duration::from_millis(750);
 /// Collision-resistant but Binance `orderId`-sized (i64 range).
 const ORDER_ID_MASK: u128 = (1 << 62) - 1;
 
@@ -362,6 +367,21 @@ impl OptionsEnforcement {
             .map_err(ledger_error)
     }
 
+    /// One ledger-wide account snapshot: account, every position, orders,
+    /// transfers, settlements and aggregate risk. The options page uses this
+    /// instead of polling `/options/v1/state` once per contract target.
+    pub async fn user_overview(
+        &self,
+        user: u64,
+        order_limit: usize,
+        transfer_limit: usize,
+    ) -> Result<UserOverviewView, ApiError> {
+        self.client
+            .user_overview(user, 0, order_limit, transfer_limit)
+            .await
+            .map_err(ledger_error)
+    }
+
     pub async fn user_state(&self, user: u64) -> Result<UserStateView, ApiError> {
         let spec = self.contract().await?;
         let mut view = self
@@ -567,6 +587,7 @@ impl OptionsEnforcement {
 pub struct PricerClient {
     base: String,
     http: reqwest::Client,
+    mark_cache: Arc<tokio::sync::Mutex<Option<(u32, Instant, PricerMark)>>>,
 }
 
 impl PricerClient {
@@ -580,7 +601,11 @@ impl PricerClient {
             .timeout(Duration::from_millis(1_500))
             .build()
             .map_err(|error| ApiError::decode(format!("pricer client: {error}")))?;
-        Ok(Self { base, http })
+        Ok(Self {
+            base,
+            http,
+            mark_cache: Arc::new(tokio::sync::Mutex::new(None)),
+        })
     }
 
     pub async fn chain(
@@ -636,6 +661,15 @@ impl PricerClient {
     }
 
     pub async fn mark(&self, underlying: u32) -> Result<PricerMark, ApiError> {
+        {
+            let cache = self.mark_cache.lock().await;
+            if let Some((cached, fetched_at, mark)) = cache.as_ref()
+                && *cached == underlying
+                && fetched_at.elapsed() < PRICER_MARK_TTL
+            {
+                return Ok(mark.clone());
+            }
+        }
         let response = self
             .http
             .get(format!("{}/v1/mark/{underlying}", self.base))
@@ -655,10 +689,12 @@ impl PricerClient {
                 format!("pricer mark returned {}", response.status()),
             ));
         }
-        response
+        let mark = response
             .json::<PricerMark>()
             .await
-            .map_err(|error| ApiError::decode(format!("decode pricer mark: {error}")))
+            .map_err(|error| ApiError::decode(format!("decode pricer mark: {error}")))?;
+        *self.mark_cache.lock().await = Some((underlying, Instant::now(), mark.clone()));
+        Ok(mark)
     }
 }
 

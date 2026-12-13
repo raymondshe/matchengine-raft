@@ -693,18 +693,49 @@ pub async fn start_with_snapshot_requesters(
             .expect("symbol map lock")
             .get(&spec.symbol)
             .cloned();
-        let Some(runtime) = runtime else {
+        if let Some(runtime) = runtime {
+            tokio::spawn(crate::mark_source::run(
+                spec,
+                runtime,
+                registry.clone(),
+                config.mark_nats_url.clone(),
+                mark_history_tx.clone(),
+                stop_rx.clone(),
+            ));
+            continue;
+        }
+        if !config.discovery.configured() {
             tracing::warn!(symbol = %spec.symbol, "mark source has no configured symbol");
             continue;
-        };
-        tokio::spawn(crate::mark_source::run(
-            spec,
-            runtime,
-            registry.clone(),
-            config.mark_nats_url.clone(),
-            mark_history_tx.clone(),
-            stop_rx.clone(),
-        ));
+        }
+        // The symbol may arrive through `MarketDataRegistration` discovery
+        // after startup. Wait for its runtime instead of dropping the mark
+        // source (the perp target would otherwise lose markPrice until a
+        // restart).
+        let symbols = symbols.clone();
+        let registry = registry.clone();
+        let history = mark_history_tx.clone();
+        let nats_url = config.mark_nats_url.clone();
+        let stop_watch = stop_rx.clone();
+        let run_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *stop_watch.borrow() {
+                    return;
+                }
+                let runtime = symbols
+                    .read()
+                    .expect("symbol map lock")
+                    .get(&spec.symbol)
+                    .cloned();
+                if let Some(runtime) = runtime {
+                    crate::mark_source::run(spec, runtime, registry, nats_url, history, run_stop)
+                        .await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
     }
 
     if let Some(spec) = config.options_mark.clone() {
@@ -862,6 +893,12 @@ async fn info(state: Data<AppState>) -> HttpResponse {
     ];
     if !state.config.mark_sources.is_empty() {
         streams.extend(["markPrice", "markPrice@1s"]);
+    }
+    if state.config.options_mark.is_some() {
+        // Per-underlying option marks / index / OI projections. The terminal
+        // uses the advertised list to decide whether to subscribe to the
+        // published mark instead of polling the BFF.
+        streams.extend(["optionMarkPrice", "optionTicker", "optionOpenInterest"]);
     }
     if state.config.extensions {
         streams.extend(["sweep", "status"]);

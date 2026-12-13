@@ -479,9 +479,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let symbol = parts[0].trim().to_ascii_lowercase();
-        let Some(spec) = symbols.iter().find(|spec| spec.symbol == symbol) else {
+        // A discovery-enabled service creates the symbol from its
+        // `MarketDataRegistration` after startup; the mark source waits for
+        // that runtime (see `server.rs`) instead of failing the deployment.
+        if !discovery_configured && !symbols.iter().any(|spec| spec.symbol == symbol) {
             return Err(format!("--mark-url references unknown symbol {symbol}").into());
-        };
+        }
         let instrument = parse_mark_instrument(parts[1], "--mark-url")?;
         let url = parts[2].trim().trim_end_matches('/').to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -490,7 +493,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let entry = mark_sources
             .entry(symbol.clone())
             .or_insert_with(|| MarkSourceSpec {
-                symbol: spec.symbol.clone(),
+                symbol: symbol.clone(),
                 instrument,
                 url: String::new(),
                 nats_subject: None,
@@ -512,9 +515,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         let symbol = parts[0].trim().to_ascii_lowercase();
-        let Some(spec) = symbols.iter().find(|spec| spec.symbol == symbol) else {
+        if !discovery_configured && !symbols.iter().any(|spec| spec.symbol == symbol) {
             return Err(format!("--mark-nats references unknown symbol {symbol}").into());
-        };
+        }
         let instrument = parse_mark_instrument(parts[1], "--mark-nats")?;
         let subject = parts[2].trim().to_string();
         validate_mark_subject(&subject)
@@ -522,7 +525,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let entry = mark_sources
             .entry(symbol.clone())
             .or_insert_with(|| MarkSourceSpec {
-                symbol: spec.symbol.clone(),
+                symbol: symbol.clone(),
                 instrument,
                 url: String::new(),
                 nats_subject: None,

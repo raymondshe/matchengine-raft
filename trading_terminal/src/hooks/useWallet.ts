@@ -4,6 +4,8 @@
 // while transfers route through the selected derivative targets.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePrivateAssets } from "./usePrivateAssets";
+import { useLiveTab } from "./useLiveTab";
 import * as desk from "../lib/desk";
 import type {
   DeskAssets,
@@ -61,7 +63,10 @@ function delay(ms: number): Promise<void> {
 export function useWallet(
   backends: DeskBackends | null,
   userId: number,
+  activeTarget: string | null = null,
+  activeAssets: DeskAssets | null = null,
 ): WalletSnapshot {
+  const live = useLiveTab();
   const targets = useMemo(() => backends?.targets ?? [], [backends]);
   const perpTargets = useMemo(
     () => targets.filter((target) => target.product === "perpetual"),
@@ -84,6 +89,35 @@ export function useWallet(
     if (perpTargets.length === 0) return null;
     return perpTargets.find((target) => target.id === perpId) ?? perpTargets[0];
   }, [perpId, perpTargets]);
+
+  // The perp account moves on fills/funding/transfers; push it over the
+  // private socket instead of polling `/demo/api/assets` every three seconds.
+  // When the wallet's perp target is also the desk's active market, the desk
+  // private socket already carries its balances; do not open a second one.
+  const perpUsesDesk =
+    Boolean(perpTarget && activeTarget === perpTarget.id && activeAssets);
+  const perpPrivate = usePrivateAssets(
+    perpTarget?.id ?? "",
+    userId,
+    Boolean(perpTarget) && !perpUsesDesk && live,
+  );
+  const perpPrivateReady =
+    !perpUsesDesk && perpPrivate.connected && perpPrivate.assets !== null;
+  const perpPrivatePending =
+    !perpUsesDesk && perpPrivate.connecting && perpPrivate.assets === null;
+  const perpPrivateReadyRef = useRef(perpPrivateReady);
+  perpPrivateReadyRef.current = perpPrivateReady;
+  const perpPrivatePendingRef = useRef(perpPrivatePending);
+  perpPrivatePendingRef.current = perpPrivatePending;
+  const perpPrivateHasDataRef = useRef(false);
+  perpPrivateHasDataRef.current = perpPrivate.assets !== null;
+  const perpPrivateGraceUntil = useRef(0);
+
+  // A new perp target gets a short handshake window before the wallet falls
+  // back to `/demo/api/assets`.
+  useEffect(() => {
+    perpPrivateGraceUntil.current = Date.now() + 2_000;
+  }, [perpTarget?.id, userId]);
 
   const [optionsId, setOptionsId] = useState<string | null>(null);
   const optionsTarget = useMemo(() => {
@@ -138,7 +172,7 @@ export function useWallet(
   } | null>(null);
 
   const load = useCallback(async () => {
-    if (!backends) return;
+    if (!backends || !live) return;
     if (inFlight.current) return;
     const run = ++generation.current;
     inFlight.current = true;
@@ -151,9 +185,22 @@ export function useWallet(
       const accounts = [...spotTargets, perpTarget, optionsTarget].filter(
         (target): target is DeskTarget => Boolean(target),
       );
+      // The perp socket owns that account while it is connected; polling it
+      // too would restore the duplicate `/demo/api/assets` request.
+      const waitingForPerpSocket =
+        perpPrivatePendingRef.current ||
+        (!perpPrivateHasDataRef.current &&
+          Date.now() < perpPrivateGraceUntil.current);
+      const polledAccounts = accounts.filter(
+        (target) =>
+          !(
+            (perpPrivateReadyRef.current || waitingForPerpSocket) &&
+            target.id === perpTarget?.id
+          ),
+      );
       const [entries, nextTransfers] = await Promise.all([
         Promise.all(
-          accounts.map(async (target) => {
+          polledAccounts.map(async (target) => {
             const assets = await desk
               .getAssets(target.id, userId)
               .catch(() => null);
@@ -190,7 +237,16 @@ export function useWallet(
       }
       inFlight.current = false;
     }
-  }, [backends, perpTarget, spotTargets, spotTarget, optionsTarget, userId]);
+  }, [
+    backends,
+    perpTarget,
+    perpUsesDesk,
+    live,
+    spotTargets,
+    spotTarget,
+    optionsTarget,
+    userId,
+  ]);
 
   // The spot ledger is account-wide, so a page that only reads the GBP/USD
   // target would miss USDT held for the perp. Merge every spot pair and show
@@ -260,7 +316,13 @@ export function useWallet(
     setOptionsTarget: setOptionsId,
     spotTarget,
     assetsByTarget,
-    perpAssets: perpTarget ? assetsByTarget[perpTarget.id] ?? null : null,
+    perpAssets: perpTarget
+      ? perpUsesDesk
+        ? activeAssets
+        : perpPrivate.connected
+          ? perpPrivate.assets ?? assetsByTarget[perpTarget.id] ?? null
+          : assetsByTarget[perpTarget.id] ?? perpPrivate.assets ?? null
+      : null,
     optionsAssets: optionsTarget
       ? assetsByTarget[optionsTarget.id] ?? null
       : null,

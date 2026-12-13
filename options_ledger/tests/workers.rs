@@ -17,10 +17,13 @@ use matchengine_options_ledger::api;
 use matchengine_options_ledger::client::OptionLedgerClient;
 use matchengine_options_ledger::expiry::ExpiryConfig;
 use matchengine_options_ledger::expiry::ExpiryWorker;
+use matchengine_options_ledger::expiry::ExpiryWorkerSet;
 use matchengine_options_ledger::expiry::SettlementSource;
 use matchengine_options_ledger::network::NoopNetworkFactory;
 use matchengine_options_ledger::risk_close::RiskConfig;
+use matchengine_options_ledger::risk_close::RiskSetConfig;
 use matchengine_options_ledger::risk_close::RiskWorker;
+use matchengine_options_ledger::risk_close::RiskWorkerSet;
 use matchengine_options_ledger::types::ExerciseStyle;
 use matchengine_options_ledger::types::MarginMode;
 use matchengine_options_ledger::types::OptionContractSpec;
@@ -279,6 +282,7 @@ async fn read<T: serde::de::DeserializeOwned>(
         .read(matchengine_options_ledger::api::pb::ReadRequest {
             key: key.to_string(),
             min_seq: 0,
+            binary: false,
         })
         .await
         .unwrap()
@@ -453,6 +457,58 @@ async fn expiry_worker_promotes_listed_at_open() {
     assert_eq!(
         client.contract(1).await.unwrap().unwrap().status,
         matchengine_options_ledger::types::ContractStatus::Trading
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expiry_set_drives_each_configured_contract() {
+    let (_dir, _raft, _state_machine, api) = open().await;
+    let mut admin =
+        matchengine_options_ledger::api::pb::ledger_api_client::LedgerApiClient::connect(format!(
+            "http://{}",
+            api.addr
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit(
+            &mut admin,
+            OptionCommand::ConfigureContract { spec: spec() }
+        )
+        .await,
+        OptionOutcome::Configured { .. }
+    ));
+    let client = OptionLedgerClient::connect_lazy_uri(&api.addr.to_string()).unwrap();
+    let template = ExpiryConfig {
+        contract: 1,
+        open_ts: 0,
+        cutoff_before_last_trade_ms: 5_000,
+        settlement_delay_ms: 0,
+        delist_after_ms: 0,
+        max_positions: 100,
+        min_sources: 1,
+        quorum_bps: 50.0,
+        max_source_age_ms: 5_000,
+        page_limit: 128,
+    };
+    let mut set = ExpiryWorkerSet::from_template(
+        client,
+        vec![1, 2],
+        template,
+        vec![SettlementSource::Static(Fixed::from_units(600))],
+    )
+    .unwrap();
+    assert_eq!(set.contracts(), vec![1, 2]);
+    let results = set.tick(NOW).await;
+    assert_eq!(results.len(), 2);
+    let (contract, result) = &results[0];
+    assert_eq!(*contract, 1);
+    assert_eq!(result.as_ref().unwrap().phase, "pre_cutoff");
+    let (contract, result) = &results[1];
+    assert_eq!(*contract, 2);
+    assert!(
+        result.is_err(),
+        "an unconfigured contract is isolated, not fatal"
     );
 }
 
@@ -1163,11 +1219,25 @@ async fn risk_worker_skips_stale_marks_and_closes_the_short_once() {
     assert_eq!(stats.liquidated, 0);
     assert_eq!(stats.skipped, 1);
 
-    let mut worker = RiskWorker::new(client.clone(), config).unwrap();
-    let stats = worker.tick(NOW + 2_000).await.unwrap();
+    let mut worker = RiskWorkerSet::new(
+        client.clone(),
+        RiskSetConfig {
+            contracts: vec![2, 1],
+            page_limit: 16,
+            max_decisions: 8,
+            execution_bps: 0,
+        },
+    )
+    .unwrap();
+    let stats = worker.tick(NOW + 2_000).await;
+    assert_eq!(stats.contracts, 2);
     assert_eq!(stats.shorts, 1);
     assert_eq!(stats.liquidatable, 1);
     assert_eq!(stats.liquidated, 1);
+    assert_eq!(
+        stats.contract_errors, 1,
+        "contract 2 is unknown; contract 1 still closes"
+    );
 
     let short: Option<matchengine_options_ledger::types::OptionPositionView> =
         read(&mut admin, "position:8:1").await;

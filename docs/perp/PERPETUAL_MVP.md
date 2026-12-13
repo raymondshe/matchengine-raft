@@ -237,6 +237,10 @@ Without the browser:
 - Cancel and amend through the BFF/ledger path.
 - Unsupported perp shapes are rejected before the dispatcher/engine: stop,
   iceberg and quote-volume tickets return a clear API error.
+- Price and quantity must be exact multiples of the instrument `price_tick` and
+  `qty_step`. The ticket and BFF check them before a margin hold or durable
+  intent, and the error names the step (for example, `0.0001 BTC`); otherwise
+  the engine would reject the order later as `invalid_order`.
 - Spot→perp and perp→spot collateral transfers with a replicated transfer
   table, crash-resumable idempotent legs, and reconciliation.
 - `bridge_not_backed` pauses new risk if the spot escrow does not cover perp

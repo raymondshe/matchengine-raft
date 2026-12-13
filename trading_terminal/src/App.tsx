@@ -13,6 +13,7 @@ import { WalletPage } from "./components/WalletPage";
 import { OptionsPage } from "./components/options/OptionsPage";
 import { useDesk } from "./hooks/useDesk";
 import { useMarketFeed } from "./hooks/useMarketFeed";
+import { useLiveTab } from "./hooks/useLiveTab";
 
 // Binance spot-trade-page arrangement:
 //   left column   order book over the trade tape
@@ -36,11 +37,15 @@ function initialView(): TerminalView {
 }
 
 export function App() {
+  const live = useLiveTab();
   const feed = useMarketFeed();
   const [userId, setUserId] = useState(1);
-  const desk = useDesk(feed.symbol, userId);
-  const [pendingPrice, setPendingPrice] = useState<string | null>(null);
   const [view, setView] = useState<TerminalView>(initialView);
+  // The options and wallet pages own their data feeds; keeping the desk poll
+  // (and its private socket) alive while hidden only duplicates traffic.
+  const tradingView = view === "spot" || view === "perp";
+  const desk = useDesk(feed.symbol, userId, tradingView && live);
+  const [pendingPrice, setPendingPrice] = useState<string | null>(null);
   const [starred, setStarred] = useState(hasStarred);
   // `useDesk` receives a fresh backends object from the state poll every
   // second. Key the target list by content so the options hooks (which reset
@@ -58,6 +63,15 @@ export function App() {
     else url.searchParams.set("view", "spot");
     window.history.replaceState(null, "", url);
   }, [view]);
+
+  // The options page shares the one `/md/ws` socket but does not need the
+  // spot/perp symbol's book/trade/kline streams. Suspend them while options is
+  // active so switching products does not leave the previous product's
+  // subscriptions (and depth book/trade tape) running.
+  const setBaseActive = feed.setBaseActive;
+  useEffect(() => {
+    setBaseActive(tradingView && live);
+  }, [tradingView, live, setBaseActive]);
 
   // The page tabs own the product. Keep the market feed on a symbol from the
   // active product, including when a shared link opens spot/perp directly.
@@ -116,13 +130,24 @@ export function App() {
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
         ) : null}
         {view === "wallet" ? (
-          <WalletPage backends={desk.backends} userId={userId} />
-        ) : view === "options" ? (
-          <OptionsPage
-            targets={targets}
-            ready={desk.backends !== null}
+          <WalletPage
+            backends={desk.backends}
             userId={userId}
+            activeTarget={tradingView ? feed.symbol : null}
+            activeAssets={tradingView ? desk.assets : null}
           />
+        ) : view === "options" ? (
+          live ? (
+            <OptionsPage
+              targets={targets}
+              ready={desk.backends !== null}
+              userId={userId}
+            />
+          ) : (
+            <main className="terminal-inactive">
+              <p>Terminal is live in another tab.</p>
+            </main>
+          )
         ) : (
           <main className="terminal-grid">
             <section className="col market-column">

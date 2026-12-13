@@ -15,8 +15,8 @@ use crate::model::{
     DeploymentState, LiveContract, LiveContractEngine, LiveContractEngineMember, LiveContractFeed,
     LiveContractGrouping, LiveContractLedger, LiveContractPhase, LiveContractSource,
     LiveContractSpec, LiveContractStatus, LiveContractTerms, LiveProduct, MarketDataService,
-    MarketDataTransportMode, OptionExpirySpec, OptionLedgerService, Phase, RouteState,
-    SymbolDeployment, SymbolShard, TradingSymbol, dns_label, option_expiry_phase,
+    OptionExpirySpec, OptionLedgerService, Phase, RouteState, SymbolDeployment, SymbolShard,
+    TradingSymbol, dns_label, option_expiry_phase,
 };
 use crate::operator::{Observations, OptionLedgerObservation};
 use crate::reconcile::MarketDataObservation;
@@ -402,7 +402,10 @@ fn diff_against(
     }
 }
 
-fn active_deployment<'a>(catalog: &'a Catalog, symbol: &str) -> Option<&'a SymbolDeployment> {
+pub(crate) fn active_deployment<'a>(
+    catalog: &'a Catalog,
+    symbol: &str,
+) -> Option<&'a SymbolDeployment> {
     catalog
         .deployments
         .values()
@@ -499,21 +502,16 @@ fn option_feed(
     deployment: Option<&SymbolDeployment>,
     option_ledger: &BTreeMap<String, OptionLedgerObservation>,
 ) -> (LiveContractFeed, bool) {
-    let md = market_data_for(catalog, symbol)
-        .or_else(|| shard.and_then(|shard| discovery_market_data(catalog, &shard.spec.cell)));
     let slot = deployment.map_or(0, |deployment| deployment.spec.placement.slot);
-    let supervisor =
-        shard.is_some_and(|shard| shard.spec.packing.mode == crate::model::PackingMode::Supervisor);
-    let feed = LiveContractFeed {
-        registration: format!("{}-{contract}", dns_label(&service.name)),
-        transport: md.map_or_else(
-            || "unknown".to_string(),
-            |md| transport_name(md.spec.transport.mode),
-        ),
-        subject_prefix: feed_prefix(shard, slot, supervisor, md),
-        stream_base: feed_stream_base(shard, slot, supervisor, md, symbol),
-        wire_version: shard.map_or(0, |shard| shard.spec.release.wire_version),
-    };
+    let mut feed =
+        contract_feed(catalog, shard, slot, symbol).unwrap_or_else(|| LiveContractFeed {
+            transport: "unknown".to_string(),
+            ..LiveContractFeed::default()
+        });
+    // Options registrations are named by cell + contract id, matching the
+    // object rendered by the options ledger service (not the generic
+    // `option-<symbol>` name).
+    feed.registration = format!("{}-{contract}", dns_label(&service.name));
     let ready = option_ledger
         .get(&service.name)
         .and_then(|observation| observation.symbol_ready.get(symbol))
@@ -528,17 +526,14 @@ fn spot_feed(
     shard: Option<&SymbolShard>,
     market_data: &BTreeMap<String, MarketDataObservation>,
 ) -> (LiveContractFeed, bool) {
-    let md = market_data_for(catalog, &symbol.name);
-    let feed = LiveContractFeed {
-        registration: String::new(),
-        transport: md.map_or_else(
-            || "unknown".to_string(),
-            |md| transport_name(md.spec.transport.mode),
-        ),
-        subject_prefix: feed_prefix(shard, 0, false, md),
-        stream_base: feed_stream_base(shard, 0, false, md, &symbol.name),
-        wire_version: shard.map_or(0, |shard| shard.spec.release.wire_version),
-    };
+    let feed = contract_feed(catalog, shard, 0, &symbol.name).unwrap_or_else(|| LiveContractFeed {
+        transport: "unknown".to_string(),
+        ..LiveContractFeed::default()
+    });
+    // A discovered spot/perp symbol is not declared in a feed group; its
+    // readiness is reported by the discovery-only service for the cell.
+    let md = market_data_for(catalog, &symbol.name)
+        .or_else(|| shard.and_then(|shard| discovery_market_data(catalog, &shard.spec.cell)));
     let ready = md
         .and_then(|md| market_data.get(&md.name))
         .and_then(|observation| {
@@ -549,6 +544,29 @@ fn spot_feed(
         })
         .is_some_and(|row| row.ready);
     (feed, ready)
+}
+
+/// The registration/`LiveContract.feed` block. Uses the same shared
+/// derivation as the engine publisher; see [`crate::feed`].
+fn contract_feed(
+    catalog: &Catalog,
+    shard: Option<&SymbolShard>,
+    slot: u16,
+    symbol: &str,
+) -> Option<LiveContractFeed> {
+    let shard = shard?;
+    let feed = crate::feed::symbol_feed(catalog, shard, symbol, slot)?;
+    Some(LiveContractFeed {
+        registration: crate::feed::registration_name(
+            crate::feed::product_for_symbol(catalog, symbol),
+            symbol,
+        ),
+        transport: feed.transport_label().to_string(),
+        subject_prefix: feed.subject_prefix.unwrap_or_default(),
+        channel: feed.channel.unwrap_or_default(),
+        stream_base: feed.stream_base,
+        wire_version: shard.spec.release.wire_version,
+    })
 }
 
 fn market_data_for<'a>(catalog: &'a Catalog, symbol: &str) -> Option<&'a MarketDataService> {
@@ -570,8 +588,9 @@ fn market_data_for<'a>(catalog: &'a Catalog, symbol: &str) -> Option<&'a MarketD
         })
 }
 
-/// Discovery-enabled service for a cell. Options are not declared statically
-/// in the service feed groups; the per-contract registration is the feed slice.
+/// Discovery-enabled service for a cell. Options and new spot/perp symbols are
+/// not declared statically in the service feed groups; the registration is the
+/// feed slice.
 fn discovery_market_data<'a>(catalog: &'a Catalog, cell: &str) -> Option<&'a MarketDataService> {
     catalog
         .market_data_services
@@ -580,71 +599,6 @@ fn discovery_market_data<'a>(catalog: &'a Catalog, cell: &str) -> Option<&'a Mar
             !service.spec.paused && service.spec.cell == cell && service.spec.discovery.k8s
         })
         .min_by_key(|service| service.name.as_str())
-}
-
-fn feed_prefix(
-    shard: Option<&SymbolShard>,
-    slot: u16,
-    supervisor: bool,
-    market_data: Option<&MarketDataService>,
-) -> String {
-    if let Some(prefix) = shard
-        .and_then(|shard| shard.spec.market_data_nats_subject_prefix.as_deref())
-        .map(str::trim)
-        .filter(|prefix| !prefix.is_empty())
-    {
-        let prefix = prefix.trim_end_matches('.');
-        return if supervisor {
-            format!("{prefix}.{slot}")
-        } else {
-            prefix.to_string()
-        };
-    }
-    market_data
-        .map(|service| {
-            let prefix = service
-                .spec
-                .transport
-                .subject_prefix
-                .trim()
-                .trim_end_matches('.');
-            if prefix.is_empty() {
-                // The engine and a discovery-only service share the canonical
-                // `md.<cell>.<feed-group>` prefix even when the CR does not
-                // repeat it.
-                format!("md.{}.{}", service.spec.cell, dns_label(&service.name))
-            } else {
-                prefix.to_string()
-            }
-        })
-        .unwrap_or_default()
-}
-
-fn feed_stream_base(
-    shard: Option<&SymbolShard>,
-    slot: u16,
-    supervisor: bool,
-    market_data: Option<&MarketDataService>,
-    symbol: &str,
-) -> u16 {
-    let base = shard
-        .and_then(|shard| shard.spec.market_data_stream_base)
-        .or_else(|| market_data.map(|service| service.spec.stream_base_for(symbol)))
-        .unwrap_or(0);
-    if supervisor {
-        base.saturating_add(slot.saturating_mul(10))
-    } else {
-        base
-    }
-}
-
-fn transport_name(mode: MarketDataTransportMode) -> String {
-    match mode {
-        MarketDataTransportMode::Multicast => "multicast",
-        MarketDataTransportMode::Nats => "nats",
-        MarketDataTransportMode::Bridge => "bridge",
-    }
-    .to_string()
 }
 
 fn option_contract_phase(

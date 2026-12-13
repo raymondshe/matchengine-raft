@@ -126,6 +126,24 @@ fn amend_rejected(response: &MatchEngineResponse) -> bool {
         .any(|event| event.kind == MatchEventKind::Rejected)
 }
 
+/// Surface the engine's rejection reason in the dispatcher log. The ledger
+/// intent only records the terminal state, so the reason would otherwise be
+/// lost to operators.
+fn log_engine_rejection(intent: &OrderIntent, response: &MatchEngineResponse) {
+    let event = response
+        .events
+        .iter()
+        .find(|event| event.kind == MatchEventKind::Rejected);
+    warn!(
+        order_id = %intent.id,
+        reason = ?event.and_then(|event| event.reason),
+        error = response.error.as_deref(),
+        price = %event.map_or(intent.engine_order.price, |event| event.price),
+        volume = %event.map_or(intent.engine_order.volume, |event| event.volume),
+        "engine rejected the order"
+    );
+}
+
 /// A no-fill market/IOC placement is cancelled or expired inside the same
 /// engine entry. The ingestor ignores terminal events for an unbound sequence,
 /// so binding it separately can leave an open order with a retained hold; bind
@@ -992,6 +1010,7 @@ impl Dispatcher {
             match record.kind {
                 OutboxKind::Submit => {
                     if response.error.is_some() || place_rejected(&response) {
+                        log_engine_rejection(&intent, &response);
                         commands.push(LedgerCommand::RejectOrder {
                             order_id: intent.id,
                         });
@@ -1018,6 +1037,7 @@ impl Dispatcher {
                 }
                 OutboxKind::Amend => {
                     if response.error.is_some() || amend_rejected(&response) {
+                        log_engine_rejection(&intent, &response);
                         commands.push(LedgerCommand::RejectAmend {
                             order_id: intent.id,
                         });
@@ -1247,6 +1267,7 @@ impl Dispatcher {
                     // An application rejection never rests. Do not bind the
                     // assigned sequence: the ledger intent must stay rejected
                     // and release its hold, matching the inline BFF path.
+                    log_engine_rejection(&intent, &result.response);
                     let _ = self
                         .ledger
                         .submit(&LedgerCommand::RejectOrder {
@@ -1337,6 +1358,7 @@ impl Dispatcher {
         match target.write(&request).await {
             Ok(result) => {
                 if result.response.error.is_some() || amend_rejected(&result.response) {
+                    log_engine_rejection(&intent, &result.response);
                     let _ = self
                         .ledger
                         .submit(&LedgerCommand::RejectAmend {

@@ -1284,11 +1284,26 @@ impl MarketDataServiceSpec {
     }
 
     /// The stream base for one symbol from its feed group.
+    ///
+    /// A group can declare several symbols. Each engine stream uses eight ids
+    /// (base..base+6 plus one spare), so the group base is a stride: the first
+    /// symbol keeps `streamBase`, the next uses `+8`, and so on. Without the
+    /// stride two symbols in one group publish on the same NATS subjects and
+    /// dynamic discovery rejects the second registration as an overlap.
     pub fn stream_base_for(&self, symbol: &str) -> u16 {
         self.effective_feed_groups()
             .into_iter()
-            .find(|group| group.symbols.iter().any(|name| name == symbol))
-            .map(|group| group.stream_base)
+            .find_map(|group| {
+                group
+                    .symbols
+                    .iter()
+                    .position(|name| name == symbol)
+                    .map(|index| {
+                        group
+                            .stream_base
+                            .saturating_add((index as u16).saturating_mul(8))
+                    })
+            })
             .unwrap_or_else(default_stream_base)
     }
 
@@ -3125,10 +3140,13 @@ impl OptionLedgerRelease {
 #[serde(rename_all = "snake_case")]
 pub enum OptionWorkerMode {
     /// Legacy compatibility mode: one Deployment per expiry/risk process.
-    #[default]
+    /// Kept for isolation/diagnostics; not the default for a new cell.
     PerContract,
     /// One combined supervisor pod for expiry/risk children and the
-    /// dispatcher/ingestor/bridge singletons.
+    /// dispatcher/ingestor/bridge singletons. A batched child drives every
+    /// contract in the cell, so a chain rotation changes one ConfigMap entry
+    /// instead of adding two processes per contract.
+    #[default]
     Supervisor,
 }
 
@@ -3157,6 +3175,16 @@ pub struct OptionLedgerWorkers {
     pub expiry_max_positions: u32,
     #[serde(default)]
     pub risk_execution_bps: u32,
+    /// Contracts driven by one batched risk/expiry process. `0` (default)
+    /// keeps one process per worker type for the whole cell; a positive value
+    /// shards a very large chain into bounded worker batches.
+    #[serde(default)]
+    pub contracts_per_worker: usize,
+    /// Supervisor child starts/stops per reconcile tick. A catalog revision
+    /// that rewrites many worker specs rolls in bounded batches instead of
+    /// restarting every child at once.
+    #[serde(default = "default_option_rollout_batch")]
+    pub rollout_batch: usize,
     /// Worker placement: one Deployment per contract (legacy) or one combined
     /// supervisor pod hosting expiry/risk children plus dispatcher/ingestor/bridge.
     #[serde(default)]
@@ -3186,6 +3214,8 @@ impl Default for OptionLedgerWorkers {
             risk_max_decisions: 32,
             expiry_max_positions: 1_000,
             risk_execution_bps: 0,
+            contracts_per_worker: 0,
+            rollout_batch: default_option_rollout_batch(),
             mode: OptionWorkerMode::PerContract,
             supervisor_resources: None,
             resources: None,
@@ -3208,6 +3238,9 @@ fn default_option_risk_max_decisions() -> usize {
 
 fn default_option_expiry_max_positions() -> u32 {
     1_000
+}
+fn default_option_rollout_batch() -> usize {
+    8
 }
 fn default_option_ledger_replicas() -> u16 {
     3
@@ -4041,6 +4074,9 @@ pub struct LiveContractFeed {
     pub transport: String,
     #[serde(default)]
     pub subject_prefix: String,
+    /// Aeron multicast channel/IPC path for a multicast feed.
+    #[serde(default)]
+    pub channel: String,
     #[serde(default)]
     pub stream_base: u16,
     #[serde(default)]
@@ -4178,6 +4214,24 @@ pub struct LiveContractSettlement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feed_group_stream_bases_stride_per_symbol() {
+        let spec: MarketDataServiceSpec = serde_json::from_value(serde_json::json!({
+            "cell": "eu-1",
+            "image": "matchengine-marketdata:test",
+            "feedGroups": [{
+                "name": "spot",
+                "streamBase": 2001,
+                "symbols": ["eurusd", "gbpusd", "usdjpy"]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(spec.stream_base_for("eurusd"), 2001);
+        assert_eq!(spec.stream_base_for("gbpusd"), 2009);
+        assert_eq!(spec.stream_base_for("usdjpy"), 2017);
+        assert_eq!(spec.stream_base_for("unknown"), 2001);
+    }
 
     #[test]
     fn dns_labels_are_safe() {

@@ -1,83 +1,139 @@
-// Per-contract positions, transfers and settlements across the options cell.
-// Each BFF options target reads its own contract's `user_state`; the terminal
-// merges them for the bottom panel and chain position cells.
+// Ledger-wide options account snapshot for the options page.
+//
+// The ledger's `user_overview` read returns the account, every position, the
+// user's orders, transfers, settlements and aggregate risk in one response.
+// Binance-style, the private user-data stream is the update source: the BFF
+// pushes the full overview as a `SNAPSHOT` frame on connect and after user
+// events (coalesced to at most one per 2 s). REST is only the first-paint /
+// disconnected fallback; while the socket has delivered a snapshot there is no
+// recurring `/options/v1/overview` read.
 
-import { useCallback, useEffect, useState } from "react";
-import { getOptionState, type OptionStateResponse } from "../lib/options";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getOptionOverview, type OptionOverview } from "../lib/options";
 import { isTransientFeedError } from "../lib/feedErrors";
 import type { DeskTarget } from "../lib/types";
 
-const PORTFOLIO_INTERVAL_MS = 2000;
-
-export interface OptionsPortfolioEntry {
-  target: DeskTarget;
-  state: OptionStateResponse;
-}
+// Fallback reconciliation when the private stream is not delivering snapshots.
+const OVERVIEW_INTERVAL_MS = 30_000;
+const FALLBACK_INTERVAL_MS = 5_000;
+// A fill emits several private frames. Coalesce a dirty fallback read.
+const PRIVATE_REFRESH_INTERVAL_MS = 2_000;
+const MIN_REFRESH_MS = 1_000;
+// Give the private socket time to deliver its connect snapshot before the
+// first REST fallback.
+const SOCKET_GRACE_MS = 1_200;
 
 export interface OptionsPortfolioState {
-  entries: OptionsPortfolioEntry[];
+  overview: OptionOverview | null;
+  source: DeskTarget | null;
   warning: string | null;
   refresh: () => void;
 }
 
 export function useOptionsPortfolio(
-  targets: DeskTarget[],
+  source: DeskTarget | null,
   userId: number,
   externalRevision = 0,
+  pushedOverview: OptionOverview | null = null,
+  streamConnected = false,
 ): OptionsPortfolioState {
-  const [entries, setEntries] = useState<OptionsPortfolioEntry[]>([]);
+  const [overview, setOverview] = useState<OptionOverview | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
+  const busy = useRef(false);
+  const lastFetch = useRef(0);
+  const dirty = useRef(false);
+  const latestSeq = useRef(0);
+  const pushedRef = useRef<OptionOverview | null>(pushedOverview);
+  pushedRef.current = pushedOverview;
+  const connectedRef = useRef(streamConnected);
+  connectedRef.current = streamConnected;
+  // The overview is ledger-wide. Re-addressing it by another contract in the
+  // same underlying must not clear the visible snapshot while the refetch runs.
+  const lastLedger = useRef<string | null>(null);
 
-  const targetKey = targets.map((target) => target.id).sort().join(",");
+  // A pushed SNAPSHOT is authoritative and replaces the old REST read.
+  useEffect(() => {
+    if (!pushedOverview) return;
+    latestSeq.current = Math.max(latestSeq.current, pushedOverview.seq ?? 0);
+    setOverview(pushedOverview);
+    setWarning(null);
+    dirty.current = false;
+  }, [pushedOverview]);
+
+  // A non-snapshot pushed frame marks the fallback path dirty. When the socket
+  // is connected and has delivered a snapshot, the next SNAPSHOT frame wins and
+  // no REST read is needed.
+  useEffect(() => {
+    if (externalRevision !== 0) dirty.current = true;
+  }, [externalRevision]);
 
   useEffect(() => {
     let cancelled = false;
-    setEntries([]);
+    const ledger = source?.options_underlying ?? source?.id ?? null;
+    if (lastLedger.current !== ledger) {
+      lastLedger.current = ledger;
+      latestSeq.current = 0;
+      setOverview(null);
+    }
     setWarning(null);
-    if (targets.length === 0) return;
+    if (!source) return;
 
-    const tick = async () => {
-      if (document.hidden) return;
-      const results = await Promise.all(
-        targets.slice(0, 64).map(async (target) => {
-          try {
-            const state = await getOptionState(target.id, userId);
-            return { target, state, error: null as unknown };
-          } catch (error) {
-            return { target, state: null, error };
-          }
-        }),
-      );
-      if (cancelled) return;
-      const next = results
-        .filter(
-          (entry): entry is { target: DeskTarget; state: OptionStateResponse; error: null } =>
-            entry.state !== null && Boolean(entry.state.state),
-        )
-        .map(({ target, state }) => ({ target, state }));
-      if (next.length > 0) {
-        setEntries(next);
-        setWarning(null);
+    const tick = async (force = false) => {
+      if (busy.current || document.hidden) return;
+      if (!force && connectedRef.current && pushedRef.current) {
+        dirty.current = false;
         return;
       }
-      // A BFF roll can fail every request for a second or two. Keep the last
-      // good portfolio and stay quiet; only a real empty/API result warns.
-      const errors = results.map((entry) => entry.error).filter((error) => error !== null);
-      if (errors.length === results.length && errors.every(isTransientFeedError)) return;
-      setEntries([]);
-      setWarning("no options account state available");
+      if (!force && Date.now() - lastFetch.current < MIN_REFRESH_MS) return;
+      busy.current = true;
+      dirty.current = false;
+      lastFetch.current = Date.now();
+      try {
+        const response = await getOptionOverview(source.id, userId);
+        if (cancelled) return;
+        if ((response.overview.seq ?? 0) >= latestSeq.current) {
+          latestSeq.current = response.overview.seq ?? 0;
+          setOverview(response.overview);
+        }
+        setWarning(null);
+      } catch (error) {
+        if (cancelled) return;
+        // Keep the last snapshot through a BFF roll; only a real API error
+        // surfaces a warning.
+        if (!isTransientFeedError(error)) {
+          setWarning(error instanceof Error ? error.message : String(error));
+        }
+      } finally {
+        busy.current = false;
+      }
     };
 
-    void tick();
-    const timer = setInterval(tick, PORTFOLIO_INTERVAL_MS);
+    const initial = window.setTimeout(() => {
+      if (!pushedRef.current) void tick(true);
+    }, SOCKET_GRACE_MS);
+    const reconcile = setInterval(() => {
+      if (!(connectedRef.current && pushedRef.current)) void tick(true);
+    }, OVERVIEW_INTERVAL_MS);
+    const fallback = setInterval(() => {
+      if (!(connectedRef.current && pushedRef.current)) void tick();
+    }, FALLBACK_INTERVAL_MS);
+    const refresh = setInterval(() => {
+      if (dirty.current && !(connectedRef.current && pushedRef.current)) {
+        void tick();
+      }
+    }, PRIVATE_REFRESH_INTERVAL_MS);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      window.clearTimeout(initial);
+      clearInterval(reconcile);
+      clearInterval(fallback);
+      clearInterval(refresh);
     };
-  }, [targetKey, userId, revision, externalRevision, targets]);
+  }, [source, userId]);
 
-  const refresh = useCallback(() => setRevision((value) => value + 1), []);
+  const refresh = useCallback(() => {
+    dirty.current = true;
+  }, []);
 
-  return { entries, warning, refresh };
+  return { overview, source, warning, refresh };
 }

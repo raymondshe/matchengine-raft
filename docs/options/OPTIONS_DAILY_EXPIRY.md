@@ -646,7 +646,7 @@ sequenceDiagram
   K-->>P: pricer contract projection update
   P->>P: hash-change reload; include date/strikes in chain
   K-->>W: workers.json update
-  W->>W: start expiry/risk child per contract
+  W->>W: replace the batched expiry/risk child
   K-->>B: dynamic target file update
   B->>B: merge/validate targets; new date becomes routable
   O->>O: all ready -> OptionExpiry.phase = Trading
@@ -834,12 +834,16 @@ instead of a second hand-maintained list.
 
 `options-worker-supervisor` polls `workers.json` every second, starts/stops children and restarts
 failures with backoff. One supervisor pod per options cell hosts every stateless worker: one
-`expiry-<contract>` and one `risk-<contract>` child per contract, plus the singleton
-`dispatcher`, `ingestor` and `bridge` children. Each worker entry names its binary, so no separate
-Deployment per component or per contract is needed. The operator rewrites the list when the binding
-set changes; no Deployment roll and no new pod. The combined child count is `2 × contracts + 3`;
-the renderer rejects a cell above 1,024 children rather than truncating, and the pod allocation
-scheme is in [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md#worker-supervisors-and-pod-allocation).
+batched `options-expiry` child (per-contract terms in `expiry-0.json`), one batched `options-risk`
+child (a repeated `--contract` list) and the singleton `dispatcher`, `ingestor` and `bridge`
+children. Each worker entry names its binary, so no separate Deployment per component or per
+contract is needed. The operator rewrites the list when the binding set changes; no Deployment roll
+and no new pod. The expiry child name carries the `expiry-0.json` fingerprint, so a new date or
+changed settlement terms replace just that child. The supervisor stops/starts at most
+`rolloutBatch` (default 8) changed children per reconcile tick. A cell with a very large chain can
+set `spec.workers.contractsPerWorker` to shard (default `0` = one child per worker type); the
+1,024-child render cap remains a pathological-config safety net, and the pod allocation scheme is
+in [`OPTIONS_SYSTEM_DESIGN.md`](./OPTIONS_SYSTEM_DESIGN.md#worker-supervisors-and-pod-allocation).
 
 ### 9.5 BFF, dispatcher and ingestor
 

@@ -376,7 +376,16 @@ The later risk-infrastructure refinement is a reduce-only IOC followed by a flag
 the backstop; it is not required for the V1 waterfall or the no-negative-balance guarantee.
 
 A liquidation penalty (a configurable fraction of the closed notional) funds the insurance pool and
-discourages late top-ups.
+discourages late top-ups:
+
+```text
+penalty_assessed = liquidation_penalty × execution_price × multiplier × contracts
+penalty_paid     = min(remaining available after cost and fee, penalty_assessed)
+```
+
+Only `penalty_paid` is debited from the user and credited to the insurance pool. An unpaid
+remainder joins the close-cost/fee deficit and is absorbed by the insurance draw/shortfall
+waterfall. The frozen liquidation record stores `penalty_paid` as `penalty`.
 
 ### 7.3 Expiry and pin risk
 
