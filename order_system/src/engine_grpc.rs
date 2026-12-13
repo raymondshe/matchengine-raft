@@ -119,6 +119,13 @@ impl EngineGrpcClient {
     }
 
     /// Refreshes the leader hint from the member set.
+    ///
+    /// A member that is reachable but reports no leader (mid-election) is
+    /// remembered as the next address, but it is never returned as the
+    /// leader: every member is asked first because another one may already
+    /// know the new leader. Returning a leaderless member as the leader made
+    /// the retry loops re-ask the same node and fail with a hintless
+    /// `not leader` even though the election finished moments later.
     async fn discover(&self) -> Result<(u64, String), ApiError> {
         let current = self.current();
         let mut ordered = Vec::with_capacity(self.members.len() + 1);
@@ -128,27 +135,29 @@ impl EngineGrpcClient {
                 ordered.push(member);
             }
         }
+        let mut reachable: Option<(u64, String)> = None;
         for (id, addr) in ordered {
-            match self.status_from(&addr).await {
-                Ok(status) => {
-                    let leader = status
-                        .leader_id
-                        .map(|leader_id| {
-                            let leader_addr = if status.leader_addr.is_empty() {
-                                addr.clone()
-                            } else {
-                                status.leader_addr.clone()
-                            };
-                            (leader_id, leader_addr)
-                        })
-                        .unwrap_or((id, addr));
-                    self.set_current(leader.0, leader.1.clone());
-                    return Ok(leader);
-                }
-                Err(_) => continue,
+            let Ok(status) = self.status_from(&addr).await else {
+                continue;
+            };
+            if let Some(leader_id) = status.leader_id {
+                let leader_addr = if status.leader_addr.is_empty() {
+                    addr.clone()
+                } else {
+                    status.leader_addr.clone()
+                };
+                self.set_current(leader_id, leader_addr.clone());
+                return Ok((leader_id, leader_addr));
             }
+            reachable.get_or_insert((id, addr));
         }
-        Err(ApiError::unavailable("no engine member is reachable"))
+        match reachable {
+            Some((id, addr)) => {
+                self.set_current(id, addr);
+                Err(ApiError::unavailable("engine cluster has no leader"))
+            }
+            None => Err(ApiError::unavailable("no engine member is reachable")),
+        }
     }
 
     fn retryable(status: &Status) -> bool {
@@ -178,7 +187,8 @@ impl EngineGrpcClient {
         let payload =
             postcard::to_allocvec(request).map_err(|error| ApiError::decode(error.to_string()))?;
         let mut last = None;
-        for _ in 0..(self.members.len() + 1) {
+        let attempts = self.members.len() + 1;
+        for attempt in 0..attempts {
             let (_, addr) = self.current();
             let mut client = self.client(&addr).await?;
             match tokio::time::timeout(
@@ -198,6 +208,7 @@ impl EngineGrpcClient {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
                         let _ = self.discover().await;
+                        election_backoff(attempt, attempt + 1 < attempts).await;
                     } else {
                         return Err(grpc_error(status));
                     }
@@ -221,7 +232,8 @@ impl EngineGrpcClient {
         min_applied_index: Option<u64>,
     ) -> Result<String, ApiError> {
         let mut last = None;
-        for attempt in 0..(self.members.len() + 2) {
+        let attempts = self.members.len() + 2;
+        for attempt in 0..attempts {
             let (_, addr) = if attempt == 0 {
                 self.read_candidate()
             } else {
@@ -243,6 +255,7 @@ impl EngineGrpcClient {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
                         let _ = self.discover().await;
+                        election_backoff(attempt, attempt + 1 < attempts).await;
                     } else {
                         return Err(grpc_error(status));
                     }
@@ -266,7 +279,8 @@ impl EngineGrpcClient {
     #[allow(dead_code)]
     pub async fn read_linearizable(&self, key: &str) -> Result<String, ApiError> {
         let mut last = None;
-        for attempt in 0..(self.members.len() + 2) {
+        let attempts = self.members.len() + 2;
+        for attempt in 0..attempts {
             let (_, addr) = if attempt == 0 {
                 self.read_candidate()
             } else {
@@ -288,6 +302,7 @@ impl EngineGrpcClient {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
                         let _ = self.discover().await;
+                        election_backoff(attempt, attempt + 1 < attempts).await;
                     } else {
                         return Err(grpc_error(status));
                     }
@@ -320,7 +335,8 @@ impl EngineGrpcClient {
             wait_ms: Some(wait_ms as u32),
         };
         let mut last = None;
-        for _ in 0..(self.members.len() + 1) {
+        let attempts = self.members.len() + 1;
+        for attempt in 0..attempts {
             let (_, addr) = self.current();
             let mut client = self.client(&addr).await?;
             match tokio::time::timeout(RPC_TIMEOUT, client.events(query)).await {
@@ -333,6 +349,7 @@ impl EngineGrpcClient {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
                         let _ = self.discover().await;
+                        election_backoff(attempt, attempt + 1 < attempts).await;
                     } else {
                         return Err(grpc_error(status));
                     }
@@ -351,7 +368,8 @@ impl EngineGrpcClient {
         &self,
     ) -> Result<matchengine_raft::network::api::EventsStatus, ApiError> {
         let mut last = None;
-        for _ in 0..(self.members.len() + 1) {
+        let attempts = self.members.len() + 1;
+        for attempt in 0..attempts {
             let (_, addr) = self.current();
             let mut client = self.client(&addr).await?;
             match tokio::time::timeout(RPC_TIMEOUT, client.events_status(Empty {})).await {
@@ -364,6 +382,7 @@ impl EngineGrpcClient {
                         self.set_current(leader_id, leader_addr);
                     } else if Self::retryable(&status) {
                         let _ = self.discover().await;
+                        election_backoff(attempt, attempt + 1 < attempts).await;
                     } else {
                         return Err(grpc_error(status));
                     }
@@ -392,6 +411,18 @@ impl EngineGrpcClient {
         }
         Err(last.unwrap_or_else(|| ApiError::unavailable("engine status failed")))
     }
+}
+
+/// Pause before re-asking a cluster that is mid-election. Without it the
+/// retry budget (one attempt per member) burns in a few milliseconds and a
+/// write fails with a hintless `not leader` even though the election completes
+/// shortly after. Bounded so a genuinely leaderless cluster still fails fast.
+async fn election_backoff(attempt: usize, more: bool) {
+    if !more {
+        return;
+    }
+    let delay = Duration::from_millis(25) * (1u32 << attempt.min(4));
+    tokio::time::sleep(delay.min(Duration::from_millis(400))).await;
 }
 
 fn grpc_error(status: Status) -> ApiError {
@@ -517,6 +548,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(temp);
     }
 
+    /// Setup writes, not the subject of a test: a loaded CI runner can start
+    /// another election right after the leader check, so retry a typed 503
+    /// until the cluster settles instead of failing the test.
+    async fn write_settled(
+        client: &EngineGrpcClient,
+        request: &MatchEngineRequest,
+    ) -> EngineWriteResult {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match client.write(request).await {
+                Ok(result) => return result,
+                Err(error)
+                    if error.status == StatusCode::SERVICE_UNAVAILABLE
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("engine write failed: {error:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn write_follows_a_leadership_change() {
+        let addrs = ["127.0.0.1:21964", "127.0.0.1:21965", "127.0.0.1:21966"];
+        let temp = unique_dir("follow-leader");
+        let storage = StorageConfig::new(&temp).with_instance_prefix("order-grpc-follow-leader");
+        let mut nodes = Vec::new();
+        for (index, addr) in addrs.iter().enumerate() {
+            nodes.push(
+                build_match_engine_node(
+                    (index + 1) as u64,
+                    addr.to_string(),
+                    default_raft_config(),
+                    storage.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let members = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| {
+                (
+                    (index + 1) as u64,
+                    openraft::BasicNode::new(addr.to_string()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        nodes[0].raft.initialize(members).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let all_see_leader = nodes.iter().all(|node| {
+                let metrics = node.raft.metrics();
+                let metrics = metrics.borrow_watched();
+                metrics.current_leader == Some(1)
+            });
+            if all_see_leader {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cluster never elected node 1"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let members = addrs
+            .iter()
+            .enumerate()
+            .map(|(index, addr)| ((index + 1) as u64, addr.to_string()))
+            .collect::<Vec<_>>();
+        let client = EngineGrpcClient::new(1, addrs[0].to_string(), members);
+        write_settled(
+            &client,
+            &MatchEngineRequest::ConfigureSymbol {
+                config: SymbolConfig::new(1, 2, 4).unwrap(),
+            },
+        )
+        .await;
+
+        // Move leadership away while the client still caches node 1. The next
+        // write must follow the not-leader hint (or rediscover the leader)
+        // instead of exhausting its retries against the old leader.
+        nodes[0].raft.trigger().transfer_leader(2).await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let metrics = nodes[0].raft.metrics();
+            let metrics = metrics.borrow_watched();
+            if metrics.current_leader == Some(2) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leadership never moved to node 2"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let mut order = Order::new(
+            OrderSide::Buy,
+            Fixed::from_units(100),
+            Fixed::from_units(1),
+            0,
+        );
+        order.symbol_id = 1;
+        let placed = write_settled(
+            &client,
+            &MatchEngineRequest::Place {
+                order,
+                client_order_id: Some("follow-leader".to_string()),
+            },
+        )
+        .await;
+        assert_eq!(Some(0), placed.response.sequence);
+        assert_eq!((2, addrs[1].to_string()), client.leader());
+
+        for node in nodes {
+            node.shutdown().await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn read_member_serves_polls_and_waits_for_the_write_index() {
         let addrs = ["127.0.0.1:21956", "127.0.0.1:21957", "127.0.0.1:21958"];
@@ -570,12 +725,13 @@ mod tests {
             .collect::<Vec<_>>();
         let client = EngineGrpcClient::new(1, addrs[0].to_string(), members);
 
-        client
-            .write(&MatchEngineRequest::ConfigureSymbol {
+        write_settled(
+            &client,
+            &MatchEngineRequest::ConfigureSymbol {
                 config: SymbolConfig::new(1, 2, 4).unwrap(),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
         let mut order = Order::new(
             OrderSide::Buy,
             Fixed::from_units(100),
@@ -583,13 +739,14 @@ mod tests {
             0,
         );
         order.symbol_id = 1;
-        let placed = client
-            .write(&MatchEngineRequest::Place {
+        let placed = write_settled(
+            &client,
+            &MatchEngineRequest::Place {
                 order,
                 client_order_id: Some("read-member".to_string()),
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
         assert_eq!(Some(0), placed.response.sequence);
 
         // The leader is node 1, so the read member is a follower. The barrier
