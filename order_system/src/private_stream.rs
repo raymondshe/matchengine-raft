@@ -5,8 +5,6 @@
 //! here keeps the terminal to one public `/md/ws` plus one private desk socket
 //! (the options listen-key stream is a separate, mutually exclusive protocol).
 
-use std::time::Duration;
-
 use actix_web::HttpRequest;
 use actix_web::HttpResponse;
 use actix_web::get;
@@ -18,15 +16,13 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use crate::event_hub::EventHub;
 use crate::options_private::same_origin;
-use crate::state::DemoApp;
+use crate::private_assets::AssetHub;
 
-const ASSETS_INTERVAL: Duration = Duration::from_secs(1);
-const EVENTS_WAIT_MS: u64 = 1_000;
+const FRAME_QUEUE: usize = 64;
 const EVENTS_LIMIT: usize = 500;
 const MAX_EVENTS_LIMIT: usize = 1_000;
-const ERROR_RETRY: Duration = Duration::from_millis(500);
-const FRAME_QUEUE: usize = 64;
 
 #[derive(Deserialize)]
 pub struct PrivateStreamQuery {
@@ -43,7 +39,8 @@ pub struct PrivateStreamQuery {
 pub async fn private_stream(
     request: HttpRequest,
     body: web::Payload,
-    app: web::Data<DemoApp>,
+    hub: web::Data<AssetHub>,
+    event_hub: web::Data<EventHub>,
     query: web::Query<PrivateStreamQuery>,
 ) -> Result<HttpResponse, actix_web::Error> {
     if !same_origin(&request) {
@@ -67,18 +64,21 @@ pub async fn private_stream(
     let (response, mut session, mut stream) = actix_ws::handle(&request, body)?;
     let (tx, mut rx) = mpsc::channel::<String>(FRAME_QUEUE);
 
-    let assets_app = app.clone();
-    let assets_target = target.clone();
-    let assets_tx = tx.clone();
-    actix_web::rt::spawn(async move {
-        assets_loop(assets_app, assets_target, user_id, assets_tx).await;
-    });
+    // One shared poller serves every socket for this target/user. The hub
+    // immediately sends its last changed frame, then only changed frames.
+    let (asset_key, asset_id) = hub.subscribe(target.clone(), user_id, tx.clone());
 
-    let events_app = app.clone();
-    let events_tx = tx.clone();
-    actix_web::rt::spawn(async move {
-        events_loop(events_app, target, after, limit, events_tx).await;
-    });
+    // One shared event watcher per target serves every socket. The same
+    // channel already carries the shared asset frames from `AssetHub`.
+    let (event_key, event_id, start_watcher) =
+        event_hub.subscribe(target, after, limit, tx.clone());
+    if start_watcher {
+        let event_hub = event_hub.clone();
+        let watched = event_key.clone();
+        tokio::spawn(async move {
+            crate::event_hub::watch(event_hub, watched).await;
+        });
+    }
     drop(tx);
 
     actix_web::rt::spawn(async move {
@@ -105,116 +105,8 @@ pub async fn private_stream(
             }
         }
         let _ = session.close(None).await;
-        // Dropping rx stops both producer loops on their next send.
+        hub.unsubscribe(&asset_key, asset_id);
+        event_hub.unsubscribe(&event_key, event_id);
     });
     Ok(response)
-}
-
-async fn assets_loop(
-    app: web::Data<DemoApp>,
-    target: String,
-    user_id: u64,
-    tx: mpsc::Sender<String>,
-) {
-    let mut ticker = tokio::time::interval(ASSETS_INTERVAL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_frame: Option<String> = None;
-    loop {
-        ticker.tick().await;
-        let frame = match app.assets(&target, user_id).await {
-            Ok(assets) => json!({"type": "assets", "data": assets}).to_string(),
-            Err(error) => json!({
-                "type": "error",
-                "error": {"kind": error.kind, "message": error.message},
-            })
-            .to_string(),
-        };
-        if last_frame.as_deref() != Some(frame.as_str()) {
-            if tx.send(frame.clone()).await.is_err() {
-                break;
-            }
-            last_frame = Some(frame);
-        }
-    }
-}
-
-async fn events_loop(
-    app: web::Data<DemoApp>,
-    target: String,
-    after: Option<EventId>,
-    limit: usize,
-    tx: mpsc::Sender<String>,
-) {
-    let mut after = after;
-    // A fresh subscriber starts at the retained tail; a reconnecting cursor
-    // catches up, and a stale cursor resyncs instead of replaying the window.
-    let mut started = after.is_some();
-    let mut last_error: Option<String> = None;
-    loop {
-        match app
-            .events_with_wait(&target, after, limit, EVENTS_WAIT_MS)
-            .await
-        {
-            Ok(page) => {
-                if !started {
-                    let frame = json!({
-                        "type": "resync",
-                        "data": {
-                            "reason": "tail",
-                            "last_event_id": page.last_event_id,
-                            "oldest_event_id": page.oldest_event_id,
-                        },
-                    })
-                    .to_string();
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                    after = page.last_event_id;
-                    started = true;
-                } else if let (Some(cursor), Some(oldest)) = (after, page.oldest_event_id)
-                    && oldest > cursor
-                {
-                    let frame = json!({
-                        "type": "resync",
-                        "data": {
-                            "reason": "trimmed",
-                            "last_event_id": page.last_event_id,
-                            "oldest_event_id": page.oldest_event_id,
-                        },
-                    })
-                    .to_string();
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                    after = page.last_event_id;
-                } else {
-                    if !page.events.is_empty() {
-                        let frame = json!({"type": "events", "data": page}).to_string();
-                        if tx.send(frame).await.is_err() {
-                            break;
-                        }
-                    }
-                    if let Some(next) = page.next_after {
-                        after = Some(next);
-                    }
-                }
-                last_error = None;
-            }
-            Err(error) => {
-                let message = format!("{}: {}", error.kind, error.message);
-                if last_error.as_deref() != Some(message.as_str()) {
-                    let frame = json!({
-                        "type": "error",
-                        "error": {"kind": error.kind, "message": error.message},
-                    })
-                    .to_string();
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                    last_error = Some(message);
-                }
-                tokio::time::sleep(ERROR_RETRY).await;
-            }
-        }
-    }
 }

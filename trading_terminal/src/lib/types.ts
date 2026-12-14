@@ -359,7 +359,7 @@ export interface DeskState {
 export interface DeskTarget {
   id: string;
   label?: string;
-  http_addr: string;
+  http_addr?: string;
   product?: string;
   /** Present on options targets; contract id served by the engine. */
   options_ledger?: boolean;

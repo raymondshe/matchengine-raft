@@ -1414,6 +1414,34 @@ measurements, not Aeron/NATS ingestion, real network latency or production TLS; 
 aggregate and slow-consumer `1013` rows remain follow-up stress work in
 [`MARKET_DATA_SOAK_DESIGN.md`](./MARKET_DATA_SOAK_DESIGN.md#51-18b-follow-up-actions--aggregate-tier-and-large-frame-byte-budget).
 
+### Terminal private-push payloads (2026-12-14)
+
+The quickstart desk measured on a 146-contract options chain:
+
+| Surface | Bytes | Cadence |
+|---|---:|---|
+| `GET /demo/api/state?target=gbpusd&user_id=1` with the catalog | 102,749 | 1/s (old terminal) |
+| the same response with `include_backends=false` | 7,547–8,356 | 1/s (new terminal) |
+| `GET /demo/api/backends` (legacy catalog) | 95,202 | not read by the React terminal |
+| `GET /api/v3/exchangeInfo` (spot) | 1,035 | once + 60 s refresh |
+| `GET /fapi/v1/exchangeInfo` (perp) | 939 | once + 60 s refresh |
+| `GET /eapi/v1/exchangeInfo` (146 options) | 120,798 | once + 60 s refresh, shared contract cache |
+| Options private `SNAPSHOT` (200-order history) | 237,262 | connect/resync only |
+| Options private `OVERVIEW_PATCH` (placement) | 1,383 | per applied batch; changed account/order only |
+| Options private `OVERVIEW_PATCH` (cancel) | 1,346 | per applied batch; order state/removal only |
+
+Before this change the 1 Hz desk poll repeated the ~95 KB target catalog every second. The
+terminal now discovers the three products from the Binance-shaped exchangeInfo documents and
+sends `include_backends=false`, so a 146-contract chain costs a few KB per desk poll plus the
+catalog once per minute. The private asset and match-event sockets also share one poll/watcher per
+`(target,user)` and per target respectively; N idle tabs no longer mean N ledger reads or N engine
+`/events` long-polls. Two desk sockets on one target both received the same 19-event page from one
+watcher in the lab check. The options private stream sends one full `SNAPSHOT` on connect and
+`OVERVIEW_PATCH` (changed sections only) afterwards: a placement was 1,383 bytes against the
+237,262-byte connect snapshot, and a cancel was 1,346 bytes. The connect snapshot is large because
+the test user had 200 retained orders; #59d tracks a smaller first paint (for example a bounded
+recent-order page with REST history behind it).
+
 ### Transport observability (2026-11-10)
 
 `GET /metrics` now includes `transport_metrics` (also embedded in

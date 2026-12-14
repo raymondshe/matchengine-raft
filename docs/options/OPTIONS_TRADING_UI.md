@@ -240,11 +240,11 @@ part of the BFF target payload either.
   `<underlying>@optionOpenInterest@<expiry>` stream (one subscription per expiry, sequenced per
   contract). The load-time chain snapshot is a seed, not a recurring poll.
 - Account, positions, orders, transfers and settlements come from the private stream's full
-  `SNAPSHOT` frame: one on connect, then one after user events, coalesced to at most one per 2 s.
+  `SNAPSHOT` frame on connect/resync, then only changed sections in `OVERVIEW_PATCH` frames.
   The frame is the ledger-wide `UserOverviewView`; the request `symbol` only selected the cell, so
   every contract in the family sees the same rows. `GET /options/v1/overview?symbol=<selected-contract>&user_id=…`
   is the first-paint/disconnected fallback, not a recurring poll. The stream also pushes
-  `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` for Binance-compatible clients.
+  `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` for Binance-compatible clients.
   The page never polls `/options/v1/state` once per contract target.
 - The terminal owns **one** `/md/ws` across products. While the options view is active the active
   spot/perp base streams are suspended; leaving options unsubscribes the option-mark/OI/contract
@@ -275,11 +275,11 @@ part of the BFF target payload either.
 | Mark/IV/Greeks | `@optionMarkPrice` (`underlying@optionMarkPrice`) and `GET /eapi/v1/mark` |
 | BBO/depth | `@bookTicker` / `@depth` for the selected contract |
 | Contract spec | `GET /eapi/v1/exchangeInfo` (`unit=100`, tick/lot, filters) |
-| Account/positions/orders/transactions | `/private/stream` `SNAPSHOT` (full ledger-wide overview, on connect and after events, ≤1 per 2 s) plus incremental `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`; `GET /options/v1/overview?symbol=<selected-contract>&user_id=…` is the first-paint/disconnected fallback; the `/eapi/v1` account reads remain for Binance-compatible clients |
+| Account/positions/orders/transactions | `/private/stream` `SNAPSHOT` (full ledger-wide overview on connect) plus incremental `OVERVIEW_PATCH` (changed sections only), `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE`; `GET /options/v1/overview?symbol=<selected-contract>&user_id=…` is the first-paint/disconnected fallback; the `/eapi/v1` account reads remain for Binance-compatible clients |
 | Margin quote | `GET /options/v1/margin/quote` |
 | Orders/history/trades | Overview orders; `/eapi/v1/openOrders`, `/historyOrders`, `/userTrades` for Binance clients |
 | Exercise/transactions | Overview settlements/transfers; `/eapi/v1/exerciseRecord`, `/bill` for Binance clients |
-| Private updates | `/private/stream` (`ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `BALANCE_POSITION_UPDATE`, `RISK_LEVEL_CHANGE`) |
+| Private updates | `/private/stream` (`SNAPSHOT`, `OVERVIEW_PATCH`, `ORDER_TRADE_UPDATE`, `ACCOUNT_UPDATE`, `RISK_LEVEL_CHANGE`) |
 
 The chain endpoint is bounded: one expiry, a strike window and a row cap; the UI never requests the
 full chain or every position. The selected contract's book/tape and the

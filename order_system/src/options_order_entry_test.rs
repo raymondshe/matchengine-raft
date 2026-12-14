@@ -725,6 +725,10 @@ async fn options_bff_native_and_binance_surfaces_round_trip() {
     assert_eq!("QQQ-270115-500-C", symbols[0]["symbol"]);
     assert_eq!(100, symbols[0]["unit"]);
     assert_eq!(2, symbols[0]["priceScale"]);
+    // BFF target extensions consumed by the terminal's exchangeInfo catalog.
+    assert_eq!("QQQ-270115-500-C", symbols[0]["targetId"]);
+    assert_eq!(1, symbols[0]["contractId"]);
+    assert_eq!("qqq-options", symbols[0]["marketDataSymbol"]);
 
     let query = signed(
         "bff-secret",

@@ -31,6 +31,7 @@ use tracing::warn;
 
 use crate::client::ClientError;
 use crate::client::OptionLedgerClient;
+use crate::types::OptionContractSpec;
 use crate::types::OrderIntent;
 use crate::types::OrderState;
 use crate::types::OutboxKind;
@@ -354,8 +355,9 @@ impl OptionDispatcher {
         // batch can only address one target, so the page is coalesced per
         // target and each chunk is capped at the engine's 128-request limit.
         let mut groups: HashMap<TargetId, Vec<Prepared>> = HashMap::new();
+        let mut specs: HashMap<u32, OptionContractSpec> = HashMap::new();
         for record in records {
-            match self.prepare(record).await {
+            match self.prepare(record, &mut specs).await {
                 Ok(Some(prepared)) => {
                     if self.targets.contains_key(&prepared.target) {
                         groups.entry(prepared.target).or_default().push(prepared);
@@ -423,7 +425,11 @@ impl OptionDispatcher {
             .await
     }
 
-    async fn prepare(&self, record: OutboxRecord) -> Result<Option<Prepared>, DispatchError> {
+    async fn prepare(
+        &self,
+        record: OutboxRecord,
+        specs: &mut HashMap<u32, OptionContractSpec>,
+    ) -> Result<Option<Prepared>, DispatchError> {
         let Some(view) = self.ledger.order(record.order_id).await? else {
             return Ok(None);
         };
@@ -448,11 +454,18 @@ impl OptionDispatcher {
                 }
             }
         }
-        let Some(spec) = self.ledger.contract(intent.contract).await? else {
-            return Err(DispatchError::Config(format!(
-                "contract {} is not configured",
-                intent.contract
-            )));
+        let spec = match specs.get(&intent.contract) {
+            Some(spec) => spec.clone(),
+            None => {
+                let Some(spec) = self.ledger.contract(intent.contract).await? else {
+                    return Err(DispatchError::Config(format!(
+                        "contract {} is not configured",
+                        intent.contract
+                    )));
+                };
+                specs.insert(intent.contract, spec.clone());
+                spec
+            }
         };
         let request = batch_request(&intent, record.kind).ok_or_else(|| {
             DispatchError::Config(format!(

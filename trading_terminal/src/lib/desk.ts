@@ -35,9 +35,13 @@ export class DeskError extends Error {
   }
 }
 
-async function fetchJSON<T>(url: string, options: RequestInit = {}): Promise<T> {
+export async function fetchJSON<T>(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = TIMEOUT_MS,
+): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       ...options,
@@ -71,8 +75,10 @@ export function getBackends(): Promise<DeskBackends> {
 
 export function getState(target: string, depth = 20, userId?: number): Promise<DeskState> {
   const user = userId === undefined ? "" : `&user_id=${encodeURIComponent(String(userId))}`;
+  // The target catalog is fetched once by `useDesk` and refreshed slowly; do
+  // not repeat the full catalog in this one-second poll.
   return fetchJSON<DeskState>(
-    `/demo/api/state?depth=${depth}&target=${encodeURIComponent(target)}${user}`,
+    `/demo/api/state?depth=${depth}&target=${encodeURIComponent(target)}${user}&include_backends=false`,
   );
 }
 

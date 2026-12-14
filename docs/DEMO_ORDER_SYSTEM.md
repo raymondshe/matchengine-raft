@@ -75,7 +75,7 @@ time. A perpetual target without `perpLedgerAddr` remains the legacy synthetic d
 the BFF reserves isolated perp margin through `PlacePerpIntent`, returns a durable pending intent,
 and exposes the perp account/positions/mark, conditionals and bridge transfers through
 `/demo/api/state` and `/demo/api/assets`. One cached `GetUserState` ledger read backs all of them,
-so the terminal's 1 Hz poll no longer fetches positions, conditionals and transfers separately.
+so the React terminal's event-driven `/demo/api/state` reconciliation no longer fetches positions, conditionals and transfers separately; the embedded WebUI keeps its 1 Hz state poll.
 `perp-dispatcher` is the sole engine writer and `perp-ingestor` applies ordered fills, so positions
 update in the running vertical slice. `orderEntry: "inline"` remains the controlled migration
 fallback that performs the BFF engine write.
@@ -164,7 +164,10 @@ mark price, funding, liquidation and the open decisions — is
   so a poll never copies the whole book. The terminal sends `user_id` and the engine read is
   filtered by `owner_id`. The cache holds at most 256 user/depth views per target; a write
   invalidates the cache. `freeze` is computed from the returned page; ledger balances remain the
-  authority when enforcement is enabled.
+  authority when enforcement is enabled. The response includes the full target catalog by default;
+  a client that already fetched `/demo/api/backends` sends `include_backends=false` to omit it
+  (the React terminal does on its one-second poll, so the ~100 KB catalog is not repeated per poll
+  on a 140-contract chain).
 - `GET /demo/api/assets?target=&user_id=` returns ledger balances as
   `{ schema_version, target, user_id, enforced, ledger, source_target, balances: [{ asset, free, locked }] }`.
   `free` is the ledger available bucket and `locked` is held for orders; the values are exact
@@ -566,8 +569,8 @@ demo listener independently of the engine HTTP API.
 | `GET` | `/demo/` | Embedded HTML shell |
 | `GET` | `/demo/app.js` | Embedded JavaScript |
 | `GET` | `/demo/app.css` | Shared theme + demo CSS |
-| `GET` | `/demo/api/backends` | Both product backends, with `perpetual: null` for Spot-only |
-| `GET` | `/demo/api/state?product=` | Active product's symbol, book, orders, stops, event window, node/leader |
+| `GET` | `/demo/api/backends` | BFF target catalog (legacy WebUI and the terminal's compatibility fallback); the React terminal discovers products from the Binance-shaped `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo` and `/eapi/v1/exchangeInfo` |
+| `GET` | `/demo/api/state?product=&include_backends=false` | Active product's symbol, book, orders, stops, event window, node/leader; the catalog is omitted on request |
 | `GET` | `/demo/api/assets?target=&user_id=` | Ledger-backed `{asset, free, locked}` balances; options targets read the options ledger collateral, other non-ledger targets fall back to the first ledger-enabled target (`source_target`) while `enforced` reports the selected symbol |
 | `POST` | `/demo/api/wallet/transfer` | Create durable collateral transfers across spot/perp/options accounts (`from`/`to`, or legacy `target` + `direction`); perp↔options is two spot-hub legs; requires `X-Demo-Action` |
 | `GET` | `/demo/api/wallet/transfers?user_id=&limit=` | Recent perp and options bridge transfers for one user, newest first |

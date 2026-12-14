@@ -380,10 +380,22 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     assert!(matches!(retry, PlaceOutcome::Pending(_)));
     assert_eq!(1, engine_orders(&engine_client).await.len());
 
-    let state = app.state("btcusdt", 10, Some(7)).await.unwrap();
+    let state = app.state("btcusdt", 10, Some(7), false).await.unwrap();
     let perp_state = state.perp.expect("perp state is present");
     assert_eq!(perp_state.instrument, PERP_INSTRUMENT);
     assert_eq!(perp_state.account.held, Fixed::from_units(10));
+    // Binance-shaped discovery carries the BFF target and product metadata the
+    // terminal uses to build the market list.
+    let info = crate::exchange_api::perp_exchange_info_inner(&app)
+        .await
+        .unwrap();
+    let symbols = info["symbols"].as_array().unwrap();
+    assert_eq!(1, symbols.len());
+    assert_eq!("btcusdt", symbols[0]["targetId"]);
+    assert_eq!("PERPETUAL", symbols[0]["contractType"]);
+    assert_eq!("BTC", symbols[0]["baseAsset"]);
+    assert_eq!("USDT", symbols[0]["quoteAsset"]);
+    assert_eq!("btcusdt", symbols[0]["marketDataSymbol"]);
     let assets = app.assets("btcusdt", 7).await.unwrap();
     assert!(assets.enforced);
     assert_eq!(assets.balances[0].locked, Fixed::from_units(10));
@@ -428,7 +440,7 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let transfers = app.wallet_transfers("btcusdt", 7, 16).await.unwrap();
     assert_eq!(transfers[0].transfer_id, newest.transfer_id);
     let polled = app
-        .state("btcusdt", 10, Some(7))
+        .state("btcusdt", 10, Some(7), false)
         .await
         .unwrap()
         .perp
@@ -512,7 +524,7 @@ async fn bff_serves_a_perp_target_and_binds_the_perp_intent() {
     let conditionals = app.perp_conditionals("btcusdt", 7, 16).await.unwrap();
     assert_eq!(conditionals.len(), 1);
     let polled = app
-        .state("btcusdt", 10, Some(7))
+        .state("btcusdt", 10, Some(7), false)
         .await
         .unwrap()
         .perp

@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::client::ClientError;
 use crate::client::OptionLedgerClient;
 use crate::types::ContractId;
+use crate::types::ContractStatus;
 use crate::types::DecisionId;
 use crate::types::OptionCommand;
 use crate::types::OptionContractSpec;
@@ -185,6 +186,14 @@ impl RiskWorker {
             return Ok(RiskStats::default());
         }
         let spec = self.cached_spec(now_ms).await?;
+        if matches!(
+            spec.status,
+            ContractStatus::Settled | ContractStatus::Delisted
+        ) {
+            // A terminal contract has no positions to close; avoid the mark and
+            // position-page reads on every idle tick.
+            return Ok(RiskStats::default());
+        }
         let mark = self
             .client
             .contract_risk(self.config.contract)

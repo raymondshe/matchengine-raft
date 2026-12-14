@@ -3123,6 +3123,7 @@ impl DemoApp {
         target: &str,
         depth: usize,
         user_id: Option<u64>,
+        include_backends: bool,
     ) -> Result<StateResponse, ApiError> {
         let backend = self.backend(target)?;
         let state = backend.state(depth, user_id).await?;
@@ -3131,7 +3132,7 @@ impl DemoApp {
             target: backend.public_id(),
             product: backend.product,
             backend: backend.info(),
-            backends: self.backends(),
+            backends: include_backends.then(|| self.backends()),
             node: state.node,
             symbol: state.symbol,
             book: state.book,
@@ -4195,7 +4196,10 @@ pub struct StateResponse {
     pub target: String,
     pub product: Product,
     pub backend: BackendInfo,
-    pub backends: BackendsState,
+    /// Omitted when the caller sends `include_backends=false`; the terminal
+    /// reads the catalog from `/demo/api/backends` instead of every poll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backends: Option<BackendsState>,
     pub node: NodeState,
     pub symbol: SymbolState,
     pub book: BookState,

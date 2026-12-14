@@ -53,7 +53,7 @@ ledger/pricer) and shares only their wire contracts:
 | Concern | Backend | Contract |
 | --- | --- | --- |
 | Market data | `market_data_system` (global terminal service) | Binance-style WebSocket: `SUBSCRIBE`/`UNSUBSCRIBE`/`LIST_SUBSCRIPTIONS`, `bookTicker`, `trade` (last 50 cached prints on subscribe, then live), `depthSnapshot` + `depthUpdate` (contiguous `U`/`u`), `kline_1s`/`kline_1m`, `status`, `resync`; `GET /info`, `GET /ready` |
-| Order entry | `order_system` BFF | `GET /demo/api/backends`, `/demo/api/state`, `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
+| Order entry | `order_system` BFF | `GET /api/v3/exchangeInfo`, `GET /fapi/v1/exchangeInfo`, `GET /eapi/v1/exchangeInfo` for product discovery (with the legacy `GET /demo/api/backends` as fallback), `/demo/api/state`, `/demo/api/perp/positions`, `/demo/api/wallet/transfers`, `POST /demo/api/orders`, `/demo/api/orders/cancel`, `/demo/api/orders/amend`, `/demo/api/wallet/transfer`, `/demo/api/freeze` — every POST carries `X-Demo-Action: submit` |
 | Spot/perp private data | `order_system` BFF | `/demo/api/private/stream?target=…&user_id=…` multiplexes `assets` and match `events` on one socket; `/demo/api/private/assets` is the wallet-only balance socket; `/demo/api/assets` and `/demo/api/events` remain REST fallbacks |
 | Options | `order_system` BFF + `options-pricer` | `GET /options/v1/contract`, `/chain`, `/mark`, `/state`, `/orders`, `/overview`, `/margin/quote`; `POST /options/v1/orders`; `DELETE /options/v1/orders/{id}`; private `/private/stream`; public `/eapi/v1/depth`, `/trades`, `/klines` |
 | Options book | global market-data service | the selected contract's `bookTicker`/`depth`/`trade`/`kline_*` streams ride the shared `/md/ws`; `/mdopt/ws` is only a fallback for a deployment whose global feed does not cover the contract, otherwise the page reads BFF `/eapi/v1/depth|trades` |
@@ -104,11 +104,12 @@ reinvented:
   and `resync` frames, resumes from the event cursor after a reconnect and keeps the REST assets
   read only as a disconnected fallback.
 - `src/hooks/useOptionsPrivateStream.ts` — the options listen-key private socket; a `SNAPSHOT`
-  frame replaces the ledger-wide overview, user events trigger a coalesced refresh, and the
-  5 s/30 s REST reads are fallback only.
+  frame seeds the ledger-wide overview and later `OVERVIEW_PATCH` frames apply only changed
+  sections, so a fill or cancel does not resend every order and position. The 5 s/30 s REST reads
+  are fallback only.
 - `src/hooks/useLiveTab.tsx` — the cross-tab 2 s lease; only the visible/interacted tab keeps the
   public and private feeds, with a 6 s stale-claim takeover.
-- `src/hooks/` — the desk state poll (1 s, orders/positions only), debounced freeze preview
+- `src/hooks/` — the desk state sync (initial/after-write/own-event; no 1 s poll), debounced freeze preview
   (250 ms), options catalog chain with one bounded fallback snapshot, selected-contract market
   feed (shared `/md/ws` or REST fallback), options orders (1.2 s) and mark (1.5 s) hooks. The
   options chain re-seeds only when the target structure or the BFF `chain_revision` (LiveContract
@@ -191,7 +192,7 @@ published by the perp mark service; if no fresh mark is available the table
 shows `—` and the position's realized PnL/margin/liquidation price remain
 authoritative.
 
-The feed book is market-data-fed; the 1 s BFF state poll is only for orders and
+The feed book is market-data-fed; the BFF state sync is only for orders and
 positions. Balances and match events arrive over the private socket.
 
 The local V1 MVP starts a BTC/USDT perp engine, market-data WebSocket service,

@@ -28,10 +28,14 @@ use actix_ws::CloseReason;
 use actix_ws::Message;
 use futures::StreamExt;
 use matchengine_options_ledger::client::OptionLedgerClient;
+use matchengine_options_ledger::types::BridgeTransferView;
 use matchengine_options_ledger::types::OptionContractSpec;
+use matchengine_options_ledger::types::OptionPositionView;
+use matchengine_options_ledger::types::OptionSettlement;
 use matchengine_options_ledger::types::OptionUserEvent;
 use matchengine_options_ledger::types::OptionUserEventKind;
 use matchengine_options_ledger::types::OrderState;
+use matchengine_options_ledger::types::OrderView;
 use matchengine_options_ledger::types::UserOverviewView;
 use matchengine_options_ledger::wire::decode_value;
 use matchengine_raft::order_book::Fixed;
@@ -52,8 +56,6 @@ use crate::state::EngineBackend;
 /// Binance keeps a listen key alive for 60 minutes; `PUT` resets the age.
 pub const LISTEN_KEY_TTL: Duration = Duration::from_secs(60 * 60);
 const PRIVATE_MAX_QUEUE: usize = 256;
-/// A full overview snapshot is at most this often per connected user.
-const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 struct ListenEntry {
     user: u64,
@@ -529,14 +531,10 @@ pub struct OptionsPrivateState {
     underlying_id: u32,
     underlying_code: String,
     risk_levels: Mutex<HashMap<u64, String>>,
-    /// Last full overview snapshot pushed per user. The incremental
-    /// ACCOUNT_UPDATE/ORDER_TRADE_UPDATE frames arrive per event; the full
-    /// ledger-wide snapshot (orders/transfers/settlements included) is the
-    /// terminal's source of truth and is coalesced to this interval.
-    snapshot_at: Mutex<HashMap<u64, Instant>>,
-    /// Users with a pending overview snapshot. The snapshot task drains this
-    /// set, so the last event in a burst is never lost to the throttle.
-    snapshot_dirty: Mutex<HashSet<u64>>,
+    /// Last overview sent to a connected user. An event pushes only the
+    /// changed sections against this state; a reconnect gets a full
+    /// `SNAPSHOT`. This replaces the old periodic full-snapshot task.
+    last_overview: Mutex<HashMap<u64, UserOverviewView>>,
     max_connections: usize,
 }
 
@@ -577,8 +575,7 @@ impl OptionsPrivateState {
             underlying_id,
             underlying_code,
             risk_levels: Mutex::new(HashMap::new()),
-            snapshot_at: Mutex::new(HashMap::new()),
-            snapshot_dirty: Mutex::new(HashSet::new()),
+            last_overview: Mutex::new(HashMap::new()),
             max_connections: max_connections.max(1),
         });
         if let Some((client, subject)) = state.listen_keys.revocation_watch() {
@@ -600,10 +597,6 @@ impl OptionsPrivateState {
                 feed_loop(feed, client).await;
             });
         }
-        let snapshots = state.clone();
-        tokio::spawn(async move {
-            snapshot_loop(snapshots).await;
-        });
         state
     }
 
@@ -680,7 +673,213 @@ impl OptionsPrivateState {
         value
     }
 
-    fn account_update(&self, overview: &UserOverviewView) -> Value {
+    fn remember_overview(&self, user: u64, overview: &UserOverviewView) {
+        let mut last = self
+            .last_overview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last
+            .get(&user)
+            .is_some_and(|previous| previous.seq > overview.seq)
+        {
+            return;
+        }
+        last.insert(user, overview.clone());
+    }
+
+    /// Drops the cached diff source once the user's last socket closes, so a
+    /// long-lived BFF does not retain every user that ever connected.
+    fn forget_if_idle(&self, user: u64) {
+        if self.hub.has_user(user) {
+            return;
+        }
+        self.last_overview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&user);
+        self.risk_levels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&user);
+    }
+
+    /// Diff against the last frame sent to this user. Sections that did not
+    /// change are omitted; removed positions/orders are sent as ids so a
+    /// cancel or a closed position does not require a full overview.
+    fn overview_patch(
+        &self,
+        previous: &UserOverviewView,
+        overview: &UserOverviewView,
+    ) -> Option<Value> {
+        let mut changed = false;
+        let mut patch = serde_json::Map::new();
+        if previous.account != overview.account {
+            patch.insert(
+                "account".to_string(),
+                serde_json::to_value(overview.account).ok()?,
+            );
+            changed = true;
+        }
+        if previous.risk != overview.risk {
+            patch.insert(
+                "risk".to_string(),
+                serde_json::to_value(overview.risk).ok()?,
+            );
+            changed = true;
+        }
+
+        let previous_positions: HashMap<u32, &OptionPositionView> = previous
+            .positions
+            .iter()
+            .map(|position| (position.contract.contract_id, position))
+            .collect();
+        let current_positions: HashMap<u32, &OptionPositionView> = overview
+            .positions
+            .iter()
+            .map(|position| (position.contract.contract_id, position))
+            .collect();
+        let positions: Vec<&OptionPositionView> = current_positions
+            .iter()
+            .filter(|(contract, position)| {
+                previous_positions.get(contract).copied() != Some(*position)
+            })
+            .map(|(_, position)| *position)
+            .collect();
+        let removed_positions: Vec<u32> = previous_positions
+            .keys()
+            .filter(|contract| !current_positions.contains_key(contract))
+            .copied()
+            .collect();
+        if !positions.is_empty() {
+            patch.insert(
+                "positions".to_string(),
+                serde_json::to_value(positions).ok()?,
+            );
+            changed = true;
+        }
+        if !removed_positions.is_empty() {
+            patch.insert(
+                "removedPositions".to_string(),
+                serde_json::to_value(removed_positions).ok()?,
+            );
+            changed = true;
+        }
+
+        let previous_orders: HashMap<u128, &OrderView> = previous
+            .orders
+            .iter()
+            .map(|order| (order.order.id, order))
+            .collect();
+        let current_orders: HashMap<u128, &OrderView> = overview
+            .orders
+            .iter()
+            .map(|order| (order.order.id, order))
+            .collect();
+        let orders: Vec<&OrderView> = current_orders
+            .iter()
+            .filter(|(id, order)| previous_orders.get(id).copied() != Some(*order))
+            .map(|(_, order)| *order)
+            .collect();
+        let removed_orders: Vec<String> = previous_orders
+            .keys()
+            .filter(|id| !current_orders.contains_key(id))
+            .map(u128::to_string)
+            .collect();
+        if !orders.is_empty() {
+            patch.insert("orders".to_string(), serde_json::to_value(orders).ok()?);
+            changed = true;
+        }
+        if !removed_orders.is_empty() {
+            patch.insert(
+                "removedOrders".to_string(),
+                serde_json::to_value(removed_orders).ok()?,
+            );
+            changed = true;
+        }
+
+        let previous_transfers: HashMap<&str, &BridgeTransferView> = previous
+            .transfers
+            .iter()
+            .map(|transfer| (transfer.transfer_id.as_str(), transfer))
+            .collect();
+        let current_transfers: HashMap<&str, &BridgeTransferView> = overview
+            .transfers
+            .iter()
+            .map(|transfer| (transfer.transfer_id.as_str(), transfer))
+            .collect();
+        let transfers: Vec<&BridgeTransferView> = current_transfers
+            .iter()
+            .filter(|(id, transfer)| previous_transfers.get(*id).copied() != Some(**transfer))
+            .map(|(_, transfer)| *transfer)
+            .collect();
+        let removed_transfers: Vec<String> = previous_transfers
+            .keys()
+            .filter(|id| !current_transfers.contains_key(*id))
+            .map(|id| id.to_string())
+            .collect();
+        if !transfers.is_empty() {
+            patch.insert(
+                "transfers".to_string(),
+                serde_json::to_value(transfers).ok()?,
+            );
+            changed = true;
+        }
+        if !removed_transfers.is_empty() {
+            patch.insert(
+                "removedTransfers".to_string(),
+                serde_json::to_value(removed_transfers).ok()?,
+            );
+            changed = true;
+        }
+
+        let previous_settlements: HashMap<u32, &OptionSettlement> = previous
+            .settlements
+            .iter()
+            .map(|settlement| (settlement.contract, settlement))
+            .collect();
+        let current_settlements: HashMap<u32, &OptionSettlement> = overview
+            .settlements
+            .iter()
+            .map(|settlement| (settlement.contract, settlement))
+            .collect();
+        let settlements: Vec<&OptionSettlement> = current_settlements
+            .iter()
+            .filter(|(contract, settlement)| {
+                previous_settlements.get(contract).copied() != Some(*settlement)
+            })
+            .map(|(_, settlement)| *settlement)
+            .collect();
+        let removed_settlements: Vec<u32> = previous_settlements
+            .keys()
+            .filter(|contract| !current_settlements.contains_key(contract))
+            .copied()
+            .collect();
+        if !settlements.is_empty() {
+            patch.insert(
+                "settlements".to_string(),
+                serde_json::to_value(settlements).ok()?,
+            );
+            changed = true;
+        }
+        if !removed_settlements.is_empty() {
+            patch.insert(
+                "removedSettlements".to_string(),
+                serde_json::to_value(removed_settlements).ok()?,
+            );
+            changed = true;
+        }
+
+        if !changed {
+            return None;
+        }
+        patch.insert("e".to_string(), json!("OVERVIEW_PATCH"));
+        patch.insert("E".to_string(), json!(now_ms()));
+        patch.insert("u".to_string(), json!(overview.user));
+        patch.insert("seq".to_string(), json!(overview.seq));
+        Some(Value::Object(patch))
+    }
+
+    fn account_update(&self, overview: &UserOverviewView, changed: &HashSet<u32>) -> Value {
         let total = overview.account.available + overview.account.held;
         let balances = vec![json!({
             "a": "USD",
@@ -691,6 +890,7 @@ impl OptionsPrivateState {
         let positions: Vec<Value> = overview
             .positions
             .iter()
+            .filter(|position| changed.contains(&position.contract.contract_id))
             .map(|position| {
                 let projected = project_position(position, position.contract.contract_multiplier);
                 let symbol = self
@@ -724,14 +924,6 @@ impl OptionsPrivateState {
                 "P": positions,
             },
         })
-    }
-
-    fn balance_position_update(&self, overview: &UserOverviewView) -> Value {
-        let mut update = self.account_update(overview);
-        if let Some(object) = update.as_object_mut() {
-            object.insert("e".to_string(), json!("BALANCE_POSITION_UPDATE"));
-        }
-        update
     }
 
     fn backend_for_contract(&self, contract: u32) -> Option<std::sync::Arc<EngineBackend>> {
@@ -860,6 +1052,11 @@ async fn feed_loop(state: Arc<OptionsPrivateState>, client: OptionLedgerClient) 
                         state
                             .hub
                             .close_all(1012, "ledger resync; reconnect and REST-resync");
+                        state
+                            .last_overview
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clear();
                         after_seq = 0;
                         break;
                     }
@@ -880,58 +1077,9 @@ async fn feed_loop(state: Arc<OptionsPrivateState>, client: OptionLedgerClient) 
     }
 }
 
-/// Pushes one full ledger-wide overview snapshot per connected user at most
-/// every `SNAPSHOT_MIN_INTERVAL`. Events only mark the user dirty, so a burst is
-/// coalesced and a trailing event is still delivered after the interval.
-async fn snapshot_loop(state: Arc<OptionsPrivateState>) {
-    let mut ticker = tokio::time::interval(Duration::from_millis(500));
-    loop {
-        ticker.tick().await;
-        let now = Instant::now();
-        let due: Vec<u64> = {
-            let dirty = state
-                .snapshot_dirty
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let at = state
-                .snapshot_at
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .filter(|user| {
-                    at.get(user)
-                        .is_none_or(|last| now.duration_since(*last) >= SNAPSHOT_MIN_INTERVAL)
-                })
-                .collect()
-        };
-        for user in due {
-            // Clear before the read: an event arriving during the read marks the
-            // user dirty again and is picked up by the next tick.
-            state
-                .snapshot_dirty
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&user);
-            if !state.hub.has_user(user) {
-                continue;
-            }
-            let Some(overview) = state.overview(user).await else {
-                continue;
-            };
-            state
-                .hub
-                .send(user, WsOut::Text(state.snapshot(&overview).to_string()));
-            state
-                .snapshot_at
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(user, Instant::now());
-        }
-    }
-}
-
+/// Pushes a per-user change frame. The full ledger-wide `SNAPSHOT` is sent
+/// once on connect/resync; afterwards only the sections that differ from the
+/// previous overview are pushed.
 async fn dispatch_batch(
     state: &OptionsPrivateState,
     client: &OptionLedgerClient,
@@ -952,6 +1100,28 @@ async fn dispatch_batch(
         let Ok(overview) = client.user_overview_after(user, 0, 200, 64, seq).await else {
             continue;
         };
+        // One diff per user per applied batch. A reconnect gets a full
+        // SNAPSHOT from the handshake; afterwards only changed sections are
+        // pushed, so a fill or cancel does not resend 200 orders.
+        let previous = state
+            .last_overview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&user);
+        let frame = match previous.as_ref() {
+            Some(previous) => state.overview_patch(previous, &overview),
+            None => Some(state.snapshot(&overview)),
+        };
+        state
+            .last_overview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(user, overview.clone());
+        if let Some(frame) = frame {
+            state.hub.send(user, WsOut::Text(frame.to_string()));
+        }
+
+        let changed_contracts: HashSet<u32> = events.iter().map(|event| event.contract).collect();
         for event in &events {
             if event.order_id.is_some()
                 && matches!(
@@ -965,17 +1135,12 @@ async fn dispatch_batch(
         }
         state.hub.send(
             user,
-            WsOut::Text(state.account_update(&overview).to_string()),
+            WsOut::Text(
+                state
+                    .account_update(&overview, &changed_contracts)
+                    .to_string(),
+            ),
         );
-        state.hub.send(
-            user,
-            WsOut::Text(state.balance_position_update(&overview).to_string()),
-        );
-        state
-            .snapshot_dirty
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(user);
         if let Some(mark) = &mark
             && let Some(update) = state.greek_update(user, &overview, mark)
         {
@@ -1102,6 +1267,7 @@ async fn private_stream_inner(
     let worker_key = key.clone();
     actix_web::rt::spawn(async move {
         if let Some(overview) = worker.overview(user).await {
+            worker.remember_overview(user, &overview);
             let _ = session.text(worker.snapshot(&overview).to_string()).await;
         }
         let mut ping = tokio::time::interval(Duration::from_secs(180));
@@ -1158,6 +1324,7 @@ async fn private_stream_inner(
             }
         }
         worker.hub.unregister(user, id);
+        worker.forget_if_idle(user);
     });
 
     Ok(response)

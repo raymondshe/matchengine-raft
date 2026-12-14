@@ -360,6 +360,23 @@ struct ExchangeSymbol {
     permissions: Vec<String>,
     #[serde(rename = "defaultSelfTradePreventionMode")]
     default_self_trade_prevention_mode: String,
+    /// BFF target id; the terminal uses it instead of the uppercase Binance
+    /// symbol so `/demo/api/state` and the ledger routes keep their lowercase
+    /// ids (`gbpusd`).
+    #[serde(rename = "targetId")]
+    target_id: String,
+    label: String,
+    /// LiveContract phase; the Binance `status` above stays the coarse
+    /// exchange label.
+    phase: String,
+    #[serde(rename = "chainRevision")]
+    chain_revision: u64,
+    group: String,
+    #[serde(rename = "marketData")]
+    market_data: bool,
+    #[serde(rename = "marketDataSymbol")]
+    market_data_symbol: String,
+    ledger: bool,
 }
 
 #[post("/api/v3/order")]
@@ -417,6 +434,93 @@ pub async fn exchange_info(app: web::Data<DemoApp>) -> HttpResponse {
         Ok(info) => HttpResponse::Ok().json(info),
         Err(error) => error.response(),
     }
+}
+
+/// Binance USDⓈ-M futures discovery. The lab BFF serves the public subset the
+/// terminal needs (symbols, contract type, status, filters and the BFF target
+/// extensions); the order/account surface remains `/demo/api/*`.
+#[get("/fapi/v1/exchangeInfo")]
+pub async fn perp_exchange_info(app: web::Data<DemoApp>) -> HttpResponse {
+    match perp_exchange_info_inner(&app).await {
+        Ok(info) => HttpResponse::Ok().json(info),
+        Err(error) => error.response(),
+    }
+}
+
+pub(crate) async fn perp_exchange_info_inner(
+    app: &DemoApp,
+) -> Result<serde_json::Value, ExchangeError> {
+    let mut symbols = Vec::new();
+    for backend in app.targets() {
+        if backend.product != crate::freeze::Product::Perpetual {
+            continue;
+        }
+        let config = backend.symbol_config().await?;
+        let info = backend.info();
+        let phase = info.phase.trim().to_ascii_lowercase();
+        let trading = phase.is_empty()
+            || matches!(
+                phase.as_str(),
+                "trading" | "listed" | "ready" | "feed_pending"
+            );
+        symbols.push(serde_json::json!({
+            "symbol": symbol_name(&info.id),
+            "pair": format!("{}{}", config.base_asset.code, config.quote_asset.code),
+            "contractType": "PERPETUAL",
+            "status": if trading { "TRADING" } else { "BREAK" },
+            "baseAsset": config.base_asset.code,
+            "quoteAsset": config.quote_asset.code,
+            "marginAsset": config.quote_asset.code,
+            "pricePrecision": config.quote_asset.decimals,
+            "quantityPrecision": config.base_asset.decimals,
+            "baseAssetPrecision": config.base_asset.decimals,
+            "quotePrecision": config.quote_asset.decimals,
+            "underlyingType": "COIN",
+            "underlyingSubType": [],
+            "orderTypes": [
+                "LIMIT", "MARKET", "STOP", "STOP_MARKET",
+                "TAKE_PROFIT", "TAKE_PROFIT_MARKET"
+            ],
+            "timeInForce": ["GTC", "IOC", "FOK", "GTD"],
+            "filters": [
+                {
+                    "filterType": "PRICE_FILTER",
+                    "minPrice": "0",
+                    "maxPrice": "0",
+                    "tickSize": config.price_tick,
+                },
+                {
+                    "filterType": "LOT_SIZE",
+                    "minQty": "0",
+                    "maxQty": "0",
+                    "stepSize": config.base_lot,
+                },
+                {
+                    "filterType": "MIN_NOTIONAL",
+                    "notional": "0",
+                    "applyToMarket": true,
+                    "avgPriceMins": 5,
+                },
+            ],
+            "targetId": info.id,
+            "label": info.label,
+            "phase": info.phase,
+            "chainRevision": info.chain_revision,
+            "group": info.group,
+            "marketData": info.market_data,
+            "marketDataSymbol": info.market_data_symbol,
+            "ledger": info.perp_ledger,
+            "instrument": info.perp_instrument,
+            "perpTarget": info.perp_target,
+        }));
+    }
+    Ok(serde_json::json!({
+        "timezone": "UTC",
+        "serverTime": now_ms(),
+        "rateLimits": [],
+        "exchangeFilters": [],
+        "symbols": symbols,
+    }))
 }
 
 #[get("/api/v3/time")]
@@ -766,7 +870,7 @@ pub(crate) async fn open_orders_inner(
     };
     let mut orders = Vec::new();
     for backend in backends {
-        let state = app.state(&backend.id, 200, Some(user)).await?;
+        let state = app.state(&backend.id, 200, Some(user), false).await?;
         for entry in state.orders.items.iter().chain(state.stops.items.iter()) {
             let query = backend.ledger_order_by_sequence(entry.order.sequence).await;
             if let Ok(Some(intent)) = query {
@@ -823,7 +927,7 @@ pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, E
             continue;
         }
         let config = backend.symbol_config().await?;
-        symbols.push(exchange_symbol(&backend.id, &config));
+        symbols.push(exchange_symbol(&backend.info(), &config));
     }
     Ok(ExchangeInfo {
         timezone: "UTC".to_string(),
@@ -834,10 +938,16 @@ pub(crate) async fn exchange_info_inner(app: &DemoApp) -> Result<ExchangeInfo, E
     })
 }
 
-fn exchange_symbol(target: &str, config: &SymbolConfig) -> ExchangeSymbol {
+fn exchange_symbol(info: &crate::state::BackendInfo, config: &SymbolConfig) -> ExchangeSymbol {
+    let phase = info.phase.trim().to_ascii_lowercase();
+    let trading = phase.is_empty()
+        || matches!(
+            phase.as_str(),
+            "trading" | "listed" | "ready" | "feed_pending"
+        );
     ExchangeSymbol {
-        symbol: symbol_name(target),
-        status: "TRADING".to_string(),
+        symbol: symbol_name(&info.id),
+        status: if trading { "TRADING" } else { "BREAK" }.to_string(),
         base_asset: config.base_asset.code.clone(),
         base_asset_precision: config.base_asset.decimals,
         quote_asset: config.quote_asset.code.clone(),
@@ -858,7 +968,7 @@ fn exchange_symbol(target: &str, config: &SymbolConfig) -> ExchangeSymbol {
         quote_order_qty_market_allowed: true,
         allow_trailing_stop: false,
         cancel_replace_allowed: false,
-        is_spot_trading_allowed: true,
+        is_spot_trading_allowed: trading,
         is_margin_trading_allowed: false,
         filters: vec![
             serde_json::json!({
@@ -882,6 +992,14 @@ fn exchange_symbol(target: &str, config: &SymbolConfig) -> ExchangeSymbol {
         ],
         permissions: vec!["SPOT".to_string()],
         default_self_trade_prevention_mode: "NONE".to_string(),
+        target_id: info.id.clone(),
+        label: info.label.clone(),
+        phase: info.phase.clone(),
+        chain_revision: info.chain_revision,
+        group: info.group.clone(),
+        market_data: info.market_data,
+        market_data_symbol: info.market_data_symbol.clone(),
+        ledger: info.ledger_target > 0,
     }
 }
 

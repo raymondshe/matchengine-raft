@@ -758,17 +758,20 @@ impl LedgerApi for LedgerApiService {
                 let now_ms = now_ms
                     .parse::<u64>()
                     .map_err(|_| Status::invalid_argument("invalid now_ms"))?;
-                let quote = self.state_machine.state().await.margin_quote(
-                    user,
-                    contract,
-                    side,
-                    price,
-                    volume,
-                    reduce_only,
-                    margin_mode,
-                    leverage,
-                    now_ms,
-                );
+                let quote = self
+                    .state_machine
+                    .margin_quote(
+                        user,
+                        contract,
+                        side,
+                        price,
+                        volume,
+                        reduce_only,
+                        margin_mode,
+                        leverage,
+                        now_ms,
+                    )
+                    .await;
                 match quote {
                     Ok(quote) => serde_json::json!(quote),
                     Err(code) => serde_json::json!({ "error": code }),

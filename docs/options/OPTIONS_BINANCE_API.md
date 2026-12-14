@@ -762,7 +762,7 @@ The hub normalizes aliases before routing; the native `/ws` clients keep the exi
 |---|---|---|
 | `ORDER_TRADE_UPDATE` | `{E,T,o:{s,c,S,o,f,q,p,ap,x,X,i,l,z,L,N,n,T,t,b,a,m,R,ot,rp,V}}` | ledger order/fill projection |
 | `ACCOUNT_UPDATE` | `{E,T,eq,aeq,b,m,u,i,M}` | ledger account/margin |
-| `BALANCE_POSITION_UPDATE` | `{E,T,m,B:[{a,b,bc}],P:[{s,c,p,a}]}` | ledger balances/positions |
+| `OVERVIEW_PATCH` | `{E,seq,account?,risk?,positions?,removedPositions?,orders?,removedOrders?,transfers?,settlements?}` | native diff after the connect `SNAPSHOT`; unknown to Binance clients and safely ignored |
 | `GREEK_UPDATE` | `{E,T,G:[{u,d,g,t,v}]}` | pricer Greeks |
 | `RISK_LEVEL_CHANGE` | `{E,s,mb,mm}` | risk worker (`REDUCE_ONLY`, etc.) |
 | `listenKeyExpired` | `{E,listen_key}` | BFF session |
@@ -797,9 +797,9 @@ The hub normalizes aliases before routing; the native `/ws` clients keep the exi
 | `V` | STP mode |
 
 `ACCOUNT_UPDATE` is the aggregate account snapshot (equity, adjusted equity, wallet balance,
-position value, unrealized PnL, initial margin, maintenance margin). `BALANCE_POSITION_UPDATE` is
-the delta form with balance/position arrays; the BFF emits both when the ledger projection can
-provide the delta, otherwise `ACCOUNT_UPDATE` only.
+position value, unrealized PnL, initial margin, maintenance margin). The BFF no longer emits the
+duplicate `BALANCE_POSITION_UPDATE`; the native `OVERVIEW_PATCH` is the precise delta, and
+`ACCOUNT_UPDATE.P` carries only the contracts touched by the applied batch.
 
 ### 8.2 Listen-key lifecycle
 

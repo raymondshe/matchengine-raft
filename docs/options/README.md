@@ -12,7 +12,9 @@ and the chain-first terminal. The dynamic target catalog (#54 S3) and the #49c
 WebSocket surface are complete; the strategy/IV builder (UI-4) and discovery registry HA (#47 D4)
 remain. The `LiveContract`
 settlement/tombstone slice (#53d) is complete. The #57 performance/scale slices are landed;
-only the 1M-position/snapshot acceptance rerun remains. The
+only the 1M-position/snapshot acceptance rerun remains. The 2026-12-14 audit (#58) landed its
+index/read/snapshot cleanups; the remaining follow-ups and the `LiveContract` consumer review
+(#53f) are in [`OPTIONS_LEDGER_AUDIT.md`](./OPTIONS_LEDGER_AUDIT.md). The
 daily-expiry/next-date chain automation is implemented; see
 [`OPTIONS_DAILY_EXPIRY.md`](./OPTIONS_DAILY_EXPIRY.md). It reuses the operator and the existing
 supervisor shard and adds no new deployment or CRD. Its ledger-retention slice R0 removes a full
@@ -111,6 +113,9 @@ The live QQQ reference cell lists the full **82-contract** `qqq-261225` chain (s
 - [Options margin and writing leverage](OPTIONS_MARGIN_AND_LEVERAGE.md) — cash-secured/margin
   writing, stress IM/MM, 5×/8× leverage caps, worked QQQ/USD examples, health/liquidation/backstop and
   the insurance pool.
+- [Options ledger audit and Billboard review](OPTIONS_LEDGER_AUDIT.md) — the 2026-12-14
+  performance/duplication audit: verified cleanup table, the remaining #58 backlog and the
+  `LiveContract` consumer-consistency review (#53f).
 - [Market-data dynamic symbol discovery](../MARKET_DATA_DISCOVERY.md) — the register/heartbeat/
   retire protocol that adds a new contract engine's feed, WebSocket streams and TDengine history
   without a market-data restart.

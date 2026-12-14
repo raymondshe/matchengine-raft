@@ -47,6 +47,10 @@ function readStoredClaim(): Claim | null {
     const parsed = JSON.parse(raw) as { id?: unknown; at?: unknown };
     if (typeof parsed.id !== "string" || typeof parsed.at !== "number") return null;
     if (!Number.isFinite(parsed.at)) return null;
+    // A wall-clock jump (or a tab with a skewed clock) can publish a claim
+    // far in the future; without this guard its 6 s lease never expires and
+    // every other tab stays "live in another tab" indefinitely.
+    if (parsed.at > Date.now() + LEASE_MS) return null;
     return { id: parsed.id, at: parsed.at };
   } catch {
     return null;

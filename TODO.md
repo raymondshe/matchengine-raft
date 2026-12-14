@@ -264,11 +264,14 @@ Deferred pieces:
 
 ## Ranked queue (authoritative)
 
-**Priority review (2026-12-13, post terminal/private-socket close-out).** #47–#52 are complete
+**Priority review (2026-12-14, post options-ledger audit).** #47–#52 are complete
 except the P2 UI-4 strategy/IV surface. #53a–#53d, #54-S3, #49c and #50c are complete and live.
 #47 D4 joins the ranked P2 queue. Options remains the top product track, but these are P2 because the static catalog and the
 existing chain remain a working fallback. #57a–#57g are landed (History); the only #57 residual is
 the 1M-position/snapshot acceptance rerun, which is P2 evidence rather than implementation. The
+2026-12-14 audit (#58) landed its index/read/snapshot cleanups and leaves a bounded P2
+follow-up set; #53f carries the Billboard consumer-consistency fixes (registration family, slot,
+supervisor members, phase/ticket agreement). The
 queue still starts with the near-done platform security/rollout and feed-correctness gates (7 P1
 items, including #38a, #40a and #8), then the unblocked options close-out and the platform P2
 evidence/product-depth track. P0 internal-security gates are listed separately
@@ -310,11 +313,15 @@ item behind it. Do not start a P2/P3 item while an unblocked P1 item is availabl
 | 13 | #33 | — | P2 | Functional | Aeron leadership-scoped publication lifecycle | open | yes | Close idle publications on leadership loss; embedded-driver test. Real multi-host fabric remains under #10. |
 | 14 | #2 | — | P2 | Functional | Live TDengine 3.3.6.13 acceptance | open | partial | Remaining: `410` with a shortened `KEEP`, duplicate-`NOW`, `REPLICA 3`/VGROUP on three dnodes and non-UTC `INTERVAL`; MDS-I01/I02/SQL03/SQL08/SQL09 and B03/B04. Live validation/fixes are in History (`history-arm64-v23`); design `docs/HISTORICAL_BARS.md`. |
 | 15 | UI-4 | #52 | P2 | Functional | Options terminal strategy/IV surface | open | yes | Payoff/strategy builder and IV surface on the chain-first terminal; the current page has the chain, chart/book, ticket, payoff and positions. |
+| 16 | #53f | #53 | P2 | Correctness | Billboard consumer consistency | open | yes | Expiry-scoped registration family, real supervisor slot in `spot_feed`, supervisor `engine_members` in BFF targets, one phase set in BFF/ticket, lightweight target-phase refresh, then populate or reserve unused status fields. |
+| 17 | #58 | #57 | P2 | Performance | Options ledger audit follow-ups | partial | yes | [Landed fix table](./docs/options/OPTIONS_LEDGER_AUDIT.md); remaining non-terminal order index, amend-gate unification, batched dispatcher reads, off-path archive I/O, bridge counters and scale tests. |
+| 18 | #59 | — | P2 | Performance | Terminal private push and bandwidth | partial | yes | Landed shared asset poller, shared per-target event watcher, connect-only `SNAPSHOT` + `OVERVIEW_PATCH`, and `include_backends=false`; remaining per-user socket cap, adaptive asset cadence and a multi-client soak. |
 
-The table is **7 P1 and 8 P2** items. Ranks 1–2 are the current security/feed-correctness round;
+The table is **7 P1 and 11 P2** items. Ranks 1–2 are the current security/feed-correctness round;
 ranks 3–4 finish the namespace/RBAC gate; ranks 5–7 are the remaining P1 gates (#38a PostgreSQL
 projection, #40a service auth and #8 multi-node NATS); rank 8 is discovery HA (the #57 1M-position
-rerun is P2 evidence behind it); ranks 9–15 are the platform P2 evidence/product-depth track.
+rerun is P2 evidence behind it); ranks 9–18 are the platform P2 evidence/product-depth/correctness
+and bandwidth track.
 Completed #53a–#53d, #54-S3/S4/S5, #49c, #50c, #57a–#57g, #13c and #13d were moved to History on
 2026-12-12/14.
 
@@ -323,11 +330,12 @@ Behind them, once their dependencies land: **#20b/#20c** (P1) after #20a; **#38b
 #13b (single-node multi-subscriber), #41c (zero-copy/runtime),
 #42 (read-offload measurement), #15 (observability integration), #17 (archive importer),
 #24 (CRD scale/soak), #25 (pre-trade rule pipeline), #26 (Raft evidence),
-#31 (archive durability), #18c (real NATS/Aeron ingestion) and the #57 1M-position rerun.
+#31 (archive durability), #18c (real NATS/Aeron ingestion), the #57 1M-position rerun and the
+#58b–#58f audit follow-ups behind #58's first index slice.
 #46a's remaining design decisions (D3–D17, D19–D20) are P2; #46g compliance is P3 postponed.
 The P3/optional backlog is #27 (deferred performance experiments), #28 (GUI/runbooks),
 #29 (lab-only hardening), #30 (engine optional work), #32 (optional Aeron profiles),
-#34 (wire v8 quote volume) and #53e; #43c/#43e are deferred.
+#34 (wire v8 quote volume), #53e, #58g and #58h; #43c/#43e are deferred.
 
 **Production gates (not lab-ranked):** #1a/#1c/#1d/#1e are P0 internal identity/TLS, browser and
 secret hardening; #1c's lab-ready abuse probes can run in the security round while its
@@ -466,7 +474,7 @@ Design: [`OPTIONS_MARGIN_AND_LEVERAGE.md`](./docs/options/OPTIONS_MARGIN_AND_LEV
 [`OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.5–2.6. Completed #50a
 (`options-expiry`), #50b (`options-risk`) and #50c (penalty, wire/snapshot v3) are in History.
 
-**#53 — live contract billboard (P1; B1/B2/B3/B4 landed; B5 deferred — 2026-12-14)**
+**#53 — live contract billboard (P1; B1–B4 landed, B5 and #53f open — 2026-12-14)**
 Design: [`docs/CONTRACT_BILLBOARD.md`](./docs/CONTRACT_BILLBOARD.md). etcd is already the
 control-plane store through the Kubernetes API server, and options already create one
 `MarketDataRegistration` per contract and per active spot/perp deployment (#53b); the live-contract facts
@@ -508,6 +516,32 @@ non-Kubernetes deployments. The current registration map is in
   stale phase/chain revision, and the BFF/dispatcher/ingestor reject a reverted `catalogRevision`.
 - **#53e (P3; deferred)** — Optional direct-etcd billboard service for non-Kubernetes
   deployments; no product component gets an etcd client.
+- **#53f (P2; open 2026-12-14)** — Billboard consumer-consistency fixes from the
+  `docs/options/OPTIONS_LEDGER_AUDIT.md` review. The `LiveContract` projection itself is sound;
+  the defects are at its consumers and in field completeness:
+  1. The options `MarketDataRegistration` `family` is the underlying code (`QQQ`) while
+     `LiveContract` and the target files use the expiry-scoped family (`QQQ-261225`), so two
+     expiries of one underlying merge into one discovery group and a group-level phase/revision can
+     land on the wrong expiry. Make the registration family expiry-scoped.
+  2. `billboard.rs::spot_feed` always passes slot `0` to `contract_feed`, so a nonzero supervisor
+     slot names the wrong per-slot feed channel. Pass the deployment slot.
+  3. The order-system renderer emits an empty `engine_members` for supervisor BFF targets
+     (`render.rs`), although `LiveContract.engine.members` is populated. The BFF therefore cannot
+     retry/follow across that slot's voters after a leader change; dedicated targets already emit the
+     member set.
+  4. The BFF accepts `feed_pending` while `OptionTicket.tsx` treats every phase except
+     `trading`/`listed`/`ready` as closed, and the options view disables the desk poll that supplies
+     target `phase`. Align the phase sets and add a lightweight target phase/revision refresh instead
+     of re-enabling the full desk poll.
+  5. `status.history_ready` is hardcoded `false`, `status.risk` and `status.ledger_applied_seq` are
+     `None`, and spot/perp `spec.ledger` is `None`. No product service lists or watches
+     `livecontracts`, so these are schema placeholders rather than gates. Populate and consume them,
+     or mark them explicitly reserved.
+  6. `contract_hash` is computed and stored but nothing compares it. Use it as the reconcile
+     "terms changed?" gate or drop it from the rendered payload.
+  Fix in that order; the first three are small rendering defects, the last two are a
+  product decision about whether Billboard is an internal projection or a manager-served read model.
+  Do not add direct etcd clients or a second routing/lifecycle authority.
 
 **#54 — options supervisor family shard (P1; S1–S5 complete for QQQ — 2026-12-14)**
 Design: [`OPTIONS_SYSTEM_DESIGN.md`](./docs/options/OPTIONS_SYSTEM_DESIGN.md) §2.2,
@@ -560,6 +594,104 @@ onto derived indexes; **#57g** replaced the quadratic `LiveContract` annotation 
 `(contract, target)` index per render. Acceptance checks: 100k/1M positions with 100+ contracts,
 leader apply/read
 p99, lock wait, risk sweep time, BFF cold-cache latency, snapshot duration and worker-roll recovery.
+
+**#58 — options ledger audit follow-ups (P2; cleanup pass landed 2026-12-14)**
+The audit, the verified landed table and the remaining backlog are in
+[`docs/options/OPTIONS_LEDGER_AUDIT.md`](./docs/options/OPTIONS_LEDGER_AUDIT.md); the earlier scale
+review remains [`docs/options/OPTIONS_LEDGER_REVIEW.md`](./docs/options/OPTIONS_LEDGER_REVIEW.md).
+The audit found the right foundations already in place (copy-on-write snapshots, per-user and
+per-contract position indexes, per-user order history, pending-outbox indexes, incremental open
+interest). The pass removed the full-state work that bypassed them: `margin_quote` computes under
+the state lock instead of cloning the ledger; `account_risk_requirements` uses the direct
+`(user, contract)` position; sell caps, `user_overview` and the position views use their indexes;
+`positions_page` starts at the cursor and `positions_by_contract` resolves the spec/mark once per
+page; targeted outbox claims lazily merge per-target indexes with a `BinaryHeap` and stop at
+`limit`; `response_records` performs direct outbox lookups; settlement pages `contract_positions`
+and emits risk events inline; snapshot load rebuilds derived indexes once and install moves the
+`Arc` body; terminal-order retention uses a membership set and exact outbox-index removal;
+`has_open_orders` runs only for `Settled`/`Delisted`; the dispatcher caches the contract spec per
+claimed page; the risk worker short-circuits terminal contracts; quote and account risk share one
+`stress_margin_terms` formula; and the discarded fill `buyer_paid` work is gone. Regression tests
+cover cursor paging and merged targeted outbox claims. `cargo fmt`, Clippy and the full test suite
+pass.
+Remaining, in order:
+- **#58a (P2, first)** — non-terminal per-contract and per-user open-order indexes.
+  `orders_by_contract` and `user_orders(open_only)` still collect and filter the retained order
+  history (terminal history is capped at 10,000, but expiry/liquidation/BFF reads keep paying for
+  it).
+- **#58b (P2)** — unify amend risk gates and notional semantics. `amend_intent` reimplements a
+  subset of the placement checks and omits the target-close/checkpoint/open-interest/account-close
+  gates; short notional uses `max(S,K)` in one path and only `S` in another.
+- **#58c (P2)** — batch dispatcher preparation reads. `dispatch.rs` still issues one order RPC per
+  claimed record; a 128-record page should use a batched read (`GetOrders`-style) with bounded
+  concurrency.
+- **#58d (P2)** — move terminal archive writes off the client-response path. `append_archive`
+  performs blocking JSON writes plus `sync_data()` while apply waits; use a bounded writer task or
+  buffered append with explicit durability semantics.
+- **#58e (P2, small)** — replace bridge metric scans with counters. `bridge_stats`/
+  `bridge_liability` rescan transfers and accounts; keep pending/terminal counters and an asset
+  liability accumulator.
+- **#58f (P2, small)** — exercise snapshot/apply overlap in a real test (apply during encode,
+  assert `cow_clones`) and add cases near the terminal-order, contract and settlement caps.
+- **#58g (P3 unless a read-shape change is scheduled)** — avoid cloning the full contract spec per
+  `OptionPositionView` row via a page-level contract map; this changes the read response shape and
+  needs a client migration.
+- **#58h (P3)** — remove or justify genuinely unused helpers (`OptionPositionRisk`, the `api.rs`
+  decode helpers, `dispatch::target_map`, `ingest::parse_target`, worker `liveRevision`). Keep
+  serialized fields (`OptionEvent.notional`, `PendingAmend.previous_*`/`delta_hold`) unless a
+  wire/snapshot migration is planned.
+
+**#59 — terminal private push and bandwidth (P2; first slice landed 2026-12-14)**
+The terminal's private sockets are the dominant per-client traffic and backend load. At thousands
+of clients, a per-socket poll or a full snapshot after each event multiplies both. The first slice
+removes the unnecessary duplication:
+- **Catalog once.** The React terminal discovers products from the Binance-shaped
+  `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo` and `/eapi/v1/exchangeInfo` (falling back to
+  `/demo/api/backends` on an older BFF). `/demo/api/state` takes `include_backends=false`, so the
+  one-second desk poll no longer carries the ~100 KB target catalog on a 146-contract chain.
+- **Shared asset poller.** `/demo/api/private/assets` and the asset half of
+  `/demo/api/private/stream` subscribe to one `AssetHub` poll per `(target,user)`. N idle tabs
+  for one account cost one ledger read per second, not N; only changed `AssetsState` frames are
+  fanned out and the last frame is sent immediately on connect.
+- **Shared match-event watcher.** One `EventHub` watcher per target runs the engine `/events`
+  long-poll; all desk sockets receive its pages. A bounded 4,096-event ring backfills a reconnect
+  cursor, and an out-of-range cursor resyncs rather than replaying. N sockets no longer mean N
+  engine long-polls.
+- **No desk state poll.** The React terminal reads `/demo/api/state` once on a target change, after
+  each own write, when a private match event touches one of its open order/stop sequences (debounced
+to at most one read per second), and as a 30 s reconcile (5 s only while the private socket is disconnected). Book/BBO/trades/kline come
+  from the public `/md/ws`; balances and match events from `/demo/api/private/stream`. There is no
+  custom `state` push frame: the private stream remains the trigger, and `/demo/api/state` is the
+  bounded reconciliation snapshot.
+- **Changed-section options push.** `/private/stream` sends a full `SNAPSHOT` once on
+  connect/resync, then `OVERVIEW_PATCH` with only changed account/risk/position/order/transfer/
+  settlement sections and removed ids. The terminal applies the patch locally, so a fill or cancel
+  does not resend 200 orders. The duplicate `BALANCE_POSITION_UPDATE` is gone; `ACCOUNT_UPDATE.P`
+  carries only the contracts touched by the batch. The old 2 s full-snapshot task is removed.
+- **Cross-tab lease guard.** A future-dated localStorage claim (clock jump) no longer strands every
+  other tab as "terminal is live in another tab"; a claim more than 6 s ahead is ignored.
+Remaining scale work:
+- **#59a** — per-user socket cap and an explicit overflow policy, so one user cannot multiply
+  fan-out without bound (the global connection cap remains).
+- **#59b** — adaptive asset cadence: an idle account can back off from 1 s to e.g. 5 s, and a fill/
+  order event can trigger an immediate refresh. Add a gauge for polls/s and changed-frame ratio.
+- **#59c** — reuse `EventHub` in `/demo/api/private/events` (the legacy single-purpose socket) and
+  add a multi-client soak: 1,000 idle sockets, one target, assert one engine long-poll and one
+  asset read per `(target,user)` per interval, plus a burst/fill test for no lost or duplicate
+  events.
+- **#59d** — measured 2026-12-14: a placement patch was 1,383 bytes against a 237,262-byte
+  connect snapshot (200-order history), and a cancel patch was 1,346 bytes. Remaining: a smaller
+  first paint (bounded recent-order page with REST history behind it) and a regression ceiling for
+  the overview patch size in `docs/PERFORMANCE.md`.
+- **#59e** — reduce the options dispatch read: it still calls `user_overview_after` (all contracts,
+  up to 200 orders/64 transfers) once per affected user per applied batch. At 1k+ active users this
+  is the next backend cost; use a per-contract `GetUserState` for fills/order changes plus a cached
+  order row, or maintain an incremental user projection, then re-read the full overview only on a
+  detected gap/reconnect.
+- **#59f** — emit Binance `executionReport` (spot) / `ORDER_TRADE_UPDATE` and `ACCOUNT_UPDATE`
+  (perp) from the desk private stream so the terminal can patch its own orders/positions without a
+  `/demo/api/state` read on a fill/cancel. Keep the snapshot for first paint and reconnect, and use
+  the existing match-event watcher as the event source.
 
 **#43 — ledger scale and storage (P1; design complete, implementation deferred)**
 Shared spot/perp design, sizing and target architecture:

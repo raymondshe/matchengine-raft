@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePrivateFeed } from "./usePrivateFeed";
+import { loadCatalog } from "../lib/catalog";
 import * as desk from "../lib/desk";
 import type {
   ConditionalBody,
@@ -35,6 +36,8 @@ export interface DeskSnapshot {
   paused: boolean;
   /** True after repeated state-poll failures; surfaced quietly in the footer. */
   reconnecting: boolean;
+  /** The target catalog could not be read and the page has nothing cached. */
+  catalogError: string | null;
   warning: string | null;
   togglePause: () => void;
   resetEvents: () => void;
@@ -55,7 +58,18 @@ export interface DeskSnapshot {
   ) => Promise<DeskWalletTransferResult>;
 }
 
-const STATE_INTERVAL_MS = 1000;
+// The desk state is event-driven: one initial read, one after each write, a
+// debounced read when a private match event touches one of this user's
+// orders, and a slow reconciliation. The old 1 s `/demo/api/state` poll is
+// gone; public book/trades come from `/md/ws` and balances/events from the
+// private socket.
+const STATE_FALLBACK_MS = 5_000;
+const STATE_RECONCILE_MS = 30_000;
+const STATE_EVENT_DEBOUNCE_MS = 1_000;
+// The target catalog changes only on a listing/expiry roll. One initial read
+// (retried while the BFF is down) plus a slow refresh is enough.
+const CATALOG_REFRESH_MS = 60_000;
+const CATALOG_RETRY_MAX_MS = 10_000;
 
 export function useDesk(
   symbol: string | null,
@@ -63,6 +77,7 @@ export function useDesk(
   enabled = true,
 ): DeskSnapshot {
   const [backends, setBackends] = useState<DeskBackends | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [state, setState] = useState<DeskState | null>(null);
   const [positions, setPositions] = useState<DeskPerpPosition[] | null>(null);
   const [transfers, setTransfers] = useState<DeskWalletTransfer[]>([]);
@@ -72,6 +87,15 @@ export function useDesk(
   const [reconnecting, setReconnecting] = useState(false);
   const stateFailures = useRef(0);
   const loadingRef = useRef({ state: false });
+  const pendingRefresh = useRef(false);
+  const stateGeneration = useRef(0);
+  const connectedRef = useRef(false);
+  const wasConnectedRef = useRef(false);
+  const stateSequences = useRef<Set<number>>(new Set());
+  const seenEvents = useRef<Set<string>>(new Set());
+  const refreshTimer = useRef<number | undefined>(undefined);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
 
   // Target id: the BFF addresses engines by target id; the terminal picks the
   // target whose id matches the market symbol, falling back to the symbol.
@@ -81,6 +105,9 @@ export function useDesk(
     const match = targets.find((entry) => entry.id === symbol);
     return match ? match.id : symbol;
   }, [symbol, backends]);
+
+  const backendsRef = useRef<DeskBackends | null>(null);
+  backendsRef.current = backends;
 
   const isPerp = useMemo(
     () => (backends?.targets ?? []).some((entry) => entry.id === target && entry.product === "perpetual"),
@@ -103,69 +130,156 @@ export function useDesk(
     setWarning(null);
   }, []);
 
-  // ---- backends once + whenever the symbol changes before state arrives ----
+  // One authoritative per-user snapshot. It is called on mount, after a write,
+  // on a reconnect and when a private event touches one of our orders; not on
+  // a timer.
+  const refreshState = useCallback(async () => {
+    if (document.hidden) return;
+    if (loadingRef.current.state) {
+      pendingRefresh.current = true;
+      return;
+    }
+    loadingRef.current.state = true;
+    const generation = ++stateGeneration.current;
+    try {
+      const next = await desk.getState(target, 20, userId);
+      if (generation !== stateGeneration.current) return;
+      applyState(next);
+      setPositions(next.perp?.positions ?? null);
+      setTransfers(next.perp?.transfers ?? []);
+      setConditionals(next.perp?.conditionals ?? []);
+    } catch {
+      if (generation !== stateGeneration.current) return;
+      stateFailures.current += 1;
+      if (stateFailures.current >= 3) setReconnecting(true);
+      window.setTimeout(() => void refreshState(), 2_000);
+    } finally {
+      loadingRef.current.state = false;
+      if (pendingRefresh.current) {
+        pendingRefresh.current = false;
+        void refreshState();
+      }
+    }
+  }, [target, userId, applyState]);
+
+  // ---- target catalog: initial read, retry while the BFF is down, slow refresh ----
+  // The options and wallet pages disable the state poll, so this is the only
+  // target source there. It must not turn a transient BFF restart into a
+  // permanently blank page.
   useEffect(() => {
     let cancelled = false;
-    desk
-      .getBackends()
-      .then((next) => {
-        if (!cancelled) setBackends(next);
-      })
-      .catch(() => undefined);
+    let retry: number | undefined;
+    let attempt = 0;
+    const load = async () => {
+      try {
+        const next = await loadCatalog();
+        if (cancelled) return;
+        setBackends(next.backends);
+        setCatalogError(null);
+        attempt = 0;
+      } catch (error) {
+        if (cancelled) return;
+        // A previously loaded catalog stays usable; only surface the failure
+        // when the page has no targets at all.
+        if (backendsRef.current) return;
+        setCatalogError(error instanceof Error ? error.message : String(error));
+        const wait = Math.min(1000 * 2 ** attempt, CATALOG_RETRY_MAX_MS);
+        attempt += 1;
+        retry = window.setTimeout(() => void load(), wait);
+      }
+    };
+    void load();
+    const refresh = window.setInterval(() => void load(), CATALOG_REFRESH_MS);
     return () => {
       cancelled = true;
+      if (retry) window.clearTimeout(retry);
+      window.clearInterval(refresh);
     };
   }, []);
 
-  // ---- state poll ----
+  // ---- initial snapshot, fallback while disconnected, slow reconcile ----
   useEffect(() => {
     if (!symbol || !enabled) return;
-    let cancelled = false;
     stateFailures.current = 0;
     setReconnecting(false);
-    const tick = async () => {
-      if (document.hidden || loadingRef.current.state) return;
-      loadingRef.current.state = true;
-      try {
-        const next = await desk.getState(target, 20, userId);
-        if (!cancelled) {
-          applyState(next);
-          setPositions(next.perp?.positions ?? null);
-          setTransfers(next.perp?.transfers ?? []);
-          setConditionals(next.perp?.conditionals ?? []);
-        }
-      } catch {
-        // A roll, navigation or paused laptop can miss one poll. Feed health
-        // is shown by the header/footer, never as an error banner: retry on
-        // the next tick. Only repeated failures flip the quiet footer status.
-        if (cancelled) return;
-        stateFailures.current += 1;
-        if (stateFailures.current >= 3) setReconnecting(true);
-      } finally {
-        loadingRef.current.state = false;
-      }
-    };
-    void tick();
-    const timer = setInterval(tick, STATE_INTERVAL_MS);
+    void refreshState();
+    const fallback = window.setInterval(() => {
+      if (!connectedRef.current && !pausedRef.current) void refreshState();
+    }, STATE_FALLBACK_MS);
+    const reconcile = window.setInterval(() => {
+      if (!pausedRef.current) void refreshState();
+    }, STATE_RECONCILE_MS);
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      window.clearInterval(fallback);
+      window.clearInterval(reconcile);
     };
-  }, [symbol, target, userId, applyState, enabled]);
+  }, [symbol, target, userId, enabled, refreshState]);
+
+  // A reconnect can have missed events; reconcile once.
+  useEffect(() => {
+    connectedRef.current = privateFeed.connected;
+    if (privateFeed.connected && !wasConnectedRef.current) {
+      void refreshState();
+    }
+    wasConnectedRef.current = privateFeed.connected;
+  }, [privateFeed.connected, refreshState]);
+
+  // The private event page is the trigger for a per-user state reconciliation.
+  // Only events that reference one of this user's open order/stop sequences
+  // count, so another user's activity does not cause a read.
+  useEffect(() => {
+    const events = privateFeed.events;
+    if (events.length === 0) {
+      seenEvents.current.clear();
+      return;
+    }
+    const known = stateSequences.current;
+    let touched = false;
+    for (const event of events) {
+      const key = `${event.event_id.log_index}:${event.event_id.ordinal}`;
+      if (seenEvents.current.has(key)) continue;
+      seenEvents.current.add(key);
+      if (
+        known.has(event.order_sequence) ||
+        (event.counterparty_sequence !== null &&
+          known.has(event.counterparty_sequence))
+      ) {
+        touched = true;
+      }
+    }
+    if (seenEvents.current.size > 5_000) seenEvents.current.clear();
+    if (!touched || refreshTimer.current !== undefined) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = undefined;
+      void refreshState();
+    }, STATE_EVENT_DEBOUNCE_MS);
+  }, [privateFeed.events, refreshState]);
+
+  // Publish the sequences the private event filter should watch.
+  useEffect(() => {
+    const sequences = new Set<number>();
+    for (const entry of state?.orders.items ?? []) {
+      sequences.add(entry.order.sequence);
+    }
+    for (const entry of state?.stops.items ?? []) {
+      sequences.add(entry.order.sequence);
+    }
+    stateSequences.current = sequences;
+  }, [state]);
+
+  useEffect(
+    () => () => {
+      if (refreshTimer.current !== undefined) {
+        window.clearTimeout(refreshTimer.current);
+        refreshTimer.current = undefined;
+      }
+    },
+    [],
+  );
 
   const afterWrite = useCallback(() => {
-    void (async () => {
-      try {
-        const next = await desk.getState(target, 20, userId);
-        applyState(next);
-        setPositions(next.perp?.positions ?? null);
-        setTransfers(next.perp?.transfers ?? []);
-        setConditionals(next.perp?.conditionals ?? []);
-      } catch {
-        // the next poll surfaces the failure
-      }
-    })();
-  }, [target, userId, applyState]);
+    void refreshState();
+  }, [refreshState]);
 
   const place = useCallback(
     async (body: Omit<PlaceBody, "user_id" | "target">) => {
@@ -284,6 +398,7 @@ export function useDesk(
     cursor: privateFeed.cursor,
     paused,
     reconnecting,
+    catalogError: backends ? null : catalogError,
     warning: warning ?? privateFeed.warning,
     togglePause,
     resetEvents: privateFeed.reset,

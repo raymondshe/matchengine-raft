@@ -217,6 +217,95 @@ export interface OptionOverviewResponse {
   overview: OptionOverview;
 }
 
+/**
+ * Incremental private-stream frame. The first frame after a (re)connect is a
+ * full `SNAPSHOT`; later frames carry only the sections that changed. Removed
+ * positions/orders are ids so a cancel or close does not resend the list.
+ */
+export interface OptionOverviewPatch {
+  e: string;
+  seq?: number;
+  account?: OptionAccount;
+  risk?: OptionAccountRisk | null;
+  positions?: OptionPositionView[];
+  removedPositions?: number[];
+  orders?: OptionOrderView[];
+  removedOrders?: string[];
+  transfers?: OptionTransfer[];
+  removedTransfers?: string[];
+  settlements?: OptionSettlementRecord[];
+  removedSettlements?: number[];
+}
+
+function mergeOverviewSection<T>(
+  current: T[],
+  upserts: T[] | undefined,
+  removed: Array<string | number> | undefined,
+  key: (item: T) => string | number,
+): T[] {
+  const merged = new Map<string | number, T>();
+  for (const item of current) merged.set(key(item), item);
+  for (const item of upserts ?? []) merged.set(key(item), item);
+  for (const id of removed ?? []) merged.delete(id);
+  return [...merged.values()];
+}
+
+function compareOrderIds(left: string, right: string): number {
+  try {
+    const a = BigInt(left);
+    const b = BigInt(right);
+    return a === b ? 0 : a > b ? -1 : 1;
+  } catch {
+    return right.localeCompare(left);
+  }
+}
+
+/** Applies one `OVERVIEW_PATCH` without re-reading the full overview. */
+export function applyOverviewPatch(
+  current: OptionOverview,
+  patch: OptionOverviewPatch,
+): OptionOverview {
+  const next: OptionOverview = { ...current };
+  if (patch.account) next.account = patch.account;
+  if (Object.prototype.hasOwnProperty.call(patch, "risk")) {
+    next.risk = patch.risk ?? null;
+  }
+  if (patch.positions || patch.removedPositions) {
+    next.positions = mergeOverviewSection(
+      current.positions,
+      patch.positions,
+      patch.removedPositions,
+      (position) => position.position.contract,
+    ).sort((left, right) => left.position.contract - right.position.contract);
+  }
+  if (patch.orders || patch.removedOrders) {
+    next.orders = mergeOverviewSection(
+      current.orders,
+      patch.orders,
+      patch.removedOrders,
+      (order) => String(order.order.id),
+    ).sort((left, right) => compareOrderIds(String(left.order.id), String(right.order.id)));
+  }
+  if (patch.transfers || patch.removedTransfers) {
+    next.transfers = mergeOverviewSection(
+      current.transfers,
+      patch.transfers,
+      patch.removedTransfers,
+      (transfer) => transfer.transfer_id,
+    ).sort((left, right) => right.updated_seq - left.updated_seq);
+  }
+  if (patch.settlements || patch.removedSettlements) {
+    next.settlements = mergeOverviewSection(
+      current.settlements,
+      patch.settlements,
+      patch.removedSettlements,
+      (settlement) => settlement.contract,
+    ).sort((left, right) => left.contract - right.contract);
+  }
+  if (typeof patch.seq === "number") next.seq = patch.seq;
+  return next;
+}
+
 export interface OptionStateResponse {
   schemaVersion: number;
   target: string;

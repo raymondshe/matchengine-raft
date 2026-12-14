@@ -1,6 +1,7 @@
 mod api;
 mod eapi;
 mod engine_grpc;
+mod event_hub;
 mod exchange_api;
 mod freeze;
 mod ledger_flow;
@@ -528,6 +529,15 @@ async fn main() -> anyhow::Result<()> {
     // The engine may still be starting or uninitialized; the page polls until it
     // is ready and shows the connection error until then.
     let app = web::Data::from(app);
+    // One shared asset poller for every `/demo/api/private/assets` and
+    // `/demo/api/private/stream` socket. N idle tabs for the same account cost
+    // one ledger read per second, not N.
+    let asset_hub: web::Data<private_assets::AssetHub> =
+        web::Data::from(private_assets::AssetHub::new(app.clone()));
+    // One shared match-event watcher per target. N desk sockets do not each
+    // run an engine `/events` long-poll.
+    let event_hub: web::Data<event_hub::EventHub> =
+        web::Data::from(event_hub::EventHub::new(app.clone()));
     let api_state = web::Data::new(api_state);
     // One private ledger feed per BFF replica. The feed starts only when an
     // options target is configured; the REST/poll paths are unchanged.
@@ -542,6 +552,8 @@ async fn main() -> anyhow::Result<()> {
         App::new()
             .wrap(Logger::default())
             .app_data(app.clone())
+            .app_data(asset_hub.clone())
+            .app_data(event_hub.clone())
             .app_data(api_state.clone())
             .app_data(web::Data::from(private_state.clone()))
             .app_data(web::JsonConfig::default().limit(1024 * 1024))
@@ -582,6 +594,7 @@ async fn main() -> anyhow::Result<()> {
             .service(exchange_api::open_orders)
             .service(exchange_api::account)
             .service(exchange_api::exchange_info)
+            .service(exchange_api::perp_exchange_info)
             .service(exchange_api::server_time)
             .service(options_api::contract_handler)
             .service(options_api::chain_handler)

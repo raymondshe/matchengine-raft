@@ -17,10 +17,10 @@ engine feed names). The options ledger has `StreamUserEvents` (ordered per-user 
 transfer events derived from apply) and `GetUserOverview` (one atomic all-contract read). The BFF
 has `OptionsWsHub`, a 60-minute process-local `ListenKeyStore`, `GET /private/stream` (plus the
 native `/ws/<listenKey>` alias), `POST/PUT/DELETE /options/v1/private/listen-key`, and the Binance
-`SNAPSHOT`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` projector. The terminal
-opens the socket, refreshes its account/orders/portfolio hooks on each push, and keeps the 1 s
-polls as the reconnect fallback. The BFF also emits aggregate `GREEK_UPDATE` for held contracts
-and transition-only `RISK_LEVEL_CHANGE`. Listen keys are now stored in the shared NATS JetStream
+`SNAPSHOT`/`OVERVIEW_PATCH`/`ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE` projector. The terminal
+opens the socket, applies the full snapshot once and then only the changed sections, and keeps
+the REST reads as the reconnect fallback. The BFF also emits aggregate `GREEK_UPDATE` for held
+contracts and transition-only `RISK_LEVEL_CHANGE`. Listen keys are now stored in the shared NATS JetStream
 KV bucket with a process-local fallback, cross-replica `revoked` notifications and an 8,192
 connection admission cap per replica. Market-data serves `optionMarkPrice`/`!index@arr` from the
 pricer, `!optionSymbol` from the registration phase, `optionTicker` from a 24 h rolling trade
@@ -100,7 +100,7 @@ bucket on the existing broker and WebSocket routes in the existing ingress/nginx
 | `OptionUserEvent` types | options ledger | `OrderChanged`, `Fill`, `RiskChanged`, `TransferChanged` with only the ids/event data the BFF needs |
 | `OptionsWsHub` | options BFF | Connection registry, one ledger stream per replica, per-user fan-out, coalescing and queue budgets |
 | `ListenKeyStore` | options BFF | NATS JetStream KV bucket (`<cell>-options-listenkeys`) with a 60 min bucket `max_age`, shared by all replicas; process-local map fallback for a single-replica lab |
-| `OptionsPrivateProjector` | options BFF | Ledger event → Binance `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`/`GREEK_UPDATE`/`RISK_LEVEL_CHANGE`; diff against the last snapshot |
+| `OptionsPrivateProjector` | options BFF | Ledger event → `SNAPSHOT` on connect and `OVERVIEW_PATCH` diffs per batch, plus Binance `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`GREEK_UPDATE`/`RISK_LEVEL_CHANGE` |
 | `OptionsPublicMarks` | market-data | Subscribe to the pricer `MarkView`, map entries to discovered symbols by public `symbol`, merge the local BBO and emit `optionMarkPrice`/`!index@arr` |
 | `OptionSymbolLifecycle` | market-data | Emit `!optionSymbol` when a discovered contract becomes `TRADING` |
 
@@ -349,23 +349,24 @@ Mapping:
 | Full fill | `ORDER_TRADE_UPDATE` `x=TRADE`, `X=FILLED` | Emit before the position update |
 | Cancel/expire/reject | `ORDER_TRADE_UPDATE` `x=CANCELED/EXPIRED/REJECTED` | Rejected carries the reason as `r`/`X` |
 | Amend accepted/superseded | `ORDER_TRADE_UPDATE` `x=AMENDMENT`, `X=NEW` | A superseded amend is not replayed |
-| Fill/settlement/margin/bridge | `ACCOUNT_UPDATE` and `BALANCE_POSITION_UPDATE` | Coalesced; `ACCOUNT_UPDATE` is the aggregate snapshot |
+| Fill/settlement/margin/bridge | `OVERVIEW_PATCH` (+ `ACCOUNT_UPDATE` for the touched contracts) | Native diff against the last frame; unchanged orders/positions are not resent |
 | Pricer mark tick | `GREEK_UPDATE` | Only contracts the user holds; 1 s |
 | Account crosses close-only/liquidation | `RISK_LEVEL_CHANGE` | Sent on transition, not every tick |
 | Listen key expiry/delete | `listenKeyExpired` then close | Code 1000 after the event |
 
 The BFF sends a native `SNAPSHOT` event on connect (and after a resync) with the `seq`, account,
-positions and open orders. Binance clients ignore unknown `e` values; the terminal uses it to
-paint immediately instead of waiting for the first REST poll. The REST reads remain the
-authoritative resync path.
+positions and open orders. Afterwards it sends `OVERVIEW_PATCH` frames carrying only changed
+sections (`account`, `risk`, position/order/transfer/settlement upserts and removed ids), so a
+fill does not resend the whole order list. Binance clients ignore unknown `e` values; the terminal
+applies the patch locally. The REST reads remain the authoritative resync path.
 
 ### 5.4 Connection lifecycle
 
 ```text
 POST /eapi/v1/listenKey  ->  key
 ws /private/stream?listenKey=key
-  <- (optional) SNAPSHOT {seq, account, positions, orders}
-  <- ORDER_TRADE_UPDATE / ACCOUNT_UPDATE / BALANCE_POSITION_UPDATE / GREEK_UPDATE / RISK_LEVEL_CHANGE
+  <- SNAPSHOT {seq, account, positions, orders}
+  <- OVERVIEW_PATCH / ORDER_TRADE_UPDATE / ACCOUNT_UPDATE / GREEK_UPDATE / RISK_LEVEL_CHANGE
   -> ping / pong
   <- listenKeyExpired, close
 PUT /eapi/v1/listenKey every <= 60 min
@@ -377,8 +378,10 @@ DELETE /eapi/v1/listenKey -> local sockets close
 - 1 MiB in/out payload cap; oversized closes `1009`.
 - Server ping every 3 minutes; a pong within 10 minutes; client ping gets a pong.
 - Queue overflow closes `1013`; the client reconnects and REST-resyncs.
-- Account/position events are coalesced (default 50 ms) so a settlement page for one user is one
-  `ACCOUNT_UPDATE`, not one per position.
+- One `OVERVIEW_PATCH` is produced per applied ledger batch and per connected user; it carries only
+  the sections that changed, so a settlement page for one user does not resend every position.
+- Account/position events are latest-value; order events are sequenced and must not be silently
+  dropped. If the order queue overflows, close the connection instead of dropping.
 
 ### 5.5 Backpressure and ordering
 
@@ -496,9 +499,10 @@ The terminal's options page currently polls:
 #49c adds `useOptionsPrivateStream`:
 
 - Opens `/private/stream` via the same origin (`quick-terminal` nginx or the `orders` host),
-  validates the key from `/eapi/v1/listenKey`, and merges `ORDER_TRADE_UPDATE`,
-  `ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE`, `GREEK_UPDATE` and `RISK_LEVEL_CHANGE` into the
-  account/orders/portfolio/chain caches.
+  validates the key from `/eapi/v1/listenKey`, applies the connect `SNAPSHOT`, then applies
+  `OVERVIEW_PATCH` frames locally (a patch is also the source for account/orders/portfolio
+  updates; `ORDER_TRADE_UPDATE`/`ACCOUNT_UPDATE`/`GREEK_UPDATE`/`RISK_LEVEL_CHANGE` remain for
+  Binance-compatible clients).
 - Keeps the 30 s `/options/v1/overview` reconciliation and REST resync as the fallback. On
   reconnect it waits for `SNAPSHOT` or performs one REST resync.
 - Uses the native `SNAPSHOT` event for the first paint; no UI change beyond "live" status.
@@ -543,6 +547,13 @@ contract mark frame (mark/IV/Greeks/BBO/`h`) and the `indexPriceUpdate` array, `
 with the synthetic `qqq`/`!index` owners excluded from the gate, and the chain returned to
 `Ready 146/146`.
 
+**Scale evidence (2026-12-14).** The same cell with a 200-order history sent a 237,262-byte
+`SNAPSHOT` once on connect, then a 1,383-byte `OVERVIEW_PATCH` for a 1-lot placement
+(`account` + one order + one removed window row) and a 1,346-byte patch for its cancel. The old
+2 s full-snapshot task is gone. On the spot desk, two sockets on the same target both received the
+same 19-event page from one shared `/events` watcher, and two asset sockets share one
+`(target,user)` poll. The remaining first-paint and overview-read costs are #59d/#59e.
+
 ## 9. Rollout slices
 
 | Slice | Scope | Gate |
@@ -569,7 +580,7 @@ switch to JetStream KV when the BFF is scaled horizontally (HA of the KV store f
 - Place → `ORDER_TRADE_UPDATE(NEW)`; partial fill → `x=TRADE, X=PARTIALLY_FILLED` with exact
   `l/L/z/N/n`; full fill → `FILLED`; cancel/expire/reject → the corresponding `x`.
 - Amend → `AMENDMENT`; a fill that supersedes the amend does not replay the amendment.
-- A fill updates both sides' `ACCOUNT_UPDATE`/`BALANCE_POSITION_UPDATE` exactly once.
+- A fill updates both sides' `ACCOUNT_UPDATE` and emits one changed-section `OVERVIEW_PATCH` per side exactly once.
 - A settlement page updates each affected user; a partial page does not leak another user's data.
 - `GREEK_UPDATE` only for held contracts; `RISK_LEVEL_CHANGE` only on a threshold transition.
 - `PUT` extends; `DELETE` sends `listenKeyExpired`; expiry closes; reconnect sends `SNAPSHOT` and

@@ -3,8 +3,8 @@
 // The ledger's `user_overview` read returns the account, every position, the
 // user's orders, transfers, settlements and aggregate risk in one response.
 // Binance-style, the private user-data stream is the update source: the BFF
-// pushes the full overview as a `SNAPSHOT` frame on connect and after user
-// events (coalesced to at most one per 2 s). REST is only the first-paint /
+// pushes the full overview as a `SNAPSHOT` frame on connect, then only changed
+// sections as `OVERVIEW_PATCH` frames. REST is only the first-paint /
 // disconnected fallback; while the socket has delivered a snapshot there is no
 // recurring `/options/v1/overview` read.
 

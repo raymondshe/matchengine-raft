@@ -35,6 +35,8 @@ import { OptionTicket, type TicketSeed } from "./OptionTicket";
 interface Props {
   targets: DeskTarget[];
   ready: boolean;
+  /** Set while the BFF target catalog cannot be read and no list is cached. */
+  catalogError?: string | null;
   userId: number;
 }
 
@@ -125,7 +127,7 @@ function atmIv(rows: OptionChainRow[], expiry: number | "all", index: number): s
   return String(ivs.reduce((sum, value) => sum + value, 0) / ivs.length);
 }
 
-export function OptionsPage({ targets, ready, userId }: Props) {
+export function OptionsPage({ targets, ready, catalogError = null, userId }: Props) {
   const live = useLiveTab();
   const deepLink = useRef(parseOptionDeepLink(window.location.search)).current;
   // Give the public mark socket a moment to populate before starting the REST
@@ -633,7 +635,11 @@ export function OptionsPage({ targets, ready, userId }: Props) {
       <div className="options-page">
         <div className="panel options-empty">
           <h2>Loading options targets…</h2>
-          <p className="muted">Reading the order BFF backend list.</p>
+          <p className="muted">
+            {catalogError
+              ? `Order desk unavailable (${catalogError}); retrying the target catalog.`
+              : "Reading the order BFF backend list."}
+          </p>
         </div>
       </div>
     );

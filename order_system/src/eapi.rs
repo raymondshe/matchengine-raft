@@ -545,6 +545,7 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
             .margin_tiers
             .first()
             .map_or(Fixed::ZERO, |tier| tier.maintenance_margin_rate);
+        let info = backend.info();
         symbols.push(serde_json::json!({
             "symbol": api_symbol,
             "side": option_side(&spec),
@@ -575,6 +576,21 @@ async fn exchange_info(app: &DemoApp, now: u64) -> serde_json::Value {
                 "maxQty": spec.max_order,
                 "stepSize": spec.qty_step,
             }],
+            // BFF target extensions. The Binance fields above stay unchanged
+            // for compatibility; the terminal reads these to address the BFF
+            // and the market-data feed without the custom catalog payload.
+            "targetId": info.id,
+            "label": info.label,
+            "phase": info.phase,
+            "chainRevision": info.chain_revision,
+            "group": info.group,
+            "contractId": options.contract_id(),
+            "optionsTarget": options.target(),
+            "pricer": options.pricer().is_some(),
+            "marketData": backend.market_data_addr().is_some(),
+            "marketDataSymbol": backend.market_data_symbol(),
+            "underlyingCode": backend.options_underlying(),
+            "ledger": true,
         }));
     }
     serde_json::json!({

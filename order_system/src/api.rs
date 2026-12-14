@@ -88,6 +88,11 @@ pub struct StateQuery {
     /// When present, the response contains only this user's orders/stops.
     /// Omitted for the standalone demo desk, which intentionally shows all users.
     pub user_id: Option<u64>,
+    /// Include the full target catalog (`backends`). Defaults to `true` for the
+    /// WebUI and scripts. The React terminal fetches `/demo/api/backends` once
+    /// and sends `include_backends=false` on the one-second state poll, so the
+    /// ~100 KB catalog is not serialized on every poll.
+    pub include_backends: Option<bool>,
 }
 
 #[get("/health")]
@@ -113,7 +118,12 @@ pub async fn backends(app: Data<DemoApp>) -> HttpResponse {
 pub async fn state(app: Data<DemoApp>, query: Query<StateQuery>) -> HttpResponse {
     let target = query.product.as_deref().unwrap_or("");
     match app
-        .state(target, query.depth.unwrap_or(20), query.user_id)
+        .state(
+            target,
+            query.depth.unwrap_or(20),
+            query.user_id,
+            query.include_backends.unwrap_or(true),
+        )
         .await
     {
         Ok(state) => HttpResponse::Ok().json(state),

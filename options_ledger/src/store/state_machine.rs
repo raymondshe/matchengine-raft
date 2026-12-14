@@ -52,9 +52,12 @@ use crate::types::ExpirySettlement;
 use crate::types::FillKey;
 use crate::types::HoldId;
 use crate::types::InsuranceFund;
+use crate::types::MarginMode;
 use crate::types::OptionAccountRisk;
 use crate::types::OptionContractSpec;
+use crate::types::OptionErrorCode;
 use crate::types::OptionLiquidation;
+use crate::types::OptionMarginQuote;
 use crate::types::OptionMark;
 use crate::types::OptionPosition;
 use crate::types::OptionPositionView;
@@ -66,6 +69,7 @@ use crate::types::OptionSettlement;
 use crate::types::OptionStats;
 use crate::types::OrderId;
 use crate::types::OrderIntent;
+use crate::types::OrderSide;
 use crate::types::OrderView;
 use crate::types::OutboxKind;
 use crate::types::OutboxLease;
@@ -346,6 +350,37 @@ impl OptionStateMachine {
         (*self.inner.lock().await.state).clone()
     }
 
+    /// Quote one prospective order under the state lock. This avoids the
+    /// full-state clone that `state()` performs, and it deliberately does not
+    /// hold an extra `Arc` while an apply may run: `Arc::make_mut` would then
+    /// copy the whole ledger on the first concurrent write.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn margin_quote(
+        &self,
+        user: UserId,
+        contract: ContractId,
+        side: OrderSide,
+        price: matchengine_raft::order_book::Fixed,
+        volume: matchengine_raft::order_book::Fixed,
+        reduce_only: bool,
+        margin_mode: MarginMode,
+        requested_leverage: u32,
+        now_ms: u64,
+    ) -> Result<OptionMarginQuote, OptionErrorCode> {
+        let inner = self.inner.lock().await;
+        inner.state.margin_quote(
+            user,
+            contract,
+            side,
+            price,
+            volume,
+            reduce_only,
+            margin_mode,
+            requested_leverage,
+            now_ms,
+        )
+    }
+
     /// Last snapshot/COW timings for the status listener.
     pub fn snapshot_metrics(&self) -> SnapshotMetricsView {
         self.snapshot_metrics.view()
@@ -368,7 +403,7 @@ impl OptionStateMachine {
 
     /// Canonical logical state digest for backup/restore drills.
     pub async fn state_digest(&self) -> matchengine_raft::store::backup::StateDigest {
-        let state = self.state().await;
+        let state = self.inner.lock().await.state.clone();
         let stats = state.stats();
         let hash = blake3::Hash::from_bytes(state.state_hash())
             .to_hex()
@@ -868,14 +903,15 @@ impl RaftStateMachine<OptionTypeConfig> for OptionStateMachine {
     ) -> Result<(), io::Error> {
         let dir = self.dir.clone();
         let write_meta = meta.clone();
-        let bytes = snapshot.to_vec();
+        let bytes = snapshot;
+        let task_bytes = bytes.clone();
         let (state, data) = tokio::task::spawn_blocking(move || {
-            let state = decode_snapshot::<OptionTypeConfig>(&bytes)?;
+            let state = decode_snapshot::<OptionTypeConfig>(&task_bytes)?;
             state
                 .validate()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            write_snapshot(&dir, &bytes)?;
-            Ok::<_, io::Error>((state, Arc::<[u8]>::from(bytes)))
+            write_snapshot(&dir, &task_bytes)?;
+            Ok::<_, io::Error>((state, task_bytes))
         })
         .await
         .map_err(|error| io::Error::other(format!("snapshot task failed: {error}")))??;
@@ -941,7 +977,7 @@ fn decode_snapshot<C: RaftTypeConfig>(bytes: &[u8]) -> io::Result<OptionState> {
             }
         },
     };
-    let mut state = OptionState::from_canonical(canonical);
+    let mut state = OptionState::from_canonical_unindexed(canonical);
     // Both local restart and learner snapshot install go through here. An
     // older snapshot may still carry closed zero-size position rows.
     state.trim_terminal_on_load();
@@ -1028,7 +1064,7 @@ fn read_snapshot<C: RaftTypeConfig>(dir: &Path) -> io::Result<Option<SnapshotRec
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         (payload.meta, payload.state)
     };
-    let mut state = OptionState::from_canonical(canonical);
+    let mut state = OptionState::from_canonical_unindexed(canonical);
     state.trim_terminal_on_load();
     Ok(Some((meta, state, Arc::<[u8]>::from(body.to_vec()))))
 }

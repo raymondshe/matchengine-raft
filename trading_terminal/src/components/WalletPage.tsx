@@ -18,6 +18,8 @@ import { formatAmount, formatAmountCompact } from "../lib/format";
 
 interface Props {
   backends: DeskBackends | null;
+  /** Set while the target catalog is unavailable and nothing is cached. */
+  catalogError?: string | null;
   userId: number;
   activeTarget?: string | null;
   activeAssets?: DeskAssets | null;
@@ -209,6 +211,7 @@ function RiskPanel({ state, quote }: { state: DeskState | null; quote: string })
 
 export function WalletPage({
   backends,
+  catalogError = null,
   userId,
   activeTarget = null,
   activeAssets = null,
@@ -404,9 +407,11 @@ export function WalletPage({
           <span>user {userId}</span>
           {wallet.updatedAt
             ? `updated ${new Date(wallet.updatedAt).toLocaleTimeString()}`
-            : wallet.loading
-              ? "loading…"
-              : "not updated"}
+            : catalogError && !backends
+              ? "order desk unavailable"
+              : wallet.loading
+                ? "loading…"
+                : "not updated"}
           <button
             type="button"
             className="wallet-refresh"

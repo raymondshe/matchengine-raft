@@ -121,6 +121,20 @@ server {
         proxy_read_timeout 30s;
     }
 
+    # Binance-compatible discovery and public reads served by the BFF. The
+    # terminal builds its market list from the three exchangeInfo documents.
+    location /api/v3/ {
+        proxy_pass $desk_upstream;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 30s;
+    }
+
+    location /fapi/v1/ {
+        proxy_pass $desk_upstream;
+        proxy_set_header Host $http_host;
+        proxy_read_timeout 30s;
+    }
+
     # Native options chain/ticket API served by the BFF.
     location /options/v1/ {
         proxy_pass $desk_upstream;

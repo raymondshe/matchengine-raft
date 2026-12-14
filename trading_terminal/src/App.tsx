@@ -123,8 +123,13 @@ export function App() {
           userId={userId}
           onUserId={setUserId}
         />
-        {view !== "options" && desk.warning ? (
+        {desk.warning && view !== "options" ? (
           <div className="warning-banner">{desk.warning}</div>
+        ) : null}
+        {desk.catalogError ? (
+          <div className="warning-banner">
+            order desk unavailable ({desk.catalogError}); retrying the target catalog…
+          </div>
         ) : null}
         {view === "perp" ? (
           <ContractStats openInterest={desk.state?.perp?.risk?.open_interest ?? null} />
@@ -132,6 +137,7 @@ export function App() {
         {view === "wallet" ? (
           <WalletPage
             backends={desk.backends}
+            catalogError={desk.catalogError}
             userId={userId}
             activeTarget={tradingView ? feed.symbol : null}
             activeAssets={tradingView ? desk.assets : null}
@@ -141,6 +147,7 @@ export function App() {
             <OptionsPage
               targets={targets}
               ready={desk.backends !== null}
+              catalogError={desk.catalogError}
               userId={userId}
             />
           ) : (
@@ -183,11 +190,13 @@ export function App() {
           <span>
             {view === "options"
               ? "options chain · ledger-only entry · pricer marks"
-              : desk.reconnecting
-                ? "order desk reconnecting…"
-                : desk.state?.node
-                  ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
-                  : "connecting to the order desk…"}
+              : view === "wallet"
+                ? "wallet · spot, perpetual and options collateral"
+                : desk.reconnecting
+                  ? "order desk reconnecting…"
+                  : desk.state?.node
+                    ? `engine ${desk.state.node.http_addr} · ${desk.state.node.ready ? "ready" : "not ready"}${desk.state.node.is_leader ? "" : ` · follower of ${desk.state.node.leader_addr ?? desk.state.node.leader_id}`}`
+                    : "connecting to the order desk…"}
           </span>
         </footer>
       </div>

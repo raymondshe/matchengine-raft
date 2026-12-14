@@ -1,11 +1,11 @@
 // Options private user-data socket. The BFF writes the listen key, validates
-// it on the WebSocket handshake, and pushes ORDER_TRADE_UPDATE /
-// ACCOUNT_UPDATE / BALANCE_POSITION_UPDATE frames after the ledger applies the
-// command. The ledger-wide overview snapshot is the resync path; this hook
-// asks it to refresh immediately (debounced) when a push arrives.
+// it on the WebSocket handshake, and pushes a full SNAPSHOT once on connect.
+// Afterwards only changed overview sections arrive as OVERVIEW_PATCH frames,
+// so a fill or cancel does not resend every order and position.
 
 import { useEffect, useState } from "react";
-import type { OptionOverview } from "../lib/options";
+import { applyOverviewPatch } from "../lib/options";
+import type { OptionOverview, OptionOverviewPatch } from "../lib/options";
 import { registerPrivateSocket, releasePrivateSocket, wasSuperseded } from "../lib/socket";
 
 export interface OptionsPrivateStreamState {
@@ -114,6 +114,12 @@ export function useOptionsPrivateStream(
           }
           if (frame.e === "SNAPSHOT") {
             setSnapshot(frame);
+          } else if (frame.e === "OVERVIEW_PATCH") {
+            setSnapshot((current) =>
+              current
+                ? applyOverviewPatch(current, frame as unknown as OptionOverviewPatch)
+                : current,
+            );
           }
           bump();
         } catch {
