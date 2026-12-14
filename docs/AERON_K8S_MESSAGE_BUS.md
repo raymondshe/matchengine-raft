@@ -1,7 +1,7 @@
 # Market-data message bus on Kubernetes: Profile A Aeron multicast default and fallbacks
 
-Status: **Profile A and Profile N are implemented end-to-end in the single-node lab; the bridge
-remains design-level.** The `MarketDataService` CRD, manager API/GUI, deterministic renderer and
+Status: **Profile A and Profile N are implemented end-to-end in the OrbStack lab (NATS now runs as
+a three-pod cluster); the bridge remains design-level.** The `MarketDataService` CRD, manager API/GUI, deterministic renderer and
 operator Deployment/Service/PDB/NetworkPolicy/ConfigMap rollout exist and are live in the OrbStack
 cluster. The engine Aeron sink, market-data Aeron source and single-node pod multicast path are
 implemented and tested; the engine -> service feed is Ready with `interface={pod_ip}`. Cross-node
@@ -246,8 +246,10 @@ before promising the same p99 as Core. The feed's delivery contract is already l
 snapshot/reset, so Core NATS plus reset is valid; JetStream is a recovery convenience, not a
 correctness requirement.
 
-**Implementation status (2026-11-18).** Profile N is live on the single-node OrbStack lab as Core
-NATS only:
+**Implementation status (2026-12-14).** Profile N is live on the OrbStack lab as a three-pod NATS
+StatefulSet: Core routing for the market-data path plus an optional JetStream store on per-pod
+PVCs. `scripts/nats-ha-drill.sh` proves Core publish/subscribe after a pod loss and retention of an
+R3 stream across deletion of the stream leader. TLS/credentials/NKey remain #1a:
 
 - Engine: `match_engine/src/market_data/nats.rs` (`market-data-nats` feature) publishes each
   encoded frame to `<prefix>.<stream_id>` through a bounded queue. It is leader-gated and retries
@@ -268,10 +270,10 @@ NATS only:
   args/ConfigMap and status); starting it re-adds the symbol and rolls the service. A service whose
   symbols are all stopped scales to zero and drops its HPA. Migration waits for per-symbol feed
   readiness on all declaring services before finishing the route cutover.
-- Lab infrastructure: `k8s_control_plane/deploy/nats.yaml` runs a single plaintext NATS server in
-  `match-eu-1`. A `tls://` URL already enables TLS; a multi-node NATS cluster, credentials/NKey and
-  (optionally) JetStream retention remain production gates. TCP 4222 egress is scoped to the NATS
-  pods, not `0.0.0.0/0`.
+- Lab infrastructure: `k8s_control_plane/deploy/nats.yaml` runs three routed NATS servers in
+  `match-eu-1`, each with a 1 Gi PVC for JetStream. A `tls://` URL already enables TLS; credentials/
+  NKey and an external load balancer or multi-address client URL remain production gates. TCP 4222
+  egress is scoped to the NATS pods, not `0.0.0.0/0`.
 
 ### 5.2 Profile A — direct Aeron multicast (default implementation)
 

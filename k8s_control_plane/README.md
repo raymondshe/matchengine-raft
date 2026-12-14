@@ -186,9 +186,10 @@ renderer emits:
 - one `MarketDataRegistration` per option contract and one per active
   spot/perpetual engine deployment. The operator derives the feed with the same
   `feed::symbol_feed` helper as the engine publisher and the `LiveContract.feed`
-  block, watches `/ready` on the cell's `discovery.k8s` market-data service and
+  block, probes every pod of the cell's `discovery.k8s` market-data service and
   only reports the cell `Ready` once every contract is registered and every
-  symbol is ready. A discovery-only service stays at one replica,
+  symbol meets `discovery.readyQuorum` (default `all`; `majority`, `any` or a
+  positive count) with one `history_ready` writer when history is enabled. A discovery-only service stays at one replica,
   and a `SymbolShard` may pin `marketDataNatsUrl`/`marketDataNatsSubjectPrefix`/
   `marketDataStreamBase` for its dynamically registered symbol. In family mode
   each child process gets its own stream base and registration; the
@@ -653,7 +654,11 @@ bootstrap, rollout, retention, migration, status and label actions.
 without a market-data rollout. The operations plan (or a family supervisor) creates a
 `MarketDataRegistration` CR per engine/contract; Kubernetes stores it in etcd, and the
 market-data Deployment lists it read-only through the API server (`--discovery-k8s`,
-`--discovery-cell`, `--discovery-k8s-namespace`). The renderer mounts the `match-marketdata`
+`--discovery-cell`, `--discovery-k8s-namespace`). `--discovery-state` persists the accepted
+registration set so a restarted replica can preload it before the API watch reconnects; the CRs
+remain authoritative. The operator probes each pod of the service (not one ClusterIP endpoint) and
+gates a contract on `discovery.readyQuorum` distinct ready replicas, plus at least one writer
+reporting `history_ready` when history is enabled and not read-only. The renderer mounts the `match-marketdata`
 service-account token and renders a read-only Role/RoleBinding plus the API-server egress rule
 (`discovery.apiCidr`/`apiPorts`, default `0.0.0.0/0:443` on this lab CNI). `deploy/crds.yaml`
 defines the CRD; `deploy/rbac.yaml` has the shared-lab read Role and gives the operator identity

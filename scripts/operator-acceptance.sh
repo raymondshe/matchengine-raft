@@ -315,6 +315,7 @@ SYM_ID_ADOPT=$((SYMBOL_BASE + 4))
 NATS_SERVICE="$PREFIX-nats-marketdata"
 NATS_WS_PORT=$((BASE_PORT + 500))
 : "${NATS_URL:=nats://nats.$NAMESPACE.svc.cluster.local:4222}"
+: "${NATS_STS:=nats}"
 
 PORT_C1=$((BASE_PORT + 1))
 PORT_SUP=$((BASE_PORT + 11))
@@ -2008,6 +2009,38 @@ wait_market_data_ready() { # service symbol [timeout]
     done
 }
 
+wait_nats_cluster() { # [timeout]
+    local timeout=${1:-$TIMEOUT} start=$SECONDS desired ready
+    while :; do
+        desired=$(k get statefulset "$NATS_STS" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+        ready=$(k get statefulset "$NATS_STS" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)
+        if [ "$desired" = "3" ] && [ "$ready" = "3" ]; then
+            ok "NATS statefulset $NATS_STS is 3/3 ready"
+            return 0
+        fi
+        if ((SECONDS - start >= timeout)); then
+            fail "NATS statefulset $NATS_STS did not reach 3/3 ready (desired=$desired ready=$ready); apply k8s_control_plane/deploy/nats.yaml"
+        fi
+        sleep 2
+    done
+}
+
+wait_nats_pod_replaced() { # pod old-uid [timeout]
+    local pod=$1 old_uid=$2 timeout=${3:-$TIMEOUT} start=$SECONDS uid ready
+    while :; do
+        uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+        ready=$(k get pod "$pod" -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null || true)
+        if [ -n "$uid" ] && [ "$uid" != "$old_uid" ] && [ "$ready" = "true" ]; then
+            ok "NATS pod $pod was recreated and is ready"
+            return 0
+        fi
+        if ((SECONDS - start >= timeout)); then
+            fail "NATS pod $pod was not recreated and ready (ready=$ready)"
+        fi
+        sleep 1
+    done
+}
+
 # ---------------------------------------------------------------------------
 # phase: direct NATS market data
 # ---------------------------------------------------------------------------
@@ -2015,6 +2048,8 @@ wait_market_data_ready() { # service symbol [timeout]
 phase_nats() {
     step "phase: nats market data"
     ensure_containers_ready
+
+    wait_nats_cluster 180
 
     # Drop a stale acceptance service first so the shard rolls back to a clean
     # state before the new service is added.
@@ -2099,6 +2134,32 @@ phase_nats() {
         "true" "$NATS_SERVICE received a fresh snapshot after restart"
     assert_eq "$(jq -r --arg symbol "$SYM_C1" '.symbols[$symbol].ready // false' <<<"$metrics")" \
         "true" "$NATS_SERVICE is ready for $SYM_C1 after restart"
+
+    # Fail every original NATS pod once. The StatefulSet recreates each pod
+    # from its PVC; a 3-replica cluster keeps quorum while one is down, and
+    # the engine/market-data clients reconnect. This is the Core NATS
+    # failover gate; scripts/nats-ha-drill.sh additionally checks replicated
+    # JetStream retention across a stream-leader loss.
+    before_generation=$(jq -r --arg symbol "$SYM_C1" \
+        '.symbols[$symbol].source_generation // 0' <<<"$metrics")
+    for pod in $(k get pods -l "app.kubernetes.io/name=nats" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
+        old_uid=$(k get pod "$pod" -o jsonpath='{.metadata.uid}')
+        k delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+        wait_nats_pod_replaced "$pod" "$old_uid"
+        wait_nats_cluster 180
+    done
+    wait_market_data_ready "$NATS_SERVICE" "$SYM_C1"
+    metrics=$(market_data_http "$NATS_SERVICE" "/metrics")
+    after_generation=$(jq -r --arg symbol "$SYM_C1" \
+        '.symbols[$symbol].source_generation // 0' <<<"$metrics")
+    [ "$after_generation" -gt "$before_generation" ] ||
+        fail "market-data source generation did not advance across the NATS failures ($before_generation -> $after_generation)"
+    ok "market-data observed NATS source loss and recovery (generation $before_generation -> $after_generation)"
+    assert_eq "$(jq -r --arg symbol "$SYM_C1" '.symbols[$symbol].ready // false' <<<"$metrics")" \
+        "true" "$NATS_SERVICE is ready after the NATS pod failures"
+    assert_eq "$(jq -r --arg symbol "$SYM_C1" '.symbols[$symbol].snapshot_seen // false' <<<"$metrics")" \
+        "true" "$NATS_SERVICE resumed snapshots after the NATS pod failures"
     note "NATS URL: $NATS_URL; subject prefix: md.eu-1.acc-nats"
 }
 

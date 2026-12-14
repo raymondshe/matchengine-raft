@@ -226,12 +226,15 @@ up() {
   # `kubectl apply` fail on an existing quickstart. Recreate the seed Job so
   # the apply stays idempotent (the seed itself only tops up missing balances).
   kubectl -n "$NS" delete job quick-seed --ignore-not-found >/dev/null 2>&1 || true
+  # The NATS cluster is a StatefulSet; kubectl apply does not adopt the old
+  # single-node Deployment of the same name.
+  kubectl -n "$NS" delete deployment/nats --ignore-not-found >/dev/null 2>&1 || true
   kubectl apply -k "$OVERLAY" >/dev/null
 
   echo "waiting for the control plane and product stack..."
   wait_rollout deployment quickstart-manager
   wait_rollout deployment quickstart-operator
-  wait_rollout deployment nats
+  wait_statefulset nats
   wait_rollout deployment tdengine
   for name in quick-spot quick-perp quick-options \
     quick-spot-ledger quick-perp-ledger quick-options-ledger; do

@@ -12,6 +12,7 @@
 //! writer deployment rejects dynamic adds until that path exists so a symbol
 //! can never trade without bars.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -324,10 +325,21 @@ pub struct DiscoveryConfig {
     pub cell: String,
     /// Watched JSON registration file (bare metal and tests).
     pub file: Option<PathBuf>,
+    /// Last accepted registration snapshot. Loaded before transports connect
+    /// and rewritten atomically after changes; this shortens the window where
+    /// a restarted replica knows no symbols (D4).
+    pub state_file: Option<PathBuf>,
     /// Kubernetes `MarketDataRegistration` CRs stored in etcd (in-cluster).
     pub k8s: Option<K8sDiscoveryConfig>,
-    /// NATS server for the `md.discovery.<cell>.*` bus.
+    /// NATS server for the `md.discovery.<cell>.*` announce/probe bus.
     pub nats_url: Option<String>,
+    /// Durable JetStream KV registry URL. Defaults to `nats_url`.
+    pub nats_kv_url: Option<String>,
+    /// JetStream KV bucket holding the registration set. When set, this is the
+    /// durable registry and the announce/probe bus is not started.
+    pub nats_kv_bucket: Option<String>,
+    /// Replica count used when this process creates the registry bucket.
+    pub nats_kv_replicas: usize,
     /// NATS server the discovered feeds read from. Defaults to `nats_url`.
     pub nats_feed_url: Option<String>,
     /// Aeron media-driver base directory for discovered feeds.
@@ -354,7 +366,11 @@ impl fmt::Debug for DiscoveryConfig {
             .field("enabled", &self.enabled)
             .field("cell", &self.cell)
             .field("file", &self.file)
+            .field("state_file", &self.state_file)
             .field("nats_url", &self.nats_url)
+            .field("nats_kv_url", &self.nats_kv_url)
+            .field("nats_kv_bucket", &self.nats_kv_bucket)
+            .field("nats_kv_replicas", &self.nats_kv_replicas)
             .field("ttl_ms", &self.ttl_ms)
             .field("grace_ms", &self.grace_ms)
             .field("probe_ms", &self.probe_ms)
@@ -369,8 +385,12 @@ impl Default for DiscoveryConfig {
             enabled: false,
             cell: "local".to_string(),
             file: None,
+            state_file: None,
             k8s: None,
             nats_url: None,
+            nats_kv_url: None,
+            nats_kv_bucket: None,
+            nats_kv_replicas: 1,
             nats_feed_url: None,
             aeron_dir: None,
             aeron_embedded: true,
@@ -387,7 +407,10 @@ impl Default for DiscoveryConfig {
 impl DiscoveryConfig {
     /// True when at least one discovery transport is configured.
     pub fn configured(&self) -> bool {
-        self.file.is_some() || self.k8s.is_some() || self.nats_url.is_some()
+        self.file.is_some()
+            || self.k8s.is_some()
+            || self.nats_url.is_some()
+            || self.nats_kv_bucket.is_some()
     }
 
     /// Feed NATS URL for discovered symbols.
@@ -790,6 +813,20 @@ impl DiscoveryState {
         true
     }
 
+    /// Registration documents currently accepted, for the durable local
+    /// snapshot. Retired/quarantined identities are intentionally omitted.
+    fn documents(&self) -> Vec<RegistrationDoc> {
+        let inner = self.inner.read().expect("discovery lock");
+        let mut docs: Vec<RegistrationDoc> = inner
+            .live
+            .values()
+            .filter(|live| live.state != SymbolState::Retired)
+            .map(|live| live.doc.clone())
+            .collect();
+        docs.sort_by(|left, right| left.registration_id.cmp(&right.registration_id));
+        docs
+    }
+
     fn insert(&self, doc: RegistrationDoc, persistent: bool) {
         let symbol = doc.symbol.clone();
         let registration_id = doc.registration_id.clone();
@@ -822,6 +859,20 @@ impl DiscoveryState {
                 ready_at_ms: None,
             },
         );
+    }
+
+    /// Promotes a live registration to a durable-registry entry. A symbol may
+    /// first arrive over the soft-state announcement bus and later appear in
+    /// the file/K8s/NATS-KV set; the durable source must win so a later
+    /// heartbeat cannot make it expire on TTL.
+    fn mark_persistent(&self, symbol: &str) -> bool {
+        let mut inner = self.inner.write().expect("discovery lock");
+        let Some(live) = inner.live.get_mut(symbol) else {
+            return false;
+        };
+        let changed = !live.persistent;
+        live.persistent = true;
+        changed
     }
 
     /// Refreshes liveness and mutable lifecycle status. A delayed/stale
@@ -1155,6 +1206,7 @@ pub(crate) enum DiscoveryCommand {
     FileError(String),
     K8sSet(Vec<RegistrationDoc>),
     K8sError(String),
+    NatsKvSet(Vec<RegistrationDoc>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1162,6 +1214,11 @@ pub(crate) enum Ingress {
     File,
     K8s,
     Nats,
+    /// Durable JetStream KV registry entry; authoritative until deleted.
+    NatsKv,
+    /// Last accepted snapshot loaded at startup; the real transport refreshes
+    /// or retires it on the normal TTL/grace schedule.
+    Snapshot,
 }
 
 #[derive(Clone, Serialize)]
@@ -1184,6 +1241,7 @@ pub struct DiscoveryRuntime {
     file: Option<tokio::task::JoinHandle<()>>,
     k8s: Option<tokio::task::JoinHandle<()>>,
     nats: Option<tokio::task::JoinHandle<()>>,
+    persist: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DiscoveryRuntime {
@@ -1204,6 +1262,9 @@ impl DiscoveryRuntime {
         if let Some(nats) = self.nats {
             let _ = nats.await;
         }
+        if let Some(persist) = self.persist {
+            let _ = persist.await;
+        }
         let _ = self.controller.await;
     }
 }
@@ -1223,7 +1284,13 @@ pub async fn start(
     if !config.configured() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "discovery enabled but no --discovery-file or --discovery-nats-url is configured",
+            "discovery enabled but no --discovery-file, --discovery-k8s,              --discovery-nats-url or --discovery-nats-kv-bucket is configured",
+        ));
+    }
+    if config.nats_kv_bucket.is_some() && (config.file.is_some() || config.k8s.is_some()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the NATS KV registry is authoritative; do not combine it with the file or Kubernetes registry",
         ));
     }
     let state = Arc::new(DiscoveryState::new(config.clone(), instance.clone()));
@@ -1240,6 +1307,38 @@ pub async fn start(
         stop_rx.clone(),
         task_health.clone(),
     ));
+
+    // Preload the last accepted snapshot before the transports connect. The
+    // snapshot is not authoritative: the file/K8s/NATS source refreshes it,
+    // and the normal TTL/grace retires anything that is not re-announced.
+    if let Some(path) = config.state_file.clone() {
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => match serde_json::from_slice::<Vec<RegistrationDoc>>(&bytes) {
+                Ok(docs) => {
+                    for doc in docs {
+                        if command_tx
+                            .send(DiscoveryCommand::Document(Box::new(doc), Ingress::Snapshot))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "ignoring invalid discovery state snapshot"
+                ),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                %error,
+                "cannot read discovery state snapshot"
+            ),
+        }
+    }
 
     let file = config.file.clone().map(|path| {
         let interval = Duration::from_millis(config.file_poll_ms.max(50));
@@ -1261,18 +1360,46 @@ pub async fn start(
         ))
     });
 
-    let nats = config.nats_url.clone().map(|url| {
-        tokio::spawn(run_nats(
+    let nats = if let Some(bucket) = config.nats_kv_bucket.clone() {
+        let url = config
+            .nats_kv_url
+            .clone()
+            .or_else(|| config.nats_url.clone())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--discovery-nats-kv-bucket requires --discovery-nats-kv-url or --discovery-nats-url",
+                )
+            })?;
+        Some(tokio::spawn(run_nats_kv(
             url,
             config.cell.clone(),
-            instance,
+            bucket,
+            config.nats_kv_replicas.max(1),
             command_tx.clone(),
             status_rx,
             stop_rx.clone(),
             state.clone(),
-            Duration::from_millis(config.probe_ms.max(250)),
-        ))
-    });
+        )))
+    } else {
+        config.nats_url.clone().map(|url| {
+            tokio::spawn(run_nats(
+                url,
+                config.cell.clone(),
+                instance,
+                command_tx.clone(),
+                status_rx,
+                stop_rx.clone(),
+                state.clone(),
+                Duration::from_millis(config.probe_ms.max(250)),
+            ))
+        })
+    };
+
+    let persist = config
+        .state_file
+        .clone()
+        .map(|path| tokio::spawn(run_persist(path, state.clone(), stop_rx.clone())));
 
     // Bridge the service-wide stop signal into the discovery stop channel.
     {
@@ -1295,7 +1422,55 @@ pub async fn start(
         file,
         k8s,
         nats,
+        persist,
     }))
+}
+
+/// Persists the accepted registration set every second while it changes.
+/// A restart can preload the last set before the transport reconnects.
+async fn run_persist(path: PathBuf, state: Arc<DiscoveryState>, mut stop: watch::Receiver<bool>) {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let docs = state.documents();
+        match serde_json::to_vec_pretty(&docs) {
+            Ok(bytes) => {
+                if last.as_deref() != Some(bytes.as_slice()) {
+                    match write_atomic(&path, &bytes) {
+                        Ok(()) => last = Some(bytes),
+                        Err(error) => tracing::warn!(
+                            path = %path.display(),
+                            %error,
+                            "cannot write discovery state snapshot"
+                        ),
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot encode discovery state snapshot"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(1_000)) => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 async fn run_controller(
@@ -1310,6 +1485,7 @@ async fn run_controller(
     let _guard = task_health.guard("discovery");
     let mut file_ids: HashSet<String> = HashSet::new();
     let mut k8s_ids: HashSet<String> = HashSet::new();
+    let mut nats_kv_ids: HashSet<String> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let ttl = Duration::from_millis(config.ttl_ms.max(100));
@@ -1340,11 +1516,18 @@ async fn run_controller(
                         state.note_parse_error();
                         tracing::warn!(%reason, "Kubernetes registrations could not be listed");
                     }
+                    DiscoveryCommand::NatsKvSet(docs) => {
+                        reconcile_set(&config, &state, &admin, docs, Ingress::NatsKv, &mut nats_kv_ids, &status_tx).await;
+                    }
                 }
             }
         }
     }
     state.set_connected(false);
+}
+
+fn persistent_ingress(ingress: Ingress) -> bool {
+    matches!(ingress, Ingress::File | Ingress::K8s | Ingress::NatsKv)
 }
 
 async fn handle_document(
@@ -1389,7 +1572,8 @@ async fn handle_document(
         }
         // Heartbeat or duplicate register for the same live generation.
         state.refresh(&doc, kind == RegistrationKind::Heartbeat);
-        if ingress != Ingress::Nats {
+        if persistent_ingress(ingress) {
+            state.mark_persistent(&symbol);
             persistent_ids.insert(doc.registration_id.clone());
         }
         return;
@@ -1427,9 +1611,11 @@ async fn handle_document(
         state.quarantine(&doc, format!("feed start failed: {error}"));
         return;
     }
-    // A generation bump drains the old runtime before the new one is inserted.
-    state.insert(doc.clone(), ingress != Ingress::Nats);
-    if ingress != Ingress::Nats {
+    // File/K8s/NATS-KV sets are authoritative and survive TTL; announcements
+    // and the startup snapshot are refreshed or age out through liveness.
+    let persistent = persistent_ingress(ingress);
+    state.insert(doc.clone(), persistent);
+    if persistent {
         persistent_ids.insert(doc.registration_id.clone());
     }
     publish_status(state, status_tx, &doc, SymbolState::Subscribed, false);
@@ -1669,6 +1855,221 @@ fn digest_bytes(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+async fn nats_kv_store(
+    jetstream: &async_nats::jetstream::Context,
+    bucket: &str,
+    replicas: usize,
+) -> Result<async_nats::jetstream::kv::Store, String> {
+    match jetstream.get_key_value(bucket).await {
+        Ok(store) => Ok(store),
+        Err(get_error) => {
+            let config = async_nats::jetstream::kv::Config {
+                bucket: bucket.to_string(),
+                description: "market-data discovery registry".to_string(),
+                history: 1,
+                max_value_size: MAX_REGISTRATION_BYTES as i32,
+                storage: async_nats::jetstream::stream::StorageType::File,
+                num_replicas: replicas.max(1),
+                ..Default::default()
+            };
+            match jetstream.create_key_value(config).await {
+                Ok(store) => Ok(store),
+                Err(create_error) => match jetstream.get_key_value(bucket).await {
+                    Ok(store) => Ok(store),
+                    Err(_) => Err(format!(
+                        "get bucket {bucket}: {get_error}; create: {create_error}"
+                    )),
+                },
+            }
+        }
+    }
+}
+
+/// Watches the durable JetStream KV registration set.
+///
+/// The bucket is authoritative while this transport is configured. A reconnect
+/// reloads every key and then watches from the stream revision captured before
+/// the reload, so a delete during a short outage cannot leave a ghost symbol.
+/// A full-set reconcile is coalesced for 100 ms, which keeps a 1,000-symbol
+/// batch to one controller update instead of one update per key.
+#[allow(clippy::too_many_arguments)]
+async fn run_nats_kv(
+    url: String,
+    cell: String,
+    bucket: String,
+    replicas: usize,
+    commands: mpsc::Sender<DiscoveryCommand>,
+    mut status_rx: mpsc::Receiver<StatusMessage>,
+    mut stop: watch::Receiver<bool>,
+    state: Arc<DiscoveryState>,
+) {
+    let status_prefix = format!("md.discovery.{cell}.status");
+    let key_prefix = format!("{cell}.");
+    let mut backoff = Duration::from_secs(1);
+    while !*stop.borrow() {
+        let client = match async_nats::connect(url.as_str()).await {
+            Ok(client) => client,
+            Err(error) => {
+                state.set_connected(false);
+                tracing::warn!(%url, %error, "discovery NATS KV connect failed; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        state.set_connected(true);
+        tracing::info!(%url, %bucket, %cell, "discovery NATS KV connected");
+        let jetstream = async_nats::jetstream::new(client.clone());
+        let store = match nats_kv_store(&jetstream, &bucket, replicas).await {
+            Ok(store) => store,
+            Err(error) => {
+                state.set_connected(false);
+                tracing::warn!(%url, %bucket, %error, "discovery NATS KV bucket unavailable; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        let revision = {
+            let mut stream = store.stream.clone();
+            stream
+                .info()
+                .await
+                .map(|info| info.state.last_sequence)
+                .unwrap_or(0)
+        };
+        let mut docs: BTreeMap<String, RegistrationDoc> = BTreeMap::new();
+        let mut keys = match store.keys().await {
+            Ok(keys) => keys,
+            Err(error) => {
+                state.set_connected(false);
+                tracing::warn!(%bucket, %error, "discovery NATS KV key list failed; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        while let Some(key) = keys.next().await {
+            let Ok(key) = key else {
+                state.note_parse_error();
+                continue;
+            };
+            if !key.starts_with(&key_prefix) {
+                continue;
+            }
+            let Ok(Some(bytes)) = store.get(&key).await else {
+                state.note_parse_error();
+                continue;
+            };
+            match serde_json::from_slice::<RegistrationDoc>(&bytes) {
+                Ok(doc) if doc.cell == cell => {
+                    docs.insert(key, doc);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    state.note_parse_error();
+                    tracing::warn!(%bucket, %key, %error, "discovery KV registration is invalid");
+                }
+            }
+        }
+        if commands
+            .send(DiscoveryCommand::NatsKvSet(
+                docs.values().cloned().collect(),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut watch = match store
+            .watch_all_from_revision(revision.saturating_add(1))
+            .await
+        {
+            Ok(watch) => watch,
+            Err(error) => {
+                state.set_connected(false);
+                tracing::warn!(%bucket, %error, "discovery NATS KV watch failed; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        backoff = Duration::from_secs(1);
+        let mut dirty = false;
+        let mut flush = tokio::time::interval(Duration::from_millis(100));
+        flush.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = stop.changed() => {
+                    state.set_connected(false);
+                    return;
+                }
+                _ = flush.tick(), if dirty => {
+                    dirty = false;
+                    if commands
+                        .send(DiscoveryCommand::NatsKvSet(docs.values().cloned().collect()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                status = status_rx.recv() => {
+                    let Some(status) = status else { break };
+                    let subject = format!("{status_prefix}.{}", status.symbol);
+                    if let Err(error) = client
+                        .publish(subject.clone(), serde_json::to_vec(&status).unwrap_or_default().into())
+                        .await
+                    {
+                        tracing::warn!(%error, %subject, "discovery status publish failed");
+                        break;
+                    }
+                }
+                entry = watch.next() => {
+                    match entry {
+                        Some(Ok(entry)) => match entry.operation {
+                            async_nats::jetstream::kv::Operation::Put => {
+                                if !entry.key.starts_with(&key_prefix) {
+                                    continue;
+                                }
+                                match serde_json::from_slice::<RegistrationDoc>(&entry.value) {
+                                    Ok(doc) if doc.cell == cell => {
+                                        docs.insert(entry.key, doc);
+                                        dirty = true;
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        state.note_parse_error();
+                                        tracing::warn!(%bucket, key = %entry.key, %error, "discovery KV registration is invalid");
+                                    }
+                                }
+                            }
+                            async_nats::jetstream::kv::Operation::Delete
+                            | async_nats::jetstream::kv::Operation::Purge => {
+                                if docs.remove(&entry.key).is_some() {
+                                    dirty = true;
+                                }
+                            }
+                        },
+                        Some(Err(error)) => {
+                            state.set_connected(false);
+                            tracing::warn!(%bucket, %error, "discovery NATS KV watch ended; reconnecting");
+                            break;
+                        }
+                        None => {
+                            state.set_connected(false);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        state.set_connected(false);
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
 }
 
 /// Subscribes to `md.discovery.<cell>.announce`, asks announcers to republish

@@ -2152,13 +2152,20 @@ starting it re-adds the symbol and rolls the Deployment. A service whose declare
 stopped scales to zero and omits its HPA, so it does not flap while the shard is down. During a
 migration the operator keeps the source route until every declaring service reports the symbol
 `ready` on the new feed; WebSocket sessions drain through the service's `preStop` hook while its
-Deployment rolls. Market-data Deployments spread replicas across nodes and zones with
+Deployment rolls. The operator probes every market-data pod (not one Service endpoint) and
+aggregates each symbol's readiness across distinct replicas using
+`spec.discovery.readyQuorum`, so static and discovered spot/perp symbols share the same quorum
+rule. Market-data Deployments spread replicas across nodes and zones with
 `ScheduleAnyway` constraints; subscribers bind the wildcard address, so multiple pods may consume
 one group on the same node — there is deliberately no one-subscriber-per-group-per-node limit.
-`k8s_control_plane/deploy/nats.yaml` is the single-node lab server. Engine and service egress to
-TCP 4222 is scoped to the NATS pods by `podSelector` instead of `0.0.0.0/0`. A `tls://` URL in
-`transport.natsUrl` already gives TLS with the platform roots; NATS credentials/NKey and JetStream
-retention need source support and remain follow-ups, as does the multi-node cluster.
+`k8s_control_plane/deploy/nats.yaml` is a three-pod NATS StatefulSet with Core routing,
+JetStream enabled on per-pod PVCs and a `minAvailable: 2` disruption budget. The `nats` ClusterIP serves clients; the `nats-headless` Service
+gives the servers stable route names. Losing one pod keeps quorum, and `scripts/nats-ha-drill.sh`
+proves Core failover plus retention of an R3 stream across deletion of the stream leader. Engine
+and service egress to TCP 4222 is scoped to the NATS pods by `podSelector` instead of
+`0.0.0.0/0`. A `tls://` URL in `transport.natsUrl` already gives TLS with the platform roots; NATS
+credentials/NKey remain the production identity follow-up (#1a). `kubectl apply` does not adopt the
+old single-node Deployment, so delete `deployment/nats` once when upgrading an existing lab.
 HPA/canary policy and ServiceMonitor remain follow-ups; the
 transport choice, multicast constraints and scale-out profiles are designed in
 [`AERON_K8S_MESSAGE_BUS.md`](./AERON_K8S_MESSAGE_BUS.md).

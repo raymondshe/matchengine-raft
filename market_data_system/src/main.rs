@@ -68,9 +68,33 @@ struct Opt {
     #[clap(long, env = "MARKET_DATA_DISCOVERY_FILE")]
     discovery_file: Option<PathBuf>,
 
+    /// Last accepted registration snapshot, loaded before transports connect
+    /// and rewritten after changes. Defaults to none.
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_STATE")]
+    discovery_state: Option<PathBuf>,
+
     /// NATS discovery bus URL for register/heartbeat/retire announcements.
     #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS")]
     discovery_nats_url: Option<String>,
+
+    /// NATS JetStream URL for the durable KV registry; defaults to
+    /// `--discovery-nats-url`.
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS_KV_URL")]
+    discovery_nats_kv_url: Option<String>,
+
+    /// JetStream KV bucket used as the durable registration registry. When
+    /// set, the announce/probe bus is not started.
+    #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS_KV_BUCKET")]
+    discovery_nats_kv_bucket: Option<String>,
+
+    /// Replicas for a KV bucket created by this process. Use 3 on the
+    /// three-pod NATS cluster.
+    #[clap(
+        long,
+        default_value_t = 1,
+        env = "MARKET_DATA_DISCOVERY_NATS_KV_REPLICAS"
+    )]
+    discovery_nats_kv_replicas: usize,
 
     /// NATS feed URL for discovered symbols; defaults to `--nats-url`.
     #[clap(long, env = "MARKET_DATA_DISCOVERY_NATS_FEED")]
@@ -322,6 +346,15 @@ struct Opt {
     history_lease_ttl_secs: u64,
     #[clap(long, env = "MARKET_DATA_LEASE_RENEW_MS", default_value_t = 5000)]
     history_lease_renew_ms: u64,
+    /// Kubernetes API base URL for the history Lease. Empty uses the
+    /// in-cluster service account. A mock/out-of-cluster endpoint may be
+    /// unauthenticated.
+    #[clap(long, env = "MARKET_DATA_LEASE_ENDPOINT")]
+    history_lease_endpoint: Option<String>,
+    #[clap(long, env = "MARKET_DATA_LEASE_TOKEN_FILE")]
+    history_lease_token_file: Option<String>,
+    #[clap(long, env = "MARKET_DATA_LEASE_CA_FILE")]
+    history_lease_ca_file: Option<String>,
     /// Enable the REST tail: backfill closed windows with no stored row.
     #[clap(long, env = "MARKET_DATA_REST_TAIL")]
     history_rest_tail: bool,
@@ -446,12 +479,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let opt = Opt::parse();
-    let discovery_configured =
-        opt.discovery_file.is_some() || opt.discovery_k8s || opt.discovery_nats_url.is_some();
+    let discovery_configured = opt.discovery_file.is_some()
+        || opt.discovery_k8s
+        || opt.discovery_nats_url.is_some()
+        || opt.discovery_nats_kv_bucket.is_some();
     if opt.symbols.is_empty() && !discovery_configured {
         return Err(
             "at least one --symbol or a discovery transport (--discovery-file, \
-             --discovery-k8s or --discovery-nats-url) is required"
+             --discovery-k8s, --discovery-nats-url or --discovery-nats-kv-bucket) is required"
                 .into(),
         );
     }
@@ -668,8 +703,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enabled: discovery_configured,
         cell: opt.discovery_cell,
         file: opt.discovery_file,
+        state_file: opt.discovery_state,
         k8s: None,
         nats_url: opt.discovery_nats_url,
+        nats_kv_url: opt.discovery_nats_kv_url.or_else(|| opt.nats_url.clone()),
+        nats_kv_bucket: opt.discovery_nats_kv_bucket,
+        nats_kv_replicas: opt.discovery_nats_kv_replicas.max(1),
         nats_feed_url: opt.discovery_nats_feed_url.or_else(|| opt.nats_url.clone()),
         aeron_dir: opt.aeron_dir.first().cloned(),
         aeron_embedded: opt.aeron_embedded_driver,
@@ -733,6 +772,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     config.history.lease_ttl_secs = opt.history_lease_ttl_secs.max(5);
     config.history.lease_renew_ms = opt.history_lease_renew_ms.max(1_000);
+    config.history.lease_endpoint = opt.history_lease_endpoint;
+    config.history.lease_token_file = opt.history_lease_token_file;
+    config.history.lease_ca_file = opt.history_lease_ca_file;
     config.history.rest_tail_enabled = opt.history_rest_tail;
     config.history.rest_tail_url = opt.history_rest_tail_url;
     config.history.rest_tail_symbol = opt.history_rest_tail_symbol;

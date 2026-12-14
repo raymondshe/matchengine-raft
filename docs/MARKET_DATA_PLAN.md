@@ -4,10 +4,10 @@
 > `--manifest-path match_engine/Cargo.toml`; market-data-system commands use
 > `market_data_system/Cargo.toml` from the repository root.
 
-Status: **U1–U6, U8 and U11–U13 implemented; U16 implemented for D0–D3; U7, U9, U10, U14 and U15 partial.** U7's
+Status: **U1–U6, U8, U11–U14 implemented; U16 implemented for D0–D4; U7, U9, U10 and U15 partial.** U7's
 archive recording/replay and stream-2010 snapshot request are implemented (multi-symbol is
-deployment-level); U9 is missing only bar quote volume (deferred to wire v8, TODO #34); U10/U14/U15
-have recorded partials; U16 dynamic discovery is implemented for the file, NATS and Kubernetes
+deployment-level); U9 is missing only bar quote volume (deferred to wire v8, TODO #34); U10/U15
+have recorded partials; U14 is complete; U16 dynamic discovery is implemented for the file, NATS and Kubernetes
 registration transports, with D4 (durable/HA registry, large-symbol soak) and the supervisor `ready`
 gate still open. Design rationale lives in
 [`AERON_SOLUTION.md`](./AERON_SOLUTION.md) Part II (§11–26). This file turns that design into
@@ -342,6 +342,9 @@ Survive every failure the design lists, and be operable.
 
 **Done when:** the §14 resilience rows pass; a leadership change keeps a client's connection up
 with a correct book after re-sync; two instances produce identical payloads for the same frames.
+**Implemented:** `tests/parity.rs` starts two instances on identical channel frames and compares
+`trade`, `bookTicker`, `depthSnapshot`, `depthUpdate`, `kline` and stable per-symbol `/metrics`
+fields; `market_data_system/README.md` documents the replica verification procedure.
 
 ### U15 — End-to-end integration, benchmarks, documentation (P1b-5)
 
@@ -405,7 +408,7 @@ is in that document.
 | Service ingestion (U11) | `FrameSource` channel driver; dedupe (duplicates, two sessions); snapshot reset; delta totals; watermark; gap→re-sync; heartbeat timeout |
 | Service hub (U12) | conflation windows; serialize-once; snapshot-on-subscribe; golden payloads per stream |
 | Service protocol (U13) | stream-name parsing; control protocol and error codes; limits (ping/pong, 24 h, caps); backpressure classes; Binance rules 3–6 as literal cases |
-| Service resilience (U14) | failover keeps connections; restart rebuild; graceful shutdown; two instances identical content |
+| Service resilience (U14) | failover keeps connections; restart rebuild; graceful shutdown; two instances identical content (`tests/parity.rs`) |
 | End-to-end (U15) | engine + service + WS client through trades, gap and leadership change |
 
 ## Message catalogue and streams (reference)
@@ -464,7 +467,7 @@ PARTIAL_BAR|BAR_CLOSE`; bit 4 reserved), `market_seq`, `log_index`, `ordinal`, b
 | U11 | **done (demo)** | `market_data_system/`: `FrameSource` (JSONL + Aeron + channel), per-symbol feeds, assembler, dedupe/watermark/gap policy, caches |
 | U12 | **done (demo)** | shared WS hub: serialize-once broadcast, 100/1000 ms conflation, snapshot-on-subscribe, Binance payloads, multi-symbol keys |
 | U13 | **done (demo)** | Binance client protocol: raw/combined endpoints, live `SUBSCRIBE`/`UNSUBSCRIBE` across symbols on one connection, 1024-stream cap, ping/pong, 24 h rotation |
-| U14 | **partial** | health/readiness, metrics, graceful shutdown, stateless multi-instance design; per-instance parity test and `/metrics` runbook still open |
+| U14 | **done** | health/readiness, metrics, graceful shutdown, stateless multi-instance design; `tests/parity.rs` proves two instances emit identical payloads and stable per-symbol metrics; the `/metrics` replica runbook is in `market_data_system/README.md` |
 | U15 | **partial** | engine→Aeron→service→WS end-to-end test and crate README done; `ws_fanout` benchmark and numbers are published (16/64 clients, 110-158k delivered frames/s on macOS loopback); Linux pinned run remains open |
 | U16 | **done (D0–D3)** | registration/heartbeat/retire over file, NATS and the Kubernetes `MarketDataRegistration` CR; mutable symbol runtime creates the feed, WS catalogue and dynamic history child tables without a restart; per-symbol cleanup drains a retired feed; supervisor `ready` gate implemented. D4 (durable/HA registry, 100–1,000-symbol soak) remains; see [`MARKET_DATA_DISCOVERY.md`](./MARKET_DATA_DISCOVERY.md) |
 | U7 | **partial** | Archive recording/replay is done in the reference service (`--archive-dir`/`--replay-dir`, `tests/archive.rs`); the snapshot-request stream 2010 is implemented on both engine and service, with an embedded-driver round-trip test. Multi-symbol is deployment-level. The Aeron adapter moved to U10 |

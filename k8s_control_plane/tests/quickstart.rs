@@ -106,6 +106,99 @@ named!(
     OrderSystem,
 );
 
+fn yaml_documents(text: &str) -> Vec<Value> {
+    serde_yaml::Deserializer::from_str(text)
+        .map(|document| {
+            let yaml = serde_yaml::Value::deserialize(document).unwrap();
+            serde_json::to_value(yaml).unwrap()
+        })
+        .collect()
+}
+
+fn assert_nats_cluster(manifest: &str, namespace: &str) {
+    let documents = yaml_documents(manifest);
+    let config = documents
+        .iter()
+        .find(|document| {
+            document["kind"] == "ConfigMap" && document["metadata"]["name"] == "nats-config"
+        })
+        .expect("nats-config ConfigMap");
+    let config = config["data"]["nats.conf"].as_str().expect("nats.conf");
+    assert!(config.contains("jetstream {"), "{config}");
+    assert!(
+        config.contains("store_dir: \"/data/jetstream\""),
+        "{config}"
+    );
+    for ordinal in 0..3 {
+        assert!(
+            config.contains(&format!("nats-route://nats-{ordinal}.nats-headless:6222")),
+            "missing route {ordinal}: {config}"
+        );
+    }
+
+    let pdb = documents
+        .iter()
+        .find(|document| document["kind"] == "PodDisruptionBudget")
+        .expect("NATS PodDisruptionBudget");
+    assert_eq!(pdb["metadata"]["name"], "nats");
+    assert_eq!(pdb["spec"]["minAvailable"], 2);
+
+    let headless = documents
+        .iter()
+        .find(|document| {
+            document["kind"] == "Service" && document["metadata"]["name"] == "nats-headless"
+        })
+        .expect("nats-headless Service");
+    assert_eq!(headless["spec"]["clusterIP"], "None");
+    assert_eq!(headless["spec"]["publishNotReadyAddresses"], true);
+
+    let stateful_set = documents
+        .iter()
+        .find(|document| {
+            document["kind"] == "StatefulSet" && document["metadata"]["name"] == "nats"
+        })
+        .expect("nats StatefulSet");
+    assert_eq!(stateful_set["metadata"]["namespace"], namespace);
+    assert_eq!(stateful_set["spec"]["replicas"], 3);
+    assert_eq!(stateful_set["spec"]["serviceName"], "nats-headless");
+    assert!(
+        stateful_set["spec"]["volumeClaimTemplates"]
+            .as_array()
+            .is_some_and(|templates| templates
+                .iter()
+                .any(|template| template["metadata"]["name"] == "data")),
+        "{stateful_set}"
+    );
+    let container = &stateful_set["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["name"], "nats");
+    assert!(
+        container["args"]
+            .as_array()
+            .is_some_and(|args| args.iter().any(|arg| arg == "--name")),
+        "{container}"
+    );
+    assert!(container["startupProbe"].is_object(), "{container}");
+    let init = &stateful_set["spec"]["template"]["spec"]["initContainers"][0];
+    assert_eq!(init["name"], "wait-for-route-dns");
+    assert!(
+        init["command"]
+            .as_array()
+            .is_some_and(|command| command.iter().any(|part| part
+                .as_str()
+                .is_some_and(|part| part.contains("nats-0.nats-headless")))),
+        "{init}"
+    );
+}
+
+#[test]
+fn nats_manifests_run_a_three_pod_jetstream_cluster() {
+    assert_nats_cluster(include_str!("../deploy/nats.yaml"), "match-eu-1");
+    assert_nats_cluster(
+        include_str!("../deploy/quickstart/platform.yaml"),
+        "match-quickstart",
+    );
+}
+
 #[test]
 fn quickstart_catalog_is_valid_and_renders() {
     let catalog = catalog();

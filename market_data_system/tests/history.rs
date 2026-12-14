@@ -655,6 +655,138 @@ fn mock_describe(table: &str) -> serde_json::Value {
     serde_json::json!(rows)
 }
 
+struct MockLease {
+    url: String,
+    state: Arc<Mutex<HashMap<String, Value>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockLease {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn mock_lease_api() -> MockLease {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let state: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let task_state = state.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let state = task_state.clone();
+            tokio::spawn(async move {
+                mock_lease_request(stream, state).await;
+            });
+        }
+    });
+    MockLease { url, state, handle }
+}
+
+async fn mock_lease_request(
+    mut stream: tokio::net::TcpStream,
+    state: Arc<Mutex<HashMap<String, Value>>>,
+) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8_192];
+    let header_end = loop {
+        let Ok(size) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        buffer.extend_from_slice(&chunk[..size]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+    };
+    let header = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let length = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    let length = length.unwrap_or(0);
+    while buffer.len() < header_end + length {
+        let Ok(size) = stream.read(&mut chunk).await else {
+            return;
+        };
+        if size == 0 {
+            return;
+        }
+        buffer.extend_from_slice(&chunk[..size]);
+    }
+    let request = header.lines().next().unwrap_or_default();
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or("/").to_string();
+    let (status, body) = if method == "GET" {
+        match state.lock().unwrap().get(&path).cloned() {
+            Some(value) => ("200 OK", value.to_string()),
+            None => ("404 Not Found", "{}".to_string()),
+        }
+    } else if method == "POST" || method == "PUT" {
+        let mut value: Value = serde_json::from_slice(&buffer[header_end..]).unwrap_or_default();
+        let target = if method == "POST" && path.ends_with("/leases") {
+            format!(
+                "{path}/{}",
+                value["metadata"]["name"].as_str().unwrap_or_default()
+            )
+        } else {
+            path
+        };
+        let version = state
+            .lock()
+            .unwrap()
+            .get(&target)
+            .and_then(|value| value["metadata"]["resourceVersion"].as_str())
+            .unwrap_or("0")
+            .parse::<u64>()
+            .unwrap_or(0)
+            + 1;
+        value["metadata"]["resourceVersion"] = Value::String(version.to_string());
+        state.lock().unwrap().insert(target, value.clone());
+        ("200 OK", value.to_string())
+    } else {
+        ("405 Method Not Allowed", "{}".to_string())
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+fn lease_holder(state: &Arc<Mutex<HashMap<String, Value>>>, name: &str) -> Option<String> {
+    let path = format!("/apis/coordination.k8s.io/v1/namespaces/test/leases/{name}");
+    state
+        .lock()
+        .unwrap()
+        .get(&path)
+        .and_then(|value| value["spec"]["holderIdentity"].as_str())
+        .map(str::to_string)
+}
+
+async fn wait_lease_holder(state: &Arc<Mutex<HashMap<String, Value>>>, name: &str, expected: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if lease_holder(state, name).as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "lease {name} never moved to {expected}: {:?}",
+            lease_holder(state, name)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 fn mock_sql_response(sql: &str, state: &mut MockHistoryState) -> serde_json::Value {
     let data = if sql == "SELECT SERVER_VERSION()" {
         serde_json::json!([["mock"]])
@@ -1116,6 +1248,28 @@ fn discovery_registration(symbol: &str, symbol_id: u32) -> serde_json::Value {
         },
         "heartbeat_ms": 1000,
     })
+}
+
+async fn wait_for_live_symbol_with_status(addr: &str, symbol: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(response) = get_response(addr, "/info").await
+            && response.status == 200
+            && response.body["symbols"]
+                .as_array()
+                .is_some_and(|symbols| symbols.iter().any(|entry| entry["symbol"] == symbol))
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let status = get_response(addr, "/discovery/status").await;
+            let health = get_response(addr, "/health").await;
+            panic!(
+                "symbol {symbol} never appeared in /info; discovery={status:?} health={health:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn wait_for_live_symbol(addr: &str, symbol: &str) {
@@ -3550,6 +3704,122 @@ async fn discovery_file_adds_a_symbol_with_dynamic_history_and_retires_it() {
     );
 
     running.shutdown().await;
+    std::fs::remove_dir_all(registration_dir).ok();
+}
+
+#[tokio::test]
+async fn discovery_multi_replica_restart_hands_over_the_history_lease() {
+    let mock = MockHistory::start(&[]).await;
+    let lease = mock_lease_api().await;
+    let registration_dir = std::env::temp_dir().join(format!(
+        "md-discovery-lease-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&registration_dir).unwrap();
+    let registration_path = registration_dir.join("registrations.json");
+    std::fs::write(
+        &registration_path,
+        serde_json::to_vec(&vec![discovery_registration("dynusd", 7)]).unwrap(),
+    )
+    .unwrap();
+
+    let make_config = |identity: &str, spool: &str, factory: &Arc<DiscoveryFactory>| {
+        let mut config = Config::for_discovery_test("127.0.0.1:0");
+        config.history.enabled = true;
+        config.history.url = mock.url.clone();
+        config.history.database = "mock_bars".to_string();
+        config.history.auto_create = true;
+        config.history.batch_rows = 1;
+        config.history.seal_lag_ms = 0;
+        config.history.spool_dir = spool.to_string();
+        config.history.rest_tail_enabled = false;
+        config.history.lease_name_prefix = Some("history".to_string());
+        config.history.lease_namespace = "test".to_string();
+        config.history.lease_identity = identity.to_string();
+        config.history.lease_endpoint = Some(lease.url.clone());
+        config.history.lease_ttl_secs = 5;
+        config.history.lease_renew_ms = 1_000;
+        config.discovery = DiscoveryConfig {
+            enabled: true,
+            cell: "test-cell".to_string(),
+            file: Some(registration_path.clone()),
+            source_factory: Some(factory.clone()),
+            ttl_ms: 300,
+            grace_ms: 600,
+            file_poll_ms: 50,
+            max_symbols: 8,
+            ..DiscoveryConfig::default()
+        };
+        config
+    };
+
+    let factory_a = Arc::new(DiscoveryFactory::default());
+    let service_a = start(
+        make_config("writer-a", &spool_dir(), &factory_a),
+        Vec::new(),
+    )
+    .await
+    .expect("replica A start");
+    wait_for_live_symbol_with_status(&service_a.addr, "dynusd").await;
+    wait_lease_holder(&lease.state, "history-dynusd", "writer-a").await;
+
+    let source_a = factory_a.sender("dynusd");
+    let base = 1_735_689_600_000;
+    let mut trade = history_trade(1, base + 1_000, "2.0", "0.5");
+    trade.symbol = "dynusd".to_string();
+    trade.symbol_id = 7;
+    let mut message = trade_message(trade);
+    message.symbol_id = 7;
+    source_a.send(Ok(message)).await.unwrap();
+    let mut watermark = watermark_message(base + 60_000);
+    watermark.symbol_id = 7;
+    source_a.send(Ok(watermark)).await.unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 1_000) * 1_000))
+    })
+    .await;
+
+    let factory_b = Arc::new(DiscoveryFactory::default());
+    let service_b = start(
+        make_config("writer-b", &spool_dir(), &factory_b),
+        Vec::new(),
+    )
+    .await
+    .expect("replica B start");
+    wait_for_live_symbol(&service_b.addr, "dynusd").await;
+    assert_eq!(
+        lease_holder(&lease.state, "history-dynusd").as_deref(),
+        Some("writer-a"),
+        "the standby replica must not steal a live lease"
+    );
+
+    service_a.shutdown().await;
+    wait_lease_holder(&lease.state, "history-dynusd", "writer-b").await;
+
+    let source_b = factory_b.sender("dynusd");
+    let mut trade = history_trade(2, base + 120_000, "3.0", "0.25");
+    trade.symbol = "dynusd".to_string();
+    trade.symbol_id = 7;
+    let mut message = trade_message(trade);
+    message.symbol_id = 7;
+    source_b.send(Ok(message)).await.unwrap();
+    let mut watermark = watermark_message(base + 180_000);
+    watermark.symbol_id = 7;
+    source_b.send(Ok(watermark)).await.unwrap();
+    mock.wait_for(|state| {
+        state
+            .bars
+            .contains_key(&(SEC_MS, "dynusd".to_string(), (base + 120_000) * 1_000))
+    })
+    .await;
+
+    service_b.shutdown().await;
     std::fs::remove_dir_all(registration_dir).ok();
 }
 

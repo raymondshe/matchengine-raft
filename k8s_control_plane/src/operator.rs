@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
+use futures::future::join_all;
 use k8s_openapi::api::apps::v1::{Deployment, StatefulSet};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{Node, PersistentVolumeClaim, Pod};
@@ -2278,6 +2279,95 @@ fn quantize_frame_age(age_ms: u64) -> u64 {
     }
 }
 
+#[derive(Default)]
+struct MarketDataPodProbe {
+    ready: Option<Value>,
+    metrics: Option<Value>,
+}
+
+fn aggregate_market_data_symbols(
+    symbol_names: &[String],
+    probes: &[MarketDataPodProbe],
+    required: usize,
+    now: u64,
+) -> (Vec<MarketDataSymbolStatus>, Vec<String>) {
+    let mut symbols = Vec::with_capacity(symbol_names.len());
+    let mut not_ready = Vec::new();
+    for name in symbol_names {
+        let mut ready_count = 0usize;
+        let mut age = 0u64;
+        let mut subscribers = 0u64;
+        let mut drops = 0u64;
+        for probe in probes {
+            let Some(ready_symbol) = probe
+                .ready
+                .as_ref()
+                .and_then(|value| value.get("symbols"))
+                .and_then(|symbols| symbols.get(name))
+            else {
+                continue;
+            };
+            let discovered = ready_symbol
+                .get("discovered")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pod_ready = if discovered {
+                ready_symbol.get("state").and_then(Value::as_str) == Some("ready")
+            } else {
+                ready_symbol
+                    .get("ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            if pod_ready {
+                ready_count += 1;
+            }
+            let last_ts = ready_symbol
+                .get("last_ts_ms")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    probe
+                        .metrics
+                        .as_ref()
+                        .and_then(|value| value.get("symbols"))
+                        .and_then(|symbols| symbols.get(name))
+                        .and_then(|value| value.get("last_ts_ms"))
+                        .and_then(Value::as_u64)
+                });
+            if let Some(ts) = last_ts.filter(|ts| *ts > 0) {
+                age = age.max(quantize_frame_age(now.saturating_sub(ts)));
+            }
+            subscribers += probe
+                .metrics
+                .as_ref()
+                .and_then(|value| value.get("symbols"))
+                .and_then(|symbols| symbols.get(name))
+                .and_then(|value| value.get("subscribers"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            drops += probe
+                .metrics
+                .as_ref()
+                .and_then(|value| value.get("gaps"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+        }
+        let ready = required > 0 && ready_count >= required;
+        if !ready {
+            not_ready.push(format!("{name} ({ready_count}/{required})"));
+        }
+        symbols.push(MarketDataSymbolStatus {
+            name: name.clone(),
+            ready,
+            feed_lag: age,
+            last_frame_age_ms: age,
+            subscribers,
+            drops,
+        });
+    }
+    (symbols, not_ready)
+}
+
 async fn observe_market_data(
     client: &Client,
     catalog: &Catalog,
@@ -2327,66 +2417,53 @@ async fn observe_market_data(
 
         let pod_api = Api::<Pod>::namespaced(client.clone(), namespace);
         let selector = format!("{MARKET_DATA_LABEL}={}", service.name);
-        let pod = match pod_api.list(&ListParams::default().labels(&selector)).await {
-            Ok(mut list) => {
-                let has_ip = |pod: &Pod| {
+        let running = match pod_api.list(&ListParams::default().labels(&selector)).await {
+            Ok(list) => list
+                .items
+                .into_iter()
+                .filter(|pod| {
                     pod.status
                         .as_ref()
                         .and_then(|status| status.pod_ip.as_ref())
                         .is_some()
-                };
-                let ready = list.items.iter().position(|pod| {
-                    has_ip(pod)
-                        && pod
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.conditions.as_ref())
-                            .is_some_and(|conditions| {
-                                conditions.iter().any(|condition| {
-                                    condition.type_ == "Ready" && condition.status == "True"
-                                })
-                            })
-                });
-                // A not-ready pod is still the best diagnostic source: it reports which
-                // symbol has not seen a snapshot/heartbeat yet.
-                let running = list.items.iter().position(|pod| {
-                    has_ip(pod)
                         && pod
                             .status
                             .as_ref()
                             .and_then(|status| status.phase.as_deref())
                             == Some("Running")
-                });
-                ready.or(running).map(|index| list.items.remove(index))
-            }
+                })
+                .collect::<Vec<_>>(),
             Err(error) => {
                 observation.error = Some(format!("list market-data pods in {namespace}: {error}"));
                 observations.insert(service.name.clone(), observation);
                 continue;
             }
         };
-
-        let Some(pod) = pod else {
+        if running.is_empty() {
             observation.message = "no running market-data pod".to_string();
             observations.insert(service.name.clone(), observation);
             continue;
-        };
-        let Some(ip) = pod
-            .status
-            .as_ref()
-            .and_then(|status| status.pod_ip.as_deref())
-        else {
-            observation.message = "market-data pod has no IP".to_string();
-            observations.insert(service.name.clone(), observation);
-            continue;
-        };
-        observation.image = pod
+        }
+        let ready_pod = running.iter().find(|pod| {
+            pod.status
+                .as_ref()
+                .and_then(|status| status.conditions.as_ref())
+                .is_some_and(|conditions| {
+                    conditions
+                        .iter()
+                        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+                })
+        });
+        // A not-ready pod is still the best diagnostic source for the release
+        // fields; probes below cover every running replica.
+        let representative = ready_pod.unwrap_or(&running[0]);
+        observation.image = representative
             .spec
             .as_ref()
             .and_then(|spec| spec.containers.first())
             .and_then(|container| container.image.clone())
             .unwrap_or_default();
-        let annotations = pod.metadata.annotations.as_ref();
+        let annotations = representative.metadata.annotations.as_ref();
         let wire = annotations
             .and_then(|annotations| annotations.get(RELEASE_WIRE_ANNOTATION))
             .and_then(|value| value.parse::<u16>().ok());
@@ -2403,124 +2480,83 @@ async fn observe_market_data(
         } else {
             None
         };
+
         let port = service.spec.websocket.port;
-        let ready = fetch_json(
-            http,
-            &format!("http://{ip}:{port}/ready"),
-            options.observe_timeout,
-        )
+        let probes = join_all(running.iter().map(|pod| {
+            let ip = pod
+                .status
+                .as_ref()
+                .and_then(|status| status.pod_ip.as_ref())
+                .cloned()
+                .unwrap_or_default();
+            let http = http.clone();
+            async move {
+                let ready = fetch_json(
+                    &http,
+                    &format!("http://{ip}:{port}/ready"),
+                    options.observe_timeout,
+                )
+                .await;
+                let metrics = fetch_json(
+                    &http,
+                    &format!("http://{ip}:{port}/metrics"),
+                    options.observe_timeout,
+                )
+                .await;
+                MarketDataPodProbe { ready, metrics }
+            }
+        }))
         .await;
-        let metrics = fetch_json(
-            http,
-            &format!("http://{ip}:{port}/metrics"),
-            options.observe_timeout,
-        )
-        .await;
+        let unreachable = probes.iter().filter(|probe| probe.ready.is_none()).count();
+
         let now = now_ms();
-        let mut not_ready = Vec::new();
-        let mut symbols = Vec::new();
         // A stopped symbol has left the feed; probing it would keep the service
         // Degraded forever because it never receives frames. A discovery-only
-        // service has no static symbols, so use the live `/ready` map.
-        // A discovery-enabled service may still declare feed groups for the
+        // service has no static symbols, so use the live `/ready` map. A
+        // discovery-enabled service may still declare feed groups for the
         // engine-publisher derivation, but its live symbol set comes from the
         // registrations. Report the live `/ready` map so a newly discovered
         // spot/perp symbol is part of the feed gate (synthetic option-mark
         // symbols are not feeds and are skipped).
         let mut symbol_names = catalog.market_data_symbols(service);
-        if service.spec.discovery.k8s
-            && let Some(discovered) = ready
-                .as_ref()
-                .and_then(|value| value.get("symbols"))
-                .and_then(Value::as_object)
-        {
+        if service.spec.discovery.k8s {
             let underlying = service
                 .spec
                 .options_mark
                 .as_ref()
                 .map(|mark| mark.underlying.to_ascii_lowercase());
-            symbol_names = discovered
-                .keys()
-                .filter(|name| {
-                    !name.starts_with('!') && Some(name.to_ascii_lowercase()) != underlying
-                })
-                .cloned()
-                .collect();
-            symbol_names.sort();
-        }
-        for name in symbol_names {
-            let ready_symbol = ready
-                .as_ref()
-                .and_then(|value| value.get("symbols"))
-                .and_then(|symbols| symbols.get(&name));
-            // A discovered symbol is feed-ready once the discovery controller
-            // reports `ready` (source subscribed + first reset snapshot). The
-            // stricter `ready` boolean also requires a fresh heartbeat/BBO,
-            // which an idle book legitimately does not have; using it would
-            // keep every quiet contract `FeedNotReady` forever. Static symbols
-            // keep the strict view.
-            let discovered = ready_symbol
-                .and_then(|value| value.get("discovered"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let ready = if discovered {
-                ready_symbol
-                    .and_then(|value| value.get("state"))
-                    .and_then(Value::as_str)
-                    == Some("ready")
-            } else {
-                ready_symbol
-                    .and_then(|value| value.get("ready"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            };
-            let last_ts = ready_symbol
-                .and_then(|value| value.get("last_ts_ms"))
-                .and_then(Value::as_u64)
-                .or_else(|| {
-                    metrics
-                        .as_ref()
-                        .and_then(|value| value.get("symbols"))
-                        .and_then(|symbols| symbols.get(&name))
-                        .and_then(|value| value.get("last_ts_ms"))
-                        .and_then(Value::as_u64)
-                });
-            let age = last_ts
-                .filter(|ts| *ts > 0)
-                .map(|ts| quantize_frame_age(now.saturating_sub(ts)))
-                .unwrap_or(0);
-            let subscribers = metrics
-                .as_ref()
-                .and_then(|value| value.get("symbols"))
-                .and_then(|symbols| symbols.get(&name))
-                .and_then(|value| value.get("subscribers"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let drops = metrics
-                .as_ref()
-                .and_then(|value| value.get("gaps"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if !ready {
-                not_ready.push(name.clone());
+            let mut discovered = std::collections::BTreeSet::new();
+            for probe in &probes {
+                if let Some(symbols) = probe
+                    .ready
+                    .as_ref()
+                    .and_then(|value| value.get("symbols"))
+                    .and_then(Value::as_object)
+                {
+                    for name in symbols.keys() {
+                        if !name.starts_with('!') && Some(name.to_ascii_lowercase()) != underlying {
+                            discovered.insert(name.clone());
+                        }
+                    }
+                }
             }
-            symbols.push(MarketDataSymbolStatus {
-                name,
-                ready,
-                feed_lag: age,
-                last_frame_age_ms: age,
-                subscribers,
-                drops,
-            });
+            symbol_names = discovered.into_iter().collect();
         }
-        observation.feed_ready = !symbols.is_empty() && symbols.iter().all(|symbol| symbol.ready);
+        let replica_count = observation.replicas.max(running.len() as u16).max(1) as usize;
+        let required =
+            required_market_data_quorum(&service.spec.discovery.ready_quorum, replica_count);
+        let (symbols, mut not_ready) =
+            aggregate_market_data_symbols(&symbol_names, &probes, required, now);
         observation.symbols = symbols;
+        observation.feed_ready = !observation.symbols.is_empty() && not_ready.is_empty();
         if !observation.feed_ready {
-            observation.message = if not_ready.is_empty() {
-                "feed not ready".to_string()
-            } else {
-                format!("feed not ready for {}", not_ready.join(", "))
-            };
+            if observation.symbols.is_empty() {
+                not_ready.push("no live symbols".to_string());
+            }
+            if unreachable > 0 {
+                not_ready.push(format!("{unreachable} pod(s) unreachable"));
+            }
+            observation.message = format!("feed not ready: {}", not_ready.join(", "));
         }
         observations.insert(service.name.clone(), observation);
     }
@@ -5707,6 +5743,110 @@ fn risk_contract_args(worker: &Value) -> Vec<u32> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+struct MarketDataProbe {
+    replicas: usize,
+    ready: BTreeMap<String, usize>,
+    history: BTreeMap<String, usize>,
+    errors: Vec<String>,
+}
+
+fn required_market_data_quorum(policy: &str, total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let policy = policy.trim().to_ascii_lowercase();
+    let required = match policy.as_str() {
+        "" | "all" => total,
+        "majority" => total / 2 + 1,
+        "any" => 1,
+        other => other.parse::<usize>().unwrap_or(total),
+    };
+    required.clamp(1, total)
+}
+
+/// Probe every pod, not the Service ClusterIP: a Service URL load-balances
+/// to one replica and cannot prove a multi-replica quorum.
+async fn probe_market_data_service(
+    client: &Client,
+    service: &crate::model::MarketDataService,
+    namespace: &str,
+    http: &reqwest::Client,
+) -> MarketDataProbe {
+    let mut probe = MarketDataProbe::default();
+    let selector = format!("{MARKET_DATA_LABEL}={}", service.name);
+    let pods = Api::<Pod>::namespaced(client.clone(), namespace)
+        .list(&ListParams::default().labels(&selector))
+        .await;
+    let pods = match pods {
+        Ok(list) => list.items,
+        Err(error) => {
+            probe
+                .errors
+                .push(format!("list pods {}: {error}", service.name));
+            probe.replicas = service.spec.replicas as usize;
+            return probe;
+        }
+    };
+    let pod_count = pods
+        .iter()
+        .filter(|pod| {
+            pod.status
+                .as_ref()
+                .and_then(|status| status.pod_ip.as_ref())
+                .is_some()
+        })
+        .count();
+    probe.replicas = (service.spec.replicas as usize).max(pod_count);
+    for pod in pods {
+        let Some(ip) = pod
+            .status
+            .as_ref()
+            .and_then(|status| status.pod_ip.as_deref())
+        else {
+            continue;
+        };
+        let url = format!(
+            "http://{ip}:{}/discovery/status",
+            service.spec.websocket.port
+        );
+        let response = match http.get(&url).send().await {
+            Ok(response) if response.status().is_success() => response,
+            Ok(response) => {
+                probe
+                    .errors
+                    .push(format!("{ip}: HTTP {}", response.status()));
+                continue;
+            }
+            Err(error) => {
+                probe.errors.push(format!("{ip}: {error}"));
+                continue;
+            }
+        };
+        let status = match response.json::<Value>().await {
+            Ok(status) => status,
+            Err(error) => {
+                probe
+                    .errors
+                    .push(format!("{ip}: invalid discovery status: {error}"));
+                continue;
+            }
+        };
+        let Some(symbols) = status.get("symbols").and_then(Value::as_object) else {
+            continue;
+        };
+        for (symbol, entry) in symbols {
+            if entry.get("state").and_then(Value::as_str) == Some("ready") {
+                *probe.ready.entry(symbol.clone()).or_insert(0) += 1;
+            }
+            if entry.get("history_ready").and_then(Value::as_bool) == Some(true) {
+                *probe.history.entry(symbol.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    probe
+}
+
 async fn observe_option_ledger_services(
     client: &Client,
     catalog: &Catalog,
@@ -5797,6 +5937,7 @@ async fn observe_option_ledger_services(
         let mut services = 0usize;
         let mut ready = 0usize;
         let mut messages = Vec::new();
+        let mut probes: BTreeMap<String, MarketDataProbe> = BTreeMap::new();
         for binding in &service.spec.contracts {
             let Some(series) = catalog.option_series.get(&binding.series) else {
                 messages.push(format!("series {} missing", binding.series));
@@ -5831,55 +5972,39 @@ async fn observe_option_ledger_services(
             } else {
                 market_data.namespace.as_str()
             };
-            let url = format!(
-                "http://{}.{}.svc.cluster.local:{}/ready",
-                dns_label(&market_data.name),
-                md_namespace,
-                market_data.spec.websocket.port
+            let probe_key = format!("{md_namespace}/{}", market_data.name);
+            if !probes.contains_key(&probe_key) {
+                let probe =
+                    probe_market_data_service(client, market_data, md_namespace, &http).await;
+                probes.insert(probe_key.clone(), probe);
+            }
+            let probe = &probes[&probe_key];
+            let required = required_market_data_quorum(
+                &market_data.spec.discovery.ready_quorum,
+                probe.replicas,
             );
-            // `/ready` returns 503 with a useful body while any symbol waits.
-            // A discovered symbol is ready at the discovery `ready` state
-            // (source subscribed + first reset snapshot); the strict `ready`
-            // boolean also requires a fresh heartbeat/BBO and would keep an
-            // idle chain permanently unready.
-            match http.get(&url).send().await {
-                Ok(response) => match response.json::<Value>().await {
-                    Ok(value) => {
-                        let entry = value.get("symbols").and_then(|symbols| symbols.get(symbol));
-                        let discovered = entry
-                            .and_then(|entry| entry.get("discovered"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let symbol_ready = if discovered {
-                            entry
-                                .and_then(|entry| entry.get("state"))
-                                .and_then(Value::as_str)
-                                == Some("ready")
-                        } else {
-                            entry
-                                .and_then(|entry| entry.get("ready"))
-                                .and_then(Value::as_bool)
-                                .or_else(|| value.get("ready").and_then(Value::as_bool))
-                                .unwrap_or(false)
-                        };
-                        observation
-                            .symbol_ready
-                            .insert(symbol.to_string(), symbol_ready);
-                        if symbol_ready {
-                            ready += 1;
-                        } else {
-                            messages.push(format!("{symbol}: market-data not ready"));
-                        }
-                    }
-                    Err(error) => {
-                        observation.symbol_ready.insert(symbol.to_string(), false);
-                        messages.push(format!("{symbol}: decode /ready: {error}"));
-                    }
-                },
-                Err(error) => {
-                    observation.symbol_ready.insert(symbol.to_string(), false);
-                    messages.push(format!("{symbol}: {error}"));
-                }
+            let ready_count = probe.ready.get(symbol).copied().unwrap_or(0);
+            let history_count = probe.history.get(symbol).copied().unwrap_or(0);
+            // A read-only history replica correctly reports false; only require
+            // a writer when this service is configured to own bars.
+            let require_history = market_data
+                .spec
+                .history
+                .as_ref()
+                .is_some_and(|history| !history.read_only);
+            let symbol_ready = probe.replicas > 0
+                && ready_count >= required
+                && (!require_history || history_count >= 1);
+            observation
+                .symbol_ready
+                .insert(symbol.to_string(), symbol_ready);
+            if symbol_ready {
+                ready += 1;
+            } else {
+                messages.push(format!(
+                    "{symbol}: {ready_count}/{required} replicas ready ({} total), {history_count} history writer(s)",
+                    probe.replicas
+                ));
             }
         }
         if expected == 0 {
@@ -5903,7 +6028,7 @@ async fn observe_option_ledger_services(
             observation.discovery_ready = registrations >= expected && ready == services;
             observation.discovery_message = if messages.is_empty() {
                 format!(
-                    "{registrations}/{expected} registrations; {ready}/{services} symbols ready"
+                    "{registrations}/{expected} registrations; {ready}/{services} contracts at quorum"
                 )
             } else {
                 messages.join("; ")
@@ -7087,6 +7212,82 @@ mod tests {
     }
     use super::*;
     use crate::model::{ShardNodeStatus, SymbolDeployment};
+
+    #[test]
+    fn market_data_quorum_policy_counts_distinct_replicas() {
+        assert_eq!(3, required_market_data_quorum("all", 3));
+        assert_eq!(3, required_market_data_quorum("", 3));
+        assert_eq!(2, required_market_data_quorum("majority", 3));
+        assert_eq!(1, required_market_data_quorum("any", 3));
+        assert_eq!(2, required_market_data_quorum("2", 3));
+        assert_eq!(3, required_market_data_quorum("9", 3));
+        assert_eq!(0, required_market_data_quorum("all", 0));
+    }
+    fn market_data_probe(ready: Value, metrics: Value) -> MarketDataPodProbe {
+        MarketDataPodProbe {
+            ready: Some(ready),
+            metrics: Some(metrics),
+        }
+    }
+
+    #[test]
+    fn feed_gate_counts_ready_and_metrics_across_every_pod() {
+        let names = vec!["eurusd".to_string()];
+        let probes = vec![
+            market_data_probe(
+                serde_json::json!({"symbols": {"eurusd": {"ready": true, "last_ts_ms": 1_000}}}),
+                serde_json::json!({"symbols": {"eurusd": {"subscribers": 2}}, "gaps": 1}),
+            ),
+            market_data_probe(
+                serde_json::json!({"symbols": {"eurusd": {"ready": false, "last_ts_ms": 500}}}),
+                serde_json::json!({"symbols": {"eurusd": {"subscribers": 3}}, "gaps": 2}),
+            ),
+            market_data_probe(
+                serde_json::json!({"symbols": {"eurusd": {"ready": true, "last_ts_ms": 900}}}),
+                serde_json::json!({"symbols": {"eurusd": {"subscribers": 4}}, "gaps": 4}),
+            ),
+        ];
+        let (symbols, not_ready) = aggregate_market_data_symbols(&names, &probes, 2, 2_000);
+        assert!(not_ready.is_empty(), "{not_ready:?}");
+        assert_eq!(1, symbols.len());
+        assert!(symbols[0].ready);
+        assert_eq!(1_000, symbols[0].last_frame_age_ms);
+        assert_eq!(9, symbols[0].subscribers);
+        assert_eq!(7, symbols[0].drops);
+
+        let (symbols, not_ready) = aggregate_market_data_symbols(&names, &probes, 3, 2_000);
+        assert!(!symbols[0].ready);
+        assert_eq!(vec!["eurusd (2/3)"], not_ready);
+    }
+
+    #[test]
+    fn feed_gate_uses_discovery_state_not_the_strict_heartbeat_flag() {
+        let names = vec!["qqq-261225-600-c".to_string()];
+        let ready = serde_json::json!({"symbols": {
+            "qqq-261225-600-c": {
+                "discovered": true,
+                "state": "ready",
+                "ready": false
+            }
+        }});
+        let subscribed = serde_json::json!({"symbols": {
+            "qqq-261225-600-c": {
+                "discovered": true,
+                "state": "subscribed",
+                "ready": true
+            }
+        }});
+        let probes = vec![
+            market_data_probe(ready, serde_json::json!({})),
+            market_data_probe(subscribed, serde_json::json!({})),
+        ];
+        let (symbols, _) = aggregate_market_data_symbols(&names, &probes, 1, 2_000);
+        assert!(symbols[0].ready);
+        let (symbols, not_ready) = aggregate_market_data_symbols(&names, &probes, 2, 2_000);
+        assert!(!symbols[0].ready);
+        assert_eq!(vec!["qqq-261225-600-c (1/2)"], not_ready);
+    }
+
     use crate::store::demo_catalog;
 
     fn observation(ready: bool, leader_pod: Option<u8>) -> DeploymentObservation {

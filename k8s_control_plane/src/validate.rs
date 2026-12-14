@@ -310,6 +310,21 @@ fn validate_market_data_services(catalog: &Catalog, report: &mut Report) {
                 );
             }
         }
+        let quorum = service
+            .spec
+            .discovery
+            .ready_quorum
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(quorum.as_str(), "" | "all" | "majority" | "any")
+            && !quorum.parse::<usize>().is_ok_and(|count| count > 0)
+        {
+            report.error(
+                "market_data_discovery_quorum",
+                object,
+                "discovery.readyQuorum must be all, majority, any or a positive count",
+            );
+        }
         let names = service.spec.symbol_names();
         if names.is_empty() && !service.spec.discovery.k8s {
             report.error(
@@ -2701,6 +2716,44 @@ mod tests {
                 report.to_text()
             );
         }
+    }
+
+    #[test]
+    fn market_data_discovery_quorum_rejects_unknown_values() {
+        let mut catalog = crate::store::demo_catalog();
+        let mut service = market_data_service();
+        service.spec.discovery.ready_quorum = "most".to_string();
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let report = validate_catalog(&catalog);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "market_data_discovery_quorum"),
+            "{}",
+            report.to_text()
+        );
+
+        let mut service = catalog
+            .market_data_services
+            .get("btc-marketdata")
+            .cloned()
+            .expect("market-data service");
+        service.spec.discovery.ready_quorum = "2".to_string();
+        catalog
+            .market_data_services
+            .insert(service.name.clone(), service);
+        let report = validate_catalog(&catalog);
+        assert!(
+            !report
+                .errors
+                .iter()
+                .any(|issue| issue.code == "market_data_discovery_quorum"),
+            "{}",
+            report.to_text()
+        );
     }
 
     #[test]

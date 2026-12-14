@@ -238,6 +238,23 @@ where
     }
 }
 
+async fn wait_until_for<F, Fut>(what: &str, timeout: Duration, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn info_has_symbol(running: &RunningService, symbol: &str) -> bool {
     let (status, body) = http_get(&running.addr, "/info").await;
     if status != 200 {
@@ -282,6 +299,337 @@ async fn start_file_service(path: std::path::PathBuf, factory: Arc<TestFactory>)
         ..DiscoveryConfig::default()
     };
     start(config, Vec::new()).await.expect("start service")
+}
+
+async fn start_file_service_with_state(
+    path: std::path::PathBuf,
+    state_file: std::path::PathBuf,
+    factory: Arc<TestFactory>,
+) -> RunningService {
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: CELL.to_string(),
+        file: Some(path),
+        state_file: Some(state_file),
+        source_factory: Some(factory),
+        ttl_ms: 5_000,
+        grace_ms: 60_000,
+        file_poll_ms: 50,
+        max_symbols: 8,
+        ..DiscoveryConfig::default()
+    };
+    start(config, Vec::new()).await.expect("start service")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_state_snapshot_preloads_before_the_transport_reconnects() {
+    let dir = temp_dir("state-snapshot");
+    let registrations = dir.join("registrations.json");
+    let state_path = dir.join("discovery-state.json");
+    let factory = Arc::new(TestFactory::default());
+    let running =
+        start_file_service_with_state(registrations.clone(), state_path.clone(), factory.clone())
+            .await;
+
+    std::fs::write(
+        &registrations,
+        serde_json::to_vec(&vec![registration(SYMBOL, SYMBOL_ID, "reg-dynusd")]).unwrap(),
+    )
+    .unwrap();
+    wait_until("the discovered symbol in /info", || async {
+        info_has_symbol(&running, SYMBOL).await
+    })
+    .await;
+    let tx = factory.sender(SYMBOL);
+    tx.send(Ok(snapshot())).await.unwrap();
+    tx.send(Ok(heartbeat(2))).await.unwrap();
+    wait_until("the persisted discovery snapshot", || async {
+        std::fs::read(&state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .is_some_and(|docs| docs.iter().any(|doc| doc["symbol"] == SYMBOL))
+    })
+    .await;
+    running.shutdown().await;
+
+    // A fresh replica starts with an empty watched file but the same durable
+    // snapshot; the symbol must be available immediately, before the empty
+    // file set is reconciled.
+    let empty = dir.join("empty-registrations.json");
+    std::fs::write(&empty, b"[]").unwrap();
+    let restarted =
+        start_file_service_with_state(empty, state_path, Arc::new(TestFactory::default())).await;
+    wait_until("the preloaded symbol in /info", || async {
+        info_has_symbol(&restarted, SYMBOL).await
+    })
+    .await;
+    let live = discovery_state(&restarted, SYMBOL)
+        .await
+        .expect("preloaded status entry");
+    assert_eq!("reg-dynusd", live["registration_id"]);
+    restarted.shutdown().await;
+}
+
+/// Manual D4 KV acceptance: requires a NATS JetStream server via `NATS_URL`.
+/// It writes one key, restarts the service (the key must reload) and deletes
+/// the key (the symbol must retire). Run with:
+/// `NATS_URL=nats://127.0.0.1:4222 cargo test --test discovery nats_kv_registry_restart_and_retire -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a NATS JetStream server via NATS_URL"]
+async fn nats_kv_registry_restart_and_retire() {
+    let url = std::env::var("NATS_URL").expect("NATS_URL must point at a JetStream server");
+    let bucket = format!(
+        "md-registry-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let symbol = "kvusd";
+    let key = format!("{CELL}.{symbol}");
+    let client = async_nats::connect(&url).await.expect("NATS connect");
+    let jetstream = async_nats::jetstream::new(client);
+    let store = jetstream
+        .create_key_value(async_nats::jetstream::kv::Config {
+            bucket: bucket.clone(),
+            history: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("create KV bucket");
+    let doc = serde_json::to_vec(&registration(symbol, 88, "reg-kvusd")).unwrap();
+    store
+        .put(key.clone(), doc.into())
+        .await
+        .expect("put KV key");
+
+    let start_kv = |factory: Arc<TestFactory>| {
+        let bucket = bucket.clone();
+        let url = url.clone();
+        async move {
+            let mut config = Config::for_discovery_test("127.0.0.1:0");
+            config.discovery = DiscoveryConfig {
+                enabled: true,
+                cell: CELL.to_string(),
+                nats_kv_url: Some(url),
+                nats_kv_bucket: Some(bucket),
+                nats_kv_replicas: 1,
+                source_factory: Some(factory),
+                max_symbols: 8,
+                ..DiscoveryConfig::default()
+            };
+            start(config, Vec::new()).await.expect("start KV service")
+        }
+    };
+
+    let first = start_kv(Arc::new(TestFactory::default())).await;
+    wait_until_for(
+        "the KV symbol on the first start",
+        Duration::from_secs(10),
+        || {
+            let first = &first;
+            async move { live_count(first).await == 1 }
+        },
+    )
+    .await;
+    first.shutdown().await;
+
+    let second = start_kv(Arc::new(TestFactory::default())).await;
+    wait_until_for(
+        "the KV symbol to reload after restart",
+        Duration::from_secs(10),
+        || {
+            let second = &second;
+            async move { live_count(second).await == 1 }
+        },
+    )
+    .await;
+
+    store.delete(key).await.expect("delete KV key");
+    wait_until_for(
+        "the deleted KV symbol to retire",
+        Duration::from_secs(10),
+        || {
+            let second = &second;
+            async move { live_count(second).await == 0 }
+        },
+    )
+    .await;
+    second.shutdown().await;
+    let _ = jetstream.delete_key_value(&bucket).await;
+}
+
+/// Manual D4 soak: 1,000 discovered symbols in one reconciliation set,
+/// followed by a full removal. Run with:
+/// `cargo test --test discovery thousand_symbol_discovery_soak -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual 1,000-symbol discovery soak"]
+async fn thousand_symbol_discovery_soak() {
+    let dir = temp_dir("soak-1000");
+    let path = dir.join("registrations.json");
+    let factory = Arc::new(TestFactory::default());
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: CELL.to_string(),
+        file: Some(path.clone()),
+        source_factory: Some(factory),
+        ttl_ms: 60_000,
+        grace_ms: 60_000,
+        file_poll_ms: 50,
+        max_symbols: 1_000,
+        ..DiscoveryConfig::default()
+    };
+    let running = start(config, Vec::new()).await.expect("start service");
+    let docs: Vec<Value> = (0..1_000)
+        .map(|index| {
+            registration(
+                &format!("soak{index}"),
+                1_000 + index,
+                &format!("reg-soak-{index}"),
+            )
+        })
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&docs).unwrap()).unwrap();
+    wait_until("1,000 discovered symbols", || async {
+        let (_, body) = http_get(&running.addr, "/discovery/status").await;
+        let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        value
+            .get("symbols")
+            .and_then(Value::as_object)
+            .map(|symbols| symbols.len() == 1_000)
+            .unwrap_or(false)
+    })
+    .await;
+    let (_, body) = http_get(&running.addr, "/discovery/status").await;
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        value
+            .get("quarantined")
+            .and_then(Value::as_array)
+            .is_none_or(|rows| rows.is_empty()),
+        "unexpected quarantine: {value}"
+    );
+    std::fs::write(&path, b"[]").unwrap();
+    wait_until_for(
+        "the 1,000 symbols to retire",
+        Duration::from_secs(60),
+        || async {
+            let (_, body) = http_get(&running.addr, "/discovery/status").await;
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            value
+                .get("symbols")
+                .and_then(Value::as_object)
+                .is_none_or(|symbols| symbols.is_empty())
+        },
+    )
+    .await;
+    running.shutdown().await;
+}
+
+async fn start_file_service_with_limit(
+    path: std::path::PathBuf,
+    factory: Arc<TestFactory>,
+    max_symbols: usize,
+) -> RunningService {
+    let mut config = Config::for_discovery_test("127.0.0.1:0");
+    config.discovery = DiscoveryConfig {
+        enabled: true,
+        cell: CELL.to_string(),
+        file: Some(path),
+        source_factory: Some(factory),
+        ttl_ms: 60_000,
+        grace_ms: 60_000,
+        file_poll_ms: 50,
+        max_symbols,
+        ..DiscoveryConfig::default()
+    };
+    start(config, Vec::new()).await.expect("start service")
+}
+
+async fn live_count(running: &RunningService) -> usize {
+    let (_, body) = http_get(&running.addr, "/discovery/status").await;
+    let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    value.get("live").and_then(Value::as_u64).unwrap_or(0) as usize
+}
+
+/// Manual D4 multi-replica restart soak: 100 discovered symbols on two
+/// replicas, with the standby restarted three times while the first replica
+/// stays live. Run with:
+/// `cargo test --test discovery multi_replica_discovery_restart_soak -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual multi-replica discovery restart soak"]
+async fn multi_replica_discovery_restart_soak() {
+    let dir = temp_dir("soak-multi");
+    let path = dir.join("registrations.json");
+    let docs: Vec<Value> = (0..100)
+        .map(|index| {
+            registration(
+                &format!("soak{index}"),
+                1_000 + index,
+                &format!("reg-soak-{index}"),
+            )
+        })
+        .collect();
+    std::fs::write(&path, serde_json::to_vec(&docs).unwrap()).unwrap();
+
+    let first =
+        start_file_service_with_limit(path.clone(), Arc::new(TestFactory::default()), 128).await;
+    wait_until_for(
+        "replica A to load 100 symbols",
+        Duration::from_secs(30),
+        || {
+            let first = &first;
+            async move { live_count(first).await == 100 }
+        },
+    )
+    .await;
+
+    let mut standby =
+        start_file_service_with_limit(path.clone(), Arc::new(TestFactory::default()), 128).await;
+    wait_until_for(
+        "replica B to load 100 symbols",
+        Duration::from_secs(30),
+        || {
+            let standby = &standby;
+            async move { live_count(standby).await == 100 }
+        },
+    )
+    .await;
+
+    for round in 0..3 {
+        standby.shutdown().await;
+        standby =
+            start_file_service_with_limit(path.clone(), Arc::new(TestFactory::default()), 128)
+                .await;
+        wait_until_for(
+            &format!("restarted replica to reload 100 symbols (round {round})"),
+            Duration::from_secs(30),
+            || {
+                let standby = &standby;
+                async move { live_count(standby).await == 100 }
+            },
+        )
+        .await;
+        assert_eq!(100, live_count(&first).await, "replica A stayed live");
+        println!("round {round}: replica A=100, restarted replica=100");
+    }
+
+    std::fs::write(&path, b"[]").unwrap();
+    wait_until_for(
+        "both replicas to retire the set",
+        Duration::from_secs(30),
+        || {
+            let first = &first;
+            let standby = &standby;
+            async move { live_count(first).await == 0 && live_count(standby).await == 0 }
+        },
+    )
+    .await;
+    first.shutdown().await;
+    standby.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

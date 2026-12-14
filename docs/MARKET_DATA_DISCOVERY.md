@@ -10,8 +10,10 @@ Deployment no longer bakes `--symbol`/feed coordinates, so a new spot/perp contr
 a market-data rollout. The registration, the engine publisher args and the `LiveContract.feed`
 block now share one derivation (`k8s_control_plane/src/feed.rs`); a discovered perpetual symbol's
 mark source waits for the symbol runtime instead of being dropped at startup. The production
-Kubernetes path stores registrations as CRs in etcd and reads them through the API server. D4
-(durable/HA registry and multi-replica ready quorum) remains.
+Kubernetes path stores registrations as CRs in etcd and reads them through the API server. **D4 is
+complete (2026-12-14):** the per-replica `readyQuorum` gate, writer-only `history_ready` ack,
+atomic local snapshot, JetStream KV registry, generic per-pod feed gate and multi-replica
+restart/lease-failover soak are landed.
 
 **Related designs:** [`MARKET_DATA_PLAN.md`](./MARKET_DATA_PLAN.md) (feed egress),
 [`MARKET_DATA_WEBSOCKET.md`](./MARKET_DATA_WEBSOCKET.md) (service and WS hub),
@@ -236,16 +238,34 @@ service-account token and CA. `MarketDataService.spec.discovery.k8s` renders the
 `match-marketdata` token and renders the read-only Role/RoleBinding plus the API-server egress rule;
 `deploy/crds.yaml` defines the CRD.
 
-### 4.2 NATS announcements (bare metal and non-Kubernetes)
+### 4.2 NATS announcements and the JetStream KV registry (bare metal and non-Kubernetes)
 
-NATS is already the canonical feed metadata bus and is available on the Profile N path. The lab
-server is Core NATS (no JetStream), so the protocol is deliberately soft-state with probes rather
-than a retained KV watch.
+NATS is the canonical feed metadata bus and is available on the Profile N path. The three-pod lab
+cluster now enables JetStream, so non-Kubernetes deployments have a durable registry choice:
+
+| Mode | Flags | Semantics |
+|---|---|---|
+| Announce/probe | `--discovery-nats-url` | Soft-state Core NATS; registrations expire on `--discovery-ttl-ms` unless the announcer republishes. |
+| Durable KV | `--discovery-nats-kv-url` + `--discovery-nats-kv-bucket` | JetStream KV is authoritative; entries survive service/NATS restarts until deleted. The announce/probe bus is not started. |
+
+`--discovery-nats-kv-url` defaults to `--discovery-nats-url`, and
+`--discovery-nats-kv-replicas` (default 1, use 3 on the three-pod cluster) applies only when this
+process creates the bucket. KV and the file/Kubernetes registries are mutually exclusive because
+they are all authoritative sets. A service restart reloads every key and then watches from the
+stream revision captured before the reload, so a delete during a short outage cannot leave a ghost
+symbol. Registry keys are `<cell>.<symbol>` and values are the same `RegistrationDoc` JSON; the
+service filters by its `--discovery-cell`.
+
+`market-data-register --nats-url … --nats-kv-bucket …` writes/deletes the same key instead of a
+`MarketDataRegistration` CR, then runs the same per-replica ready gate. The bucket is created with
+`--nats-kv-replicas` when missing. The KV watcher coalesces a full-set reconcile for 100 ms, so a
+large batch is one controller update; it also publishes the existing
+`md.discovery.<cell>.status.<symbol>` acknowledgements.
 
 Detection is event-driven: the service does not scan ports, processes or the Kubernetes API by
-default. It detects a new engine when its lifecycle owner announces it, and recovers a missed
-announcement by probing. A manually started engine must use the file adapter or the
-`market-data-register` CLI, because it has no lifecycle owner to announce it.
+default. It detects a new engine when its lifecycle owner announces it or writes the KV key, and
+recovers a missed announcement by probing. A manually started engine can use the file adapter or
+the `market-data-register` CLI.
 
 | Subject | Direction | Purpose |
 |---|---|---|
@@ -263,13 +283,15 @@ announcement by probing. A manually started engine must use the file adapter or 
 - A new NATS source sends its `<prefix>.snapshot.request` immediately after subscribing, so
   `ready` does not wait for the periodic snapshot cadence. `snapshot_every_ms` bounds the fallback
   when the request or the first reset is lost.
-- A local persisted snapshot (`--discovery-state <file>`) is optional: on startup the service can
-  preload the last accepted documents, then reconcile with the probe. It shortens the window where
-  a restarted replica does not know a symbol, but heartbeats remain the authority.
-- A future JetStream KV bucket (`md-registry`) can replace probe/heartbeat once the NATS HA item
-  lands; the document shape and reconcile loop stay the same.
+- A local persisted snapshot (`--discovery-state <file>`) is implemented: the controller writes
+  the accepted registration set atomically and preloads it before transports connect, then
+  reconciles with the probe. It shortens the window where a restarted replica does not know a
+  symbol; heartbeats/K8s/file/KV registration remain the authority. The snapshot is rewritten at
+  most once per second and retired identities are omitted.
 - Production uses NATS accounts: announcers may publish only `announce`; only market-data may
-  publish `status`; the data subjects are separate from the discovery subjects.
+  publish `status`; the data subjects are separate from the discovery subjects. A KV writer needs
+  publish permission on `$KV.<bucket>.>` and the service needs consume permission for the
+  bucket's stream.
 
 ### 4.3 File/static bootstrap (bare metal and tests)
 
@@ -331,9 +353,10 @@ control plane / supervisor          market-data service
    enabled, `ready` also reports `history_ready`: a read-only instance acks `false`, and the
    supervisor waits for one instance that owns (or observes) the writer Lease. Without that ack
    the contract would trade without bars. `subscribed` is an earlier, weaker acknowledgement.
-6. The supervisor enables the contract target in the options ledger/BFF only after at least one
-   `ready` (production can require a quorum or all replicas). If no acknowledgement arrives within
-   `--market-data-ready-timeout`, the contract stays disabled and raises an alert. This fail-closed
+6. The supervisor enables the contract target in the options ledger/BFF only after the configured
+   replica quorum reports `ready` (and one writer reports `history_ready` when history is enabled).
+   If no acknowledgement arrives within `--market-data-ready-timeout`, the contract stays disabled
+   and raises an alert. This fail-closed
    choice is safe for a new, illiquid contract and guarantees that its first trade, depth change
    and bar are captured.
 7. On expiry/settlement, the supervisor publishes `retire`, waits for the service to stop the live
@@ -507,8 +530,9 @@ control channel that owns add/remove.
    manager console exposes the same live view at
    `GET /api/v1/market-data-services/{name}/symbols`. Wiring it into the options family supervisor
    is part of `#51`.
-5. **Phase D4 — durability/HA (open).** JetStream KV registry (after multi-node NATS), persisted
-   state, multi-replica ready quorum and soak.
+5. **Phase D4 — durability/HA (complete, 2026-12-14).** The per-replica `readyQuorum` gate, the
+   writer-only `history_ready` rule, the atomic local registry snapshot, the JetStream KV registry,
+   the generic per-pod feed gate and the multi-replica restart/lease-failover soak are landed.
 
 Compatibility rules:
 
@@ -531,26 +555,30 @@ Compatibility rules:
 | Live add | `tests/discovery.rs` file and Kubernetes tests add a symbol without a restart; `/info`, `/discovery/status`, `/ready` and `@trade` are asserted |
 | First trade | `tests/history.rs::discovery_file_adds_a_symbol_with_dynamic_history_and_retires_it` drives discovery → feed → TDengine → `/klines` |
 | History | The same test asserts `bars_1s` rows and `/klines`; dynamic adds over durable state record an open `bar_gaps` notice (`dynamic_add_over_existing_history_records_a_discovery_gap`); lease add/release/reacquire is covered by the lease module |
-| Writer election | Lease module tests cover acquire, loss, release and a replacement writer taking over; the dynamic add path uses the same flag |
-| Restart | K8s list and file-set reconciliation re-read on process restart; full dual-writer restart/soak remains a D4 follow-up |
+| Writer election | Lease module tests cover acquire, loss, release and a replacement writer taking over; `discovery_multi_replica_restart_hands_over_the_history_lease` starts two discovery replicas, holds the writer Lease on A, shuts A down and proves B acquires the Lease and writes the next bar. |
+| Restart | K8s list and file-set reconciliation re-read on process restart; `discovery_state_snapshot_preloads_before_the_transport_reconnects` proves the atomic `--discovery-state` preload; the NATS KV path reloads every key on reconnect before watching from the captured revision. |
 | Conflicts | Duplicate symbol/id, wire mismatch, bad prefix, identity/feed change and stale generation are quarantined with reasons in `tests/discovery.rs` and validation unit tests |
-| Retire | `file_discovery_adds_serves_and_retires_a_symbol` asserts live removal, retired history and re-register; dynamic history retirement is covered in `tests/history.rs` |
-| Scale | `--max-discovered-symbols` is enforced; the 100–1,000-symbol soak remains a D4 follow-up |
+| Quorum | `market-data-register` tests cover all/majority/any/N distinct replicas and one history writer; `operator::tests::market_data_quorum_policy_counts_distinct_replicas` covers the operator policy; `operator::tests::feed_gate_counts_ready_and_metrics_across_every_pod` and `feed_gate_uses_discovery_state_not_the_strict_heartbeat_flag` cover the generic per-pod feed gate. |
+| Retire | `file_discovery_adds_serves_and_retires_a_symbol` asserts live removal, retired history and re-register; dynamic history retirement is covered in `tests/history.rs`; KV delete is exercised by `market-data-register --retire`. |
+| Scale | `--max-discovered-symbols` is enforced; the manual `thousand_symbol_discovery_soak` adds and retires 1,000 symbols in one service (36 s in the lab); the manual `multi_replica_discovery_restart_soak` keeps 100 symbols live on replica A while a second replica restarts three times. |
+| NATS KV | `tests/discovery.rs::nats_kv_registry_restart_and_retire` (manual, `NATS_URL`) writes a key, restarts the service, proves the key reloads and deletes it to retire the symbol. Live three-pod NATS evidence also covered an R3 KV entry from `market-data-register`. `market-data-register` unit tests cover the cell-scoped key. |
 | Failure | File parse failure keeps the last set; missing CRD is reported; stale/grace retirement and history-ack refresh are unit-tested |
 
 ## 12. Open decisions
 
-1. **Default transport** — NATS announcements vs Kubernetes CR watch; the design recommends NATS
-   with the CR adapter as an option.
-2. **Ready quorum** — one instance vs all replicas before enabling a contract; production HA may
-   require the latter via the operator.
+1. **Default transport** — decided: Kubernetes uses `MarketDataRegistration` CRs; bare metal uses
+   the JetStream KV bucket; the announce/probe bus remains the soft-state fallback.
+2. **Ready quorum** — `all` (default) vs `majority`/`any`/N. The operator now probes every pod;
+   `all` blocks a rolling restart until the replacement is ready, while `majority` tolerates one
+   replica down. The target stays disabled until the configured quorum is met.
 3. **History writer placement** — global dynamic writer vs one per-symbol fast service; the Lease
    makes either safe, but the default affects lab topology.
 4. **Retired-symbol retention** — how long live runtimes and WS catalogue entries remain after
    expiry; TDengine retention is independent.
 5. **Pre-discovery backfill** — whether an engine can replay trades from its replicated event log
    for a late subscriber; not required if the register-before-trading gate is enforced.
-6. **Persisted registry** — file snapshot now, JetStream KV or a CRD registry after NATS HA.
+6. **Persisted registry** — decided: Kubernetes uses `MarketDataRegistration` CRs; bare metal uses
+   the JetStream KV bucket; `--discovery-state` remains a non-authoritative local preload.
 
 ## 13. References
 

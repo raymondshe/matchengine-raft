@@ -1079,6 +1079,16 @@ pub struct MarketDataDiscovery {
     /// API-server ports for the NetworkPolicy egress rule (default 443).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_ports: Option<Vec<u16>>,
+    /// Distinct replicas that must report `ready` before the supervisor
+    /// enables a discovered contract. `all` (default), `majority`, `any` or a
+    /// positive count. A Service URL cannot prove this; the operator probes
+    /// every pod.
+    #[serde(default = "default_discovery_quorum")]
+    pub ready_quorum: String,
+}
+
+fn default_discovery_quorum() -> String {
+    "all".to_string()
 }
 
 /// One perpetual mark source polled by the market-data service.

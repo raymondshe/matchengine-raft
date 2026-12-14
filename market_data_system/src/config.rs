@@ -174,6 +174,10 @@ pub struct HistoryConfig {
     pub lease_identity: String,
     pub lease_ttl_secs: u64,
     pub lease_renew_ms: u64,
+    /// Kubernetes API override for a mock/out-of-cluster Lease endpoint.
+    pub lease_endpoint: Option<String>,
+    pub lease_token_file: Option<String>,
+    pub lease_ca_file: Option<String>,
     /// Opt-in REST tail: backfill closed windows with no stored row.
     pub rest_tail_enabled: bool,
     pub rest_tail_url: String,
@@ -211,6 +215,9 @@ impl Default for HistoryConfig {
             lease_identity: String::new(),
             lease_ttl_secs: 15,
             lease_renew_ms: 5_000,
+            lease_endpoint: None,
+            lease_token_file: None,
+            lease_ca_file: None,
             rest_tail_enabled: false,
             rest_tail_url: "https://api.binance.com".to_string(),
             rest_tail_symbol: String::new(),

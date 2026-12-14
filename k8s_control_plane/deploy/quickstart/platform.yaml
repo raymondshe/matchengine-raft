@@ -1872,19 +1872,54 @@ metadata:
     app.kubernetes.io/part-of: matchengine
 data:
   nats.conf: |
-    server_name: nats
     port: 4222
     http_port: 8222
     max_payload: 8388608
     write_deadline: "10s"
     jetstream {
-      store_dir: "/tmp/jetstream"
+      store_dir: "/data/jetstream"
       max_mem: 64M
       max_file: 256M
+      domain: matchengine
+      sync_interval: "1s"
+    }
+    cluster {
+      name: matchengine
+      host: 0.0.0.0
+      port: 6222
+      routes = [
+        nats-route://nats-0.nats-headless:6222
+        nats-route://nats-1.nats-headless:6222
+        nats-route://nats-2.nats-headless:6222
+      ]
     }
 ---
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats-headless
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+    - name: cluster
+      port: 6222
+      targetPort: cluster
+    - name: monitor
+      port: 8222
+      targetPort: monitor
+---
+apiVersion: v1
+kind: Service
 metadata:
   name: nats
   namespace: match-quickstart
@@ -1892,7 +1927,44 @@ metadata:
     app.kubernetes.io/name: nats
     app.kubernetes.io/part-of: matchengine
 spec:
-  replicas: 1
+  selector:
+    app.kubernetes.io/name: nats
+  ports:
+    - name: client
+      port: 4222
+      targetPort: client
+    - name: monitor
+      port: 8222
+      targetPort: monitor
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nats
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nats
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats
+  namespace: match-quickstart
+  labels:
+    app.kubernetes.io/name: nats
+    app.kubernetes.io/part-of: matchengine
+spec:
+  serviceName: nats-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: nats
@@ -1907,6 +1979,7 @@ spec:
       # Service as a pod env var bloats the process environment and breaks
       # envsubst-based entrypoints; none of these pods uses service links.
       enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534
@@ -1914,16 +1987,61 @@ spec:
         fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: nats
+                topologyKey: kubernetes.io/hostname
+      initContainers:
+        # All three servers start in parallel. Wait until the headless
+        # Service publishes the seed pod name; otherwise NATS can spend its
+        # whole startup budget retrying a DNS name that did not exist yet.
+        - name: wait-for-route-dns
+          image: nats:2.11-alpine
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - until getent hosts nats-0.nats-headless >/dev/null 2>&1; do sleep 1; done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
       containers:
         - name: nats
           image: nats:2.11-alpine
           imagePullPolicy: IfNotPresent
-          args: ["-c", "/etc/nats/nats.conf"]
+          args: ["-c", "/etc/nats/nats.conf", "--name", "$(POD_NAME)"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           ports:
             - name: client
               containerPort: 4222
+            - name: cluster
+              containerPort: 6222
             - name: monitor
               containerPort: 8222
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: monitor
+            periodSeconds: 5
+            failureThreshold: 24
           readinessProbe:
             httpGet:
               path: /healthz
@@ -1950,6 +2068,8 @@ spec:
             - name: config
               mountPath: /etc/nats
               readOnly: true
+            - name: data
+              mountPath: /data
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -1958,25 +2078,14 @@ spec:
             name: nats-config
         - name: tmp
           emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: nats
-  namespace: match-quickstart
-  labels:
-    app.kubernetes.io/name: nats
-    app.kubernetes.io/part-of: matchengine
-spec:
-  selector:
-    app.kubernetes.io/name: nats
-  ports:
-    - name: client
-      port: 4222
-      targetPort: client
-    - name: monitor
-      port: 8222
-      targetPort: monitor
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
 ---
 apiVersion: matching.io/v1
 kind: MarketDataService

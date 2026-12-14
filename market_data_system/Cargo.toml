@@ -11,7 +11,7 @@ publish = false
 # cookie 0.16, which carry open RustSec advisories.
 actix-web = { version = "4.22.0", default-features = false, features = ["macros", "unicode"] }
 actix-ws = "0.4.1"
-async-nats = { version = "0.53.0", default-features = false }
+async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "kv"] }
 bytes = "1.12.2"
 bytestring = "1.6.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }

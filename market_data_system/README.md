@@ -204,17 +204,20 @@ subject token. A fresh source requests a snapshot on
 `<prefix>.snapshot.request`; the engine answers through the same
 `MarketDataSnapshot` path used by Aeron stream 2010.
 
-For Kubernetes, use `k8s_control_plane/deploy/nats.yaml` and set the
-`MarketDataService` `spec.transport` to `mode: nats` with `natsUrl`. The
-renderer derives one canonical subject prefix per symbol so a fast shard
-service and the global terminal service receive the same feed.
+For Kubernetes, use `k8s_control_plane/deploy/nats.yaml` (a three-pod Core +
+JetStream StatefulSet with per-pod PVCs) and set the `MarketDataService`
+`spec.transport` to `mode: nats` with `natsUrl`. The renderer derives one
+canonical subject prefix per symbol so a fast shard service and the global
+terminal service receive the same feed. `scripts/nats-ha-drill.sh` exercises a
+pod loss and R3 stream retention against the lab cluster.
 
 ## 🔎 Dynamic discovery
 
 The service can add a live symbol without a restart. Registrations are one
 versioned document; the Kubernetes path stores a `MarketDataRegistration` CR in
-etcd and lists it read-only through the API server, while NATS announcements and
-a watched JSON file cover bare metal and tests. A registration starts the feed,
+etcd and lists it read-only through the API server. For bare metal, the durable
+choice is a JetStream KV bucket (`--discovery-nats-kv-bucket`), while NATS
+announcements and a watched JSON file cover soft-state and test paths. A registration starts the feed,
 adds the symbol to the WebSocket catalogue and reports `subscribed` → `ready`
 (the first reset snapshot/BBO) → `stale`/`retired` in `/discovery/status`.
 Static `--symbol` remains the compatible bare-metal/bootstrap path; in
@@ -234,7 +237,9 @@ tables, acquires/releases the per-symbol Lease, seeds the builder from
 `bar_state` and flushes/seals bars on retirement; a symbol with existing rows
 starts from its durable cursor and records a `bar_gaps` notice for the discovery
 window. `/klines` and `/bars` resolve discovered and retired symbols through the
-history catalogue.
+history catalogue. A history writer can opt into per-symbol Kubernetes Leases
+(`--history-lease-prefix`); `--history-lease-endpoint` (plus token/CA overrides)
+points the Lease client at a mock or out-of-cluster API for failover drills.
 
 The supervisor gate is the `market-data-register` binary:
 
@@ -246,8 +251,11 @@ market-data-register --k8s-namespace match-eu-1 \
 
 It writes the `MarketDataRegistration` CR, then polls every listed instance's
 `/discovery/status` until the symbol is `ready` (and `history_ready` unless
-`--require-history false`). Exit 0 means the caller may enable the ledger/BFF
-target. `--retire` deletes the CR and waits until the live symbol is gone.
+`--require-history false`). With `--nats-url … --nats-kv-bucket …` it writes the
+same document under the cell-scoped KV key instead of a CR; the service reloads
+that key after a restart. Exit 0 means the caller may enable the ledger/BFF
+target. `--retire` deletes the CR or KV key and waits until the live symbol is
+gone.
 `k8s_control_plane` exposes the same view to the manager console at
 `GET /api/v1/market-data-services/{name}/symbols` (`live symbols` tab).
 
@@ -255,8 +263,12 @@ Flags: `--discovery-k8s`, `--discovery-k8s-api`, `--discovery-k8s-namespace`,
 `--discovery-k8s-poll-ms`, `--discovery-k8s-token-file`,
 `--discovery-k8s-ca-file`, `--discovery-k8s-selector`, `--discovery-cell`,
 `--discovery-ttl-ms`, `--discovery-grace-ms`, `--discovery-max-symbols`,
-`--discovery-file` and `--discovery-nats-url`; `--discovery-nats-feed-url`
-selects the NATS feed server for discovered NATS symbols. The
+`--discovery-file`, `--discovery-state`, `--discovery-nats-url`,
+`--discovery-nats-kv-url`, `--discovery-nats-kv-bucket`,
+`--discovery-nats-kv-replicas` (use 3 on the three-pod NATS cluster) and
+`--discovery-nats-feed-url`; the latter selects the NATS feed server for
+discovered NATS symbols. The KV bucket is authoritative and cannot be combined
+with the file or Kubernetes registry. The
 [`MARKET_DATA_DISCOVERY.md`](../docs/MARKET_DATA_DISCOVERY.md) design owns the
 protocol, validation and failure model; `k8s_control_plane/deploy/crds.yaml`
 defines the CRD and `MarketDataService.spec.discovery.k8s` renders the token,
@@ -406,6 +418,66 @@ counters advance for the same order flow and include a per-symbol
 `symbols` object (`ready`, `last_ts_ms`, `streams`, `subscribers`), a WebSocket `@depth@100ms` client gets
 a `depthSnapshot` immediately on subscribe (via stream 2010) rather than waiting
 for the periodic snapshot, and killing one service does not affect the other.
+
+### Replica verification and `/metrics` runbook
+
+A load-balanced deployment is only healthy when each replica is independently ready and serving
+the same deterministic content. Use these signals:
+
+- `GET /health` — `200` means the critical tasks (feed, history writer/spool/REST, HTTP) are
+  alive. `503` means a task exited or the process is failing closed; Kubernetes should restart it.
+  Do not use `/ready` as a liveness probe.
+- `GET /ready` — `200` means every configured/discovered symbol has accepted a snapshot for its
+  current source generation, has a fresh heartbeat and has no sticky semantic error. A `503` pod
+  must be drained from the load balancer; the other replicas keep serving.
+- `GET /metrics` — JSON. The global counters are per-instance; the `symbols.<symbol>` object is
+  the replica-comparable state:
+  - `ready`, `snapshot_seen`, `source_ready`, `depth_stale`, `source_generation`;
+  - `last_ts_ms` and `event_watermark_ms` (the same applied frame should produce the same values);
+  - `streams` and `subscribers` for the same client subscription set;
+  - `history` when the writer/history tier is enabled.
+
+A quick diff across two pods:
+
+```sh
+for url in http://md-0:24800 http://md-1:24800; do
+  curl -fsS "$url/metrics" | jq -c     '{ready:.symbols.eurusd.ready,
+      snapshot:.symbols.eurusd.snapshot_seen,
+      source_ready:.symbols.eurusd.source_ready,
+      generation:.symbols.eurusd.source_generation,
+      last_ts:.symbols.eurusd.last_ts_ms,
+      watermark:.symbols.eurusd.event_watermark_ms,
+      streams:.symbols.eurusd.streams,
+      subscribers:.symbols.eurusd.subscribers,
+      gaps, resyncs, source_losses, slow_closes}'
+done
+```
+
+Compare `ready`/`snapshot`/`source_ready`/`generation`/`last_ts`/`watermark` after both replicas
+have caught up. Do **not** expect `connections`, `queue_bytes`, `queue_depth`, `broadcast_lag`,
+`encode_ns_total` or `frames_encoded` to match; they are per-instance load counters. A
+`source_generation` difference is expected after a transport loss on one replica: wait for that
+replica's `snapshot_seen`/`source_ready` to recover and for `last_ts` to catch up before comparing
+payloads.
+
+Diagnosis:
+
+- `feed_identity_rejections` or `feed_stream_mismatches` in `/metrics`, or `semantic_error` in
+  `/ready` — configuration/feed mismatch; fix the symbol id, stream base or channel before adding
+  traffic.
+- `source_losses`, `source_reconnects`, `gaps`, `resyncs` — recovery activity. A steady increase
+  with no `source_ready` recovery means the upstream feed is still down.
+- `source_gated_frames`/`source_stale_frames` — frames held or dropped while waiting for a fresh
+  snapshot; expected during recovery, not indefinitely.
+- `slow_closes`, rising `queue_bytes`/`queue_depth` or `broadcast_lag` — a slow consumer is
+  accumulating queued frames; inspect the connection and the conflation settings.
+- `history_lagging_symbols`, `history_blocked_windows`, `history_gaps_detected` and
+  `/history/status` — history writer lag or gaps; this does not stop live WS delivery.
+
+The deterministic parity proof is
+`cargo test --manifest-path market_data_system/Cargo.toml --test parity`: two instances receive
+the same frames and must emit identical `trade`, `bookTicker`, `depthSnapshot`, `depthUpdate` and
+`kline` payloads and the same stable per-symbol metrics.
 
 **Lab-verified on OrbStack x86_64:**
 

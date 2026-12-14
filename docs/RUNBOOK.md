@@ -435,7 +435,7 @@ cargo run --manifest-path k8s_control_plane/Cargo.toml --bin k8s-control-plane -
 
 The packaged install applies CRDs, RBAC, the manager Deployment/Service/NetworkPolicy, the
 operator, the Ingresses and the scheduled backup path as one Kustomize build. The lab overlay
-adds single-node NATS, the single-dnode TDengine and the terminal; the production overlay swaps
+adds the three-pod NATS cluster, the single-dnode TDengine and the terminal; the production overlay swaps
 in three-dnode TDengine and digest-pinned images:
 
 ```sh
@@ -495,8 +495,16 @@ See [Reach the demo ingress hosts](#reach-the-demo-ingress-hosts) for host names
 ### 6. Message bus and historical store
 
 ```sh
+# The clustered NATS StatefulSet replaces the old single-node Deployment. A
+# Deployment named nats is not adopted by kubectl apply, so remove it once.
+kubectl -n match-eu-1 delete deployment/nats --ignore-not-found
 kubectl apply -f k8s_control_plane/deploy/nats.yaml
-kubectl -n match-eu-1 rollout status deploy/nats
+kubectl -n match-eu-1 rollout status statefulset/nats
+kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=nats
+
+# Prove Core failover and R3 JetStream retention. The drill deletes the pod
+# hosting the drill stream's leader; the StatefulSet recreates it from its PVC.
+./scripts/nats-ha-drill.sh
 
 kubectl apply -f k8s_control_plane/deploy/tdengine.yaml
 kubectl -n match-eu-1 rollout status deploy/tdengine
@@ -1545,7 +1553,7 @@ touches the demo fleet. Everything it creates is removed on exit unless `--keep`
 # One or more phases.
 ./scripts/operator-acceptance.sh run --phases containers,leader,roll
 ./scripts/operator-acceptance.sh run --phases supervisor --keep
-# Direct NATS market data (about 4 minutes; requires deploy/nats.yaml).
+# Direct NATS market data (about 5 minutes; requires the three-pod deploy/nats.yaml).
 ./scripts/operator-acceptance.sh run --phases containers,nats
 
 # Read-only template checks against existing shards (containers, supervisor,
@@ -1575,7 +1583,7 @@ Phases and evidence:
 | `reserved` | A shard with no process renders only ConfigMap/PDB/NetworkPolicy, reports `Reserved`, and drops with `mode: reserved` and no PVCs. |
 | `migration` | A shadow deployment uses `raftIdOffset = source offset + replicas`; the route transitions `Shadow → Cutover → Active`, the source drains, the target serves the same sequence/book and accepts a new write; patching `state: Rollback` restores the source voters, both orders and the post-cutover write, and disables the target. |
 | `adoption` | With the operator scaled to zero, the rendered manifests are applied by hand; after scaling the operator up it bootstraps the group without recreating the StatefulSet, PVCs or pods (UIDs compared) and the engine is usable. |
-| `nats` | Creates an acceptance-only `MarketDataService` with `transport.mode: nats`, proves the shard rolls onto `--market-data-nats-*`, the canonical `md.<cell>.<feed-group>` subject and sink=`nats`, the service is FeedReady and `/ready` 200, then restarts the market-data pod and proves it re-subscribes and requests a fresh snapshot. |
+| `nats` | Requires the three-pod NATS StatefulSet, creates an acceptance-only `MarketDataService` with `transport.mode: nats`, proves the shard rolls onto `--market-data-nats-*`, the canonical `md.<cell>.<feed-group>` subject and sink=`nats`, the service is FeedReady and `/ready` 200, restarts the market-data pod, then fails every original NATS pod once and proves the source generation/snapshot/readiness recover. |
 
 `render` also asserts the order-system render: one Deployment/Service/PDB/HPA for the whole
 `OrderSystem`, a base-host Ingress plus per-shard alias Ingresses, a one-replica HPA floor with a
@@ -1673,13 +1681,15 @@ symbol/deployment, wire-version mismatch or the unimplemented per-pod bridge) �
 
 #### Profile N: direct NATS on OrbStack
 
-When pod multicast is unavailable or the single-node lab flips Aeron subscriber images, switch a
-`MarketDataService` to direct NATS instead of Aeron. The server is shared infrastructure, not part
-of the service:
+When pod multicast is unavailable or the lab flips Aeron subscriber images, switch a
+`MarketDataService` to direct NATS instead of Aeron. NATS is a three-pod StatefulSet (Core +
+replicated JetStream) with per-pod PVCs; the `nats` ClusterIP is shared infrastructure, not part of
+the service:
 
 ```sh
+kubectl -n match-eu-1 delete deployment/nats --ignore-not-found
 kubectl apply -f k8s_control_plane/deploy/nats.yaml
-kubectl -n match-eu-1 rollout status deploy/nats
+kubectl -n match-eu-1 rollout status statefulset/nats
 ```
 
 Build the engine with the NATS feature (keep `market-data-aeron` only if other services still use
@@ -1817,6 +1827,16 @@ Check the holders and the HPA:
 ```sh
 kubectl -n match-eu-1 get leases | grep ledger-ha-ingestor
 kubectl -n match-eu-1 get hpa | grep ledger-ha-ingestor
+```
+
+The CPU-driven scale drill raises the HPA ceiling, burns CPU in the holder, runs a settlement
+workload/cross, checks the lease holder/cursor/zero-sum, and restores the original max. For the
+quickstart spot cell:
+
+```sh
+NAMESPACE=match-quickstart LEDGER_SERVICE=quick-spot-ledger TARGET=1 \
+TARGET_NAME=gbpusd BFF_SERVICE=quick-orders ENGINE_POD=quick-spot-2 \
+PRICE=1.25 SPREAD=0.01 STEP=0.01 SIZE=1 ./scripts/ledger-hpa-drill.sh
 ```
 
 The OrbStack lab also applies `ledger-ha-lab.yaml` for the node/pod CIDR; the base policy has no

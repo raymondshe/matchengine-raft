@@ -105,8 +105,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://console.match-eu-1.example/
 ### 6. 消息总线与历史存储
 
 ```sh
+# 集群模式使用 StatefulSet；首次升级需删除旧的单节点 Deployment。
+kubectl -n match-eu-1 delete deployment/nats --ignore-not-found
 kubectl apply -f k8s_control_plane/deploy/nats.yaml
-kubectl -n match-eu-1 rollout status deploy/nats
+kubectl -n match-eu-1 rollout status statefulset/nats
+kubectl -n match-eu-1 get pods -l app.kubernetes.io/name=nats
+
+# Core 故障切换与 R3 JetStream 保留演练（会删除 stream leader Pod）。
+./scripts/nats-ha-drill.sh
 
 kubectl apply -f k8s_control_plane/deploy/tdengine.yaml
 kubectl -n match-eu-1 rollout status deploy/tdengine
