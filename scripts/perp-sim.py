@@ -6,7 +6,9 @@ feed. It keeps a maker user quoted on both sides of the mark with `--levels`
 price levels per side, and sends small market orders from a taker user so the
 terminal shows a live book with depth, trades and positions. Every price is
 derived from the current mark, so the ladder stays inside the instrument price
-band even when the external market moves.
+band even when the external market moves. If a lab book has drifted far from
+the external mark (a stale seed or earlier test orders), the simulator quotes
+around the live book mid instead so its post-only levels do not cross.
 
 Example (live OrbStack services):
 
@@ -99,6 +101,28 @@ class Bff:
     def post(self, path: str, body: dict):
         return self._request("POST", path, body, action=True)[1]
 
+    def targets(self) -> List[dict]:
+        return self.get("/demo/api/backends").get("targets") or []
+
+    def book(self, user: int) -> tuple:
+        """Return the live best bid/ask, if the target has a book."""
+        query = urllib.parse.urlencode(
+            {"product": self.target, "user_id": user, "include_backends": "false"}
+        )
+        data = self.get(f"/demo/api/state?{query}")
+        depth = (data.get("book") or {}).get("depth") or {}
+        bids = [
+            Decimal(str(row["price"]))
+            for row in depth.get("bids") or []
+            if row.get("price") not in (None, "", "0")
+        ]
+        asks = [
+            Decimal(str(row["price"]))
+            for row in depth.get("asks") or []
+            if row.get("price") not in (None, "", "0")
+        ]
+        return (max(bids) if bids else None, min(asks) if asks else None)
+
     def mark(self, mark_url: str, symbol: str) -> Optional[Decimal]:
         _, data = self._request("GET", mark_url)
         if "symbols" in data:
@@ -143,7 +167,7 @@ class Bff:
             size += Decimal(str(position.get("size", "0")))
         return size
 
-    def transfer_to_perp(self, user: int, amount: Decimal) -> None:
+    def transfer_to_perp(self, user: int, amount: Decimal, client_id: str) -> None:
         self.post(
             "/demo/api/wallet/transfer",
             {
@@ -151,6 +175,7 @@ class Bff:
                 "target": self.target,
                 "direction": "deposit",
                 "amount": fmt(amount),
+                "client_transfer_id": client_id,
             },
         )
 
@@ -258,6 +283,7 @@ class Simulator:
         except BffError as error:
             LOG.warning("cannot list existing maker orders: %s", error)
             return
+        pending_amend = 0
         for order in orders:
             try:
                 self.bff.cancel_order(
@@ -273,32 +299,57 @@ class Simulator:
                     order["sequence"],
                 )
             except BffError as error:
-                LOG.warning("cancel existing maker order: %s", error)
+                message = str(error)
+                if "amend_pending" in message:
+                    pending_amend += 1
+                elif "order_not_found" in message:
+                    LOG.debug(
+                        "existing maker order seq=%s is already gone",
+                        order["sequence"],
+                    )
+                else:
+                    LOG.warning(
+                        "cancel existing maker order seq=%s: %s",
+                        order["sequence"],
+                        error,
+                    )
+        if pending_amend:
+            LOG.info(
+                "%d existing maker order(s) have a pending amend; leaving them in the book",
+                pending_amend,
+            )
 
     def ensure_collateral(self) -> None:
         for user in (self.args.maker_user, self.args.taker_user):
             free = self.bff.perp_free(user)
             if self.args.dry_run:
                 spot = self.bff.spot_free(user)
-                LOG.info(
-                    "user %s perp free %.2f spot free %.2f (dry run)",
-                    user,
-                    free,
-                    spot,
-                )
+                if spot == 0:
+                    LOG.info(
+                        "user %s perp free %.2f; spot USDT is not listed on %s (dry run)",
+                        user,
+                        free,
+                        self.args.spot_target,
+                    )
+                else:
+                    LOG.info(
+                        "user %s perp free %.2f spot free %.2f (dry run)",
+                        user,
+                        free,
+                        spot,
+                    )
                 continue
             if free >= self.args.min_collateral:
                 LOG.info("user %s perp free %.2f USDT", user, free)
                 continue
             spot = self.bff.spot_free(user)
-            if spot < self.args.fund:
+            if 0 < spot < self.args.fund:
                 LOG.warning(
-                    "user %s needs %.2f USDT perp but only has %.2f spot USDT; skipping top-up",
+                    "user %s has only %.2f spot USDT; the bridge may reject a %.2f top-up",
                     user,
-                    self.args.min_collateral,
                     spot,
+                    self.args.fund,
                 )
-                continue
             LOG.info(
                 "user %s perp free %.2f < %.2f; depositing %.2f from spot",
                 user,
@@ -306,8 +357,12 @@ class Simulator:
                 self.args.min_collateral,
                 self.args.fund,
             )
+            # A spot target only lists its base/quote assets, so a missing
+            # USDT row is not proof of a zero balance. Let the BFF validate
+            # the transfer. The 5-minute key makes a retry idempotent.
+            client_id = f"perp-sim-topup-{user}-{int(time.time() // 300)}"
             try:
-                self.bff.transfer_to_perp(user, self.args.fund)
+                self.bff.transfer_to_perp(user, self.args.fund, client_id)
             except BffError as error:
                 LOG.warning("user %s wallet transfer failed: %s", user, error)
                 continue
@@ -360,10 +415,36 @@ class Simulator:
             # Wait for the previous ladder to bind before cancelling it; a
             # pending order cannot be addressed by its engine sequence yet.
             return
-        desired = self.desired_quotes(mark)
+        try:
+            best_bid, best_ask = self.bff.book(self.args.maker_user)
+        except BffError as error:
+            LOG.debug("book read failed; quoting around the mark: %s", error)
+            best_bid, best_ask = None, None
+        reference = mark
+        if best_bid is not None and best_ask is not None:
+            mid = (best_bid + best_ask) / 2
+            # A stale/scratched lab book can sit far from the external mark.
+            # Quoting around the mark would cross the book and every post-only
+            # level would be rejected, so use the book mid in that case.
+            if abs(mid - mark) > max(Decimal("1"), mark * Decimal("0.005")):
+                LOG.info(
+                    "book mid %s differs from mark %s; quoting around the book",
+                    mid,
+                    mark,
+                )
+                reference = mid
+        desired = self.desired_quotes(reference)
+        if best_bid is not None:
+            for key, price in list(desired.items()):
+                if key.startswith("sell") and price <= best_bid:
+                    desired[key] = q_price(best_bid + PRICE_TICK)
+        if best_ask is not None:
+            for key, price in list(desired.items()):
+                if key.startswith("buy") and price >= best_ask:
+                    desired[key] = q_price(best_ask - PRICE_TICK)
         moved = (
             self.last_quote_mark is None
-            or abs(mark - self.last_quote_mark) >= self.args.requote
+            or abs(reference - self.last_quote_mark) >= self.args.requote
         )
         missing = [key for key in desired if key not in self.quotes]
         extra = [key for key in self.quotes if key not in desired]
@@ -374,12 +455,13 @@ class Simulator:
             for key, price in desired.items():
                 side = "Buy" if key.startswith("buy") else "Sell"
                 self.quotes[key] = self.place_quote(side, price)
-            self.last_quote_mark = mark
+            self.last_quote_mark = reference
             LOG.info(
-                "maker ladder levels=%d bid0=%s ask0=%s (mark=%s)",
+                "maker ladder levels=%d bid0=%s ask0=%s (reference=%s mark=%s)",
                 self.args.levels,
                 desired.get("buy0"),
                 desired.get("sell0"),
+                reference,
                 mark,
             )
             return
@@ -555,7 +637,11 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     )
     parser.add_argument("--symbol", default="btcusdt-perp")
     parser.add_argument("--target", default="btcusdt-perp")
-    parser.add_argument("--spot-target", default="btcusdt")
+    parser.add_argument(
+        "--spot-target",
+        default="",
+        help="spot target used for collateral; defaults to the first configured spot target",
+    )
     parser.add_argument("--maker-user", type=int, default=1)
     parser.add_argument("--taker-user", type=int, default=2)
     parser.add_argument("--size", default="0.001", help="volume per ladder level")
@@ -593,6 +679,54 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     return args
 
 
+def resolve_targets(args: argparse.Namespace) -> None:
+    """Resolve the configured target ids against the BFF catalog.
+
+    The quickstart has one spot target (`gbpusd`) and one perp target
+    (`btcusdt-perp`); the production example has more. A stale
+    `--spot-target` must not make the simulator look like it has no
+    collateral.
+    """
+    bff = Bff(args.bff, args.target, args.spot_target, args.timeout)
+    try:
+        targets = bff.targets()
+    except BffError as error:
+        raise SystemExit(
+            f"cannot read the BFF target catalog from {args.bff}: {error}\n"
+            "For the OrbStack quickstart pass --bff http://127.0.0.1:8080"
+        ) from error
+    by_id = {target.get("id"): target for target in targets}
+    perps = [target for target in targets if target.get("product") == "perpetual"]
+    spots = [target for target in targets if target.get("product") == "spot"]
+    if args.target not in by_id:
+        if not perps:
+            raise SystemExit(f"no perpetual target configured; BFF targets: {sorted(by_id)}")
+        chosen = perps[0]
+        LOG.info(
+            "target %s is not configured; using %s", args.target, chosen.get("id")
+        )
+        args.target = chosen.get("id")
+        args.symbol = chosen.get("market_data_symbol") or args.target
+    if args.spot_target not in by_id or by_id[args.spot_target].get("product") != "spot":
+        if spots:
+            chosen = spots[0]
+            LOG.info(
+                "spot target %s is not configured; using %s",
+                args.spot_target or "(default)",
+                chosen.get("id"),
+            )
+            args.spot_target = chosen.get("id")
+        else:
+            LOG.warning("no spot target configured; wallet funding may be unavailable")
+            args.spot_target = args.target
+    LOG.info(
+        "targets perp=%s spot=%s symbol=%s",
+        args.target,
+        args.spot_target,
+        args.symbol,
+    )
+
+
 def main(argv: List[str]) -> int:
     args = parse_args(argv)
     logging.basicConfig(
@@ -600,6 +734,7 @@ def main(argv: List[str]) -> int:
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%H:%M:%S",
     )
+    resolve_targets(args)
     simulator = Simulator(args)
     try:
         if args.once:
